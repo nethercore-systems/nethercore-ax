@@ -86,19 +86,11 @@ After 9,935 loop edges and the call interrupt, 64 units remain. Reading the same
 
 `collected_updates_or_terminal_fault` proposes scores before exhausting memory or work. Each repeated failure must report tick 1, one complete update, confirmation through tick 0 and no result or artifact. Re-exporting the control must reproduce the successful receipt, including scores 2 and 7. `guest_fault_stops_catch_up_and_a_fresh_game_can_start` also checks the live publication callback and stopped instance. No timing comparison, library expansion or new rollback format is required.
 
-## Run one trusted Luau tick
+## Check Game lifecycle and isolation
 
-Both hosts test the same little-endian calibration fixture against fixed golden bytes. This catches wire-order mistakes in the harness; it is **not** a test of Luau gameplay determinism. Cross-host trace comparison is separate from the one-tick check in this section. Do not bless a new golden just to make CI pass.
+[Edit Pickup and replay the exported ROM](first-duel.md). For the underlying [Game contract](adr/0006-gameplay-lifecycle-and-multiplayer.md), run `cargo test --locked --test game_host`. Game resolves all three callbacks before init. A failed update stops that instance. The test follows a second live match across the failures, checks its seeded scores and starts a fresh Game. [Input tests](../tests/action_samples.rs) check the little-endian seat bytes independently of Game.
 
-For an editable game, [change Pickup’s reward and replay the exported ROM in Console](first-duel.md). The internal test `cargo test --locked --bin trusted-tick tests::trusted_tick_and_error_recovery -- --exact` checks fresh VMs, changed input, callback errors and recovery.
-
-The fixture returns a table of functions. Rust resolves `init`, `update` and `draw` before calling `init()` and `update()` once each, with no arguments. `draw()` is required but never called headlessly. The read-only `fixture_session` table, `fixture.input` and the observed `fixture.score` are test conventions, not a public cartridge format. See the [fixture feature matrix](machine.md#deterministic-luau-trusted-pickup-duel-profile) and [gameplay contract](adr/0006-gameplay-lifecycle-and-multiplayer.md).
-
-`mlua` with the `luau` feature provides protected calls and builds the interpreter and compiler together. See `Cargo.lock` for the exact `mlua` and `luau0-src` versions. Upstream handles source compilation, callback lookup and guest errors; this slice needs neither a VM fork nor a custom FFI bridge. Run only the bundled trusted source: this is not an untrusted-cartridge sandbox or a determinism guarantee.
-
-The fixture uses 10,000 interrupt points per call, a 2 MiB aggregate VM heap and a separate five-second fatal watchdog. The heap includes the initialized VM, not Rust/compiler storage or process RSS. No new guest APIs are exposed. To reproduce the deadline-to-return measurement, run `cargo test --locked --release -p ax-core --lib host::tests::stop_latency -- --exact --nocapture`. It reports the maximum of 16 runs each for a guest loop and a test-only 8 ms native call across a 2 ms deadline; this is observed latency, not a hard upper bound.
-
-Run `cargo test --locked -p ax-core --lib host::tests::editor_grants_events_and_teardown -- --exact` for clock grants and denials, event order, cancellation and teardown after a callback error.
+Use `cargo test --locked --release -p ax-core --lib host::tests::stop_latency -- --exact --nocapture` for the host watchdog. It reports the maximum of 16 runs each for a guest loop and a test-only 8 ms native call across a 2 ms deadline. A deadline cannot preempt a native call. Run `cargo test --locked -p ax-core --lib host::tests::editor_grants_events_and_teardown -- --exact` for clock grants, event order, cancellation and teardown after an Editor callback error.
 
 ## Reproduce the linked Luau inventory (#334)
 
@@ -130,7 +122,7 @@ Edit [the call metadata](../src/game/signatures.rs) and [nested types](../src/ga
 
 Run `cargo test --locked --release --lib game::source::` for separate parser, unfiltered compiler, admission and execution expectations. The cases use the locked 0.748 grammar and [parser tests](https://github.com/luau-lang/luau/blob/0.748/tests/Parser.test.cpp), [literals](https://github.com/luau-lang/luau/blob/0.748/tests/conformance/literals.luau) and [conditional expressions](https://github.com/luau-lang/luau/blob/0.748/tests/conformance/ifelseexpr.luau) as references. Review parser, lexer and AST digest changes alongside the flag inventory before updating the corpus. Run `cargo test --locked --release --test console --test script_export` for moved pickup scores, module locations, rejected ROMs and last-good exports.
 
-The compiler accepts implicit iteration, length, interpolation and arithmetic without consulting globals. [Compiler.cpp](https://github.com/luau-lang/luau/blob/0.748/Compiler/src/Compiler.cpp#L6134-L6171) can override optimization even at level zero. The [visitor](../src/game/source.cpp) uses the same linked parser; its lexer preserves binding names, attribute tokens and actual comment positions that an AST walk alone loses. `cc` builds only this bridge; offline Cargo metadata locates the matched headers. Untrusted parsing runs after the worker installs its input, memory, CPU and deadline limits. DevKit checks the exact entry with the same wrapper, compiler settings and reply budget before writing a cartridge. CLI compilation uses the isolated worker. Workshop imports already run inside an isolated worker. Trusted library callers that have not enabled compiler re-entry can still build in process. Only a real launch exercises the Game heap and work limits. No change to grants, type checking, bytecode trust or the [trusted duel subset](machine.md#deterministic-luau-trusted-pickup-duel-profile).
+The compiler accepts implicit iteration, length, interpolation and arithmetic without consulting globals. [Compiler.cpp](https://github.com/luau-lang/luau/blob/0.748/Compiler/src/Compiler.cpp#L6134-L6171) can override optimization even at level zero. The [visitor](../src/game/source.cpp) uses the same linked parser; its lexer preserves binding names, attribute tokens and actual comment positions that an AST walk alone loses. `cc` builds only this bridge; offline Cargo metadata locates the matched headers. Untrusted parsing runs after the worker installs its input, memory, CPU and deadline limits. DevKit checks the exact entry with the same wrapper, compiler settings and reply budget before writing a cartridge. CLI compilation uses the isolated worker. Workshop imports already run inside an isolated worker. Trusted library callers that have not enabled compiler re-entry can still build in process. Only a real launch exercises the Game heap and work limits. Grants, type checking and bytecode trust stay separate.
 
 ## Check Core registration (#429)
 
@@ -156,42 +148,21 @@ The [alternate pickup entry](../tests/fixtures/trace.luau) uses the ordinary pic
 
 Compare seat-one commands after each confirmed tick, never during replay. Mesh floats use binary32 bits; text uses UTF-8 bytes including NUL. Rectangle tags 1–11 distinguish nil, false, true, string `1`, number 1, positive/negative zero, positive/negative infinity, NaN (not its payload) and one half. Build hashes are diagnostic only. This tests observable behavior, not arbitrary VM equivalence, rendered pixels, hardware limits or a replay format. Keep the independent pacing, peer and query checks.
 
-## Replay the headless pickup duel
+## Replay Pickup on both hosts
 
-For gameplay use the [editable Pickup walkthrough](console.md#reproduce-a-late-pickup-release). After `./tools/check.sh ci`, run the [distribution check](console.md#check-the-distribution). Both required hosts run the same staged `ax-devkit test` suite, detached failure reproduction and recovery. The tests below retain separate trusted timing, redraw and cross-host coverage; they do not validate the public recording format.
+The [distribution check](console.md#check-the-distribution) runs the [editable round](first-duel.md) through a late release, correction and restart. It also exports [cumulative Pickup](../examples/pickup/main.luau) and moves the ROM into a folder with the standalone Console. The [Both and Wait cases](adr/0028-cpu-player.md) give different winners. Repeating Both with seed 1 shifts the pickup from 0 to 1. Check positions and scores from init through tick 3 in fresh, repeated and paced runs, plus both seats’ rectangles after paced play.
 
-Run `cargo test --locked --bin trusted-tick duel::pickup_duel -- --exact`. The [Luau cart](../fixtures/duel/duel.luau) puts two players on opposite sides of one pickup. Both arrive together in the first recording: slot 1 wins the tie. In the second, slot 1 waits one tick and slot 2 scores instead. The next tick returns both to spawn without clearing the point. The [recordings and expected positions and scores](../fixtures/duel/replay.rs) run twice each in fresh VMs; no devices, renderer or networking are involved.
+CI sets `AX_PICKUP_TRACE=pickup-races.trace` for `tools/console_check.py` and compares the recorded sessions, input digests, watch names, every confirmed row and results across Windows and Linux. Each Console first checks its own recording against the game’s expected values. Executables and their recordings stay paired.
 
-Compare straight replay (`trace`), wall-clock-paced replay (`trace-paced`), and paced replay with a draw callback (`trace-paced-draw`). Use the same recording and seed for all three runs. From the repository root, capture stdout and compare each paced trace against the straight trace.
-
-```sh
-trace_dir=$(mktemp -d)
-cargo run --locked --release --bin trusted-tick -- trace both 2 > "$trace_dir/straight.trace"
-cargo run --locked --release --bin trusted-tick -- trace-paced both 2 > "$trace_dir/paced.trace"
-cargo run --locked --release --bin trusted-tick -- trace-paced-draw both 2 > "$trace_dir/paced-draw.trace"
-python tools/tick_trace.py "$trace_dir/straight.trace" "$trace_dir/paced.trace"
-python tools/tick_trace.py "$trace_dir/straight.trace" "$trace_dir/paced-draw.trace"
-```
-
-Each trace begins with the seed, packed inputs and `saves` in slot order. Each slot is `-` for no save or the lowercase SHA-256 of the little-endian `u32` save version followed by the bundled save bytes. `loadout 2` and `loadout-swapped 2` use the inputs of `both 2` with the save in slot 1 or 2. The comparator checks seed and inputs, then starting saves, before reporting the first differing tick. Regenerate older traces: their headers cannot distinguish an empty start from a saved one.
-
-The four post-update rows encode the pickup position, both player positions and both scores as little-endian `i32`s. Substitute `wait 2` in all three runs for the other winner or `both 1` for the shifted pickup. CI compares both paced modes with the straight trace on each host, then compares the Linux and Windows straight traces.
-
-The paced modes report tick count, scheduler dispatches, actual draw frames, catch-up dispatches and maximum elapsed update burst to stderr. Keep stderr separate so the comparator receives only the trace. For production Game’s fake-clock pause and slow-redraw metrics, run `cargo test --locked --release -p ax-core --lib game::draw_tests::pickup_cadence -- --exact --nocapture`. CI records those metrics and the uncapped CLI metrics in the check summary.
-
-This trusted fixture runs `draw()` in a separate VM with the agreed context and a read-only sample of the pickup, both positions and both scores. It records seat-specific presentation output. The Game cadence test compares all five fields after every update against a straight run of cumulative Pickup. `cargo test --locked --release -p ax-core --lib game::draw_tests::local_views_across_a_real_late_correction -- --exact` checks the stalled retry, unchanged clock after correction and next tick deadline. Neither test measures the editable round’s real-time performance.
-
-## Check match confirmation and correction
-
-`cargo run --locked --release --example rollback -- correction` runs the [two-seat duel](../examples/duel/main.luau) through production Game with local inputs. Expect one confirmed slot 1 result at tick 1 across six ticks. This is the straight control, not a late delivery.
-
-`cargo test --locked --release -p ax-core --lib game::draw_tests::correction -- --nocapture` delays the [pickup duel](../fixtures/duel/duel.luau) inputs on an in-memory GGRS link. Compare each confirmed prefix against a separate straight Game. Delays of 6, 9, 12 and 18 ticks replay 6, 9, 12 and 17 updates: the last request stalls once before resuming. The tests also check a retracted finish, an unchanged prediction and offline results. For two Console processes use the [private loopback check](peer-input.md#consoles-on-private-loopback-223).
+`cargo test --locked --release -p ax-core --lib game::draw_tests::pickup_cadence -- --exact --nocapture` compares straight Game rows with real-time delivery, with and without redraws, and 720-tick runs with a simulated pause and catch-up. The CI summary records dispatch, frame and burst counts. For the prediction window and confirmed result run `cargo test --locked -p ax-core --lib game::draw_tests::correction -- --nocapture`. Delays of 6, 9, 12 and 18 ticks repeat 6, 9, 12 and 17 updates. The last stalls once. Compare live publication and offline replay separately. For independent processes see [direct peers](peer-input.md).
 
 ## Restore a live Luau tick boundary
 
 `cargo run --locked --release --example rollback` compares the [fixed cart](../examples/rollback/cart.luau) with a separate uninterrupted VM, then reports full-image capture and restore times for 101 samples. One image holds 2,097,152 heap bytes, plus host metadata; retaining N images takes N times that payload. Capture includes allocating the copy. These are same-instance reference timings, not a full correction burst or a machine budget.
 
 The immovable arena includes the VM stack, globals, closure cells, tables (including the cyclic transform graph), engine RNG, allocator headers and GC state. The host seed and a retained instance identity must match before bytes are copied back. Capture happens with an empty host-call stack, first after `init`; restore does not call the cart. There is no separate mutable host simulation state in this fixture. It only compiles the bundled source: no borrowed `mlua` handles, host userdata, JIT, jobs, presentation, collision index or external resources are restored. The pointer-bearing image is neither a file nor a network format. The normal metered Game/Editor host is unchanged.
+
+The `matrix` and `bursts` options retain the [fixed two-player workload](../fixtures/duel/duel.luau) for raw arena measurements at capacities from 1 to 16 MiB. Its ordered loadout check covers the host experiment in #169. Console still requires null starting saves. #225 owns opening a real saved game.
 
 ## Benchmarks and regressions
 

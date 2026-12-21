@@ -612,8 +612,6 @@ Older Game entries can still read `s.held`, `s.pressed` and `s.released` (low ei
 
 **Try it:** [Edit Pickup and replay its ROM](first-duel.md). The playable round calls `ax.random_u16()` once to choose the target and keeps it across restarts.
 
-**Trusted fixture only:** The [legacy duel](../fixtures/duel/duel.luau) runs bundled source in a [fixture environment](../tools/duel_surface.rs) without `ax`. It reads `fixture_session` and `fixture.input`, calls the global `random_u16()` and writes observations to `fixture`. These observations are not match results. See the [trusted subset and limits](machine.md#deterministic-luau-trusted-pickup-duel-profile).
-
 ## Editor and authoring
 
 **Headless Editor fixture:** return one function `function(event, held)`; it takes a string and a boolean, and has no result to return. The host dispatches one event at a time. `press` sets held, `release` clears it, `blur` clears it before dispatch and `redraw` preserves it. An error stops the instance; later dispatch fails. Alongside `assert` and `error`, `editor_clock()` is available only if requested and granted at launch. It returns elapsed seconds for that instance, not simulation time. With no request the name is absent; a denied request fails startup. A captured clock cannot outlive the instance.

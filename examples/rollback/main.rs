@@ -2,7 +2,6 @@
 #[path = "../../src/game/arena.rs"]
 mod arena;
 mod bursts;
-mod correction;
 #[path = "../../tests/support/link.rs"]
 mod link;
 mod matrix;
@@ -191,18 +190,12 @@ fn replay() -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
-    ax_core::game::init_compiler();
-
-    if std::env::args().nth(1).as_deref() == Some("bursts") {
-        return bursts::run();
+    match std::env::args().nth(1).as_deref() {
+        Some("bursts") => return bursts::run(),
+        Some("matrix") => return matrix::run(),
+        None => replay()?,
+        Some(_) => return Err("usage: rollback [bursts|matrix]".into()),
     }
-    if std::env::args().nth(1).as_deref() == Some("correction") {
-        return correction::demo();
-    }
-    if std::env::args().nth(1).as_deref() == Some("matrix") {
-        return matrix::run();
-    }
-    replay()?;
     let mut game = Game::start(19)?;
     let mut captures = Vec::new();
     let mut restores = Vec::new();
@@ -222,15 +215,6 @@ fn main() -> Result<()> {
         captures[50], captures[95], restores[50], restores[95]
     );
     Ok(())
-}
-#[test]
-fn ax_compile_worker() {
-    ax_core::game::init_test_compiler(|_, _| {});
-}
-#[test]
-fn confirmed_duel() -> Result<()> {
-    ax_compile_worker();
-    correction::demo()
 }
 #[test]
 fn reuses_only_released_checkpoint_storage() -> Result<()> {

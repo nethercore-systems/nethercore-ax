@@ -40,7 +40,7 @@ Each script is exactly 4 ticks × 2 slots × [44 bytes](0002-player-input.md#dev
 | Both `PP HH RR PP` | −1,1 | 0,0 / 1:0 | −1,1 / 1:0 |
 | Wait `PP RH IR PP` | −1,1 | −1,0 / 0:1 | −1,1 / 0:1 |
 
-`both.json` expects the Both observations in `x1,x2,score1,score2` order. Against Wait, initial and 0 match; `first_difference={"tick":1,"watch":"x1","expected":0,"actual":-1}`. Finish through 3, exit 1. This changes the input deliberately; the [fixture comparator](../../tools/tick_trace.py) rejects differing input headers before comparing states.
+`both.json` expects the Both observations in `x1,x2,score1,score2` order. Against Wait, initial and 0 match; `first_difference={"tick":1,"watch":"x1","expected":0,"actual":-1}`. Finish through 3, exit 1. The [distribution check](../../tools/console_check.py) also compares the exact recorded actions against the requested inputs.
 
 **Refusal control:** keep all 352 Both bytes, change only `actions[0].name` to `fire` in the input declaration and use a fresh output. Expect `invalid_input` (2), `schema_mismatch` at `actions[0].name`, zero forward ticks and null failed/confirmed ticks, before init.
 
@@ -82,7 +82,7 @@ Use regular files under caller-selected roots and a fresh private output directo
 
 ## Evidence and remaining integration
 
-At `ac9fe2c` on Windows, [export and readback](../../tests/script_export.rs) checked a 243-byte [duel](../../examples/duel/main.luau). It adds signed [first-vector X](../../src/game/vm.rs) via `axis` and calls `finish_match` for the first slot at zero. It has no seeded pickup, score counter or reset. Separately, [trusted traces](../../fixtures/duel/replay.rs) matched paced and unpaced for Both and Wait at seed 2. [Game tests](../../tests/game_host.rs) exercise stall and recovery, not the proposed receipt.
+At `ac9fe2c` on Windows, [export and readback](../../tests/script_export.rs) checked a 243-byte [duel](../../examples/duel/main.luau). It adds signed [first-vector X](../../src/game/vm.rs) via `axis` and calls `finish_match` for the first slot at zero. It has no seeded pickup, score counter or reset. The [cross-host check](../core-vm.md#replay-pickup-on-both-hosts) now uses exported Pickup for Both and Wait at seed 2 and Both at seed 1. [Game tests](../../tests/game_host.rs) exercise stall and recovery, not the proposed receipt.
 
 The [Player](../../apps/console/main.rs) passes the [admitted ROM](../../src/cartridge/reader.rs) and context to `Game::from_rom`, sharing startup with `Game::start`. [Decoded samples](../../src/input/actions.rs) go through [InputSession::step](../../src/lib.rs) and the [Game dispatcher](../../src/game/mod.rs). The [binary regression](../../tests/console.rs) checks the confirmed boundary and the cart's independent schema against the script author's. This decision selects no permanent encoding.
 

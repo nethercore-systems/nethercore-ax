@@ -54,7 +54,8 @@ jobs:
           python tools/rom_trace.py production-rom.trace
           sha256sum -c target/report/apps.sha256
           set -o pipefail
-          python tools/console_check.py target/release | tee target/report/distribution.log
+          AX_PICKUP_TRACE=pickup-races.trace python tools/console_check.py target/release | tee target/report/distribution.log
+          test -s pickup-races.trace
       - name: Record hot-copy calibration
         run: |
           mkdir -p target/report
@@ -74,29 +75,14 @@ jobs:
           path: target/report/
           if-no-files-found: error
           retention-days: 60
-      - name: Replay both pickup races and the alternate seed in fresh processes
-        run: |
-          for run in both:2 wait:2 both:1; do
-            out="${run/:/-}.trace"
-            cargo run --locked --quiet --release --bin trusted-tick -- trace "${run%:*}" "${run#*:}" > "$out"
-            cargo run --locked --quiet --release --bin trusted-tick -- trace "${run%:*}" "${run#*:}" > repeat.trace
-            python tools/tick_trace.py "$out" repeat.trace
-          done
-      - name: Compare paced pickup traces and record redraw cadence
+      - name: Check pickup pacing and redraw cadence
         run: |
           set -o pipefail
           cargo test --locked --release -p ax-core --lib game::draw_tests::pickup_cadence -- --exact --nocapture 2>&1 | tee pacing.log
           grep -Fq 'test result: ok. 1 passed; 0 failed;' pacing.log
-          test "$(grep -c '^fake clock:' pacing.log)" -eq 4
-          test "$(grep -Ec '^fake clock: 720 ticks, 365 dispatches, 5 frames, catch-up dispatches=359, max update burst [0-9]+([.][0-9]+)?(ns|µs|ms|s)[[:space:]]*$' pacing.log)" -eq 4
-          for run in both:2 wait:2 both:1; do
-            for mode in trace-paced trace-paced-draw; do
-              echo "$mode ${run/:/ }" | tee -a pacing.log
-              cargo run --locked --quiet --release --bin trusted-tick -- "$mode" "${run%:*}" "${run#*:}" > paced.trace 2> paced.log || { cat paced.log; exit 1; }
-              cat paced.log | tee -a pacing.log
-              python tools/tick_trace.py "${run/:/-}.trace" paced.trace
-            done
-          done
+          test "$(grep -c '^paced: 4 ticks,' pacing.log)" -eq 6
+          test "$(grep -c '^fake clock:' pacing.log)" -eq 6
+          test "$(grep -Ec '^fake clock: 720 ticks, 365 dispatches, 5 frames, catch-up dispatches=359, max update burst [0-9]+([.][0-9]+)?(ns|µs|ms|s)[[:space:]]*$' pacing.log)" -eq 6
           { echo 'Pickup-duel pacing'; echo '```text'; cat pacing.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -122,12 +108,8 @@ jobs:
         with:
           pattern: tick-trace-*
           path: traces
-      - name: Compare all three trace pairs
-        shell: bash
-        run: |
-          for run in both-2 wait-2 both-1; do
-            python tools/tick_trace.py "traces/tick-trace-Linux/$run.trace" "traces/tick-trace-Windows/$run.trace"
-          done
+      - name: Compare both pickup races, alternate seed and corrected playable rematch
+        run: diff -u traces/tick-trace-Linux/pickup-races.trace traces/tick-trace-Windows/pickup-races.trace
       - name: Compare exact Game query observations, correction and confirmed result
         run: diff -u traces/tick-trace-Linux/axis-box.trace traces/tick-trace-Windows/axis-box.trace
       - name: Compare production ROM outcomes and confirmed draw commands

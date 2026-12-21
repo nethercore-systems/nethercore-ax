@@ -1,4 +1,4 @@
-//! Measure the #7 whole-arena technique on the real two-player pickup cart.
+//! Measure the #7 whole-arena technique on the fixed two-player snapshot workload.
 use super::*;
 use std::time::Duration;
 
@@ -126,4 +126,53 @@ fn restores_duel_and_payload() {
     for heavy in [false, true] {
         cell(2, 60, heavy, 3, false).unwrap();
     }
+}
+
+// #169 used this workload to check host-side save ordering. Keep that
+// regression here until #225 can replay the same slots through a real cart.
+#[test]
+fn agreed_loadouts_follow_the_slot() -> Result<()> {
+    use ax_core::save_slot::{AdmissionError, check_starting_save_agreement};
+    use mlua::{Function, Table};
+
+    let loadout = Some((1, b"loadout".as_slice()));
+    for (slots, initial, final_scores) in [
+        ([loadout, None], [2, 0], [3, 0]),
+        ([None, loadout], [0, 2], [1, 2]),
+    ] {
+        let agree = |peer: &[_]| check_starting_save_agreement(2, &slots, peer, 1, 16, 24);
+        assert_eq!(
+            agree(&[slots[1], slots[0]]),
+            Err(AdmissionError::Disagreement)
+        );
+        assert_eq!(agree(&[None, None]), Err(AdmissionError::Disagreement));
+        assert_eq!(agree(&slots), Ok(7));
+
+        let lua = mlua::Lua::new();
+        lua.load(source(1 << 20, false)).exec()?;
+        let globals = lua.globals();
+        let saves = lua.create_table()?;
+        for (i, entry) in slots.iter().enumerate() {
+            if let Some((_, bytes)) = entry {
+                saves.raw_set(i + 1, lua.create_string(bytes)?)?;
+            }
+        }
+        saves.set_readonly(true);
+        globals
+            .get::<Table>("fixture_session")?
+            .set("starting_saves", saves)?;
+        globals.get::<Function>("init")?.call::<()>(2)?;
+        let observe = globals.get::<Function>("observe")?;
+        let scores = || -> Result<[i32; 2]> {
+            let (_, _, _, a, b): (i32, i32, i32, i32, i32) = observe.call(())?;
+            Ok([a, b])
+        };
+        assert_eq!(scores()?, initial);
+        let update = globals.get::<Function>("update")?;
+        for held in [1, 1, 0, 1] {
+            update.call::<()>(held)?;
+        }
+        assert_eq!(scores()?, final_scores);
+    }
+    Ok(())
 }

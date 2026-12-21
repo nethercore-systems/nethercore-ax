@@ -364,7 +364,9 @@ fn invalid_context_and_callback_are_load_errors_before_init() {
         .unwrap();
     assert!(err.contains("layout"), "{err}");
     for (callback, value) in [
+        ("init", "nil"),
         ("init", "false"),
+        ("update", "nil"),
         ("update", "false"),
         ("draw", "false"),
         ("draw", "true"),
@@ -407,6 +409,9 @@ fn module_and_init_share_one_seeded_stream() -> Result<(), String> {
 
 #[test]
 fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String> {
+    let mut other = Game::start(&MANIFEST, context(7), ENTRY, Delivery::Live)?;
+    let mut emitted = vec![];
+    run(&mut other, (vec![advance(1)], 0), &mut emitted)?;
     for body in [
         "ax.session().params.length=5",
         "ax.session().slots[1]=2",
@@ -497,6 +502,19 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
             .is_err()
         );
     }
+    // Faults in one VM must leave an already running match intact.
+    for i in 1..=2 {
+        run(
+            &mut other,
+            (vec![advance(i + 1)], Frame::from(i)),
+            &mut emitted,
+        )?;
+    }
+    assert_eq!(emitted, [(2, OutcomeKind::Scores)]);
+    assert_eq!(
+        other.confirmed_result().unwrap().outcome.values,
+        [(1, 34), (2, 149480)].into()
+    );
     // The baseline now checks the reserved names on the guest environment.
     let body = "assert(os==nil and io==nil and getfenv==nil and debug==nil and math.randomseed==nil and ax.session().viewer==nil); ax.finish_match({draw=true})";
     let mut game = Game::start(&MANIFEST, context(7), &callbacks(body), Delivery::Live)?;
@@ -518,7 +536,17 @@ fn paused_clock_drains_real_input_session_without_skipping_a_tick() -> Result<()
         link::Port(0, Default::default()),
     )
     .unwrap();
-    let mut game = Game::start(&MANIFEST, context(7), &callbacks(""), Delivery::Live)?;
+    let mut game = Game::start(
+        &MANIFEST,
+        context(2),
+        include_str!("../examples/duel/main.luau"),
+        Delivery::Live,
+    )?;
+    let moves = [1, -1].map(|axis| Sample {
+        vectors: [[axis, 0], [0; 2]],
+        ..Default::default()
+    });
+    let mut winners = Vec::new();
     let mut supplied = Vec::new();
     let mut blocked = true;
     for (ns, budget, ran) in [
@@ -537,14 +565,19 @@ fn paused_clock_drains_real_input_session_without_skipping_a_tick() -> Result<()
                     blocked = false;
                     return Err(GgrsError::NotSynchronized);
                 }
-                session.step(frame, &schema, &[Sample::default(); 2])
+                session.step(frame, &schema, &moves)
             },
-            |_| panic!("game has no ending"),
+            |result| winners.push(result.clone()),
         )?;
         assert_eq!(actual, ran);
+        assert_eq!(winners.len(), usize::from(game.frame() >= 2));
     }
     assert_eq!(supplied, [0, 1, 1, 2, 3, 4, 5]);
-    assert_eq!(game.frame(), 6);
+    assert_eq!((game.frame(), game.last_confirmed()), (6, Some(5)));
+    assert_eq!(winners[0].tick, 1);
+    assert_eq!(winners[0].outcome.kind, OutcomeKind::Winners);
+    assert!(!winners[0].outcome.teams);
+    assert_eq!(winners[0].outcome.values, [(1, 1)].into());
     Ok(())
 }
 #[path = "support/link.rs"]
@@ -758,6 +791,31 @@ fn real_session_releases_wrong_prediction_at_the_window() -> Result<(), String> 
 #[test]
 fn load_and_init_each_receive_a_fresh_work_allowance() -> Result<(), String> {
     let entry = "local function sum() local s=0; for i=1,6000 do s+=i end; return s end; local first=sum(); return {init=function() assert(sum()==first) end, update=function() end, draw=function() end}";
+    Game::start(&MANIFEST, context(7), entry, Delivery::Live)?;
+    for (body, fault) in [
+        ("while true do end", "VM work budget exhausted"),
+        (
+            "local s='a'; for i=1,24 do s=s..s end",
+            "VM memory budget exhausted",
+        ),
+    ] {
+        for source in [
+            format!("{body}\n{entry}"),
+            entry.replace("assert(sum()==first)", body),
+        ] {
+            let error = Game::start(&MANIFEST, context(7), &source, Delivery::Live)
+                .err()
+                .unwrap();
+            assert_eq!(error, fault);
+        }
+    }
+    let bad_init = entry.replace("assert(sum()==first)", "error('init failed')");
+    assert_eq!(
+        Game::start(&MANIFEST, context(7), &bad_init, Delivery::Live)
+            .err()
+            .unwrap(),
+        "Game error during init"
+    );
     Game::start(&MANIFEST, context(7), entry, Delivery::Live)?;
     Ok(())
 }

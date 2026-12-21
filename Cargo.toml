@@ -19,10 +19,6 @@ name = "copy-floor"
 path = "tools/copy_floor.rs"
 
 [[bin]]
-name = "trusted-tick"
-path = "tools/trusted_tick.rs"
-
-[[bin]]
 name = "ax-devkit"
 path = "apps/devkit/main.rs"
 

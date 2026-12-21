@@ -140,6 +140,37 @@ fn scheduled_pickup() {
         json!([[1, 0], [2, 0], [3, 0], [3, 0], [4, 3]])
     );
     assert_eq!(header["rows"][0], json!([-2, 2, 0, 0]));
+    // A recording must carry one row per boundary, in order. Keep the
+    // envelope canonical so only the history under test changes.
+    let mut rows = header["rows"].as_array().unwrap().clone();
+    let replace = |rows: &[Value]| {
+        let mut bytes = String::from_utf8_lossy(&data[..end])
+            .replacen(
+                &header["rows"].to_string(),
+                &serde_json::to_string(rows).unwrap(),
+                1,
+            )
+            .into_bytes();
+        bytes.extend_from_slice(&data[end..]);
+        c.put("run.axr", bytes);
+    };
+    replace(&rows[..4]);
+    assert_eq!(
+        replay(&c, "missing-row", "", 2)["reason"],
+        "invalid_recording"
+    );
+    rows.swap(2, 3);
+    replace(&rows);
+    assert_eq!(
+        replay(&c, "swapped-rows", "", 1)["first_difference"],
+        json!({"tick":1,"watch":"x.1","expected":-2,"actual":-1})
+    );
+    rows.push(rows[0].clone());
+    replace(&rows);
+    assert_eq!(
+        replay(&c, "extra-row", "", 2)["reason"],
+        "invalid_recording"
+    );
     c.put("run.axr", &data);
     let init = replay(&c, "init", "--watch x.1 --inspect initial", 0);
     assert_eq!(
