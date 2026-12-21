@@ -454,9 +454,12 @@ impl<Id: Copy + Eq> Seats<Id> {
         }
     }
 
-    pub fn ready_title(&self, slots: &[u8]) -> String {
+    pub fn ready_title(&self, slots: &[u8], route: &str) -> String {
         let prompt = self.ready_prompt();
-        let mut title = format!("Nethercore AX Console | {} | {prompt}", seat_names(slots));
+        let mut title = format!(
+            "Nethercore AX Console | {route} | {} | {prompt}",
+            seat_names(slots)
+        );
         self.pad_status(&mut title, |i| slots[i]);
         title.push_str(" | Esc: Leave");
         title

@@ -551,7 +551,7 @@ impl<'a> Launcher<'a> {
     ) {
         let (round, _charge) = self.pending.take().unwrap();
         let mut retry = false;
-        let private = wire.is_lan();
+        let private = wire.transport().is_some();
         let (confirmed, result) = super::direct::window(events, self.budgets, wire, round);
         let result = result.map_err(|e| {
             if private

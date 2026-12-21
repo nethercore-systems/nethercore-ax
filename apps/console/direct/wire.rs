@@ -1,5 +1,7 @@
 //! One authenticated, fixed-width record per remote owner and phase.
-//! Loopback uses datagrams. A private LAN uses one stream per pair.
+//! Direct links use a datagram or stream per pair. Invited players can
+//! instead keep a single TLS connection each to the hosting Console.
+mod hosted;
 mod lan;
 pub(crate) mod room;
 use super::{Failure, Instant, Result, TIMEOUT, files};
@@ -24,13 +26,14 @@ const TAG: usize = 32;
 // Each owner has at least one seat. Even 15 one-tick packets fit in 945 bytes.
 const MAX_PAYLOAD: usize = (MAX_SLOTS - 1) * TICK_PACKET;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Phase {
     Offer = 1,
     Ready,
     Input,
     Done,
     Loaded,
+    Probe,
 }
 
 enum Socket {
@@ -41,15 +44,27 @@ enum Socket {
 struct Connection {
     socket: Socket,
     key: Hmac<Sha256>,
-    remote: Endpoint,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    DirectTcp,
+    DirectTls,
+    PlayerRelayTls,
+}
+
+enum Links {
+    Direct(Vec<Connection>),
+    Hosted(Box<hosted::Hosted>),
 }
 
 pub struct Wire {
-    links: Vec<Connection>,
+    links: Links,
     pub local: Endpoint,
     pub slot: u8,
-    pub sent: usize,
-    pub received: usize,
+    sent: usize,
+    received: usize,
     pub started: Instant,
     pub(super) timeout: Option<Duration>,
     agreement: [u8; 32],
@@ -59,8 +74,23 @@ pub struct Wire {
     incoming: [u8; TAG + MAX_PAYLOAD + 1],
 }
 
+// Every link and input list is in peer order, skipping this Console.
+fn remote(local: Endpoint, index: usize) -> Endpoint {
+    Endpoint {
+        peer: index as u8 + u8::from(index >= usize::from(local.peer)),
+        session: local.session,
+    }
+}
+
 pub(super) fn timeout() -> Failure {
     Failure::host("peer_timeout", "peer")
+}
+
+fn time_left(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|v| !v.is_zero())
+        .ok_or_else(timeout)
 }
 
 fn lost(_: io::Error) -> Failure {
@@ -215,26 +245,40 @@ impl Wire {
         }
         let session = u64::from_le_bytes(first[4..12].try_into().unwrap());
         let mut links = Vec::with_capacity(tickets.len());
-        for (i, bytes) in tickets.iter().enumerate() {
+        for bytes in &tickets {
             let other = u16::from_le_bytes([bytes[2], bytes[3]]);
             if bytes[..2] != first[..2] || bytes[4..12] != first[4..12] || other == 0 {
                 return Err(invalid());
             }
             let socket = connect(other)?;
-            // Skip our own ID. The parent supplies one pairwise ticket per link.
-            let remote = i as u8 + u8::from(i >= usize::from(peer));
             links.push(Connection {
                 socket,
                 key: Hmac::new_from_slice(&bytes[12..]).expect("32-byte session key"),
-                remote: Endpoint {
-                    session,
-                    peer: remote,
-                },
             });
         }
-        Ok(Self {
+        Ok(Self::new(
+            Links::Direct(links),
+            Endpoint { session, peer },
+            slot,
+            started,
+        ))
+    }
+
+    fn hosted(
+        owners: &[u8],
+        peer: u8,
+        session: u64,
+        channels: Vec<Box<dyn hosted::Channel>>,
+    ) -> Self {
+        let slot = owners.iter().position(|&p| p == peer).unwrap() as u8 + 1;
+        let links = Links::Hosted(Box::new(hosted::Hosted::new(owners, peer, channels)));
+        Self::new(links, Endpoint { session, peer }, slot, Instant::now())
+    }
+
+    fn new(links: Links, local: Endpoint, slot: u8, started: Instant) -> Self {
+        Self {
             links,
-            local: Endpoint { session, peer },
+            local,
             slot,
             sent: 0,
             received: 0,
@@ -243,11 +287,25 @@ impl Wire {
             agreement: [0; 32],
             partial: 0,
             incoming: [0; TAG + MAX_PAYLOAD + 1],
-        })
+        }
     }
 
-    pub fn is_lan(&self) -> bool {
-        matches!(self.links[0].socket, Socket::Lan(_))
+    pub fn transport(&self) -> Option<Transport> {
+        match &self.links {
+            Links::Hosted(group) if group.count() == 2 => Some(Transport::DirectTls),
+            Links::Hosted(_) => Some(Transport::PlayerRelayTls),
+            Links::Direct(links) if matches!(links[0].socket, Socket::Lan(_)) => {
+                Some(Transport::DirectTcp)
+            }
+            Links::Direct(_) => None,
+        }
+    }
+
+    pub fn traffic(&self) -> (usize, usize, Option<usize>) {
+        match &self.links {
+            Links::Hosted(group) => (group.sent, group.received, Some(group.peak)),
+            Links::Direct(_) => (self.sent, self.received, None),
+        }
     }
 
     // A person can take longer to enable controls than a network exchange.
@@ -256,66 +314,109 @@ impl Wire {
         if self.started.elapsed() >= room::LIFETIME {
             return Err(timeout());
         }
-        for link in &self.links {
-            if let Socket::Lan(tcp) = &link.socket {
-                lan::pending(tcp)?;
+        match &self.links {
+            Links::Hosted(group) => {
+                for stream in &group.channels {
+                    lan::pending(stream.tcp())?;
+                }
+            }
+            Links::Direct(links) => {
+                for link in links {
+                    if let Socket::Lan(tcp) = &link.socket {
+                        lan::pending(tcp)?;
+                    }
+                }
             }
         }
         Ok(())
     }
 
     pub fn partial_record(&self) -> bool {
-        self.partial != 0
+        match &self.links {
+            Links::Hosted(group) => group.partial != 0,
+            Links::Direct(_) => self.partial != 0,
+        }
     }
 
-    pub fn remotes(&self) -> impl Iterator<Item = Endpoint> + '_ {
-        self.links.iter().map(|link| link.remote)
+    pub fn remotes(&self) -> impl Iterator<Item = Endpoint> + use<> {
+        let local = self.local;
+        let count = match &self.links {
+            Links::Hosted(group) => group.count(),
+            Links::Direct(links) => links.len() + 1,
+        };
+        (0..count - 1).map(move |index| remote(local, index))
     }
 
-    fn mac(&self, link: &Connection, from: Endpoint, phase: Phase, payload: &[u8]) -> Hmac<Sha256> {
+    fn mac(
+        agreement: &[u8; 32],
+        link: &Connection,
+        from: Endpoint,
+        phase: Phase,
+        payload: &[u8],
+    ) -> Hmac<Sha256> {
         let mut mac = link.key.clone();
         mac.update(b"AX.direct.1");
         mac.update(&from.session.to_le_bytes());
         mac.update(&[from.peer, phase as u8]);
-        mac.update(&self.agreement);
+        mac.update(agreement);
         mac.update(payload);
         mac
     }
 
     pub fn ready(&mut self, agreement: [u8; 32]) -> Result<()> {
         self.agreement = agreement;
-        self.exchange(Phase::Ready, &[]).map(|_| ())
+        // Direct links bind the digest in the per-pair MAC. In an already
+        // authenticated TLS room the players compare the digest explicitly.
+        let digest: &[u8] = if matches!(self.links, Links::Hosted(_)) {
+            &agreement
+        } else {
+            &[]
+        };
+        if self
+            .exchange(Phase::Ready, digest)?
+            .iter()
+            .any(|(_, v)| v != digest)
+        {
+            return Err(Failure::input("incompatible_setup", "peer"));
+        }
+        Ok(())
     }
 
     // Every blocking send and receive in a round shares one wait. Paced
     // inputs are nonblocking and track the missing row across polls instead.
-    fn remaining(&self, wait: Option<Instant>) -> Result<Duration> {
-        let left = wait.map_or(WAIT, |at| WAIT.saturating_sub(at.elapsed()));
-        let left = self.timeout.map_or(left, |limit| {
-            left.min(limit.saturating_sub(self.started.elapsed()))
-        });
-        if left.is_zero() {
-            return Err(timeout());
-        }
-        Ok(left)
+    fn deadline(&self, wait: Option<Instant>) -> Result<Instant> {
+        let end = wait.unwrap_or_else(Instant::now) + WAIT;
+        let end = self.timeout.map_or(end, |t| end.min(self.started + t));
+        time_left(end)?;
+        Ok(end)
     }
 
     pub fn exchange(&mut self, phase: Phase, payload: &[u8]) -> Result<Vec<(Endpoint, Vec<u8>)>> {
         let started = Instant::now();
         self.send(phase, payload, Some(started))?;
-        (0..self.links.len())
-            .map(|i| {
+        self.remotes()
+            .enumerate()
+            .map(|(i, remote)| {
                 let data = self
                     .receive(i, phase, payload.len(), Some(started))?
                     .ok_or_else(timeout)?
                     .to_vec();
-                Ok((self.links[i].remote, data))
+                Ok((remote, data))
             })
             .collect()
     }
 
     pub fn nonblocking(&self, enabled: bool) -> Result<()> {
-        for link in &self.links {
+        let links = match &self.links {
+            Links::Hosted(group) => {
+                return group
+                    .channels
+                    .iter()
+                    .try_for_each(|stream| stream.tcp().set_nonblocking(enabled).map_err(lost));
+            }
+            Links::Direct(links) => links,
+        };
+        for link in links {
             match &link.socket {
                 Socket::Loopback(s) => s.set_nonblocking(enabled),
                 Socket::Lan(s) => s.set_nonblocking(enabled),
@@ -325,20 +426,32 @@ impl Wire {
         Ok(())
     }
 
+    pub fn forward_input(&mut self, len: usize, wait: Option<Instant>) -> Result<()> {
+        let deadline = wait.map(|start| self.deadline(Some(start))).transpose()?;
+        if let Links::Hosted(group) = &mut self.links {
+            group.forward(len, deadline)?;
+        }
+        Ok(())
+    }
+
     pub fn send(&mut self, phase: Phase, payload: &[u8], wait: Option<Instant>) -> Result<()> {
         if payload.len() > MAX_PAYLOAD {
             return Err(Failure::input("peer_length", "peer"));
         }
+        let deadline = self.deadline(wait)?;
+        let links = match &mut self.links {
+            Links::Hosted(group) => return group.send(phase, payload, wait.map(|_| deadline)),
+            Links::Direct(links) => &*links,
+        };
         let mut buf = [0; TAG + MAX_PAYLOAD];
         let size = TAG + payload.len();
         buf[TAG..size].copy_from_slice(payload);
-        for link in &self.links {
-            let tag = self
-                .mac(link, self.local, phase, payload)
+        for link in links {
+            let tag = Self::mac(&self.agreement, link, self.local, phase, payload)
                 .finalize()
                 .into_bytes();
             buf[..TAG].copy_from_slice(&tag);
-            let left = self.remaining(wait)?;
+            let left = time_left(deadline)?;
             match &link.socket {
                 Socket::Loopback(s) => {
                     if wait.is_some() {
@@ -371,12 +484,19 @@ impl Wire {
         if len > MAX_PAYLOAD {
             return Err(Failure::input("peer_length", "peer"));
         }
-        let link = &self.links[i];
+        let deadline = self.deadline(wait)?;
+        let source = remote(self.local, i);
+        let link = match &mut self.links {
+            Links::Hosted(group) => {
+                return group.receive(source.peer, phase, len, wait.map(|_| deadline));
+            }
+            Links::Direct(links) => &links[i],
+        };
         let size = TAG + len;
         // Only completed records reach the MAC or the input cursor. A TCP read
         // can end mid-record or deliver several ticks in a single burst.
         loop {
-            let left = self.remaining(wait)?;
+            let left = time_left(deadline)?;
             let read = match &link.socket {
                 Socket::Loopback(s) => {
                     if wait.is_some() {
@@ -405,11 +525,11 @@ impl Wire {
                 {
                     return Err(timeout());
                 }
-                Err(e) if self.is_lan() => return Err(lan::io_error(e)),
+                Err(e) if matches!(link.socket, Socket::Lan(_)) => return Err(lan::io_error(e)),
                 Err(e) => return Err(lost(e)),
             };
             self.received += n;
-            self.remaining(wait)?;
+            time_left(deadline)?;
             if self.partial + n == size {
                 self.partial = 0;
                 break;
@@ -423,7 +543,7 @@ impl Wire {
             self.partial += n;
         }
         let (tag, data) = self.incoming[..size].split_at(TAG);
-        self.mac(link, link.remote, phase, data)
+        Self::mac(&self.agreement, link, source, phase, data)
             .verify_slice(tag)
             .map_err(|_| Failure::input("peer_authentication", "peer"))?;
         Ok(Some(data))

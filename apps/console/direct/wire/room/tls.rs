@@ -1,4 +1,4 @@
-//! Invitation-private TLS is only for staging and pairing. No public CA,
+//! Pin the room's ephemeral TLS identity for staging and play. No public CA,
 //! custom certificate verifier, project path or Game handle participates.
 use super::{Failure, Result, WAIT, lan, lost, timeout};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as CODE};
@@ -8,7 +8,7 @@ use rustls::{
 };
 use std::{
     io::{self, Read, Write},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -17,16 +17,18 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
-pub(super) type Guest = (u8, Ipv4Addr, StreamOwned<ServerConnection, Socket>);
+pub(super) type Guest = (u8, IpAddr, StreamOwned<ServerConnection, Socket>);
 
-const PREFIX: &str = "ax1-";
+const LAN: &str = "ax2-";
+const SINGLE_PORT: &str = "ax2s-";
 pub(crate) const CODE_LIMIT: usize = 2048;
 pub(crate) const LIFETIME: Duration = Duration::from_secs(15 * 60);
 const SLICE: Duration = Duration::from_millis(200);
 
 #[derive(Clone)]
 pub(crate) struct Invite {
-    pub address: SocketAddrV4,
+    pub address: SocketAddr,
+    pub single_port: bool,
     token: [u8; 32],
     cert: CertificateDer<'static>,
 }
@@ -35,32 +37,63 @@ fn invalid() -> Failure {
     Failure::input("invalid_invite", "peer")
 }
 
+/// Public invites use a literal unicast endpoint. No DNS, local services,
+/// link-local scope IDs or v4-mapped IPv6 aliases in a pasteable code.
+pub(crate) fn public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            // Also exclude shared carrier NAT and benchmarking addresses.
+            !matches!(
+                v.octets(),
+                [0 | 224..=255, ..] | [100, 64..=127, ..] | [198, 18 | 19, ..]
+            ) && !v.is_private()
+                && !v.is_loopback()
+                && !v.is_link_local()
+                && !v.is_documentation()
+        }
+        IpAddr::V6(v) => v.octets()[0] & 0xe0 == 0x20 && v.segments()[..2] != [0x2001, 0xdb8],
+    }
+}
+
+fn allowed(address: SocketAddr, single_port: bool) -> bool {
+    matches!(address.ip(), IpAddr::V4(ip) if lan::private(ip))
+        || single_port
+            && public(address.ip())
+            && !matches!(address, SocketAddr::V6(v) if v.scope_id() != 0)
+}
+
 impl Invite {
     // Copy only through the explicit clipboard action or a private parent pipe.
     pub fn code(&self) -> String {
-        let mut bytes = self.address.ip().octets().to_vec();
-        bytes.extend(self.address.port().to_be_bytes());
-        bytes.extend(self.token);
+        let prefix = if self.single_port { SINGLE_PORT } else { LAN };
+        let mut bytes = self.token.to_vec();
         bytes.extend(self.cert.as_ref());
-        format!("{PREFIX}{}", CODE.encode(bytes))
+        format!("{prefix}{}-{}", self.address, CODE.encode(bytes))
     }
 
     pub fn parse(code: &str) -> Result<Self> {
         if code.len() > CODE_LIMIT {
             return Err(invalid());
         }
-        let raw = CODE
-            .decode(code.strip_prefix(PREFIX).ok_or_else(invalid)?)
-            .map_err(|_| invalid())?;
-        let (header, cert) = raw.split_at_checked(38).ok_or_else(invalid)?;
-        let ip = Ipv4Addr::new(header[0], header[1], header[2], header[3]);
-        let port = u16::from_be_bytes([header[4], header[5]]);
-        if !lan::private(ip) || port < 1024 || cert.is_empty() {
+        let (single_port, rest) = if let Some(rest) = code.strip_prefix(SINGLE_PORT) {
+            (true, rest)
+        } else {
+            (false, code.strip_prefix(LAN).ok_or_else(invalid)?)
+        };
+        let (address, body) = rest.split_once('-').ok_or_else(invalid)?;
+        let address: SocketAddr = address.parse().map_err(|_| invalid())?;
+        if address.port() < 1024 || !allowed(address, single_port) {
+            return Err(invalid());
+        }
+        let raw = CODE.decode(body).map_err(|_| invalid())?;
+        let (token, cert) = raw.split_at_checked(32).ok_or_else(invalid)?;
+        if cert.is_empty() {
             return Err(invalid());
         }
         Ok(Self {
-            address: SocketAddrV4::new(ip, port),
-            token: header[6..].try_into().unwrap(),
+            address,
+            single_port,
+            token: token.try_into().unwrap(),
             cert: CertificateDer::from(cert.to_vec()),
         })
     }
@@ -75,11 +108,11 @@ impl Invite {
         .map_err(|_| invalid())?
         .with_root_certificates(roots)
         .with_no_client_auth();
-        let client = ClientConnection::new(Arc::new(config), (*self.address.ip()).into())
+        let client = ClientConnection::new(Arc::new(config), self.address.ip().into())
             .map_err(|_| invalid())?;
         #[cfg(test)]
         crate::compile_tests::device_boundary();
-        let tcp = TcpStream::connect_timeout(&self.address.into(), WAIT).map_err(lan::io_error)?;
+        let tcp = TcpStream::connect_timeout(&self.address, WAIT).map_err(lan::io_error)?;
         let mut link = StreamOwned::new(client, Socket::new(tcp, stop)?);
         link.write_all(&self.token)
             .and_then(|_| link.flush())
@@ -91,6 +124,7 @@ impl Invite {
 #[derive(Clone)]
 pub(crate) struct Host {
     pub invite: Invite,
+    pub bound: SocketAddr,
     config: Arc<ServerConfig>,
     until: Instant,
 }
@@ -100,13 +134,33 @@ impl Host {
         if !lan::private(ip) {
             return Err(invalid());
         }
+        Self::listen(SocketAddr::new(ip.into(), 0), None)
+    }
+
+    // Only this explicit host action may open a non-LAN room. A router may
+    // forward the advertised IPv4 port to this machine on the same port.
+    pub fn single_port(ip: IpAddr, address: SocketAddr) -> Result<(Self, TcpListener)> {
+        if matches!(address.port(), 1..1024)
+            || !allowed(address, true)
+            || !(ip == address.ip()
+                || matches!(ip, IpAddr::V4(v) if v.is_private())
+                    && address.is_ipv4()
+                    && !address.ip().is_loopback())
+        {
+            return Err(invalid());
+        }
+        Self::listen(SocketAddr::new(ip, address.port()), Some(address))
+    }
+
+    fn listen(bind: SocketAddr, advertise: Option<SocketAddr>) -> Result<(Self, TcpListener)> {
         #[cfg(test)]
         crate::compile_tests::device_boundary();
-        let listener = TcpListener::bind((ip, 0)).map_err(lost)?;
-        let address = SocketAddrV4::new(ip, listener.local_addr().map_err(lost)?.port());
+        let listener = TcpListener::bind(bind).map_err(lost)?;
+        let bound = listener.local_addr().map_err(lost)?;
+        let address = SocketAddr::new(advertise.unwrap_or(bound).ip(), bound.port());
         let io = || Failure::host("invite_failed", "peer");
         let identity =
-            rcgen::generate_simple_self_signed(vec![ip.to_string()]).map_err(|_| io())?;
+            rcgen::generate_simple_self_signed(vec![address.ip().to_string()]).map_err(|_| io())?;
         let cert = identity.cert.der().clone();
         let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
         let config = ServerConfig::builder_with_provider(Arc::new(
@@ -121,12 +175,14 @@ impl Host {
         getrandom::getrandom(&mut token).map_err(|_| io())?;
         let invite = Invite {
             address,
+            single_port: advertise.is_some(),
             token,
             cert,
         };
         Ok((
             Self {
                 invite,
+                bound,
                 config: Arc::new(config),
                 until: Instant::now() + LIFETIME,
             },
@@ -144,7 +200,7 @@ impl Host {
         if self.expired() {
             return Err(timeout());
         }
-        TcpListener::bind(self.invite.address).map_err(lost)
+        TcpListener::bind(self.bound).map_err(lost)
     }
 
     pub(super) fn accept(
@@ -152,7 +208,7 @@ impl Host {
         listener: &TcpListener,
         stop: &Stop,
         present: impl Fn() -> Result<()>,
-    ) -> Result<(Ipv4Addr, StreamOwned<ServerConnection, Socket>)> {
+    ) -> Result<(IpAddr, StreamOwned<ServerConnection, Socket>)> {
         listener.set_nonblocking(true).map_err(lost)?;
         loop {
             if self.expired() || stop.cancelled() {
@@ -167,9 +223,11 @@ impl Host {
                 }
                 Err(e) => return Err(lost(e)),
             };
-            let SocketAddr::V4(addr) = addr else { continue };
-            let ip = *addr.ip();
-            if !lan::private(ip) || ip.is_loopback() != self.invite.address.ip().is_loopback() {
+            let ip = addr.ip();
+            if !public(self.invite.address.ip())
+                && (!matches!(ip, IpAddr::V4(v) if lan::private(v))
+                    || ip.is_loopback() != self.bound.ip().is_loopback())
+            {
                 continue;
             }
             let server = ServerConnection::new(self.config.clone()).map_err(|_| invalid())?;
@@ -198,7 +256,7 @@ impl Stop {
 }
 
 pub(super) struct Socket {
-    tcp: TcpStream,
+    pub(super) tcp: TcpStream,
     stop: Stop,
     until: Instant,
 }
@@ -270,6 +328,33 @@ impl Write for Socket {
 }
 
 #[test]
+fn public_endpoints_need_an_explicit_host_choice() {
+    // Classify literals only. Nothing here should open a public listener.
+    let v4 = "23.45.67.89:42670".parse().unwrap();
+    let v6 = "[2600::1]:42670".parse().unwrap();
+    for address in [v4, v6] {
+        assert!(allowed(address, true));
+        assert!(!allowed(address, false));
+    }
+    for ip in [
+        "0.0.0.0",
+        "127.0.0.1",
+        "10.0.0.1",
+        "100.64.1.2",
+        "169.254.1.2",
+        "192.0.2.1",
+        "224.0.0.1",
+        "::",
+        "::1",
+        "fe80::1",
+        "fc00::1",
+        "::ffff:127.0.0.1",
+    ] {
+        assert!(!public(ip.parse().unwrap()));
+    }
+}
+
+#[test]
 fn expired_stopped_and_unreachable_invites() {
     let (mut host, listener) = Host::open(Ipv4Addr::LOCALHOST).unwrap();
     let stop = Stop::default();
@@ -281,7 +366,7 @@ fn expired_stopped_and_unreachable_invites() {
     assert!(host.reopen().is_err());
     assert!(host.invite.join(&Stop::default()).is_err());
     let mut outside = host.invite;
-    outside.address.set_ip(Ipv4Addr::UNSPECIFIED);
+    outside.address.set_ip(Ipv4Addr::UNSPECIFIED.into());
     assert!(Invite::parse(&outside.code()).is_err());
-    assert!(Invite::parse("ax1-").is_err());
+    assert!(Invite::parse("ax2-").is_err());
 }

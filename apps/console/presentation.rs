@@ -2240,8 +2240,8 @@ impl<'a> Host<'a> {
             attrs
                 .with_active(self.offline.is_some())
                 .with_title(if let Some(p) = &self.peer {
-                    if p.wait_for_controls {
-                        seats.ready_title(p.slots)
+                    if let Some(route) = p.ready_route {
+                        seats.ready_title(p.slots, route)
                     } else {
                         seats.peer_title(p.slots, !p.samples.is_empty())
                     }
@@ -2278,7 +2278,7 @@ impl<'a> Host<'a> {
         self.active = Some((window, native, scene));
         #[cfg(windows)]
         if let Some((origin, seats)) = &mut self.local {
-            if self.peer.as_ref().is_some_and(|p| p.wait_for_controls) {
+            if self.peer.as_ref().is_some_and(|p| p.ready_route.is_some()) {
                 self.active.as_mut().unwrap().2.prompt = Some(Prompt {
                     text: seats.ready_prompt(),
                     font: None,
@@ -2313,6 +2313,7 @@ impl<'a> Host<'a> {
             current.screen
         };
         if !self.display.required
+            && let Some(route) = peer.ready_route
             && let Some(prompt) = &mut scene.prompt
         {
             let ready = seats.controls_ready()?;
@@ -2322,7 +2323,7 @@ impl<'a> Host<'a> {
                     prompt.text = seats.ready_prompt();
                     window.request_redraw();
                 }
-                let title = seats.ready_title(peer.slots);
+                let title = seats.ready_title(peer.slots, route);
                 if window.title() != title {
                     window.set_title(&title);
                 }

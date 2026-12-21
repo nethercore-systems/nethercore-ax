@@ -1,4 +1,4 @@
-//! Direct peers on loopback or a private LAN. Only validated #29 seat rows cross
+//! Direct peers and player-hosted rooms. Only validated #29 seat rows cross
 //! into the in-process GGRS link; the remote input producer has no Game.
 mod wire;
 
@@ -36,6 +36,8 @@ pub(super) struct Receipt {
     sent_bytes: usize,
     received_bytes: usize,
     queue_peak: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    room_peak_bytes: Option<usize>,
     peak_unconfirmed: Frame,
     max_step_us: u128,
     elapsed_us: u128,
@@ -296,8 +298,8 @@ pub(super) fn window(
 ) -> (Option<Frame>, Result<Vec<String>>) {
     let seats = crate::local::seat_names(round.locals.as_deref().unwrap_or(&[wire.slot]));
     let mut run = Run::default();
-    // Of the launcher's two paths, only a private invitation uses TCP.
-    let invited = wire.is_lan();
+    // Same-desktop play uses datagrams. Invites use streams.
+    let invited = wire.transport().is_some();
     let result = play(
         &mut run,
         budgets,
@@ -454,6 +456,7 @@ impl Inputs<'_> {
                 }
                 self.row[index] = batch.samples()[0];
             }
+            wire.forward_input(len, wait)?;
             self.next_source += 1;
         }
         self.next_source = 0;
@@ -574,6 +577,11 @@ pub(super) fn execute<'a>(
     };
     let mut options = Options::new(words);
     let share = options.value("--share")?;
+    let advertise = if share.is_some() {
+        options.value("--advertise")?
+    } else {
+        None
+    };
     #[cfg(windows)]
     let invited = share.is_some() || receive.is_some();
     let session = if receive.is_none() {
@@ -705,9 +713,6 @@ pub(super) fn execute<'a>(
             .map(|list| seat_owners(list, context.teams.len()))
             .transpose()?;
         let (wire, installation) = if let Some(ip) = share {
-            let ip = ip
-                .parse()
-                .map_err(|_| usage("Use --share PRIVATE_IPV4 with --owners."))?;
             let (game, installation) = room::Game::read(
                 budgets,
                 &ax_core::cartridge::budget::Packages::default(),
@@ -715,7 +720,19 @@ pub(super) fn execute<'a>(
                 &context,
                 owners.as_deref().unwrap(),
             )?;
-            let (host, listener) = room::Host::open(ip)?;
+            let (host, listener) = match advertise {
+                Some(endpoint) => room::Host::single_port(
+                    ip.parse()
+                        .map_err(|_| usage("Use --share LOCAL_IP with --advertise IP:PORT."))?,
+                    endpoint
+                        .parse()
+                        .map_err(|_| usage("Use --advertise IP:PORT or [IPV6]:PORT."))?,
+                )?,
+                None => room::Host::open(
+                    ip.parse()
+                        .map_err(|_| usage("Use --share PRIVATE_IPV4 with --owners."))?,
+                )?,
+            };
             room::publish(&host.invite)?;
             (
                 host.share(listener, game, &room::Stop::default(), |_| {})?,
@@ -734,8 +751,8 @@ pub(super) fn execute<'a>(
         };
         (wire, installation, owners, hash)
     };
-    if wire.is_lan() {
-        run.identity["transport"] = json!("direct_tcp");
+    if let Some(transport) = wire.transport() {
+        run.identity["transport"] = json!(transport);
     }
     if let Some(ids) = &owners {
         locals = Some(local_seats(ids, wire.local.peer));
@@ -995,6 +1012,16 @@ fn play<'a>(
         // Ready agrees on the session before init. Wait for every owner to
         // finish loading as well, or a faster Console can spend the whole
         // round at the prediction limit waiting for the last one to start.
+        #[cfg(windows)]
+        let ready_route = window
+            .as_ref()
+            .filter(|w| w.invited && end_frame.is_none())
+            .and_then(|_| wire.transport())
+            .map(|transport| match transport {
+                wire::Transport::DirectTls => "Direct",
+                wire::Transport::PlayerRelayTls => "Via host",
+                wire::Transport::DirectTcp => "LAN mesh",
+            });
         let mut waiting_for_display = desktop && paced;
         if !waiting_for_display {
             wire.exchange(Phase::Loaded, &[])?;
@@ -1210,7 +1237,7 @@ fn play<'a>(
                 display.take().unwrap(),
                 budgets,
                 presentation::Peer {
-                    wait_for_controls: window.invited && end_frame.is_none(),
+                    ready_route,
                     slots: &locals,
                     end_frame,
                     samples: &samples,
@@ -1251,10 +1278,10 @@ fn play<'a>(
         }
         let inputs = game.confirmed_inputs_sha256();
         receipt.confirmed_inputs_sha256 = inputs.map(|hash| files::hex(&hash));
-        // Preserve the empty loopback Done. Each LAN Console compares
+        // Preserve the empty loopback Done. Each connected Console compares
         // what each Game consumed and reported, even with drawing disabled.
         let mut done = Vec::new();
-        if wire.is_lan() {
+        if wire.transport().is_some() {
             let hash =
                 inputs.ok_or_else(|| Failure::host("peer_stall", "peer").phase("complete"))?;
             done.extend(hash);
@@ -1282,8 +1309,11 @@ fn play<'a>(
     if let Some(graphics) = &mut run.graphics {
         graphics["unloaded"] = presentation::usage(budgets);
     }
-    receipt.sent_bytes = wire.sent;
-    receipt.received_bytes = wire.received;
+    (
+        receipt.sent_bytes,
+        receipt.received_bytes,
+        receipt.room_peak_bytes,
+    ) = wire.traffic();
     receipt.elapsed_us = wire.started.elapsed().as_micros();
     receipt.queue_peak = link.peak();
     run.peer = Some(receipt);

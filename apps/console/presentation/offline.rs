@@ -84,7 +84,7 @@ pub(super) type Views = (Option<Picture>, Option<Picture>, bool);
 type Step<'a> = dyn FnMut(PeerFrame<'_>, Screen) -> Result<Option<(i32, Views)>> + 'a;
 
 pub(crate) struct Peer<'a> {
-    pub wait_for_controls: bool,
+    pub ready_route: Option<&'static str>,
     pub slots: &'a [u8],
     pub schema: &'a ActionSchema,
     pub end_frame: Option<i32>,

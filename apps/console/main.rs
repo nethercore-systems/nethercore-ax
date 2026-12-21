@@ -1144,7 +1144,10 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
         ["draw" | "check-texture", ..] => 16,
         ["peer", ..] => {
             15 + 2 * usize::from(args.contains(&"--local-slots") || args.contains(&"--owners"))
-                + 2 * usize::from(args.contains(&"--lan-join") && args.contains(&"--lan-host"))
+                + 2 * usize::from(
+                    args.contains(&"--advertise")
+                        || args.contains(&"--lan-join") && args.contains(&"--lan-host"),
+                )
                 + usize::from(args.contains(&"--mute"))
         }
         ["window", ..] => {
@@ -1279,7 +1282,9 @@ Use --split-kbm without --paced. F10 toggles canvas scaling and F11 toggles full
 LINK is --bind PORT for loopback. On a private LAN use --lan-join HOST_IP,...
 for lower owners and --lan-host LOCAL_IP:PORT,GUEST_IP,... for higher owners.
 List private IPv4 addresses in owner order. With two Consoles either may host.
-To send the game, replace LINK and SEATS with --share PRIVATE_IP --owners LIST.
+To send the game, replace LINK and SEATS with --share LOCAL_IP --owners LIST.
+Default to private IPv4. Add --advertise IP:PORT or [IPV6]:PORT to use one
+reachable TCP port for all traffic. Use a specific local IP on the host.
 Forward the length-prefixed invite from host stdout to each guest's stdin by
 private pipe. Never log it. Guests use --receive with the expected ROM digest
 and --owner with their assigned nonzero Console number. No guest ROM is needed.
@@ -1310,7 +1315,7 @@ draw and check-texture --local-slots 1,3 preview this screen. Supply every playe
 peer --local-slots 1,3 sends only seats 1 and 3. Supply those two inputs per tick, in order.
 draw uses a 1920x1080 target by default without a GPU. Use --size WxH for a different size.
 check-texture --size checks final display pixels at that size. --fit allows fractional canvas scaling.
-Peer requires a provisioned loopback or private LAN session.",
+Peer requires a private invite or a provisioned loopback or LAN session.",
 };
 
 #[cfg(windows)]
