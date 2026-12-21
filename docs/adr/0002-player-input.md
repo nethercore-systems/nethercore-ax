@@ -10,7 +10,7 @@
 | Pad directions | Four D-pad buttons (adjacent pairs form diagonals); two independent two-axis sticks, each clickable (L3/R3). X right and Y up are positive. |
 | Pad shoulders | Digital LB/RB and separate analog LT/RT, each zero at rest and one at full travel. Pressing one trigger never cancels the other. |
 | Keyboard | Bind any available physical key, including modifiers, function keys and keypad; display the current layout’s key label. OS-reserved shortcuts and text/IME are not gameplay input. |
-| Mouse | Bind primary, secondary, middle and reported side buttons, horizontal/vertical wheel and relative X/Y motion. Pointer motion is displacement, not a joystick position. No forced cursor recenter or virtual-stick speed cap. |
+| Mouse | Bind primary, secondary, middle and reported side buttons, horizontal/vertical wheel and relative X/Y motion. Pointer motion is displacement, not a joystick position. No virtual-stick speed cap. The cursor is free by default. A live game can [request confinement or hidden capture](../luau-reference.md#choose-the-local-mouse-mode-in-draw) in draw. Only the local host controls the cursor and releases it on focus loss or exit. |
 
 ## What a cartridge reads
 

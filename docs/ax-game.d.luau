@@ -114,6 +114,8 @@ declare ax: {
         & ((layout: "shared" | "split" | "grid") -> AXView),
     --- Draw only. Check whether a valid match slot is on this Console. `local here = ax.is_local(2)`
     is_local: (slot: number) -> boolean,
+    --- Draw only. Request a visible free or confined pointer, or hidden relative aiming. The first local view with a request decides. `ax.mouse_mode("captured")`
+    mouse_mode: (mode: "free" | "confined" | "captured") -> (),
     --- Draw only. Fit later sprites and text once per view. Earlier draws keep view pixels. Match sizes across local cameras with `ax.canvas(320, 180, "uniform")`.
     canvas: (width: number, height: number, sizing: "uniform"?) -> AXCanvas,
     --- Draw only. Record a positive-size opaque RGB24 rectangle. `ax.rect(4, 8, 24, 3, 0xff6600)`

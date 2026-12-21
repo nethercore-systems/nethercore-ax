@@ -216,9 +216,27 @@ impl MeshDraw {
     }
 }
 
+/// A request for the local play window. No device state enters Game.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MouseMode {
+    #[default]
+    Free,
+    Confined,
+    Captured,
+}
+
+impl MouseMode {
+    /// There is one desktop pointer. Use the first view with a request.
+    pub fn requested(views: &[View]) -> Self {
+        views.iter().find_map(|v| v.mouse_mode).unwrap_or_default()
+    }
+}
+
 /// One frame-local recording. Spectators and shared screens have no seat.
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub struct View {
+    #[serde(skip)]
+    pub mouse_mode: Option<MouseMode>,
     /// Successful draw, including native submissions and Luau interrupts.
     #[serde(skip)]
     pub work_units: u32,
