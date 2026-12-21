@@ -18,7 +18,9 @@ use winit::{
     event::{MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::KeyCode,
-    platform::run_on_demand::EventLoopExtRunOnDemand,
+    platform::{
+        modifier_supplement::KeyEventExtModifierSupplement, run_on_demand::EventLoopExtRunOnDemand,
+    },
     window::{Window, WindowId},
 };
 
@@ -220,7 +222,7 @@ impl ApplicationHandler for Desktop<'_> {
                 }
             }
             WindowEvent::KeyboardInput {
-                event,
+                ref event,
                 is_synthetic: false,
                 ..
             } if idle.window.has_focus() && event.state.is_pressed() && !event.repeat => {
@@ -231,6 +233,13 @@ impl ApplicationHandler for Desktop<'_> {
                         KeyCode::ArrowUp => "Up",
                         KeyCode::Escape => "Escape",
                         KeyCode::Backspace => "Backspace",
+                        _ if event.text_with_all_modifiers() == Some("\x16") => "Paste",
+                        _ if event.text.as_deref().is_some_and(|s| {
+                            matches!(s.as_bytes(), [b'a'..=b'z' | b'-' | b'_'])
+                        }) =>
+                        {
+                            event.text.as_deref().unwrap()
+                        }
                         KeyCode::Digit0 | KeyCode::Numpad0 => "0",
                         KeyCode::Digit1 | KeyCode::Numpad1 => "1",
                         KeyCode::Digit2 | KeyCode::Numpad2 => "2",
@@ -409,6 +418,7 @@ fn run(path: Option<PathBuf>) -> Result<()> {
                     game,
                     schema,
                     menu.slots(),
+                    &menu.controls,
                 )
                 .map_err(|_| "Game stopped. Check cartridge and display settings.")
             }

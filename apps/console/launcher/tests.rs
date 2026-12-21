@@ -7,6 +7,98 @@ fn key(menu: &mut Launcher<'_>, name: &str) -> bool {
         .unwrap()
 }
 
+pub(super) fn enter(menu: &mut Launcher<'_>, text: &str) {
+    for c in text.chars() {
+        assert!(!key(menu, &c.to_string()));
+    }
+    assert!(!key(menu, "Enter"));
+}
+
+#[test]
+fn match_settings_travel_with_the_invitation() {
+    crate::ax_compile_worker();
+    let folder = tempfile::tempdir().unwrap();
+    let rom = folder.path().join("game.axrom");
+    build(Path::new("examples/pickup"))
+        .unwrap()
+        .publish(&rom)
+        .unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    menu.select(rom.clone()).unwrap();
+    menu.click("settings", None);
+    menu.click("layouts", None);
+    menu.click("2", None);
+    menu.click("teams", None);
+    menu.click("1", None);
+    menu.click("2", None);
+    menu.click("return", None);
+    menu.click("seed", None);
+    enter(&mut menu, "65536");
+    assert!(menu.message.contains("65535"));
+    menu.click("seed", None);
+    enter(&mut menu, "65535");
+    menu.click("params", None);
+    menu.click("1", None);
+    enter(&mut menu, "20");
+    assert_eq!(menu.setup.as_ref().unwrap().0.params["spawn_distance"], 20);
+    menu.click("1", None);
+    menu.click("remove", None);
+    menu.click("add", None);
+    key(&mut menu, "v");
+    menu.paste_setting(b"paste_name", "not a setting").unwrap();
+    assert!(menu.message.contains("valid name"));
+    menu.paste_setting(b"paste_name", "duration_seconds")
+        .unwrap();
+    key(&mut menu, "Enter");
+    menu.paste_setting(b"paste_value", "90").unwrap();
+    key(&mut menu, "Enter");
+    menu.click("add", None);
+    enter(&mut menu, "offset");
+    enter(&mut menu, "-2147483648");
+    menu.click("2", None);
+    enter(&mut menu, "2147483648");
+    assert!(menu.message.contains("integer"));
+    menu.click("2", None);
+    key(&mut menu, "Backspace");
+    key(&mut menu, "Escape");
+    menu.click("return", None);
+    menu.click("return", None);
+    let ctx = menu.setup.as_ref().unwrap().0.clone();
+    assert_eq!(ctx.seed, u16::MAX);
+    assert_eq!(ctx.teams, [Some(2), Some(1)]);
+    assert_eq!(ctx.params["duration_seconds"], 90);
+    assert_eq!(ctx.params["spawn_distance"], 60);
+    assert_eq!(ctx.params["offset"], i32::MIN);
+    menu.click("controls", None);
+    menu.click("assign", None);
+    menu.click("1", None);
+    menu.click("2", None);
+    assert_eq!(&menu.controls[..2], &[2, 1]);
+    assert!(
+        menu.button("1")
+            .unwrap()
+            .get::<String>(5)
+            .unwrap()
+            .starts_with("P2  Keys")
+    );
+    menu.click("return", None);
+    menu.click("switch", None);
+    assert!(menu.button("assign").is_none());
+    menu.click("return", None);
+    assert_eq!(menu.setup.as_ref().unwrap().0, ctx);
+    assert_eq!(menu.owners, [0, 1]);
+    let index = menu.preset.as_ref().unwrap().index;
+    menu.invitation.preset = Some(([0; 32], index, ctx.clone()));
+    menu.select(rom.clone()).unwrap();
+    assert!(!menu.setup.as_ref().unwrap().0.params.contains_key("offset"));
+    menu.invitation.preset = Some((menu.digest, index, ctx.clone()));
+    menu.select(rom).unwrap();
+    assert_eq!(menu.setup.as_ref().unwrap().0, ctx);
+    menu.start().unwrap();
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn renamed_workshop_game_keeps_its_title() {
     crate::ax_compile_worker();
@@ -117,16 +209,29 @@ fn round_trip() {
     let original = menu.setup.as_ref().unwrap().0.clone();
     assert_eq!(original.teams, [None, None]);
     // Both windows restore the same auto-generated choice on a retry.
-    menu.invitation.preset = Some((menu.preset.as_ref().unwrap().index, original.seed));
+    menu.invitation.preset = Some((
+        menu.digest,
+        menu.preset.as_ref().unwrap().index,
+        original.clone(),
+    ));
     menu.select(cart.clone()).unwrap();
     assert_eq!(menu.setup.as_ref().unwrap().0, original);
     menu.invitation.preset = None;
-    menu.click("mode", None);
+    menu.click("settings", None);
+    menu.click("layouts", None);
+    menu.click("2", None);
     let teams = &menu.setup.as_ref().unwrap().0;
     assert_eq!(teams.teams, [Some(1), Some(2)]);
     assert_eq!(teams.seed, original.seed);
-    menu.click("mode", None);
+    menu.click("teams", None);
+    menu.click("1", None);
+    menu.click("2", None);
+    assert_eq!(menu.setup.as_ref().unwrap().0.teams, [Some(2), Some(1)]);
+    menu.click("return", None);
+    menu.click("layouts", None);
+    menu.click("1", None);
     assert_eq!(menu.setup.as_ref().unwrap().0, original);
+    menu.click("return", None);
 
     // An invalid optional override leaves normal Play intact.
     let invalid = root.join("wrong session.json");

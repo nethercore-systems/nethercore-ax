@@ -22,7 +22,7 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 ## Open Nethercore AX Console on Windows
 
 1. In File Explorer, double-click `ax-console.exe`. Under **Local cartridges**, choose **Open cartridge...** and pick a local `.axrom`. You can also drag one ROM onto the executable. Use the mouse or Up/Down and Enter. Cancel leaves the launcher open.
-2. Select **Play locally**. Console starts with the smallest player count the game supports. Use **Change players or mode** to cycle through other options. The game chooses whether local players share a view or see separate views.
+2. Select **Play locally**. Console starts with the smallest player count the game supports. Open **Match settings** to pick a mode and player count, swap teammates or change the seed and game options. The game chooses whether local players share a view or see separate views.
 3. [Controls](docs/console.md#local-controls-on-windows) work as soon as the game has focus. Release any held buttons first. In Pickup, use Space for player 1 and right mouse for player 2. In Pulse, use WASD, arrows, Space and E for player 1 and a standard gamepad for player 2. **F5** restarts with the same setup. **Esc** or closing the game returns to the launcher. Close the launcher to quit.
 
 To [play with friends](docs/peer-input.md#private-playtests), check the seats and choose **Play with friends**. Pick **Host over the Internet** for remote friends or **Host on the same network** for local play. Only share with trusted testers. They can retain the game. Everyone needs the same Console build.

@@ -74,7 +74,7 @@ pub const MATCH_CONTRACT_VERSION: u16 = 1;
 const MAX_MODES: usize = 256;
 const MAX_LAYOUTS: usize = 64;
 const MAX_ID_BYTES: usize = 32;
-pub(crate) const MAX_PARAMS: usize = 32;
+pub const MAX_PARAMS: usize = 32;
 
 /// Multiplayer declarations after decoding, independent of the launcher.
 pub struct Manifest<'a> {
@@ -103,7 +103,7 @@ pub fn validate_manifest(manifest: &Manifest<'_>) -> Result<(), ManifestError> {
     validate_modes(manifest.modes)
 }
 
-pub(crate) fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     check_id(id).is_ok()
 }
 

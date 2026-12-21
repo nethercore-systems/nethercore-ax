@@ -20,11 +20,16 @@ pub struct SystemFailure;
 
 #[cfg(windows)]
 mod room;
+mod settings;
+use settings::Preset;
 #[cfg(all(test, windows))]
 mod tests;
 const SOURCE: &str = concat!(
     "local widgets = (function()\n",
     include_str!("../shared/widgets.luau"),
+    "\nend)()\n",
+    "local settings = (function()\n",
+    include_str!("launcher/settings.luau"),
     "\nend)()\n",
     include_str!("launcher.luau")
 );
@@ -108,13 +113,6 @@ struct Cartridge {
     label: String,
 }
 
-struct Preset {
-    index: usize,
-    count: usize,
-    multiplayer: Option<usize>,
-    return_to: Option<usize>,
-}
-
 pub struct Launcher<'a> {
     handler: Function,
     vm: HostVm,
@@ -131,6 +129,8 @@ pub struct Launcher<'a> {
     #[cfg(windows)]
     pub close: bool,
     owners: Vec<u8>,
+    // This Console's device preference, filtered to seats it actually owns at play.
+    pub(super) controls: [u8; ax_core::input::MAX_SLOTS],
     recording: Option<PathBuf>,
     late: Option<u16>,
     pub(super) report: Vec<String>,
@@ -168,6 +168,7 @@ impl<'a> Launcher<'a> {
             #[cfg(windows)]
             close: false,
             owners: vec![],
+            controls: std::array::from_fn(|i| (i + 1) as u8),
             recording: None,
             late: None,
             report: vec![],
@@ -201,8 +202,10 @@ impl<'a> Launcher<'a> {
         let label = label(&path, self.slot.installed().and_then(Rom::title));
         self.selected = Some(Cartridge { path, label });
         #[cfg(windows)]
-        if let Some((index, seed)) = self.invitation.preset {
-            return self.choose(Some(index), seed);
+        if let Some((digest, index, context)) = &self.invitation.preset
+            && digest == &self.digest
+        {
+            return self.choose(Some(*index), context.seed);
         }
         let mut seed = [0; 2];
         getrandom::getrandom(&mut seed).map_err(|_| "Cannot start a new game.")?;
@@ -228,66 +231,6 @@ impl<'a> Launcher<'a> {
         let schema = self.schema()?;
         self.configure(schema, ctx, None)
     }
-    // Walk validated declarations in cartridge order. Prefer the fewest
-    // players on first open. Only materialize the selected layout.
-    fn choose(&mut self, index: Option<usize>, seed: u16) -> Result<()> {
-        let schema = self.schema()?;
-        let rom = self.slot.installed().unwrap();
-        let mut count = 0;
-        let mut chosen = None;
-        let mut multiplayer = None;
-        let mut players = u8::MAX;
-        rom.visit_modes(|mode| {
-            for layout in mode.layouts {
-                if layout.players > 1 && multiplayer.is_none_or(|(p, _)| layout.players < p) {
-                    multiplayer = Some((layout.players, count));
-                }
-                // An invitation is a hint. A different ROM may have fewer
-                // modes and must still be selectable for local play.
-                if index == Some(count)
-                    || (index.is_none() && layout.players < players)
-                    || count == 0
-                {
-                    players = layout.players;
-                    let teams = if layout.team_sizes.is_empty() {
-                        vec![None; usize::from(players)]
-                    } else {
-                        layout
-                            .team_sizes
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(i, &size)| {
-                                std::iter::repeat_n(Some(i as u8 + 1), usize::from(size))
-                            })
-                            .collect()
-                    };
-                    chosen = Some((
-                        count,
-                        Context {
-                            version: rom.contract_version(),
-                            mode: mode.id.to_owned(),
-                            teams,
-                            seed,
-                            params: Default::default(),
-                        },
-                    ));
-                }
-                count += 1;
-            }
-        })
-        .map_err(|_| "Cannot read game modes.")?;
-        let (i, ctx) = chosen.ok_or("This cartridge does not have that game mode.")?;
-        self.configure(
-            schema,
-            ctx,
-            Some(Preset {
-                index: i,
-                count,
-                multiplayer: multiplayer.map(|(_, i)| i),
-                return_to: None,
-            }),
-        )
-    }
     fn configure(
         &mut self,
         schema: super::ActionSchema,
@@ -298,36 +241,27 @@ impl<'a> Launcher<'a> {
         let layout = super::local::Layout::new(&schema, ctx.teams.len());
         #[cfg(not(windows))]
         let _ = schema;
+        let ctx = self
+            .slot
+            .installed()
+            .unwrap()
+            .resolve_params(&ctx)
+            .into_owned();
         let setup = self
             .vm
             .run(|lua| {
                 let info = lua.create_table()?;
-                info.set("name", ctx.mode.as_str())?;
-                info.set("seed", ctx.seed)?;
+                info.set("game", settings::view(lua, &ctx)?)?;
                 info.set("custom", preset.is_none())?;
-                info.set("multiple", preset.as_ref().is_some_and(|p| p.count > 1))?;
-                info.set(
-                    "multiplayer",
-                    preset.as_ref().is_some_and(|p| p.multiplayer.is_some()),
-                )?;
-                if ctx.teams[0].is_some() {
-                    let mut sizes = std::collections::BTreeMap::new();
-                    for id in ctx.teams.iter().flatten() {
-                        *sizes.entry(id).or_insert(0) += 1;
-                    }
-                    info.set(
-                        "teams",
-                        sizes
-                            .values()
-                            .map(i32::to_string)
-                            .collect::<Vec<_>>()
-                            .join("v"),
-                    )?;
+                if let Some(p) = &preset {
+                    p.show(&info)?;
                 }
                 #[cfg(windows)]
                 {
                     info.set("inviteSlots", self.invitation.roster.len())?;
                     info.set("actions", layout.legend())?;
+                    info.set("desktop", layout.desktop_seats())?;
+                    info.set("mouse", layout.mouse_enabled())?;
                     // Only a split desktop changes bindings when one Console owns one seat.
                     if !layout.single && layout.desktop_seats() == 2 {
                         info.set(
@@ -377,6 +311,7 @@ impl<'a> Launcher<'a> {
                 let lobby = self.lobby.view(lua)?;
                 #[cfg(not(windows))]
                 let lobby = lua.create_table()?;
+                lobby.set("controls", self.controls.as_slice())?;
                 self.handler.call((
                     event,
                     x,
@@ -430,6 +365,29 @@ impl<'a> Launcher<'a> {
         let (request, _) = self.dispatch(event, point)?;
         let selection = match request {
             Value::Nil => return Ok(false),
+            Value::Table(request)
+                if request
+                    .contains_key("controls")
+                    .map_err(|_| SystemFailure)? =>
+            {
+                let [a, b] = request
+                    .get::<[usize; 2]>("controls")
+                    .map_err(|_| SystemFailure)?;
+                if a >= self.controls.len() || b >= self.controls.len() {
+                    return Err(SystemFailure);
+                }
+                self.controls.swap(a, b);
+                return Ok(false);
+            }
+            Value::Table(request) if request.contains_key("edit").map_err(|_| SystemFailure)? => {
+                self.message = self.edit(&request).err().unwrap_or("");
+                return Ok(false);
+            }
+            Value::Integer(i) if self.selected.is_some() && i >= 0 => {
+                let seed = self.setup.as_ref().ok_or(SystemFailure)?.0.seed;
+                self.message = self.choose(Some(i as usize), seed).err().unwrap_or("");
+                return Ok(false);
+            }
             Value::Table(seats) if self.slots() > 2 => {
                 let owners = self
                     .vm
@@ -455,6 +413,11 @@ impl<'a> Launcher<'a> {
                 })
             }
             Value::String(s) => match s.as_bytes().as_ref() {
+                #[cfg(windows)]
+                kind @ (b"paste_name" | b"paste_seed" | b"paste_value") => {
+                    self.paste_setting(kind, &room::clipboard().unwrap_or_default())?;
+                    return Ok(false);
+                }
                 b"open" => {
                     pick(Choice::Cartridge).and_then(|path| path.map_or(Ok(()), |p| self.select(p)))
                 }
@@ -480,7 +443,7 @@ impl<'a> Launcher<'a> {
                     let next = if action == b"multiplayer" {
                         self.preset.as_ref().and_then(|p| p.multiplayer)
                     } else {
-                        self.preset.as_ref().map(|p| (p.index + 1) % p.count)
+                        None
                     };
                     if let Err(e) = self.choose(next, seed) {
                         self.message = e;
@@ -613,7 +576,7 @@ impl<'a> Launcher<'a> {
         let preset = self
             .preset
             .as_ref()
-            .map(|p| (p.index, self.setup.as_ref().unwrap().0.seed));
+            .map(|p| (self.digest, p.index, &self.setup.as_ref().unwrap().0));
         match self.invitation.poll(&self.owners, self.owner, preset) {
             Ok(Some(wire)) => {
                 self.waiting = false;
@@ -680,7 +643,8 @@ impl<'a> Launcher<'a> {
         let (round, _charge) = self.pending.take().unwrap();
         let mut retry = false;
         let private = wire.transport().is_some();
-        let (confirmed, result) = super::direct::window(events, self.budgets, wire, round);
+        let (confirmed, result) =
+            super::direct::window(events, self.budgets, wire, round, &self.controls);
         let result = result.map_err(|e| {
             if private
                 && matches!(
