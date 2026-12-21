@@ -76,22 +76,6 @@ impl Request {
         (self.size[0] * bpp).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
     }
 
-    // Padded readback and PNG bound for one picture, then total output.
-    // Validate the axes, frame count and optional buffer range first.
-    pub fn capture_bytes(&self) -> (usize, usize, usize) {
-        let h = self.size[1];
-        let mut staging = self.stride(4) * h;
-        if self.texture.is_some() {
-            staging += self.stride(8) * h;
-        }
-        if let Some((_, _, len)) = self.buffer {
-            staging += len as u32;
-        }
-        let padded = staging as usize;
-        let png = png_limit(self.size);
-        (padded, png, self.frames.len().saturating_mul(padded + png))
-    }
-
     pub fn selection(
         &self,
         ticks: u16,
@@ -168,21 +152,6 @@ impl Request {
             selected.push(tick);
         }
 
-        // The packed image is scratch. It is reused for the next readback.
-        const FRAME_MIB: usize = 24;
-        const OUTPUT_MIB: usize = 48;
-        let (padded, png, output) = self.capture_bytes();
-        let frame = padded + png + (4 * w * h) as usize;
-        if frame > FRAME_MIB << 20 {
-            return Err(format!(
-                "{w}x{h} capture needs {frame} bytes per frame (limit {FRAME_MIB} MiB). Reduce the capture size or omit optional readbacks."
-            ));
-        }
-        if output > OUTPUT_MIB << 20 {
-            return Err(format!(
-                "{n} frames at {w}x{h} need up to {output} bytes of output (limit {OUTPUT_MIB} MiB total). Select fewer frames or reduce the capture size."
-            ));
-        }
         // The report embeds the compact request. Allow 1 KiB per published
         // artifact for names, camera, canvas, hashes and sizes, and 32 KiB
         // for the CPU identity, result and graphics metrics.
