@@ -409,12 +409,18 @@ fn placement<'a>(
     let mut parts: Vec<(surface::Uploaded<'a>, Reservation<'a>)> =
         Vec::with_capacity(asset.parts.len());
     let mut uploads =
-        surface::MeshUploads::new(device, queue, budgets, usage, skin, || asset.parts.iter())?;
+        surface::MeshUploads::new(device, queue, budgets, usage, skin, &asset.images, || {
+            asset.parts.iter()
+        })?;
     let prepared = asset.parts.iter().try_for_each(|mesh| {
         // Editor views coexist while Refresh prepares a replacement. The
         // cartridge is admitted separately, against a fresh Console budget.
+        let external = mesh
+            .images
+            .filter(|_| mesh.material_back == 0)
+            .map_or(0, |i| asset.images.extra_bytes(i, parts.len()));
         let charge = budgets
-            .reserve(Pool::Display, mesh.planned_graphics())
+            .reserve(Pool::Display, mesh.planned_graphics() + external)
             .map_err(|_| "Viewport asset size overflow")?;
         let part = surface::allocate(device, || {
             uploads.upload(mesh, parts.len(), |i| &parts[i].0)

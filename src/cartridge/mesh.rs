@@ -1,11 +1,14 @@
 //! Development meshes. Packed records expand to these same immutable views.
 pub(super) mod compact;
+mod images;
 mod uv;
 use super::{
     budget::{Budgets, Pool},
     skin, valid_id,
 };
 use glam::{Mat4, Vec3};
+pub(super) use images::{ImageBank, ImageCosts, ImageSource, Pixels};
+pub use images::{ImageScope, ImageView, Images};
 use robust::{Coord, orient2d};
 use sha2::Sha256;
 pub use uv::{TextureTransform, TextureTransforms};
@@ -745,88 +748,6 @@ impl ImportedMaterial {
     }
 }
 
-/// Borrow the original RGBA8 levels. Uniform layers use a single texture
-/// array. Mixed material maps carry a size table followed by native texels.
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-pub struct Images<'a> {
-    pub size: [u32; 2],
-    pub layers: u32,
-    pub pixels: &'a [u8],
-    dimensions: &'a [[u8; 8]],
-}
-
-impl<'a> Images<'a> {
-    fn take(bytes: &mut &'a [u8], material_layers: u32) -> Result<Self, &'static str> {
-        const INVALID: &str = "invalid RGBA8 dimensions or layer count";
-        let (header, rest) = bytes
-            .split_first_chunk::<12>()
-            .ok_or("short image header")?;
-        let [w, h, layers] =
-            std::array::from_fn(|i| u32::from_le_bytes(header[i * 4..][..4].try_into().unwrap()));
-        // Only a material with that many mapped slots can declare a size table.
-        let (dimensions, rest) = if [w, h] == [0, 0] && layers > 1 && layers == material_layers {
-            let (table, rest) = rest.split_at_checked(layers as usize * 8).ok_or(INVALID)?;
-            (table.as_chunks::<8>().0, rest)
-        } else {
-            (&[][..], rest)
-        };
-        let mut images = Self {
-            size: [w, h],
-            layers,
-            pixels: &[],
-            dimensions,
-        };
-        let mut bytes_needed = 0usize;
-        for ([width, height], depth) in images.groups() {
-            let len = [width, height, depth]
-                .into_iter()
-                .try_fold(4usize, |n, x| n.checked_mul(x as usize))
-                .filter(|&n| n != 0)
-                .ok_or(INVALID)?;
-            bytes_needed = bytes_needed.checked_add(len).ok_or(INVALID)?;
-        }
-        let (pixels, tail) = rest.split_at_checked(bytes_needed).ok_or(INVALID)?;
-        *bytes = tail;
-        images.pixels = pixels;
-        images.size = images.sizes().next().ok_or(INVALID)?;
-        Ok(images)
-    }
-
-    pub fn mixed_sizes(self) -> bool {
-        !self.dimensions.is_empty()
-    }
-
-    pub fn sizes(self) -> impl ExactSizeIterator<Item = [u32; 2]> + 'a {
-        (0..self.layers).map(move |layer| {
-            if !self.mixed_sizes() {
-                return self.size;
-            }
-            let size = self.dimensions[layer as usize];
-            [0, 4].map(|i| u32::from_le_bytes(size[i..i + 4].try_into().unwrap()))
-        })
-    }
-
-    fn groups(self) -> impl Iterator<Item = ([u32; 2], u32)> + 'a {
-        let (count, depth) = if self.mixed_sizes() {
-            (self.layers, 1)
-        } else {
-            (1, self.layers)
-        };
-        self.sizes()
-            .take(count as usize)
-            .map(move |size| (size, depth))
-    }
-
-    pub fn uploads(self) -> impl Iterator<Item = ([u32; 2], u32, &'a [u8])> + 'a {
-        let mut rest = self.pixels;
-        self.groups().map(move |([w, h], depth)| {
-            let (pixels, tail) = rest.split_at(w as usize * h as usize * depth as usize * 4);
-            rest = tail;
-            ([w, h], depth, pixels)
-        })
-    }
-}
-
 pub(super) fn bounds(
     points: impl Iterator<Item = [f32; 3]>,
 ) -> Result<[[f32; 3]; 2], &'static str> {
@@ -994,15 +915,6 @@ pub(super) struct Surface {
     pub images: Option<ImageSource>,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ImageSource {
-    pub size: [u32; 2],
-    #[serde(skip)]
-    pub layer_sizes: Vec<[u32; 2]>,
-    pub layers: Vec<Vec<[u8; 4]>>,
-}
-
 pub(super) fn json(source: &str) -> Result<Source, String> {
     // Serde also accepts a positional array for a struct. Require named fields.
     if !source.trim_start().starts_with('{') {
@@ -1012,8 +924,18 @@ pub(super) fn json(source: &str) -> Result<Source, String> {
 }
 
 // Validate the exact float layout used by the reader, including any remap.
+pub(super) struct PreparedCost {
+    pub upload: usize,
+    pub animation: usize,
+}
+
 // Catalog requests stop here, before vertex packing, compression and checksums.
-pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'static str> {
+pub(super) fn prepare(
+    id: &str,
+    source: Source,
+    part: usize,
+    bank: &mut ImageBank,
+) -> Result<(Vec<u8>, PreparedCost), &'static str> {
     let Source {
         material,
         packing,
@@ -1130,31 +1052,7 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
         m.write(&mut bytes);
     }
     if let Some(images) = surface.and_then(|s| s.images) {
-        let count = u32::try_from(images.layers.len()).map_err(|_| "layer count exceeds u32")?;
-        let [w, h] = if images.layer_sizes.is_empty() {
-            images.size
-        } else {
-            [0; 2]
-        };
-        bytes.extend([w, h, count].into_iter().flat_map(u32::to_le_bytes));
-        bytes.extend(
-            images
-                .layer_sizes
-                .iter()
-                .flatten()
-                .flat_map(|n| n.to_le_bytes()),
-        );
-        for (index, layer) in images.layers.into_iter().enumerate() {
-            let [w, h] = images
-                .layer_sizes
-                .get(index)
-                .copied()
-                .unwrap_or(images.size);
-            if (w as usize).checked_mul(h as usize) != Some(layer.len()) {
-                return Err("expected width times height RGBA8 pixels per image");
-            }
-            bytes.extend_from_slice(layer.as_flattened());
-        }
+        bank.write(&mut bytes, part, images, material)?;
     }
     if let Some(skin::Binding::Inline(skin)) = skin {
         skin.encode(&mut bytes, version >= 8)?;
@@ -1162,11 +1060,16 @@ pub(super) fn prepare(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'st
     compact::prepare(&bytes, &packing)
 }
 
-pub(super) fn encode(id: &str, source: Source) -> Result<(Vec<u8>, usize), &'static str> {
+pub(super) fn encode(
+    id: &str,
+    source: Source,
+    part: usize,
+    bank: &mut ImageBank,
+) -> Result<(Vec<u8>, PreparedCost), &'static str> {
     let float = source.packing.float;
     let colors = source.surface.as_ref().is_some_and(|s| s.colors.is_some());
-    let (bytes, upload) = prepare(id, source)?;
-    Ok((compact::encode(&bytes, float, colors)?, upload))
+    let (bytes, cost) = prepare(id, source, part, bank)?;
+    Ok((compact::encode(&bytes, float, colors)?, cost))
 }
 
 #[test]
@@ -1185,8 +1088,13 @@ fn material_images_stop_before_the_skin() {
     assert_eq!(tail, [99]);
     assert_eq!(
         images
-            .uploads()
-            .map(|(size, depth, bytes)| (size, depth, bytes[0], bytes.len()))
+            .views(&ImageScope::default(), 0)
+            .map(|v| {
+                let ImageView::Upload(size, depth, bytes) = v else {
+                    panic!("unexpected link")
+                };
+                (size, depth, bytes[0], bytes.len())
+            })
             .collect::<Vec<_>>(),
         [([4, 2], 1, 0, 32), ([2, 1], 1, 32, 8), ([1, 4], 1, 40, 16)]
     );
@@ -1200,7 +1108,9 @@ fn material_images_stop_before_the_skin() {
 #[test]
 fn smooth_mesh_admission() {
     let source = r#"{"positions":[[0,0,0],[1,0,0],[0,1,0]],"triangles":[[0,1,2]],"normals":[[0,0,1],[0,1,0],[1,0,0]]}"#;
-    let (mut bytes, upload) = prepare("m", json(source).unwrap()).unwrap();
+    let (mut bytes, cost) =
+        prepare("m", json(source).unwrap(), 0, &mut ImageBank::default()).unwrap();
+    let upload = cost.upload;
     assert_eq!(upload, 3 * SMOOTH + 12);
     let saved = bytes.clone();
     for v in [0., 2., f32::NAN, f32::INFINITY] {
@@ -1209,7 +1119,15 @@ fn smooth_mesh_admission() {
         assert_eq!(validate(&bytes), Err("expected finite unit mesh normal"));
     }
     assert_eq!(validate(&saved), Ok(upload));
-    assert!(encode("m", json(&source.replace("[0,0,1],", "")).unwrap()).is_err());
+    assert!(
+        encode(
+            "m",
+            json(&source.replace("[0,0,1],", "")).unwrap(),
+            0,
+            &mut ImageBank::default()
+        )
+        .is_err()
+    );
 }
 
 #[cfg(test)]
@@ -1240,11 +1158,11 @@ fn displayed_bounds_both_skin_layouts() {
                 images: Some(ImageSource {
                     size: [1, 1],
                     layer_sizes: Vec::new(),
-                    layers: vec![vec![[255; 4]]; 3],
+                    layers: vec![Pixels::from(vec![[255; 4]]); 3],
                 }),
             });
         }
-        let (bytes, _) = prepare("fit", s).unwrap();
+        let (bytes, _) = prepare("fit", s, 0, &mut ImageBank::default()).unwrap();
         let m = StaticMesh::layout(&bytes).unwrap();
         let skin = m.skin.unwrap();
         let mut poses = vec![vec![[0.; 16]; 2]; 4];
@@ -1290,7 +1208,7 @@ fn displayed_bounds_cost() {
         } else {
             s.triangles.resize((bytes - 3 * SKINNED) / 12, [0, 1, 2]);
         }
-        let (raw, _) = prepare("fit", s).unwrap();
+        let (raw, _) = prepare("fit", s, 0, &mut ImageBank::default()).unwrap();
         let m = StaticMesh::layout(&raw).unwrap();
         let b = Budgets::new(bytes);
         let poses = vec![vec![Mat4::IDENTITY.to_cols_array(); 2]; 4];

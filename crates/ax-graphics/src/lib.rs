@@ -71,22 +71,32 @@ struct SurfaceImages {
     filtered: bool,
 }
 
-#[derive(PartialEq)]
-struct ImageViews {
+/// Both interpretations of one physical RGBA8 grid or array. A material
+/// can borrow a single slice of a previously uploaded array.
+#[derive(Clone, PartialEq)]
+pub struct ImageViews {
+    layers: u32,
     data: w::TextureView,
     color: w::TextureView,
 }
 
 impl ImageViews {
-    fn new(image: w::Texture) -> Self {
+    pub fn new(image: w::Texture) -> Self {
+        Self::range(&image, 0, image.depth_or_array_layers())
+    }
+
+    fn range(image: &w::Texture, first: u32, layers: u32) -> Self {
         let view = |format| {
             image.create_view(&w::TextureViewDescriptor {
                 dimension: Some(w::TextureViewDimension::D2Array),
+                base_array_layer: first,
+                array_layer_count: Some(layers),
                 format,
                 ..Default::default()
             })
         };
         Self {
+            layers,
             data: view(None),
             color: view(Some(w::TextureFormat::Rgba8UnormSrgb)),
         }
@@ -100,7 +110,7 @@ pub enum Geometry<'a> {
 }
 
 pub enum Layers<'a> {
-    Uploaded(Vec<w::Texture>),
+    Views(Vec<ImageViews>),
     Shared(&'a Mesh),
 }
 
@@ -120,15 +130,24 @@ impl Mesh {
     pub fn image_layers(&self) -> u32 {
         self.images.as_ref().map_or(0, |images| {
             if images.views.len() == 1 {
-                images.views[0].data.texture().depth_or_array_layers()
+                images.views[0].layers
             } else {
                 images.views.len() as u32
             }
         })
     }
 
-    // Equal grids can select any layer per instance. Different grids need a
-    // binding change only when a draw selects another physical texture.
+    pub fn image_layer(&self, layer: usize) -> ImageViews {
+        let views = &self.images.as_ref().expect("validated image owner").views;
+        if views.len() == 1 && views[0].layers > 1 {
+            ImageViews::range(views[0].data.texture(), layer as u32, 1)
+        } else {
+            views[layer].clone()
+        }
+    }
+
+    // A single array can select any layer per instance. Separate views need
+    // a binding change only when a draw selects another physical texture.
     pub fn texture_indices(&self, surface: Surface) -> [u8; 6] {
         if self.images.as_ref().is_none_or(|i| i.views.len() == 1) {
             return [0; 6];
@@ -707,7 +726,7 @@ impl<'a> MeshPipelines<'a> {
                 Layers::Shared(m) => {
                     Arc::clone(&m.images.as_ref().expect("shared image layers").views)
                 }
-                Layers::Uploaded(textures) => textures.into_iter().map(ImageViews::new).collect(),
+                Layers::Views(views) => views.into(),
             };
             let sampler = self.samplers.entry(linear).or_insert_with(|| {
                 let [mag_filter, min_filter] = linear.map(|smooth| {

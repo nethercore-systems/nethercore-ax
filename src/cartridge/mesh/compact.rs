@@ -158,13 +158,17 @@ fn joint_width(mesh: &StaticMesh<'_>) -> usize {
     }
 }
 
-pub(super) fn prepare(raw: &[u8], options: &Packing) -> Result<(Vec<u8>, usize)> {
+pub(super) fn prepare(raw: &[u8], options: &Packing) -> Result<(Vec<u8>, super::PreparedCost)> {
     super::validate(raw)?;
     let mesh = StaticMesh::layout(raw)?;
     let bytes = remap(raw, &mesh, options)?;
-    let upload = StaticMesh::layout(&bytes)?.planned_graphics();
+    let prepared = StaticMesh::layout(&bytes)?;
+    let cost = super::PreparedCost {
+        upload: prepared.planned_graphics(),
+        animation: prepared.inline_bytes,
+    };
     expanded_len(bytes.len() - HEADER - mesh.id.len())?;
-    Ok((bytes, upload))
+    Ok((bytes, cost))
 }
 
 pub(super) fn encode(bytes: &[u8], float: bool, colors: bool) -> Result<Vec<u8>> {
@@ -289,7 +293,8 @@ fn compact_mesh_fixed_layout_and_index_width() {
     let json = r#"{"positions":[[0,0,0],[1,0,0],[0,1,0]],"triangles":[[0,1,2]],
         "normals":[[0,0,1],[0,0,1],[0,0,1]],
         "surface":{"uv":[[0,0],[0,0],[0,0]],"tangents":[[1,0,0,1],[1,0,0,1],[1,0,0,1]]}}"#;
-    let (raw, _) = super::prepare("m", super::json(json).unwrap()).unwrap();
+    let (raw, _) =
+        super::prepare("m", super::json(json).unwrap(), 0, &mut Default::default()).unwrap();
     let mesh = StaticMesh::layout(&raw).unwrap();
     let (header, body) = raw.split_at(HEADER + 1);
     // The wire layout is independent of compression on this tiny triangle.
@@ -299,7 +304,9 @@ fn compact_mesh_fixed_layout_and_index_width() {
     assert_eq!(packed[3], 16);
     assert_eq!(float[3], 64);
     assert_eq!(
-        super::encode("m", super::json(json).unwrap()).unwrap().0,
+        super::encode("m", super::json(json).unwrap(), 0, &mut Default::default())
+            .unwrap()
+            .0,
         packed
     );
 
@@ -549,6 +556,10 @@ impl<'a> Record<'a> {
         stored - self.stream.len() + self.expanded
     }
 
+    pub fn packed_geometry_bytes(&self) -> usize {
+        self.vertices * self.stride + self.indices * self.width
+    }
+
     pub fn geometry_bytes(&self) -> usize {
         // parse has already checked the full resident size.
         self.vertices * self.target + self.indices * 4
@@ -702,7 +713,13 @@ mod compact_fixture;
 
 #[cfg(test)]
 fn selected(mesh: &serde_json::Value) -> (bool, Vec<u8>) {
-    let (bytes, _) = super::encode("pickup", super::json(&mesh.to_string()).unwrap()).unwrap();
+    let (bytes, _) = super::encode(
+        "pickup",
+        super::json(&mesh.to_string()).unwrap(),
+        0,
+        &mut Default::default(),
+    )
+    .unwrap();
     let record = Record::parse(&bytes[..bytes.len() - super::CHECKSUM]).unwrap();
     let mut dst = vec![0; record.resident];
     record.decode(&mut dst).unwrap();
@@ -876,7 +893,7 @@ fn decode_layouts(measure: bool) {
         for float in [true, false] {
             let mut input = super::json(&source.to_string()).unwrap();
             input.packing.float = float;
-            let (bytes, _) = super::encode("pickup", input).unwrap();
+            let (bytes, _) = super::encode("pickup", input, 0, &mut Default::default()).unwrap();
             let record = Record::parse(&bytes[..bytes.len() - super::CHECKSUM]).unwrap();
             assert_eq!(record.stride == record.target, float);
             let mut dst = vec![0; record.resident];

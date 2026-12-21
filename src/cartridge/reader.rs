@@ -482,9 +482,13 @@ impl Artwork {
     /// One logical asset per declaration, with the rest-pose placements of its shared meshes.
     pub fn assets(&self) -> impl Iterator<Item = super::MeshAsset<'_>> {
         let mut meshes = self.meshes();
-        self.groups().map(move |(_, model)| {
+        self.groups().map(move |(start, model)| {
             let parts = meshes.by_ref().take(model.map_or(1, |m| m.parts)).collect();
-            super::MeshAsset::new(parts, model)
+            let mut asset = super::MeshAsset::new(parts, model);
+            asset.images = super::ImageScope::preview(start, &asset.parts, |owner| {
+                self.part(owner).images.expect("validated layer source")
+            });
+            asset
         })
     }
     fn entries(&self) -> impl Iterator<Item = (mesh::StaticMesh<'_>, mesh::Entry, usize)> {
@@ -1030,6 +1034,13 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     entry.skin_end = rig_end;
                     if group.is_some_and(|m| m.rig.is_some()) {
                         part.validate_weights().map_err(|e| invalid(mesh_at, e))?;
+                    }
+                    if let Some(images) = part.images {
+                        images
+                            .check_sources(index, |from| {
+                                raw_part(&mesh, &[], first, &rest, from).images
+                            })
+                            .map_err(|e| invalid(mesh_at, e))?;
                     }
                     if let Some(owner) = group.and_then(|m| m.paint(i)) {
                         let owner = start + owner;
