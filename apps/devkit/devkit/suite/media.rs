@@ -363,7 +363,10 @@ fn decode(bytes: &[u8], size: [u32; 2]) -> Option<Vec<u8>> {
     {
         return None;
     }
-    let mut pixels = vec![0; (w * h * 4) as usize];
+    let len = (w * h * 4) as usize;
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(len).ok()?;
+    pixels.resize(len, 0);
     reader.next_frame(&mut pixels).ok()?;
     reader.finish().ok()?;
     Some(pixels)

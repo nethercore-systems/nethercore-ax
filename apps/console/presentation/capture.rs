@@ -34,7 +34,6 @@ impl<'a> Capture<'a> {
         let (slot, selected, report_bound) = request
             .selection(ticks, slots)
             .map_err(|detail| invalid().detail(detail))?;
-        let (staging, png, output) = request.capture_bytes();
         if let Some((_, offset, len)) = &request.buffer {
             let mesh = rom.mesh().ok_or_else(|| {
                 invalid().detail("This ROM has no mesh. Omit the indices buffer.".into())
@@ -46,6 +45,19 @@ impl<'a> Capture<'a> {
                 )));
             }
         }
+        // The optional raw attachments are mapped and written. The display
+        // copy is mapped once per picture and only the PNG goes to disk.
+        let h = request.size[1];
+        let mut raw = request
+            .buffer
+            .as_ref()
+            .map_or(0, |(_, _, len)| *len as usize);
+        if request.texture.is_some() {
+            raw += (request.stride(8) * h) as usize;
+        }
+        let staging = (request.stride(4) * h) as usize + raw;
+        let png = png_limit(request.size);
+        let output = n.saturating_mul(raw + png);
         run.limits["frames"] = json!({"selected":n,"request_bytes":INPUT_BYTES,
             "report_bound":report_bound,"pending_bytes":0,
             "restore_bytes":Game::HEAP_BYTES,"padded_bytes_each":staging,"png_bytes_each":png,"output_bound":output});
@@ -179,13 +191,19 @@ pub(super) fn failure(mut error: Failure, tick: i32, resources: &str) -> Failure
 }
 
 fn encode(size: [u32; 2], pixels: &[u8]) -> Result<Vec<u8>> {
-    use oxiarc_png::{ColorType, Compression, Encoder, SrgbRenderingIntent};
-    let mut bytes = vec![0; png_limit(size)];
+    use oxiarc_png::{ColorType, Compression, Encoder, Filter, SrgbRenderingIntent};
+    let limit = png_limit(size);
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(limit)
+        .map_err(|_| fault("frame_memory"))?;
+    bytes.resize(limit, 0);
     let mut out = &mut bytes[..];
     let mut encoder = Encoder::new(&mut out, size[0], size[1]);
     encoder.set_color(ColorType::Rgba);
     encoder.set_source_srgb(SrgbRenderingIntent::Perceptual);
-    encoder.set_compression(Compression::NoCompression);
+    encoder.set_compression(Compression::Fastest);
+    encoder.set_filter(Filter::NoFilter);
     let failed = |_| fault("png_encode");
     let mut writer = encoder.write_header().map_err(failed)?;
     writer.write_image_data(pixels).map_err(failed)?;
@@ -229,7 +247,7 @@ impl Request {
         let mut save = |role: &str, ext: &str, bytes: &[u8], mut item: Value| -> Result<()> {
             let name = format!("frame-{number}.{ext}");
             files::publish_bytes(proof.dir, &name, bytes)
-                .map_err(|_| fault("frame_write").detail(role.into()))?;
+                .map_err(|e| fault("frame_write").detail(format!("{role}: {e}")))?;
             item["role"] = json!(role);
             item["path"] = json!(name);
             item["tick"] = json!(frame.tick);
@@ -257,7 +275,9 @@ impl Request {
                 json!({"offset":offset,"length":len,"format":"u32le"}),
             )?;
         }
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact((w * h * 4) as usize)
+            .map_err(|_| fault("frame_memory"))?;
         for row in display.chunks_exact(stride as usize) {
             for pixel in row[..w as usize * 4].chunks_exact(4) {
                 rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);

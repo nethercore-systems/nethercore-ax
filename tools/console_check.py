@@ -842,10 +842,9 @@ def check_distribution(bin_dir, root, env):
     frames.write_text(json.dumps(dict(json.loads(request), frames=sequence)))
     msg = run('test edited --capture --scenario late', 1).stderr
     assert b'frames.json:' in msg and b'32 frames' in msg and b'65536-byte report' in msg
-    for size, cost, limit in [([3840,2160], b'99600496', b'24 MiB'), ([1920,1080], b'99932496', b'48 MiB')]:
-        frames.write_text(json.dumps(dict(json.loads(request), size=size)))
-        msg = run('test edited --capture --scenario late', 1).stderr
-        assert b'frames.json:' in msg and cost in msg and limit in msg
+    frames.write_text(json.dumps(dict(json.loads(request), size=[4097,2160])))
+    msg = run('test edited --capture --scenario late', 1).stderr
+    assert b'frames.json:' in msg and b'4097x2160' in msg and b'4096 pixels per axis' in msg
     assert passed(run('test edited --scenario late').stdout, b'late')
     frames.write_bytes(request)
     entry = root / 'edited/main.luau'

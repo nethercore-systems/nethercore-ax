@@ -311,7 +311,14 @@ def capture(root, console, exporter, profile='software-vulkan'):
     assert [cpu[k] for k in ('attempts','restores','max_depth','resimulated','stalls')] == [5,1,2,2,1]
     assert 'graphics' not in cpu and 'capture' not in cpu
     assert [a['role'] for a in cpu['artifacts']] == ['recording']
-    missing = run('missing', 6, VK_DRIVER_FILES='absent-icd.json', VK_ICD_FILENAMES='absent-icd.json')
+    # Even with every readback enabled, a large request reaches the actual
+    # adapter check. Only the requested raw attachments and PNGs go to disk.
+    missing = run('missing', 6, spec=dict(request, size=[4096,4096]),
+                  VK_DRIVER_FILES='absent-icd.json', VK_ICD_FILENAMES='absent-icd.json')
+    sizes = missing['limits']['frames']
+    raw = 4096*4096*8 + 8
+    assert sizes['padded_bytes_each'] == 4096*4096*4 + raw
+    assert sizes['output_bound'] == len(frames)*(sizes['png_bytes_each'] + raw)
     assert missing['failed_tick'] == -1 and missing['phase'] == 'presentation'
     assert 'indices' in missing['detail'] and missing['capture']['completed'] == 0
     assert missing['capture']['effective'] == [] and missing['reason'] == 'adapter'
@@ -351,10 +358,19 @@ def capture(root, console, exporter, profile='software-vulkan'):
     refusal = run('too_large', 2, spec=full + b' ')
     assert not refusal['initialized'] and refusal['reason'] == 'too_large'
     assert '262145 bytes' in refusal['detail'] and '262144 bytes' in refusal['detail']
-    for width, height, limit in [(4096,4096,'24 MiB'), (1024,768,'48 MiB')]:
-        refusal = run(f'oversize-{width}', 2, spec=dict(request, size=[width,height]))
-        assert not refusal['initialized'] and refusal['reason'] == 'invalid_capture'
-        assert limit in refusal['detail'] and f'{width}x{height}' in refusal['detail']
+    # Capture one disputed pickup through DevKit, including the automatic
+    # comparison with on-time delivery. Both sets previously failed admission.
+    subprocess.run([exporter, 'copy', 'pickup', 'duel'], cwd=root, check=True)
+    sequence = [dict(at=f'confirmed:{t}', pixels=[]) for t in range(171,183)]
+    (root/'duel/frames.json').write_text(json.dumps(dict(
+        version=1, profile=profile, view='spectator', size=[960,540], frames=sequence)))
+    subprocess.run([exporter, 'test', 'duel', '--scenario', 'late', '--capture'],
+                   cwd=root, env=env, timeout=150, check=True)
+    receipt, = root.glob('ax-test-*/case-*/report.json')
+    checks = json.loads(receipt.read_bytes())
+    assert checks['capture']['completed'] == len(sequence) and checks['resimulated'] > 0
+    sizes = checks['limits']['frames']
+    assert sizes['output_bound'] == len(sequence)*sizes['png_bytes_each']
     # The default camera spans two metres vertically. At x=±.25 the centres
     # project to x=137.5 and 182.5. CPU rectangle commands are not visible.
     def pixel(x, rgb):
