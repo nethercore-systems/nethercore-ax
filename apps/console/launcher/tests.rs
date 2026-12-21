@@ -353,10 +353,15 @@ fn choose_nonconsecutive_seats_before_inviting() {
                 click(&mut menu, 32., 12.);
                 click(&mut menu, 32., 213.);
                 assert_eq!(menu.owners, [0, 0, 1, 2]);
+                // Both ends retain the desktop invitation after a seed mismatch.
+                menu.invitation.roster = menu.owners.clone();
+                menu.back("Seeds differ.");
+                menu.select(rom.clone()).unwrap();
+                menu.session(&path).unwrap();
+                assert_eq!(menu.owners, [0, 0, 1, 2]);
                 // The third Console can correct a wrong player count without
                 // publishing a port or re-entering the host's seat selection.
                 menu.owner = 2;
-                menu.invitation.roster = menu.owners.clone();
                 menu.session(Path::new("examples/pickup/session.json"))
                     .unwrap();
                 click(&mut menu, 32., 126.);
