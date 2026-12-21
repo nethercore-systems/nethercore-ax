@@ -1,10 +1,10 @@
 //! The trusted shell consumes one request after protected delivery. No project
 //! code, handles or filesystem paths are passed into the Workshop VM.
 use super::{App, Project, Result};
+pub(super) use crate::devkit::Scratch;
 use crate::{
     devkit::{Console, Error, Job, suite},
     examples::{self, EXAMPLES},
-    launch,
 };
 use mlua::{Lua, Nil, Table};
 use std::{
@@ -48,23 +48,6 @@ pub(super) fn catalog(lua: &Lua) -> mlua::Result<Table> {
         list.push(item)?;
     }
     Ok(list)
-}
-
-pub(super) struct Scratch(pub PathBuf);
-impl Scratch {
-    pub fn new() -> Result<Self> {
-        let mut bytes = [0; 16];
-        getrandom::getrandom(&mut bytes).map_err(|_| "Cannot allocate preview folder")?;
-        let id = u128::from_be_bytes(bytes);
-        let path = std::env::temp_dir().join(format!("ax-preview-{id:032x}"));
-        launch::create(&path)?;
-        Ok(Self(path))
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 // Field order matters: reap the process before deleting its working directory.

@@ -29,7 +29,7 @@ mod memory;
 pub use memory::import_memory;
 use memory::workspace;
 mod modules;
-pub use modules::SourceMap;
+pub use modules::{AnalysisFile, SourceMap};
 mod publication;
 mod skies;
 pub use skies::SkyReport;
@@ -37,6 +37,8 @@ mod streams;
 pub use streams::{RecordingCost, SampleCost, SampleReport, StreamReport};
 mod trackers;
 pub use trackers::{Module, TrackerReport};
+mod validate;
+pub use validate::{DeclarationsCheck, ProjectCheck, validate};
 
 /// Keep the field address separate from the human-readable CLI message.
 #[derive(Debug)]
@@ -856,7 +858,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         ..
     } = encode_manifest(&config).map_err(|e| e.detail)?;
     let (source, original_source_bytes, compiled_bytes, source_map) =
-        modules::link(project, "main", "--@module game 1", limits.code_bytes)?;
+        modules::link(project, limits.code_bytes, None)?;
     let word = |n| {
         u32::try_from(n)
             .map(u32::to_le_bytes)

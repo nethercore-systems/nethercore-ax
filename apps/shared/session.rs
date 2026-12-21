@@ -20,6 +20,49 @@ pub struct Session {
     pub starting_saves: Vec<()>,
 }
 
+pub struct RosterError {
+    pub field: &'static str,
+    pub detail: Option<String>,
+}
+
+impl Session {
+    pub fn into_context(self) -> Result<Context, RosterError> {
+        let n = usize::from(self.player_count);
+        let invalid = |field, detail| RosterError { field, detail };
+        if !(1..=ax_core::input::MAX_SLOTS).contains(&n) {
+            return Err(invalid("session.player_count", None));
+        }
+        if self.teams.len() != n {
+            return Err(invalid(
+                "session.teams",
+                Some(format!(
+                    "Supply one team entry per seat. Expected {n}, got {}. For unteamed play use null for each seat, such as [null] for one player.",
+                    self.teams.len()
+                )),
+            ));
+        }
+        if self.starting_saves.len() != n {
+            return Err(invalid(
+                "session.starting_saves",
+                Some(format!(
+                    "Supply one null save per seat. Expected {n}, got {}.",
+                    self.starting_saves.len()
+                )),
+            ));
+        }
+        if self.slots.iter().copied().ne(1..=self.player_count) {
+            return Err(invalid("session.slots", None));
+        }
+        Ok(Context {
+            version: self.version,
+            mode: self.mode,
+            teams: self.teams,
+            seed: self.seed,
+            params: self.params,
+        })
+    }
+}
+
 impl From<&Context> for Session {
     fn from(context: &Context) -> Self {
         let player_count = context.teams.len() as u8;

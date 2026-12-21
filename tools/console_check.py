@@ -175,6 +175,19 @@ def check_mixed(run, root, console, env):
     project = root / 'duel'
     spec = project / 'tests.json'
     saved = spec.read_bytes()
+    checked = json.loads(run('validate duel --json').stdout)
+    assert not checked['errors'] and '--luau-lsp' in checked['skipped'][0]
+    # Independent diagnostics survive a failed link. No analyzer or Game needed.
+    broken = {'main.luau': b'--@import missing absent\n', 'session.json': b'[]',
+              'tests.json': b'{}', 'drive.wav': b'broken'}
+    originals = {name: (project / name).read_bytes() for name in broken}
+    for name, bad in broken.items():
+        (project / name).write_bytes(bad)
+    checked = json.loads(run('validate duel --json', 1).stdout)
+    assert sorted(error['location'] for error in checked['errors']) == sorted(broken), checked
+    assert 'absent.luau' in str(checked['errors']) and checked['skipped']
+    for name, data in originals.items():
+        (project / name).write_bytes(data)
     before = set(root.glob('ax-test-*'))
     output = run('test duel').stdout
     assert all(passed(output, name) for name in (b'guard', b'dodge', b'bank', b'crossfire'))

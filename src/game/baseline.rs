@@ -318,6 +318,7 @@ fn restore_replays_game_rng_not_document_state() {
         local clone, len, fmt, label = table.clone, string.len, ("").format, tostring
         assert(random_u16 == ax.random_u16)
         return {init=function() end, draw=function() end, update=function()
+            assert(not project and not editor_clock)
             local x='x'
             for i=1,19 do x=x..x end
             local input = ax.input(1)

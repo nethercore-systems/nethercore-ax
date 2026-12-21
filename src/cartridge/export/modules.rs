@@ -8,11 +8,52 @@ use std::path::Path;
 
 type Import<'a> = (&'a str, &'a str, usize);
 
+/// A temporary view for the upstream analyzer only. Its resolver understands
+/// relative requires, while the Game receives only the linker's factories.
+pub struct AnalysisFile {
+    pub name: String,
+    pub text: String,
+    header: usize,
+    bindings: Vec<usize>,
+}
+
+impl AnalysisFile {
+    fn new(name: &str, source: &str, header: usize, imports: &[Import<'_>]) -> Self {
+        let mut lines = source.split_inclusive('\n');
+        let mut text: String = lines.by_ref().take(header).collect();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        // Prefix all stems so even a Game module named init is a regular file.
+        for (alias, id, _) in imports {
+            writeln!(text, "local {alias} = require(\"./ax-{id}\");").unwrap();
+        }
+        text.extend(lines);
+        Self {
+            name: name.to_owned(),
+            text,
+            header,
+            bindings: imports.iter().map(|(_, _, line)| *line).collect(),
+        }
+    }
+
+    pub fn location(&self, line: usize, column: usize) -> (usize, usize) {
+        if line <= self.header {
+            (line, column)
+        } else if let Some(at) = self.bindings.get(line - self.header - 1) {
+            (*at, 1)
+        } else {
+            (line - self.bindings.len(), column)
+        }
+    }
+}
+
 fn imports<'a>(
     name: &str,
     source: &'a str,
     header: &str,
     root: bool,
+    analysis: Option<&mut Vec<AnalysisFile>>,
 ) -> Result<Vec<Import<'a>>, String> {
     // Admit text first, then diagnose declarations before any uses in the body.
     check_text(source.as_bytes(), 0)
@@ -21,7 +62,12 @@ fn imports<'a>(
     // the same whole-chunk source policy before emitting any bytecode.
     let last = match source.rfind("--@") {
         Some(i) => i + 3,
-        None if root => return Ok(Vec::new()),
+        None if root => {
+            if let Some(files) = analysis {
+                files.push(AnalysisFile::new(name, source, 0, &[]));
+            }
+            return Ok(Vec::new());
+        }
         None => 0,
     };
     let mut names = BTreeSet::new();
@@ -78,7 +124,7 @@ fn imports<'a>(
     }
     // Each factory body must be a complete chunk on its own. Compile the
     // actual joined program once, including its generated parameters.
-    if let Err(error) = status {
+    let preamble = status.map_err(|error| {
         let reason = match error {
             // Ask the bounded compiler for its detailed syntax diagnostic.
             game::source::Rejection::Syntax(_) => game::validate_entry(source)
@@ -86,7 +132,10 @@ fn imports<'a>(
                 .unwrap_or_else(|| error.to_string()),
             _ => error.to_string(),
         };
-        return Err(format!("{name}:{reason}"));
+        format!("{name}:{reason}")
+    })?;
+    if let Some(files) = analysis {
+        files.push(AnalysisFile::new(name, source, preamble, &edges));
     }
     Ok(edges)
 }
@@ -114,7 +163,8 @@ struct Factory {
 }
 
 #[derive(Default)]
-struct Linker {
+struct Linker<'a> {
+    analysis: Option<&'a mut Vec<AnalysisFile>>,
     limit: usize,
     chain: Vec<String>,
     slots: BTreeMap<String, usize>,
@@ -124,7 +174,7 @@ struct Linker {
     calls: String,
 }
 
-impl Linker {
+impl Linker<'_> {
     fn diagnostic(&self, error: &str) -> Option<String> {
         let (line, reason) = error.strip_prefix("linked entry:")?.split_once(':')?;
         let line = line.parse::<usize>().ok()?;
@@ -187,7 +237,7 @@ impl Linker {
                 )
                 .map_err(|e| e.detail)?;
                 self.original += text.len();
-                let edges = imports(&name, &text, header, false)?;
+                let edges = imports(&name, &text, header, false, self.analysis.as_deref_mut())?;
                 let slot = self.visit(project, dep, &text, edges, header)?;
                 self.chain.pop();
                 slot
@@ -221,14 +271,16 @@ impl Linker {
 
 pub(super) fn link(
     project: &Path,
-    root: &str,
-    header: &str,
     limit: usize,
+    mut analysis: Option<&mut Vec<AnalysisFile>>,
 ) -> Result<(String, usize, usize, SourceMap), String> {
+    let root = "main";
+    let header = "--@module game 1";
     let name = format!("{root}.luau");
     let limit = limit.min(Game::COMPILER_INPUT);
     let source = limited_input(project, &name, limit).map_err(|e| e.detail)?;
-    let edges = imports(&name, &source, header, true).map_err(|e| format!("{root}: {e}"))?;
+    let edges = imports(&name, &source, header, true, analysis.as_deref_mut())
+        .map_err(|e| format!("{root}: {e}"))?;
     let original = source.len();
     if edges.is_empty() {
         let compiled = game::validate_entry(&source).map_err(|e| format!("{root}: {name}:{e}"))?;
@@ -236,6 +288,7 @@ pub(super) fn link(
         return Ok((source, original, compiled, map));
     }
     let mut linker = Linker {
+        analysis,
         limit,
         chain: vec![root.to_owned()],
         factories: "local f={\n".into(),

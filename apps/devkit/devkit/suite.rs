@@ -93,6 +93,22 @@ impl Delay {
 }
 
 impl Case {
+    fn check_players(&self, slots: u64) -> Result<(), Error> {
+        if slots != self.held.len() as u64 {
+            return Err(Error::Stage(format!(
+                "tests.json: {}: held has {} {}, session.json player_count is {slots}. Supply one input per player.",
+                self.name,
+                self.held.len(),
+                if self.held.len() == 1 {
+                    "entry"
+                } else {
+                    "entries"
+                }
+            )));
+        }
+        Ok(())
+    }
+
     fn plans(&self, capture: bool) -> impl Iterator<Item = &String> {
         self.audio
             .iter()
@@ -279,21 +295,18 @@ pub struct Tests {
     limit: SourceLimits,
 }
 
-pub fn open(
+struct Specification {
+    suite: Suite,
+    spec: (usize, String),
+    plans: BTreeMap<String, Result<String, String>>,
+}
+
+fn specification(
     project: &Path,
     selected: Option<&str>,
     capture: bool,
     limit: Option<SourceLimits>,
-) -> Result<Tests, Error> {
-    // Workshop supplies its canonical grant; CLI also accepts relative folders.
-    let root = if limit.is_some() {
-        project.to_owned()
-    } else {
-        project
-            .canonicalize()
-            .map_err(|e| Error::Stage(format!("Cannot open project: {e}")))?
-    };
-    let project = root.as_path();
+) -> Result<Specification, Error> {
     let limits = limit.unwrap_or_else(|| usize::MAX.into());
     let document_bytes = limits.input_bytes.min(INPUT_BYTES);
     let suite_bytes = cartridge::export::import_memory().unwrap_or(INPUT_BYTES);
@@ -410,10 +423,12 @@ pub fn open(
             )));
         }
     }
-    let (build, sources) = Inputs::compile(project, limits).map_err(Error::Build)?;
-    let declared = build
-        .actions()
-        .ok_or_else(|| Error::Stage("ax.toml: declare actions to run tests".into()))?;
+    Ok(Specification { suite, spec, plans })
+}
+
+fn schema(suite: &Suite, actions: Option<&ActionSchema>) -> Result<Vec<u8>, Error> {
+    let declared =
+        actions.ok_or_else(|| Error::Stage("ax.toml: declare actions to run tests".into()))?;
     let declarations = declared.declarations();
     let buttons = declarations
         .iter()
@@ -434,6 +449,58 @@ pub fn open(
     for Object(case) in &suite.scenarios {
         case.rows(declared, |_, _| {})?;
     }
+    Ok(schema)
+}
+
+pub(super) fn validate(
+    project: &Path,
+    checks: Option<&cartridge::export::DeclarationsCheck>,
+    players: Option<usize>,
+) -> Result<(), Error> {
+    let Specification { suite, plans, .. } = specification(project, None, true, None)?;
+    if let Some(checks) = checks {
+        schema(&suite, checks.actions.as_ref())?;
+    }
+    for Object(case) in &suite.scenarios {
+        if let Some(players) = players {
+            case.check_players(players as u64)?;
+        }
+        if let Some(file) = &case.audio {
+            let bytes = plan(&plans, project, INPUT_BYTES, file)?;
+            launch::mix::Plan::parse(&bytes)
+                .and_then(|mix| {
+                    mix.validate(case.ticks, case.held.len())
+                        .map_err(str::to_owned)
+                })
+                .map_err(|detail| Error::Stage(format!("{file}: {detail}")))?;
+        }
+        if let Some(file) = &case.frames {
+            let bytes = plan(&plans, project, INPUT_BYTES, file)?;
+            media::Pictures::parse(file, bytes, case)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn open(
+    project: &Path,
+    selected: Option<&str>,
+    capture: bool,
+    limit: Option<SourceLimits>,
+) -> Result<Tests, Error> {
+    // Workshop supplies its canonical grant; CLI also accepts relative folders.
+    let root = if limit.is_some() {
+        project.to_owned()
+    } else {
+        project
+            .canonicalize()
+            .map_err(|e| Error::Stage(format!("Cannot open project: {e}")))?
+    };
+    let project = root.as_path();
+    let limits = limit.unwrap_or_else(|| usize::MAX.into());
+    let Specification { suite, spec, plans } = specification(project, selected, capture, limit)?;
+    let (build, sources) = Inputs::compile(project, limits).map_err(Error::Build)?;
+    let schema = schema(&suite, build.actions())?;
     Ok(Tests {
         suite,
         schema,
@@ -447,19 +514,32 @@ pub fn open(
     })
 }
 
+fn plan(
+    plans: &BTreeMap<String, Result<String, String>>,
+    root: &Path,
+    cap: usize,
+    file: &str,
+) -> Result<Vec<u8>, Error> {
+    let expected = plans
+        .get(file)
+        .ok_or_else(|| Error::Stage(format!("{file} missing. Reload tests.")))?
+        .as_ref()
+        .map_err(|reason| Error::Stage(reason.clone()))?;
+    let bytes = input(root, file, cap)?;
+    if &hash(&bytes) != expected {
+        return Err(Error::Stage(format!("{file} changed. Reload tests.")));
+    }
+    Ok(bytes)
+}
+
 impl Tests {
     fn plan(&self, file: &str) -> Result<Vec<u8>, Error> {
-        let expected = self
-            .plans
-            .get(file)
-            .ok_or_else(|| Error::Stage(format!("{file} missing. Reload tests.")))?
-            .as_ref()
-            .map_err(|reason| Error::Stage(reason.clone()))?;
-        let bytes = input(&self.root, file, self.limit.input_bytes.min(INPUT_BYTES))?;
-        if &hash(&bytes) != expected {
-            return Err(Error::Stage(format!("{file} changed. Reload tests.")));
-        }
-        Ok(bytes)
+        plan(
+            &self.plans,
+            &self.root,
+            self.limit.input_bytes.min(INPUT_BYTES),
+            file,
+        )
     }
 
     pub fn matches_envelope(&self, report: &Value, window: usize) -> bool {
@@ -809,19 +889,8 @@ pub fn execute(
         if selected.is_some_and(|s| s != case.name) {
             continue;
         }
-        if let Some(slots) = session["player_count"].as_u64()
-            && slots != case.held.len() as u64
-        {
-            return Err(Error::Stage(format!(
-                "tests.json: {}: held has {} {}, session.json player_count is {slots}. Supply one input per player.",
-                case.name,
-                case.held.len(),
-                if case.held.len() == 1 {
-                    "entry"
-                } else {
-                    "entries"
-                }
-            )));
+        if let Some(slots) = session["player_count"].as_u64() {
+            case.check_players(slots)?;
         }
         let start_case = run.files.len();
         let window = case.window();

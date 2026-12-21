@@ -1,6 +1,8 @@
 //! Shared by DevKit and the standalone Console.
 #[path = "frames.rs"]
 pub mod frames;
+#[path = "mix.rs"]
+pub mod mix;
 #[path = "session.rs"]
 mod session;
 use ax_core::scheduler::TICK_HZ;

@@ -116,7 +116,7 @@ Edit [the call metadata](../src/game/signatures.rs) and [nested types](../src/ga
 
 1. Extend the relevant real Game checks for behavior and fault cases. For a membership change, review the name and kind digest and access counts before updating them. Preserve an old inventory for comparison.
 2. Run `cargo test --locked -p ax-core --lib game::vm::baseline::reference::regenerate -- --ignored --exact`. Review the [profile reference](luau-profiles.md), [name filter](luau-filter.json) and [Game definitions](ax-game.d.luau) together. Run the inventory and `profile_access` checks above. The same access probe goes through static analysis, export and Console.
-3. Run `python tools/game_types.py luau-lsp` with [luau-lsp 1.71.0](https://github.com/JohnnyMorganz/luau-lsp/releases/tag/1.71.0) on PATH. Hosted Windows checks pin that analyzer by archive digest. It checks Pickup, strict usage, the hover examples and expected diagnostics. Distribution checks compare `ax-devkit types` with the generated file and compare cartridge bytes with and without it. No analyzer ships in the runtime.
+3. Run `python tools/game_types.py luau-lsp` with [luau-lsp 1.71.0](https://github.com/JohnnyMorganz/luau-lsp/releases/tag/1.71.0) on PATH. Hosted Windows checks pin that analyzer by archive digest. It checks Pickup, strict usage, the hover examples and expected diagnostics. Supply explicit analyzer and DevKit paths as in `python tools/game_types.py path/to/luau-lsp path/to/ax-devkit` to include the Pulse import and multi-error regression used by CI. Distribution checks compare `ax-devkit types` with the generated file and compare cartridge bytes with and without it. No analyzer ships in the runtime.
 
 ## Check Game source admission (#337)
 

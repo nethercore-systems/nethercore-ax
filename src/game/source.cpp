@@ -70,7 +70,7 @@ struct Policy : AstVisitor {
 
 // Return 0 for admitted, positive for policy refusal, negative for parse failure.
 // A refusal points only to a static diagnostic, never a token or AST allocation.
-extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_t lines, const char** reason) noexcept {
+extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_t lines, unsigned* header, const char** reason) noexcept {
     try {
         Allocator allocator;
         AstNameTable names(allocator);
@@ -97,6 +97,8 @@ extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_
         if (!result.errors.empty())
             return -int(result.errors.front().getLocation().begin.line + 1);
         for (const auto& comment : result.hotcomments) {
+            if (comment.header)
+                *header = comment.location.end.line + 1;
             auto directive = std::string_view(comment.content);
             auto first = directive.find_first_not_of(" \t\r\n\v\f");
             if (first == std::string_view::npos)

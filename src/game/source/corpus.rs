@@ -135,7 +135,7 @@ fn grammar() {
         );
         let parsed = matches!(
             parse(&source, &mut []),
-            Ok(()) | Err(super::Rejection::Policy(..))
+            Ok(_) | Err(super::Rejection::Policy(..))
         );
         let compiled = compiler().compile(&source).is_ok();
         let (admitted, ran) =

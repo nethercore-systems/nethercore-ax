@@ -7,8 +7,8 @@ use ax_core::{
 use glam::DVec3;
 use serde::Serialize;
 
+pub use crate::launch::mix::Stereo;
 pub use crate::launch::{MIX_FRAMES as FRAMES, MIX_RATE as RATE};
-pub type Stereo = [f32; 2];
 pub type Block = [Stereo; FRAMES];
 
 // Provisional presentation work budget. A full mixer keeps existing voices

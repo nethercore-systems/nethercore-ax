@@ -2,7 +2,7 @@ use super::{Failure, Result, files};
 use ax_core::{
     Sample,
     game::Context,
-    input::{Action, ActionKind, ActionSchema, MAX_SLOTS},
+    input::{Action, ActionKind, ActionSchema},
 };
 use serde::{Deserialize, de};
 
@@ -24,33 +24,9 @@ pub fn session_bytes(bytes: &[u8]) -> Result<Context> {
 }
 
 pub(super) fn checked_session(s: Session) -> Result<Context> {
-    let n = usize::from(s.player_count);
-    if !(1..=MAX_SLOTS).contains(&n) {
-        return Err(Failure::input("invalid_roster", "session.player_count"));
-    }
-    if s.teams.len() != n {
-        return Err(Failure::input("invalid_roster", "session.teams").detail(format!(
-            "Supply one team entry per seat. Expected {n}, got {}. For unteamed play use null for each seat, such as [null] for one player.",
-            s.teams.len()
-        )));
-    }
-    if s.starting_saves.len() != n {
-        return Err(
-            Failure::input("invalid_roster", "session.starting_saves").detail(format!(
-                "Supply one null save per seat. Expected {n}, got {}.",
-                s.starting_saves.len()
-            )),
-        );
-    }
-    if s.slots.iter().copied().ne(1..=s.player_count) {
-        return Err(Failure::input("invalid_roster", "session.slots"));
-    }
-    Ok(Context {
-        version: s.version,
-        mode: s.mode,
-        teams: s.teams,
-        seed: s.seed,
-        params: s.params,
+    s.into_context().map_err(|error| Failure {
+        detail: error.detail,
+        ..Failure::input("invalid_roster", error.field)
     })
 }
 

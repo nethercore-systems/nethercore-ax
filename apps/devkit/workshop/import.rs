@@ -1,10 +1,13 @@
 //! One cancellable DevKit export per open Workshop. No importer runs on a
 //! background VM thread. The event loop alone commits the validated result.
 use super::{App, Budgets, INPUT_BYTES, Pool, Reservation, Result, projects::Scratch};
+use crate::devkit::IMPORT_TIMEOUT as TIMEOUT;
 use ax_core::cartridge::{MAX_PACKAGED_BYTES, budget::CartridgeSlot, export::document::Inputs};
 use ax_core::game::limit_worker;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::time::Duration;
 #[path = "../../../src/cartridge/export/publication.rs"]
 mod publication;
 use std::{
@@ -13,12 +16,11 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const LEDGER: usize = 2 * INPUT_BYTES;
 const DIAGNOSTIC: usize = 2048;
-const TIMEOUT: Duration = Duration::from_secs(60);
 const REPLY: usize = LEDGER + DIAGNOSTIC;
 const STAGING: usize = MAX_PACKAGED_BYTES + REPLY;
 // The parent owns the staged output and ledger. An export also needs the
