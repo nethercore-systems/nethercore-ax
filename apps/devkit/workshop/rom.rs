@@ -386,6 +386,14 @@ impl<'a> Model<'a> {
                 poses.push(pose);
             }
         }
+        let mut placement = placement(
+            device,
+            queue,
+            usage,
+            budgets,
+            asset,
+            ax_graphics::Skinning::Animated,
+        )?;
         let fit = if asset.is_model && m.skin.is_none() {
             None
         } else {
@@ -394,7 +402,7 @@ impl<'a> Model<'a> {
             // Fit the occupied geometry, including every attachment at each
             // sampled time. Scan a linked part's vertices only once.
             let mut bounds = vec![None; asset.parts.len()];
-            for group in &asset.groups {
+            for group in &placement.groups {
                 for i in group.parts.clone() {
                     let [a, b] = if let Some(pair) = bounds[i] {
                         pair
@@ -428,14 +436,6 @@ impl<'a> Model<'a> {
             fit.extent = fit.extent.max(arithmetic_extent);
             Some(fit)
         };
-        let mut placement = placement(
-            device,
-            queue,
-            usage,
-            budgets,
-            asset,
-            ax_graphics::Skinning::Animated,
-        )?;
         if let Some(fit) = fit {
             placement.fit = fit;
         }

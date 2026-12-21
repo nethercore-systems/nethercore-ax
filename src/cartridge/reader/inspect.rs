@@ -88,10 +88,7 @@ pub fn inspect_mesh(
             if let Some(rig) = m.rig {
                 models[id]["skin"] = json!(m.first + 1);
                 if !rig.links.is_empty() {
-                    models[id]["placements"] = rig
-                        .placements()
-                        .map(|(part, joint)| json!({"part":part+1, "joint":joint.map(|j| j+1)}))
-                        .collect();
+                    models[id]["placements"] = json!(rig.placements().len());
                 }
                 continue;
             }

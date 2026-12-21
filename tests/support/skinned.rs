@@ -570,6 +570,29 @@ return {init=function() end, update=function() end, draw=draw}
             assert!(error.to_string().contains(reason), "{error}");
             assert_eq!(b.usage(Resident).live, 0);
         }
+        // A highly compressible row can refer to the same prop many times.
+        // Inspection must retain the directory, not a transform per reference.
+        let copies = 1 << 18;
+        let mut directory = raw[..48].to_vec();
+        directory.extend(raw[40..48].repeat(copies));
+        directory.extend(&raw[48..]);
+        let len = directory.len() as u32;
+        directory[..4].copy_from_slice(&(len - 4).to_le_bytes());
+        directory[28..32].copy_from_slice(&(24 + 8 * copies as u32).to_le_bytes());
+        let mut large = good[..at].to_vec();
+        large.extend(len.to_le_bytes());
+        large.extend(frame::encode(&directory, 1));
+        large.extend(Sha256::digest(&large[at..]));
+        slot.read_rom(large.as_slice(), None).unwrap();
+        let asset = slot.installed().unwrap().assets().next().unwrap();
+        assert!(asset.groups.is_empty());
+        assert_eq!(asset.placements().len(), copies + 3);
+        fs::write(&cart, large).unwrap();
+        assert_eq!(
+            c.inspect()["models"]["assets"]["pickup"]["placements"],
+            copies + 3
+        );
+        fs::write(&cart, good).unwrap();
     }
     slot.read_rom(fs::File::open(cart).unwrap(), Some(&ctx))
         .unwrap();

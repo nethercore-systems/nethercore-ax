@@ -364,8 +364,15 @@ impl Fit {
 struct Placement<'a> {
     parts: Vec<(surface::Uploaded<'a>, Reservation<'a>)>,
     groups: Vec<ax_core::cartridge::Placement>,
+    _group_memory: Reservation<'a>,
     count: usize,
     fit: Fit,
+}
+
+fn staging_bytes(count: usize) -> usize {
+    count.saturating_mul(
+        size_of::<Draw>() + size_of::<Surface>() + size_of::<(usize, usize, MeshOrder)>(),
+    )
 }
 
 fn placement<'a>(
@@ -381,9 +388,28 @@ fn placement<'a>(
     let mut count = 0;
     // Cache each referenced mesh's bounds once even if many nodes share it.
     let mut bounds = vec![None; asset.parts.len()];
-    let mut groups = asset.groups.clone();
+    let placements = asset.placements();
+    // A group always needs at least one instance. Refuse an unrenderable
+    // preview before expanding a compact directory into editor transforms.
+    if staging_bytes(placements.len()) > budgets.remaining(Pool::Temporary) {
+        return Err("mesh_staging".into());
+    }
+    let memory = budgets
+        .reserve(
+            Pool::Resident,
+            placements.len() * size_of::<ax_core::cartridge::Placement>(),
+        )
+        .map_err(|_| "placement budget")?;
+    let mut groups = Vec::new();
+    groups
+        .try_reserve_exact(placements.len())
+        .map_err(|_| "placement allocation")?;
+    groups.extend(placements);
     if groups.iter().any(|g| g.joint.is_some()) {
         let rig = asset.parts[0].skin.ok_or("Missing attachment rig")?;
+        let _pose = budgets
+            .reserve(Pool::Resident, rig.joint_count() * 64)
+            .map_err(|_| "pose budget")?;
         let mut rest = vec![[0.; 16]; rig.joint_count()];
         rig.sample(None, &mut rest)?;
         for group in &mut groups {
@@ -449,6 +475,7 @@ fn placement<'a>(
     Ok(Placement {
         parts,
         groups,
+        _group_memory: memory,
         fit,
         count,
     })
@@ -954,9 +981,7 @@ impl App {
             let buffers = count
                 .saturating_mul(size_of::<Draw>() + size_of::<Surface>())
                 .saturating_add(size_of_val(pose));
-            let staging =
-                buffers
-                    .saturating_add(count.saturating_mul(size_of::<(usize, usize, MeshOrder)>()));
+            let staging = staging_bytes(count).saturating_add(size_of_val(pose));
             let Ok(_staging) = budgets.reserve(Pool::Temporary, staging) else {
                 return Ok(None);
             };

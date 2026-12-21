@@ -676,6 +676,7 @@ pub struct MeshAsset<'a> {
     pub id: &'a str,
     pub parts: Vec<super::StaticMesh<'a>>,
     pub images: super::ImageScope<'a>,
+    /// Rigid node ranges. Rigged models keep links in the borrowed directory.
     pub groups: Vec<Placement>,
 }
 
@@ -687,25 +688,31 @@ pub struct Placement {
 }
 
 impl<'a> MeshAsset<'a> {
+    /// Enumerate placements without expanding the entire rig during inspection.
+    pub fn placements(&self) -> impl ExactSizeIterator<Item = Placement> + '_ {
+        let mut links = skin::placements(self.parts[0].skin.map_or(&[], |s| s.links));
+        (0..links.len() + self.groups.len()).map(move |i| match links.next() {
+            Some((part, joint)) => Placement {
+                parts: part..part + 1,
+                world: Affine3A::IDENTITY.to_cols_array(),
+                joint,
+            },
+            None => self.groups[i].clone(),
+        })
+    }
+
     pub(super) fn new(parts: Vec<super::StaticMesh<'a>>, model: Option<Model<'_>>) -> Self {
         let id = parts[0].id;
         let Some(m) = model.filter(|m| m.rig.is_none()) else {
-            let groups =
-                if let Some(rig) = model.and_then(|m| m.rig).filter(|s| !s.links.is_empty()) {
-                    rig.placements()
-                        .map(|(part, joint)| Placement {
-                            parts: part..part + 1,
-                            world: Affine3A::IDENTITY.to_cols_array(),
-                            joint,
-                        })
-                        .collect()
-                } else {
-                    vec![Placement {
-                        parts: 0..parts.len(),
-                        world: Affine3A::IDENTITY.to_cols_array(),
-                        joint: None,
-                    }]
-                };
+            let groups = if parts[0].skin.is_some_and(|s| !s.links.is_empty()) {
+                Vec::new()
+            } else {
+                vec![Placement {
+                    parts: 0..parts.len(),
+                    world: Affine3A::IDENTITY.to_cols_array(),
+                    joint: None,
+                }]
+            };
             return Self {
                 is_model: model.is_some(),
                 images: Default::default(),
