@@ -16,7 +16,7 @@ type Result<T> = std::result::Result<T, String>;
 pub(super) struct Bindings {
     pub palette: Vec<u32>,
     // By mesh, in source node order. None uses authored vertex weights.
-    // Each rigid placement uses one unbound pose row for all its vertices.
+    // An attachment uses one unbound pose row for the entire instance.
     pub placements: Vec<Vec<Option<u32>>>,
 }
 

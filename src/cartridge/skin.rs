@@ -277,6 +277,17 @@ fn take<'a>(data: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
 fn word(b: &[u8]) -> u32 {
     u32::from_le_bytes(b[..4].try_into().unwrap())
 }
+
+pub(super) fn placements(
+    bytes: &[u8],
+) -> impl ExactSizeIterator<Item = (usize, Option<usize>)> + '_ {
+    bytes.chunks_exact(8).map(|row| {
+        (
+            word(row) as usize,
+            (word(&row[4..]) as usize).checked_sub(1),
+        )
+    })
+}
 pub(super) fn floats<const N: usize>(b: &[u8]) -> [f32; N] {
     std::array::from_fn(|i| f32::from_bits(word(&b[i * 4..])))
 }
@@ -404,6 +415,7 @@ pub(super) fn binding(hash: Sha256) -> String {
 #[derive(Clone, Copy)]
 pub struct Skin<'a> {
     pub clip: &'a str,
+    pub(crate) links: &'a [u8],
     pub(crate) names: &'a [u8],
     labels: &'a [u8],
     clips: usize,
@@ -466,6 +478,7 @@ impl<'a> Skin<'a> {
         };
         Ok(Self {
             clip,
+            links: &[],
             names,
             labels,
             clips,
@@ -476,6 +489,44 @@ impl<'a> Skin<'a> {
 
     pub fn joint_count(self) -> usize {
         self.binds.len() / 64
+    }
+
+    /// Ordered (primitive, optional rigid joint) pairs. An empty table means
+    /// one weighted draw per primitive, in directory order.
+    pub fn placements(self) -> impl ExactSizeIterator<Item = (usize, Option<usize>)> + 'a {
+        placements(self.links)
+    }
+
+    pub(super) fn validate_placements(self, parts: usize) -> Result<()> {
+        if self.links.is_empty() {
+            return Ok(());
+        }
+        let mut seen = 0;
+        for (part, joint) in self.placements() {
+            if part > seen || part >= parts {
+                return Err("invalid rig placement order");
+            }
+            seen += usize::from(part == seen);
+            if let Some(j) = joint
+                && (j >= self.joint_count()
+                    || floats::<16>(&self.binds[j * 64..]) != Mat4::IDENTITY.to_cols_array())
+            {
+                return Err("invalid attachment joint");
+            }
+        }
+        if seen != parts {
+            return Err("missing rig placement");
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_geometry(self, weighted: impl Fn(usize) -> bool) -> Result<()> {
+        for (part, joint) in self.placements() {
+            if weighted(part) != joint.is_none() {
+                return Err("rig placement does not match vertex layout");
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn validate_vertices(self, vertices: impl Iterator<Item = &'a [u8]>) -> Result<()> {

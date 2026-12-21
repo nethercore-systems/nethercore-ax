@@ -574,6 +574,9 @@ impl Buffer {
                     }
                     parts.push(part);
                 }
+                if let Some(rig) = model.and_then(|m| m.rig) {
+                    rig.check_geometry(|i| parts[i].has_weights())?;
+                }
                 visit(crate::cartridge::MeshAsset::new(parts, model)).map_err(Diagnostic::from)
             })
             .collect::<Result<_, Diagnostic>>()?;
