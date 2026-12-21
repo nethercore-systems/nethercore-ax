@@ -1,4 +1,5 @@
 //! Route desktop controls to the same per-seat sampler used by recorded Game input.
+mod bindings;
 mod layout;
 mod pads;
 mod pointer;
@@ -7,8 +8,10 @@ use ax_core::input::{
     ActionKind, ActionSampler, Button, DigitalEvent as Event, Source, TimedDigitalEvent, tick_at,
 };
 use ax_core::scheduler::{TICK_HZ, tick_deadline_ns};
+pub(crate) use bindings::{Control, Profile, Target};
 pub(crate) use layout::Layout;
 use layout::{RIGHT, Snapshot};
+pub(crate) use pads::ButtonCapture;
 use pads::{Apartment, Pad};
 use std::{collections::VecDeque, path::Path};
 use windows_sys::Win32::UI::{
@@ -38,6 +41,13 @@ const MAX_PENDING: usize = 4096;
 #[cfg(test)]
 #[path = "local_tests.rs"]
 mod tests;
+
+/// Device preferences stay on this host, distinct from the invited player IDs.
+#[derive(Default)]
+pub(crate) struct Controls<'a> {
+    pub order: &'a [u8],
+    pub profile: Profile,
+}
 
 pub fn seat_names(slots: &[u8]) -> String {
     match slots {
@@ -88,6 +98,26 @@ fn down(vk: u16) -> bool {
     unsafe { GetKeyState(i32::from(vk)) < 0 }
 }
 
+pub(crate) fn shortcut_held() -> bool {
+    SHORTCUTS.iter().any(|&(_, vk)| down(vk))
+}
+
+pub(crate) fn pointer_button(button: winit::event::MouseButton) -> Option<Control> {
+    use winit::event::MouseButton::*;
+    let index = match button {
+        Left | Right => {
+            // Window events are logical, while raw mouse events follow hardware.
+            let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+            u8::from((button == Right) != swapped)
+        }
+        Middle => 2,
+        Back => 3,
+        Forward => 4,
+        Other(_) => return None,
+    };
+    Some(Control::Mouse(index))
+}
+
 fn snapshot(layout: &Layout) -> Snapshot {
     // SAFETY: match the physical button reported by raw input even when the
     // user has swapped the logical buttons.
@@ -103,6 +133,27 @@ impl<Id: Copy + Eq> Seats<Id> {
     }
 
     pub fn new(cart: &ActionSchema, slots: usize, ticks: u16) -> Result<Self> {
+        Self::configured(cart, slots, ticks, &Profile::default())
+    }
+
+    pub fn live(
+        cart: &ActionSchema,
+        players: &[u8],
+        controls: Controls<'_>,
+        start_on_focus: bool,
+    ) -> Result<Self> {
+        let mut seats = Self::configured(cart, players.len(), 0, &controls.profile)?;
+        seats.assign(players, controls.order);
+        seats.start_on_focus = start_on_focus;
+        Ok(seats)
+    }
+
+    fn configured(
+        cart: &ActionSchema,
+        slots: usize,
+        ticks: u16,
+        profile: &Profile,
+    ) -> Result<Self> {
         if !(1..=ax_core::input::MAX_SLOTS).contains(&slots) {
             return Err(Failure::input("invalid_slots", "session.slots"));
         }
@@ -111,7 +162,10 @@ impl<Id: Copy + Eq> Seats<Id> {
         if ticks != 0 && cart.recording_json().len() > super::input::JSON_LIMIT {
             return Err(Failure::input("too_large", "input_schema"));
         }
-        let layout = Layout::new(cart, slots);
+        if !profile.valid(cart) {
+            return Err(Failure::host("binding_failed", "inputs"));
+        }
+        let layout = Layout::with_profile(cart, slots, profile);
         let samplers = (0..slots)
             .map(|seat| {
                 ActionSampler::new(
@@ -232,7 +286,7 @@ impl<Id: Copy + Eq> Seats<Id> {
                 state(&self.layout),
                 self.enabled.map(|enabled| !enabled),
             )?;
-        } else if self.focused && key == KeyCode::F2 && self.enabled[1] && self.layout.single {
+        } else if self.focused && key == KeyCode::F2 && self.enabled[1] && self.layout.transfer {
             self.room()?;
             self.transfers
                 .push_back(tick_at(ns.max(self.input_floor_ns), TICK_HZ));
@@ -478,8 +532,8 @@ impl<Id: Copy + Eq> Seats<Id> {
     fn needs_pad(&self) -> bool {
         self.pads
             .iter()
-            .skip(self.layout.desktop_seats())
-            .any(|p| !p.joined())
+            .enumerate()
+            .any(|(seat, p)| !self.layout.desktop(seat) && !p.joined())
     }
 
     pub fn begin_match(&mut self) -> Result<()> {
@@ -547,7 +601,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             let player = slot(self.players[i]);
             if pad.joined() {
                 title.push_str(&format!(" | P{player} pad {}", pad.number));
-            } else if i >= self.layout.desktop_seats() {
+            } else if !self.layout.desktop(i) {
                 title.push_str(&format!(" | P{player} needs pad (F8)"));
             }
         }

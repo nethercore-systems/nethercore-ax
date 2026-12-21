@@ -54,26 +54,35 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             localCount += 1
         end
     end
-    local different = setup and setup.peer and localCount == 1
     local function profile(count)
         local name = room.names[1]
         if count == 1 then return if name == '' then 'Set your name...' else 'Name   '..name end
         return 'Names and controls...'
     end
-    local actions = setup and (if state.guide == 'peer' and different then setup.peer else setup.actions)
-    local count = 6
-    local function bindings(top)
-        local first = state.first or 1
-        for i = first, first + count - 1 do
-            if not actions[i] then break end
-            line(nil, actions[i], top + (i-first)*22)
+    local function showControls(peer)
+        state = {guide=if peer then 'peer' else 'local', friends=state.friends}
+        return {binding='show', seat=1, seats=if peer then localCount else slots}
+    end
+    if state.guide and not room.bindings then state = {focus='controls'} end
+    if state.guide and not state.assign then
+        local here = {}
+        for i=1,#room.controls do
+            local p = room.controls[i]
+            if p <= slots and (state.guide == 'local' or owners[p] == owner) then here[#here+1] = p end
         end
-        if #actions > count then
-            widgets.row(rows, 'more', 'More    '..first..' of '..#actions, 12, 182, 224, 20, 468, 270)
+        local request = controls(state, room.bindings, here, slots>1 and localCount>0, line, rows, event, x, y)
+        if event == 'paint' then
+            if message ~= '' then line(nil, message, 225) end
+            if not room.bindings.listening then line(nil, 'Up / Down   Enter Select   Esc Back', 246) end
+            return nil, rows
         end
-        if (if state.guide == 'peer' then localCount else slots) > 1 then
-            widgets.row(rows, 'assign', 'Assign controllers...', 240, 182, 228, 20, 468, 270)
+        if request == 'switch' then return showControls(state.guide == 'local') end
+        if request == 'assign' then state.assign, state.focus = true, nil return nil end
+        if request == 'return' then
+            state = {focus='controls', friends=state.friends}
+            return {binding='close'}
         end
+        return request
     end
     if state.assign then
         local selected = {}
@@ -84,19 +93,13 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             for i=1,slots do selected[i] = state.guide ~= 'peer' or owners[i] == owner end
         end
         line(nil, if state.swap then 'Swap with...' else 'Choose two players to swap controls on this PC', 4)
-        local total = if here then #here elseif state.guide == 'peer' then localCount else slots
         local i = 0
         for pos=1,#room.controls do
             local player = room.controls[pos]
             if not selected[player] then continue end
             i += 1
             local device = if i == 1 then 'Primary controls' else 'Control set '..i
-            if not room.seats then
-                local desktop = setup.desktop
-                local pad = if i > desktop then i-desktop else total-desktop+i
-                local keys = if i == 1 then (if setup.mouse and desktop ~= 2 then 'Keys+mouse / ' else 'Keys / ') elseif i == 2 and desktop == 2 then 'Mouse / ' else ''
-                device = keys..'Pad '..pad
-            end
+            if room.bindings then device = room.bindings.devices[i] end
             local label = (if state.swap == pos then '> ' else '')..'P'..player..'  '..device
             widgets.row(rows, pos, label, 12+(i-1)//8*228, 26+(i-1)%8*22, 224, 20, 468, 270)
         end
@@ -241,16 +244,6 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         else
             line(nil, 'Each Console needs at least one seat.', 204)
         end
-    elseif state.guide then
-        local peer = state.guide == 'peer'
-        line(nil, if peer then 'Online controls    Your seats: '..localSeats else 'Local controls', 4)
-        if slots > 1 then
-            line('switch', if peer then 'Show local controls' else 'Show online controls', 26)
-        else
-            line(nil, 'F5 resets local play. Esc returns to Console.', 26)
-        end
-        bindings(50)
-        line('return', 'Back', 204)
     elseif selected then
         line(nil, selected, 4)
         local players = if slots == 1 then '1 player' else slots..' players'
@@ -279,10 +272,11 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             widgets.row(rows, 'settings', 'Match settings...', 12, 158, 224, 20, 468, 270)
             widgets.row(rows, 'players', profile(localCount), 240, 158, 228, 20, 468, 270)
             if slots > 2 then
-                line('party', 'Network seats...', 180)
+                widgets.row(rows, 'party', 'Network seats...', 12, 180, 224, 20, 468, 270)
             elseif not invited then
-                line('seat', 'Swap online player', 180)
+                widgets.row(rows, 'seat', 'Swap online player', 12, 180, 224, 20, 468, 270)
             end
+            widgets.row(rows, 'controls', 'Controls...', 240, 180, 228, 20, 468, 270)
             line('return', 'Back', 201)
         else
             line(nil, players..style..'  Seed '..game.seed, 27)
@@ -379,7 +373,6 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         if room.mode then return if waiting then 'lan_stop' else 'lan_leave' end
         if waiting then return if invited then 'close' else 'cancel' end
         if state.party then state = {focus='party', friends=state.friends} return nil end
-        if state.guide then state = {focus='controls'} return nil end
         if state.advanced then state = {focus='advanced'} return nil end
         if state.friends then return 'lan_leave' end
         if selected or #report > 0 then return 'back' end
@@ -454,21 +447,13 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         state = {friends=true}
         return if slots == 1 then 'multiplayer' else nil
     end
-    if action == 'controls' or action == 'switch' then
-        state = {guide=if state.guide == 'local' then 'peer' else 'local'}
-        return nil
-    end
+    if action == 'controls' then return showControls((invited or state.friends) and localCount > 0) end
     if action == 'return' then
         if state.friends then return 'lan_leave' end
-        state = {focus=if state.guide then 'controls' else 'advanced'}
+        state = {focus='advanced'}
         return nil
     end
     if action == 'mode' and setup.custom then state = {} end
-    if action == 'more' then
-        local next = (state.first or 1) + count
-        state.first = if next > #actions then 1 else next
-        return nil
-    end
     if action == 'late' then return nil end
     return action
 end

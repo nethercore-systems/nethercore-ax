@@ -8,6 +8,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// The existing library record safeguard fits a full Windows path and
+// every bindable control in a cartridge's local preferences.
+const RECORD_BYTES: usize = 128 << 10;
+
 #[derive(Clone)]
 pub(super) struct Library(PathBuf);
 
@@ -30,6 +34,33 @@ impl Library {
 
     fn path(&self, id: &[u8; 32], ext: &str) -> PathBuf {
         self.0.join(files::hex(id)).with_extension(ext)
+    }
+
+    pub(super) fn controls(
+        &self,
+        id: &[u8; 32],
+        schema: &crate::ActionSchema,
+    ) -> Option<crate::local::Profile> {
+        let f = file(&self.path(id, "controls"), "controls").ok()?;
+        let bytes = files::bounded(f, "controls", RECORD_BYTES).ok()?;
+        let profile: crate::local::Profile = serde_json::from_slice(&bytes).ok()?;
+        profile.valid(schema).then_some(profile)
+    }
+
+    pub(super) fn save_controls(
+        &self,
+        id: &[u8; 32],
+        profile: &crate::local::Profile,
+    ) -> io::Result<()> {
+        let path = self.path(id, "controls");
+        if *profile == crate::local::Profile::default() {
+            return remove(&path);
+        }
+        let bytes = serde_json::to_vec(profile)?;
+        if bytes.len() > RECORD_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        publish(&path, |f| f.write_all(&bytes))
     }
 
     fn entries(&self) -> Vec<Cartridge> {
@@ -68,7 +99,7 @@ impl Library {
         let mut text = String::new();
         let f = file(&self.path(&digest, "game"), "game").ok()?;
         // A full Windows path (up to 32,767 UTF-16 units) and the display name.
-        if f.take(128 << 10).read_to_string(&mut text).ok()? == 128 << 10 {
+        if f.take(RECORD_BYTES as u64).read_to_string(&mut text).ok()? == RECORD_BYTES {
             return None;
         }
         let (title, source) = text.split_once('\n')?;

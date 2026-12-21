@@ -41,9 +41,6 @@ impl ActionSampler {
         pad: Option<u16>,
         bindings: &[(&str, Source)],
     ) -> Result<Self, DigitalError> {
-        if bindings.len() > 64 {
-            return Err(DigitalError::Bindings);
-        }
         let mut digital = Vec::new();
         let mut scalars: [Vec<_>; SCALARS] = Default::default();
         let mut vectors: [Vec<_>; VECTORS] = Default::default();

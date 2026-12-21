@@ -19,6 +19,8 @@ type Result<T, E = &'static str> = std::result::Result<T, E>;
 pub struct SystemFailure;
 
 #[cfg(windows)]
+mod controls;
+#[cfg(windows)]
 mod library;
 #[cfg(windows)]
 mod room;
@@ -35,6 +37,9 @@ const SOURCE: &str = concat!(
     "\nend)()\n",
     "local players = (function()\n",
     include_str!("launcher/players.luau"),
+    "\nend)()\n",
+    "local controls = (function()\n",
+    include_str!("launcher/controls.luau"),
     "\nend)()\n",
     include_str!("launcher.luau")
 );
@@ -146,6 +151,8 @@ pub struct Launcher<'a> {
     #[cfg(windows)]
     library: Option<library::Library>,
     #[cfg(windows)]
+    bindings: controls::Bindings,
+    #[cfg(windows)]
     save_failed: bool,
     first: usize,
     selected: Option<Cartridge>,
@@ -188,6 +195,8 @@ impl<'a> Launcher<'a> {
             #[cfg(windows)]
             library: None,
             #[cfg(windows)]
+            bindings: Default::default(),
+            #[cfg(windows)]
             save_failed: false,
             first: 0,
             selected: None,
@@ -223,6 +232,10 @@ impl<'a> Launcher<'a> {
         self.slot.unload();
         self.selected = None;
         self.digest = [0; 32];
+        #[cfg(windows)]
+        {
+            self.bindings = Default::default();
+        }
         self.setup = None;
         self.preset = None;
         self.message = message;
@@ -296,7 +309,9 @@ impl<'a> Launcher<'a> {
         preset: Option<Preset>,
     ) -> Result<()> {
         #[cfg(windows)]
-        let layout = super::local::Layout::new(&schema, ctx.teams.len());
+        if self.setup.is_none() {
+            self.bindings.profile = self.load_profile(&self.digest, &schema);
+        }
         #[cfg(not(windows))]
         let _ = schema;
         let ctx = self
@@ -317,16 +332,6 @@ impl<'a> Launcher<'a> {
                 #[cfg(windows)]
                 {
                     info.set("inviteSlots", self.invitation.roster.len())?;
-                    info.set("actions", layout.legend())?;
-                    info.set("desktop", layout.desktop_seats())?;
-                    info.set("mouse", layout.mouse_enabled())?;
-                    // Only a split desktop changes bindings when one Console owns one seat.
-                    if !layout.single && layout.desktop_seats() == 2 {
-                        info.set(
-                            "peer",
-                            super::local::Layout::new(&layout.schema, 1).legend(),
-                        )?;
-                    }
                 }
                 Ok(info)
             })
@@ -379,6 +384,7 @@ impl<'a> Launcher<'a> {
                     .take(if self.selected.is_none() { 6 } else { 0 });
                 #[cfg(windows)]
                 {
+                    self.bindings.view(lua, &lobby)?;
                     lobby.set("save", self.library.is_some())?;
                     lobby.set("saveFailed", self.save_failed)?;
                     lobby.set(
@@ -462,6 +468,13 @@ impl<'a> Launcher<'a> {
                 let row: usize = request.get("remove").map_err(|_| SystemFailure)?;
                 let index = self.first + row.checked_sub(1).ok_or(SystemFailure)?;
                 self.message = self.remove_game(index).err().unwrap_or("");
+                return Ok(false);
+            }
+            #[cfg(windows)]
+            Value::Table(request)
+                if request.contains_key("binding").map_err(|_| SystemFailure)? =>
+            {
+                self.message = self.bindings_request(&request).err().unwrap_or("");
                 return Ok(false);
             }
             Value::Table(request)
@@ -761,8 +774,9 @@ impl<'a> Launcher<'a> {
         let (round, _charge) = self.pending.take().unwrap();
         let mut retry = false;
         let private = wire.transport().is_some();
+        let controls = self.peer_controls(&round);
         let (confirmed, result) =
-            super::direct::window(events, self.budgets, wire, round, &self.controls);
+            super::direct::window(events, self.budgets, wire, round, controls);
         let result = result.map_err(|e| {
             if private
                 && matches!(

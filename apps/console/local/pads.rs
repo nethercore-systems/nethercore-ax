@@ -86,6 +86,62 @@ impl Pad {
 // references drop before the apartment. winit's window thread uses STA.
 pub(super) struct Apartment(PhantomData<Rc<()>>);
 
+impl Apartment {
+    fn open() -> Option<Self> {
+        // SAFETY: a successful activation on this window thread is balanced
+        // by Drop. Keyboard and mouse remain available on failure.
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }
+            .ok()
+            .map(|_| Self(PhantomData))
+    }
+}
+
+/// Listen only while the player is choosing a binding. An already-held
+/// controller or a newly attached replacement must first report neutral.
+#[derive(Default)]
+pub(crate) struct ButtonCapture {
+    pad: Option<Gamepad>,
+    ready: bool,
+    apartment: Option<Apartment>,
+}
+
+impl ButtonCapture {
+    pub fn poll(&mut self, number: u32) -> Option<super::Control> {
+        if self.apartment.is_none() {
+            self.apartment = Apartment::open();
+        }
+        self.apartment.as_ref()?;
+        let pad = Gamepad::Gamepads().and_then(|list| list.GetAt(number)).ok();
+        if self.pad != pad {
+            self.pad = pad;
+            self.ready = false;
+        }
+        let Some(reading) = self.pad.as_ref().and_then(|p| p.GetCurrentReading().ok()) else {
+            self.ready = false;
+            return None;
+        };
+        self.read(reading).map(super::Control::Pad)
+    }
+
+    pub(super) fn read(&mut self, reading: GamepadReading) -> Option<u8> {
+        let data = Reading::from(reading);
+        if data.buttons.0 == 0 && data.axes.triggers == [0; 2] {
+            self.ready = true;
+        }
+        if !self.ready {
+            return None;
+        }
+        if let Some(i) = BUTTONS.iter().position(|(b, _)| data.buttons.contains(*b)) {
+            return Some(i as u8);
+        }
+        data.axes
+            .triggers
+            .iter()
+            .position(|&t| t >= 32768)
+            .map(|i| 14 + i as u8)
+    }
+}
+
 impl Drop for Apartment {
     fn drop(&mut self) {
         // SAFETY: each guard balances one successful RoInitialize on this thread.
@@ -133,13 +189,11 @@ impl<Id: Copy + Eq> Seats<Id> {
             return Ok(());
         }
         if self.apartment.is_none() {
-            // SAFETY: initialize on the focused window thread. A failed
-            // activation leaves keyboard and mouse available.
-            if unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.is_err() {
+            self.apartment = Apartment::open();
+            if self.apartment.is_none() {
                 self.pads_unavailable = true;
                 return Ok(());
             }
-            self.apartment = Some(Apartment(PhantomData));
         }
         let connected = Gamepad::Gamepads().ok();
         self.pads_unavailable = connected.is_none();
@@ -161,7 +215,6 @@ impl<Id: Copy + Eq> Seats<Id> {
         // A list index can change at hotplug. Keep every existing assignment
         // by controller identity. After startup, F8 fills vacant seats.
         if join && let Some(list) = connected {
-            let first = self.layout.desktop_seats();
             for i in 0..list.Size().unwrap_or(0) {
                 let Ok(pad) = list.GetAt(i) else {
                     continue;
@@ -169,10 +222,7 @@ impl<Id: Copy + Eq> Seats<Id> {
                 if self.pads.iter().any(|p| p.owner.as_ref() == Some(&pad)) {
                     continue;
                 }
-                let Some(seat) = (first..self.pads.len())
-                    .chain(0..first)
-                    .find(|&s| !self.pads[s].joined())
-                else {
+                let Some(seat) = self.layout.pad_order().find(|&s| !self.pads[s].joined()) else {
                     break;
                 };
                 if let Ok(data) = pad.GetCurrentReading() {

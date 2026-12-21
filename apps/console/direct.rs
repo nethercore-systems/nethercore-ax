@@ -287,7 +287,7 @@ struct Window<'a> {
     events: &'a mut winit::event_loop::EventLoop<()>,
     muted: bool,
     invited: bool,
-    controls: &'a [u8],
+    controls: crate::local::Controls<'a>,
 }
 
 #[cfg(windows)]
@@ -296,7 +296,7 @@ pub(super) fn window(
     budgets: &Budgets,
     wire: Wire,
     round: Round<'_>,
-    controls: &[u8],
+    controls: crate::local::Controls<'_>,
 ) -> (Option<Frame>, Result<Vec<String>>) {
     let seats = crate::local::seat_names(round.locals.as_deref().unwrap_or(&[wire.slot]));
     let mut run = Run::default();
@@ -805,7 +805,7 @@ pub(super) fn execute<'a>(
             events,
             muted,
             invited,
-            controls: &[],
+            controls: Default::default(),
         }),
     )
 }
@@ -820,6 +820,21 @@ pub(super) struct Round<'a> {
     paced: bool,
     samples: Vec<Sample>,
 }
+#[cfg(windows)]
+impl Round<'_> {
+    pub(super) fn live_layout(&self) -> Option<(&[u8; 32], &crate::ActionSchema)> {
+        self.samples.is_empty().then(|| {
+            (
+                self.installation
+                    .rom_sha256()
+                    .try_into()
+                    .expect("ROM digest"),
+                self.installation.schema(),
+            )
+        })
+    }
+}
+
 fn admission(e: String) -> Failure {
     Failure::input("peer_admission", "session").detail(e)
 }
