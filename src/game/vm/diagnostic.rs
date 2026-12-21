@@ -431,6 +431,7 @@ impl Diagnostics {
         stop: Option<Stop>,
         phase: &str,
         meter: &Meter,
+        deadline: std::time::Instant,
     ) {
         if phase == "update" {
             let (work, bytes) = self.update_peaks();
@@ -442,6 +443,19 @@ impl Diagnostics {
         let line = self.0.line.take();
         let work = self.0.work.take();
         let draw_fault = self.0.draw_fault.take();
+        if stop == Some(Stop::HostTimeout) {
+            // Host timing only. Never blame a line sampled during a slow call.
+            let elapsed = Game::WATCHDOG + deadline.elapsed();
+            self.0.last.set(Some((
+                None,
+                format!(
+                    "Game {phase} took {:.3} s (callback limit {} s).",
+                    elapsed.as_secs_f64(),
+                    Game::WATCHDOG.as_secs(),
+                ),
+            )));
+            return;
+        }
         if stop == Some(Stop::Work) {
             self.0.last.set(work.map(|charge| (line, charge.message())));
             return;
