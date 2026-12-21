@@ -132,6 +132,53 @@ impl Receipt {
     }
 }
 
+// Compare each confirmed tick to its scheduled time on this Console.
+// The smallest delay includes the link and any persistent head start,
+// without charging an isolated late packet to the rest of the match.
+struct Startup {
+    origin: Instant,
+    shortest: Duration,
+}
+
+impl Startup {
+    fn new(origin: Instant) -> Self {
+        Self {
+            origin,
+            shortest: Duration::MAX,
+        }
+    }
+
+    fn observe(&mut self, confirmed: Frame, now: Instant) {
+        let due = Duration::from_nanos(tick_deadline_ns(confirmed as u32));
+        self.shortest = self
+            .shortest
+            .min(now.duration_since(self.origin).saturating_sub(due));
+    }
+
+    fn aligned(&self, agreement: Duration) -> Option<Instant> {
+        // Ready depends on the other Console receiving our Offer. Treat
+        // half the exchange as transit time and never move a clock ahead.
+        let shift = self.shortest.saturating_sub(agreement / 2);
+        (!shift.is_zero()).then(|| self.origin + shift)
+    }
+}
+
+#[test]
+fn startup_ignores_a_late_packet_and_allows_for_transit() {
+    let origin = Instant::now();
+    let mut startup = Startup::new(origin);
+    let ms = Duration::from_millis;
+    for (tick, delay) in [(0, 164), (3, 155), (17, 219)] {
+        startup.observe(
+            tick,
+            origin + Duration::from_nanos(tick_deadline_ns(tick as u32)) + ms(delay),
+        );
+    }
+    // A 50 ms stagger and 105 ms each way.
+    assert_eq!(startup.aligned(ms(210)), Some(origin + ms(50)));
+    assert_eq!(startup.aligned(ms(500)), None);
+}
+
 fn agree<'a>(
     wire: &mut Wire,
     setup: Setup<'a>,
@@ -744,7 +791,9 @@ fn play<'a>(
     };
     let link = link::Link::new(64);
     let result = (|| {
+        let offered = Instant::now();
         let (mut peers, ticks) = agree(&mut wire, setup, locals[0], ticks, late)?;
+        let agreement = offered.elapsed();
         receipt.agreed = true;
         // A live Console can join a timed recording. Report its agreed end.
         if run.requested.is_none()
@@ -855,7 +904,8 @@ fn play<'a>(
         if paced {
             wire.nonblocking(true)?;
         }
-        let mut starting = paced;
+        let mut origin = Instant::now();
+        let mut startup = (paced && !desktop).then(|| Startup::new(origin));
         let realign = std::cell::Cell::new(None);
         let mut saved = replay::Boundaries::default();
         let mut step = |request: PeerFrame<'_>, screen: Screen| -> Result<_> {
@@ -888,9 +938,9 @@ fn play<'a>(
                     return Ok(None);
                 }
                 waiting_for_display = false;
-                realign.set(Some(
-                    Instant::now() - Duration::from_nanos(tick_deadline_ns(0)),
-                ));
+                let start = Instant::now() - Duration::from_nanos(tick_deadline_ns(0));
+                realign.set(Some(start));
+                startup = Some(Startup::new(start));
             }
             let tick = game.frame();
             let predict = late.map(i32::from) == Some(tick);
@@ -1028,18 +1078,18 @@ fn play<'a>(
             } else {
                 inputs.sent = false;
             }
-            // A late last startup message or a slow window can leave one
-            // clock permanently ahead. Only realign if we have never left
-            // the prediction limit since the first confirmed input and
-            // GGRS also sees a sustained lead. Later gaps use normal catch-up.
-            if starting && confirmed >= 0 {
-                let lead = run.forward - confirmed - 1;
-                if lead < (MAX_PREDICTION - 1) as Frame {
-                    starting = false;
-                } else if packet.is_none() && history.frames_ahead() >= lead {
-                    let elapsed = Duration::from_nanos(tick_deadline_ns(confirmed as u32));
-                    realign.set(Some(Instant::now() - elapsed));
-                    starting = false;
+            if let Some(clock) = &mut startup
+                && confirmed >= 0
+            {
+                // Exclude update, correction and any GPU readback time.
+                clock.observe(confirmed, start);
+                // Make a single decision after the first prediction
+                // window of actual inputs. Later gaps use normal catch-up.
+                if confirmed + 1 >= MAX_PREDICTION as Frame {
+                    if run.work.stalls != 0 {
+                        realign.set(clock.aligned(agreement));
+                    }
+                    startup = None;
                 }
             }
             let mut current = None;
@@ -1070,7 +1120,6 @@ fn play<'a>(
             )?;
         }
         if !desktop {
-            let mut origin = Instant::now();
             for (tick, sample) in samples.chunks_exact(locals.len()).enumerate() {
                 if paced {
                     std::thread::sleep(tick_wait(tick as Frame, origin.elapsed()));
