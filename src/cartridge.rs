@@ -106,6 +106,17 @@ pub(crate) fn valid_id(id: &str) -> bool {
     check_id(id).is_ok()
 }
 
+// Schemas 3 and 4 append the display title to schemas 1 and 2 respectively.
+fn manifest_schema(actions: bool, titled: bool) -> u16 {
+    1 + u16::from(actions) + 2 * u16::from(titled)
+}
+
+fn valid_title(text: &str) -> bool {
+    !text.trim().is_empty()
+        && !text.chars().any(char::is_control)
+        && !text.contains(['\u{2028}', '\u{2029}'])
+}
+
 /// Exclude Win32 devices on every export host, including names with extensions.
 pub fn device_name(name: &str) -> bool {
     let stem = name

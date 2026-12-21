@@ -130,10 +130,12 @@ pub fn inspect_mesh(
     } else {
         "inspection only; Console requires an action schema"
     };
+    let title = rom.title();
     let mut report = json!({
         "format": if rom.envelope == 1 { "AXCR" } else { "AXZ1" }, "structure": "valid", "session": "not checked", "execution": "not run",
         "compatibility": compatibility, "envelope": rom.envelope_version(),
-        "manifest": if actions.is_some() { 2 } else { 1 }, "contract": rom.contract_version(),
+        "manifest": crate::cartridge::manifest_schema(actions.is_some(), title.is_some()),
+        "contract": rom.contract_version(),
         "duration_seconds": rom.expected_match_duration().map(|d| d.as_secs()),
         "actions": actions.as_ref().map(|a| a.declarations()),
         "packaged": rom.packaged, "manifest_bytes": rom.manifest.len(),
@@ -148,6 +150,9 @@ pub fn inspect_mesh(
         "original_sizes": null, "runtime_usage": null, "previews": "unsupported"
     });
     report["modes"] = modes;
+    if let Some(title) = title {
+        report["title"] = json!(title);
+    }
     if let Some(models) = report_models {
         report["models"] = models;
     }

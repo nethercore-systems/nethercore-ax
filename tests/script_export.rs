@@ -409,6 +409,34 @@ fn inclusive_finished_file_sizes() {
 }
 
 #[test]
+fn display_title_does_not_supply_actions() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join("main.luau"), ENTRY).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    for actions in ["", "actions = []\n"] {
+        let title = "Café 春";
+        let source = format!("title = '{title}'\n{actions}{PROJECT}");
+        fs::write(dir.join("ax.toml"), source).unwrap();
+        let cart = build(dir).unwrap();
+        let bytes = cart.bytes();
+        slot.read_rom(bytes, None).unwrap();
+        let rom = slot.installed().unwrap();
+        assert_eq!(rom.title(), Some(title));
+        assert_eq!(rom.actions().unwrap().is_none(), actions.is_empty());
+        let end = 16 + u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[end - title.len()..end], title.as_bytes());
+        for bad in [b'\n', 0xff] {
+            let mut malformed = bytes.to_vec();
+            malformed[end - title.len()] = bad;
+            assert!(slot.read_rom(&malformed[..], None).is_err());
+            assert_eq!(slot.installed().unwrap().title(), Some(title));
+        }
+    }
+}
+
+#[test]
 fn editable_duel_and_reordered_declarations() {
     let dir = project("duel");
     let output = dir.join("game.axrom");

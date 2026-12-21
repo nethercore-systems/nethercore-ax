@@ -54,6 +54,10 @@ fn lines(v: &Value) -> Vec<String> {
         ),
         "Original sizes and runtime use unavailable".into(),
     ];
+    if let Some(title) = v["title"].as_str() {
+        // Bound the label copied into the UI just like the filename.
+        rows.insert(0, format!("Title   {title:.64}"));
+    }
     for (id, layouts) in v["modes"].as_object().unwrap() {
         rows.push(format!("Mode: {id}"));
         for layout in layouts.as_array().unwrap() {

@@ -794,6 +794,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     let config = limited_input(project, "ax.toml", limit).map_err(|e| e.detail)?;
     let Declarations {
         actions,
+        titled,
         manifest,
         trackers,
         streams,
@@ -869,7 +870,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         2
     };
     bytes.extend(envelope.to_le_bytes());
-    let schema: u16 = if actions.is_some() { 2 } else { 1 };
+    let schema = super::manifest_schema(actions.is_some(), titled);
     bytes.extend(schema.to_le_bytes());
     bytes.extend(word(manifest.len())?);
     bytes.extend(word(compressed.len())?);
@@ -1088,6 +1089,7 @@ struct Declarations {
     trackers: trackers::Inputs,
     streams: streams::Inputs,
     actions: Option<ActionSchema>,
+    titled: bool,
     manifest: Vec<u8>,
     mesh: Vec<MeshInput>,
     scene: Vec<u8>,
@@ -1157,6 +1159,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         if !matches!(
             name,
             "contract"
+                | "title"
                 | "entry"
                 | "duration_seconds"
                 | "modes"
@@ -1188,6 +1191,14 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             "expected entry main.luau in the project root",
         ));
     }
+    let title = root
+        .get("title")
+        .map(|item| {
+            item.as_str()
+                .filter(|s| super::valid_title(s))
+                .ok_or_else(|| field("title", "expected a nonblank, single-line title"))
+        })
+        .transpose()?;
     let mesh_id = root
         .get("mesh")
         .map(|item| {
@@ -1424,61 +1435,56 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             }
         }
     }
-    // Keep schema 1 byte-identical for projects without a declaration. An
-    // explicitly empty schema 2 declaration is distinct from an absent one.
-    let Some(item) = root.get("actions") else {
-        return Ok(Declarations {
-            skies,
-            atlases,
-            actions: None,
-            streams,
-            trackers,
-            manifest: bytes,
-            mesh,
-            scene,
-            fields,
-        });
-    };
-    let rows = item
-        .as_array()
-        .filter(|a| a.len() <= ActionSchema::MAX_ACTIONS)
-        .ok_or_else(|| field("actions", "expected an ordered action list"))?;
-    let mut actions = Vec::with_capacity(rows.len());
-    bytes.extend(bitcode::encode(&(rows.len() as u8)));
-    for row in rows {
-        let invalid = || {
-            Diagnostic::located(
-                "root",
-                None,
-                "actions",
-                detail(row.span(), "expected [name, button|scalar|vector|delta]"),
-            )
-        };
-        let pair = row
+    // An explicitly empty action list is distinct from an absent one.
+    let actions = if let Some(item) = root.get("actions") {
+        let rows = item
             .as_array()
-            .filter(|p| p.len() == 2)
-            .ok_or_else(invalid)?;
-        let name = pair.get(0).and_then(|v| v.as_str()).ok_or_else(invalid)?;
-        let kind = pair
-            .get(1)
-            .and_then(|v| v.as_str())
-            .and_then(ActionKind::parse)
-            .ok_or_else(invalid)?;
-        actions.push(Action { name, kind });
-    }
-    let schema = ActionSchema::new(&actions).map_err(|_| {
-        field(
-            "actions",
-            "invalid or duplicate action or too many of this kind",
-        )
-    })?;
-    for Action { name, kind } in actions {
-        bytes.extend(bitcode::encode(&(name, kind as u8)));
+            .filter(|a| a.len() <= ActionSchema::MAX_ACTIONS)
+            .ok_or_else(|| field("actions", "expected an ordered action list"))?;
+        let mut actions = Vec::with_capacity(rows.len());
+        bytes.extend(bitcode::encode(&(rows.len() as u8)));
+        for row in rows {
+            let invalid = || {
+                Diagnostic::located(
+                    "root",
+                    None,
+                    "actions",
+                    detail(row.span(), "expected [name, button|scalar|vector|delta]"),
+                )
+            };
+            let pair = row
+                .as_array()
+                .filter(|p| p.len() == 2)
+                .ok_or_else(invalid)?;
+            let name = pair.get(0).and_then(|v| v.as_str()).ok_or_else(invalid)?;
+            let kind = pair
+                .get(1)
+                .and_then(|v| v.as_str())
+                .and_then(ActionKind::parse)
+                .ok_or_else(invalid)?;
+            actions.push(Action { name, kind });
+        }
+        let schema = ActionSchema::new(&actions).map_err(|_| {
+            field(
+                "actions",
+                "invalid or duplicate action or too many of this kind",
+            )
+        })?;
+        for Action { name, kind } in actions {
+            bytes.extend(bitcode::encode(&(name, kind as u8)));
+        }
+        Some(schema)
+    } else {
+        None
+    };
+    if let Some(title) = title {
+        bytes.extend_from_slice(title.as_bytes());
     }
     Ok(Declarations {
         skies,
         atlases,
-        actions: Some(schema),
+        actions,
+        titled: title.is_some(),
         streams,
         trackers,
         manifest: bytes,

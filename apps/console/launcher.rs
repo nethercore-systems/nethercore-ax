@@ -87,13 +87,9 @@ fn file(path: &Path, ext: &str) -> Result<File> {
     File::open(path).map_err(|_| "Cannot read the file. Check access and try again.")
 }
 
-fn label(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .chars()
-        .take(49)
-        .collect()
+fn label(path: &Path, title: Option<&str>) -> String {
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    title.unwrap_or(&file).chars().take(49).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,12 +99,19 @@ pub enum Choice {
     Recording,
 }
 
+// Keep only the short display label when a selection releases its media.
+#[derive(Clone)]
+struct Cartridge {
+    path: PathBuf,
+    label: String,
+}
+
 pub struct Launcher<'a> {
     handler: Function,
     vm: HostVm,
     slot: CartridgeSlot<'a, Rom<'a>>,
-    recent: Vec<PathBuf>,
-    selected: Option<PathBuf>,
+    recent: Vec<Cartridge>,
+    selected: Option<Cartridge>,
     digest: [u8; 32],
     setup: Option<(Context, Table)>,
     pub message: &'static str,
@@ -179,7 +182,8 @@ impl<'a> Launcher<'a> {
     pub fn select(&mut self, path: PathBuf) -> Result<()> {
         self.back("");
         self.digest = self.load(&path)?;
-        self.selected = Some(path);
+        let label = label(&path, self.slot.installed().and_then(Rom::title));
+        self.selected = Some(Cartridge { path, label });
         Ok(())
     }
     fn load(&mut self, path: &Path) -> Result<[u8; 32]> {
@@ -252,8 +256,11 @@ impl<'a> Launcher<'a> {
                     event,
                     x,
                     y,
-                    self.recent.iter().map(|p| label(p)).collect::<Vec<_>>(),
-                    self.selected.as_deref().map(label),
+                    self.recent
+                        .iter()
+                        .map(|p| p.label.as_str())
+                        .collect::<Vec<_>>(),
+                    self.selected.as_ref().map(|p| p.label.as_str()),
                     self.setup.as_ref().map(|s| &s.1),
                     self.slots(),
                     self.message,
@@ -261,7 +268,7 @@ impl<'a> Launcher<'a> {
                     self.owner,
                     self.waiting,
                     self.owners.clone(),
-                    self.recording.as_deref().map(label),
+                    self.recording.as_deref().map(|p| label(p, None)),
                     self.late,
                     self.report.clone(),
                 ))
@@ -316,7 +323,7 @@ impl<'a> Launcher<'a> {
             }
             Value::Integer(i) if self.selected.is_none() => {
                 let index = (i as usize).checked_sub(1).ok_or(SystemFailure)?;
-                let path = self.recent.get(index).ok_or(SystemFailure)?.clone();
+                let path = self.recent.get(index).ok_or(SystemFailure)?.path.clone();
                 self.select(path).inspect_err(|_| {
                     self.recent.remove(index);
                 })
@@ -476,7 +483,7 @@ impl<'a> Launcher<'a> {
         } else {
             (None, None)
         };
-        let rom = file(self.selected.as_ref().unwrap(), "axrom")?;
+        let rom = file(&self.selected.as_ref().unwrap().path, "axrom")?;
         self.slot.unload();
         let round = super::direct::prepare(
             budgets,
@@ -532,7 +539,12 @@ impl<'a> Launcher<'a> {
         // A local upload or a peer attempt consumes the inspection slot.
         // Reopen only at setup and require the exact selection.
         if self.slot.installed().is_none() {
-            let path = self.selected.clone().ok_or("Choose a cartridge.")?;
+            let path = self
+                .selected
+                .as_ref()
+                .ok_or("Choose a cartridge.")?
+                .path
+                .clone();
             if self.load(&path)? != self.digest {
                 self.slot.unload();
                 return Err("Cartridge changed. Open it again.");
@@ -553,9 +565,9 @@ impl<'a> Launcher<'a> {
             ax_core::game::Fault::Invalid(_) => "Check the session, mode and cartridge source.",
             _ => "Game failed to start. Check cartridge and session.",
         })?;
-        let path = self.selected.as_ref().unwrap();
-        self.recent.retain(|p| p != path);
-        self.recent.insert(0, path.clone());
+        let selected = self.selected.as_ref().unwrap();
+        self.recent.retain(|p| p.path != selected.path);
+        self.recent.insert(0, selected.clone());
         self.recent.truncate(6);
         Ok((game, schema))
     }
