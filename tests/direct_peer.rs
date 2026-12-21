@@ -365,18 +365,42 @@ fn two_local_seats_correct_together_and_must_cover_the_roster() {
 
     // The same three seats, now on three independent Consoles. Each lists
     // its other owners in order. Only the session ID is common to all links.
-    let mut players = ["release", "move", "wait"].map(|input| {
+    for stream in [false, true] {
+        three_owners(root, stream);
+    }
+}
+
+fn three_owners(root: &Path, stream: bool) {
+    let mut players = [0, 1, 2].map(|owner| {
+        let input = ["release", "move", "wait"][owner];
+        let mut options = vec!["--owners", "0,1,2"];
+        let link = match (stream, owner) {
+            (false, _) => ["--bind", "0"],
+            (true, 0) => ["--lan-host", "127.0.0.1:0,127.0.0.1,127.0.0.1"],
+            (true, 1) => {
+                options.extend(["--lan-host", "127.0.0.1:0,127.0.0.1", "--no-draw"]);
+                ["--lan-join", "127.0.0.1"]
+            }
+            (true, _) => ["--lan-join", "127.0.0.1,127.0.0.1"],
+        };
         Console::with_options(
             root,
-            &format!("own-{input}"),
-            ["--bind", "0"],
+            &format!("own-{stream}-{input}"),
+            link,
             "duel.json",
             input,
             (4, Some(1)),
-            &["--owners", "0,1,2"],
+            &options,
         )
     });
     let [[ab, ac], [ba, bc], [ca, cb]] = players.each_mut().map(Console::ports);
+    let (ba, ca, cb) = if stream {
+        assert_eq!([ba, ca, cb], [0, 0, 0]);
+        assert_ne!(ab, ac);
+        (ab, ac, bc)
+    } else {
+        (ba, ca, cb)
+    };
     let key_ab = ticket();
     let [key_ac, key_bc] = std::array::from_fn(|_| {
         let mut key = ticket();
@@ -388,6 +412,9 @@ fn two_local_seats_correct_together_and_must_cover_the_roster() {
     players[2].provision_links(2, 3, &[(ac, &key_ac), (bc, &key_bc)]);
     for (id, player) in players.iter_mut().enumerate() {
         let r = player.finish(0);
+        if stream {
+            assert_eq!(r["identity"]["transport"], "direct_tcp");
+        }
         assert_eq!(r["identity"]["owners"], json!([[1, 0], [2, 1], [3, 2]]));
         assert_eq!(r["identity"]["local_slots"], json!([id + 1]));
         assert_eq!(r["result"]["outcome"]["values"], json!({"1":1,"2":3,"3":2}));

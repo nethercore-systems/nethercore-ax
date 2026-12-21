@@ -428,6 +428,7 @@ fn seat_owners(list: &str, count: usize) -> Result<Vec<u8>> {
     };
     let owners: Vec<_> = list
         .split(',')
+        .take(count + 1)
         .map(|v| v.parse::<u8>().map_err(|_| invalid()))
         .collect::<Result<_>>()?;
     if !valid_owners(&owners, count) {

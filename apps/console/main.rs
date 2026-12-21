@@ -1106,13 +1106,11 @@ impl<'a> Options<'a> {
 }
 
 fn command(args: &[std::ffi::OsString]) -> Result<()> {
+    // A LAN address list can be longer than a filename. Files enforce
+    // launch::leaf at the point of use, and peer lists follow the roster.
     let args = args
         .iter()
-        .map(|a| {
-            a.to_str()
-                .filter(|s| s.len() <= 128)
-                .ok_or_else(|| usage("Use UTF-8 arguments of at most 128 bytes each."))
-        })
+        .map(|a| a.to_str().ok_or_else(|| usage("Use UTF-8 arguments.")))
         .collect::<Result<Vec<_>>>()?;
     let [args @ .., _output @ ("--out" | launch::DEVKIT_OUT), name] = args.as_slice() else {
         return Err(usage("End the command with --out NEW_DIR."));
@@ -1146,6 +1144,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
         ["draw" | "check-texture", ..] => 16,
         ["peer", ..] => {
             15 + 2 * usize::from(args.contains(&"--local-slots") || args.contains(&"--owners"))
+                + 2 * usize::from(args.contains(&"--lan-join") && args.contains(&"--lan-host"))
         }
         ["window", ..] => {
             13 + 2 * usize::from(args.contains(&"--expect"))
@@ -1271,8 +1270,9 @@ Use --split-kbm without --paced. F10 toggles canvas scaling and F11 toggles full
         ("check-texture", &[VIEW_ARGS], VIEW_HELP),
         ("peer", &[" ROM --session FILE --ticks N SCRIPT LINK [--local-slots LIST | --owners LIST] [--paced | --late T] [--no-draw | --check-slow | --check-texture] --out NEW_DIR"],
          "Requires a trusted parent. SCRIPT is --input-schema FILE --inputs FILE.
-LINK is --bind PORT for loopback. For two Consoles on a private LAN use
---lan-host LOCAL_IP:PORT,GUEST_IP on one and --lan-join HOST_IP on the other.
+LINK is --bind PORT for loopback. On a private LAN use --lan-join HOST_IP,...
+for lower owners and --lan-host LOCAL_IP:PORT,GUEST_IP,... for higher owners.
+List private IPv4 addresses in owner order. With two Consoles either may host.
 Supply only local seats in ascending order each tick. For three or more Consoles
 give every Console the same owner per slot, e.g. --owners 0,0,1,2."),
     ],
