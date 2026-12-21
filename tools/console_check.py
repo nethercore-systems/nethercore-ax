@@ -333,7 +333,8 @@ def check_faults(run, root, console, env):
 
     # Public Console can identify a draw overrun without revealing the text.
     (root / 'label-session.json').write_bytes((project / 'session.json').read_bytes())
-    for count, code in [(6250, 4), (2500, 0), (1000, 0), (100, 0)]:
+    view_limit = 40_000
+    for count, code in [(view_limit // 4, 4), (6250, 0), (2500, 0), (1000, 0), (100, 0)]:
         text = 'A' * count
         entry.write_text('local function noop() end\nreturn {init=noop,update=noop,'
                          f'draw=function() ax.text(2,if ax.view().slot==1 then "P1" else "{text}",0,0,0xffffffff) end}}')
@@ -342,21 +343,21 @@ def check_faults(run, root, console, env):
         result = cli(console, root, env, args, code)
         report = json.loads((root / f'label-{count}/report.json').read_bytes())
         assert report['exit'] == code and report['partial'] == bool(code)
-        assert report['limits']['work_per_view'] == 25000
+        assert report['limits']['work_per_view'] == view_limit
         first, last = report['limits']['draw_breakdown']
         assert first['complete'] and first['text'] == 8
         assert last['complete'] == (code == 0)
         for view in (first, last):
-            assert sum(n for k, n in view.items() if k != 'complete') == 25000
+            assert sum(n for k, n in view.items() if k != 'complete') == view_limit
             assert view['text'] % 4 == 0 and view['luau'] > 0
         if not code:
             assert last['text'] == 4 * count
-            assert report['limits']['draw_work'] == [25000 - v['remaining'] for v in (first, last)]
+            assert report['limits']['draw_work'] == [view_limit - v['remaining'] for v in (first, last)]
         else:
             assert report['reason'] == 'work_budget' and report.get('game_line') is None
             assert last['remaining'] < 4 and f"quad {last['text'] // 4 + 1} " in report['detail']
             assert b'AAAA' not in result.stderr and b'.luau' not in result.stderr
-            assert 'ax.text' in report['detail'] and '25000' in report['detail']
+            assert 'ax.text' in report['detail'] and str(view_limit) in report['detail']
             assert 'HUD quad' in report['detail'] and 'needs 4 work units' in report['detail']
 
     # An invalid basis must never produce a completed view, even with work left.

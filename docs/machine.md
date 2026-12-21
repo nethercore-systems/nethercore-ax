@@ -14,18 +14,19 @@ For development, use a short AX header and a separately versioned, length-delimi
 
 ## Provisional machine targets
 
-The [19 December working profile](https://github.com/nethercore-systems/nethercore-ax/issues/639) sets development budgets. Representative hardware measurements and the compatibility freeze remain open.
+The [development profile](https://github.com/nethercore-systems/nethercore-ax/issues/639) includes the [21 December work and frame rate targets](https://github.com/nethercore-systems/nethercore-ax/issues/40#issuecomment-7905504697). Representative hardware measurements and the compatibility freeze remain open.
 
 | Resource | Target |
 |---|---|
 | Mutable Game memory | 8 MiB per Luau VM |
 | Load, init and observation | 10,000 work units each |
-| Update | 15,000 work units per tick, including each resimulated tick |
-| Draw | 25,000 work units per view |
+| Update | 25,000 work units per tick, including each resimulated tick |
+| Draw | 40,000 work units per view |
 | Collision scratch | 1 MiB of reusable native storage. Result tables use the Game heap. |
 | Decoded immutable assets | 256 MiB |
 | Game graphics | 256 MiB |
-| Simulation | Fixed 120 Hz; rendering independent, uncapped by simulation |
+| Simulation | Fixed 120 Hz. Repeat only updates during correction. |
+| Presentation target | Prefer 120 FPS and cap at 120. Sustain at least 60 FPS. Allow brief drops toward 30 FPS under exceptional pressure or recovery. |
 | Prediction | 100–150 ms |
 | Players | 1–16 |
 | Resolution | Variable |
