@@ -575,14 +575,13 @@ return {init=function() end, update=function() end, draw=draw}
     let before = view.joints.clone();
     skin.apply_binds(&mut view.joints[..joints]).unwrap();
     assert_eq!(view.joints[..joints], reference);
-    // The near-plane work check needs these exact weighted corners even
-    // after surface data is gone, for both inline and shared rigs.
-    let faces: Vec<_> = rom
-        .meshes()
-        .map(|m| m.posed_triangles(&reference).collect::<Vec<_>>())
-        .collect();
-    assert_eq!(faces.len(), parts);
-    assert!(faces.iter().all(|part| !part.is_empty()));
+    // See the original posed geometry before upload. Playback then needs
+    // just the animation in the same primitive order.
+    assert_eq!(rom.meshes().count(), parts);
+    assert!(
+        rom.meshes()
+            .all(|mesh| mesh.posed_triangles(&reference).next().is_some())
+    );
     if parts == 3 {
         // The wrist's inverse bind must not cancel its translation on either
         // attachment. Use the unbound wrist from each independent pose.
@@ -611,11 +610,16 @@ return {init=function() end, update=function() end, draw=draw}
     }
     let (_, mut art) = slot.take_media().unwrap();
     art.finish_upload();
-    assert!(
-        art.meshes()
-            .map(|m| m.posed_triangles(&reference).collect::<Vec<_>>())
-            .eq(faces)
-    );
+    assert_eq!(art.meshes().count(), 0);
+    assert_eq!(art.playback_skins().count(), parts);
+    assert!(art.upload_bytes() <= without_geometry);
+    for skin in art.playback_skins() {
+        let mut palette = vec![[0.; 16]; joints];
+        skin.unwrap()
+            .sample_clip(0, Some(0.75), &mut palette)
+            .unwrap();
+        assert_eq!(palette, reference);
+    }
     drop(art);
     let retained = b.usage(Resident).live;
     assert!(retained > 0);

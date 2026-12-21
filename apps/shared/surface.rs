@@ -64,8 +64,6 @@ impl Uploaded<'_> {
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-pub const MAX_TRIANGLE_PIXELS: usize = 1 << 30;
-
 /// Check the actual device allocation before using a target. Validation
 /// and device loss still follow the normal failure callback.
 pub fn allocate<T>(device: &w::Device, make: impl FnOnce() -> T) -> Result<T> {
@@ -120,14 +118,6 @@ pub fn hud_upload<'a>(
         }
         allocate(device, || device.create_buffer(&desc))
     })
-}
-
-// Quick upper bound assuming full view coverage by every triangle.
-pub fn fits_frame(pixels: usize, triangles: usize, quads: usize) -> bool {
-    triangles
-        .saturating_add(quads.saturating_mul(2))
-        .saturating_mul(pixels)
-        <= MAX_TRIANGLE_PIXELS
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

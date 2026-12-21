@@ -241,7 +241,6 @@ pub struct Frame {
     planned: usize,
     texels: Vec<u32>,
     batches: Vec<Batch>,
-    pub covered_pixels: usize,
     pub missing_sprite: usize,
     pub missing_font: usize,
     pub invalid_region: usize,
@@ -278,7 +277,6 @@ impl Frame {
             planned: 0,
             texels: Vec::new(),
             batches: Vec::new(),
-            covered_pixels: 0,
             missing_sprite: 0,
             missing_font: 0,
             invalid_region: 0,
@@ -397,8 +395,6 @@ impl Frame {
             if x0.max(l) >= x1.min(r) || y0.max(t) >= y1.min(b) {
                 continue;
             }
-            let area = (x1.min(r) - x0.max(l)) as usize * (y1.min(b) - y0.max(t)) as usize;
-            self.covered_pixels = self.covered_pixels.saturating_add(area);
             let nx = |v| 2. * v as f32 / width as f32 - 1.;
             let ny = |v| 1. - 2. * v as f32 / height as f32;
             // Inline short cut lists. Otherwise expand the same exact cuts into
@@ -605,7 +601,6 @@ fn reduced_target_preserves_the_display_clip_and_only_uploads_visible_axes() {
     let mut frame = Frame::with_texels(1, 13).unwrap();
     frame.view([16, 16], grid, &[label]);
     assert_eq!(frame.texels.len(), 13);
-    assert_eq!(frame.covered_pixels, 36);
     assert_eq!(frame.batches[0].clip, [5, 6, 14, 10]);
 
     // On a 1923-wide display the second player's first pixel is 961.
@@ -667,7 +662,6 @@ fn only_consecutive_visible_compatible_quads_merge() {
     assert_eq!(runs, [(0, 2), (1, 3), (0, 4), (0, 5)]);
     assert_eq!(frame.batches[0].clip, [8, 0, 16, 8]);
     assert_eq!(frame.batches[3].clip, [9, 1, 10, 2]);
-    assert_eq!(frame.covered_pixels, 4 * 8 * 8 + 1);
 }
 
 #[test]
