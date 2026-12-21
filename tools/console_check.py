@@ -965,7 +965,6 @@ def check_devkit(bin_dir, root, env):
         (rom, 'inspect rom standalone.axrom', b'ROM'),
         (project / 'main.luau', 'export source standalone.axrom', b'main.luau'),
         (project / 'tests.json', 'test source', b'tests.json'),
-        (project / 'session.json', 'check source missing', b'session.json'),
     ]:
         saved = path.read_bytes()
         path.unlink()
@@ -999,6 +998,15 @@ def check_devkit(bin_dir, root, env):
     assert retry['forward'] == 14 and retry['identity']['player_sha256'] == digest(console.read_bytes())
     session = project / 'session.json'
     original = session.read_bytes()
+    session.unlink()
+    run('check source defaults')
+    chosen = json.loads((root / 'defaults/session.json').read_bytes())
+    assert chosen['mode'] == 'pickup-duel' and chosen['teams'] == [1, 2] and chosen['seed'] == 0
+    assert (root / 'defaults/game.axrom').read_bytes() == good and not session.exists()
+    session.mkdir()
+    directory = run('check source missing-session', 1).stderr
+    assert b'session.json' in directory and b'regular' in directory
+    session.rmdir()
     session.write_text(json.dumps(dict(json.loads(original), mode='other')))
     failure = run('check source refused', 1)
     assert b'Console failed' in failure.stderr and b'report.json' in failure.stderr

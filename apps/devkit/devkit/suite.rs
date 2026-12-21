@@ -439,7 +439,7 @@ pub fn open(
         schema,
         spec,
         plans,
-        session: input(project, "session.json", launch::JSON_LIMIT)?,
+        session: session(project, &build, launch::JSON_LIMIT)?,
         build,
         sources,
         root,
@@ -488,7 +488,7 @@ impl Tests {
         if size != self.spec.0 as u64 || format!("{actual:x}") != self.spec.1 {
             return Err(Error::Stage("tests.json changed. Reload tests.".into()));
         }
-        if input(&self.root, "session.json", launch::JSON_LIMIT)? != self.session {
+        if session(&self.root, &self.build, launch::JSON_LIMIT)? != self.session {
             return Err(Error::Stage("session.json changed. Reload tests.".into()));
         }
         Ok(())

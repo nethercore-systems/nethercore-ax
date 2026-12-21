@@ -177,7 +177,7 @@ impl<'a> Job<'a> {
         } else {
             (build(project).map_err(Error::Build)?, launch::JSON_LIMIT)
         };
-        let bytes = input(project, "session.json", limit)?;
+        let bytes = session(project, &candidate, limit)?;
         Self::stage_session(dir, &bytes)?;
         Self::stage(dir, window, candidate)
     }
@@ -231,6 +231,18 @@ impl<'a> Job<'a> {
             })
             .transpose()
     }
+}
+
+// A supplied script always goes through Console admission. Only a missing
+// file selects local defaults. Never write the generated file into a project.
+fn session(dir: &Path, build: &Build, cap: usize) -> Result<Vec<u8>, Error> {
+    if fs::symlink_metadata(dir.join("session.json"))
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(serde_json::to_vec(&launch::Session::from(build.preview()))
+            .expect("a declared layout serializes as a session"));
+    }
+    input(dir, "session.json", cap)
 }
 
 // Only the logical name may reach Workshop, never the host directory.

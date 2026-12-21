@@ -33,7 +33,9 @@ Move-Item mine moved
 
 `try` copies, builds and runs the project. For the 30-second [race](#race-for-one-pickup), focus the window with the pointer inside and both controls up. Hold Space or the right mouse button to win one point. Release both, press together, then release to restart. For a nonvisual CPU example, use `try queries sensor` as the argument list. Look for scores 126 and 3 after 14 neutral ticks in `sensor/receipt/report.json`.
 
-The editable project includes `ax.toml`, [round.luau](../examples/pickup/round.luau) as `main.luau`, `mesh.json` and [session.json](../examples/pickup/session.json). For [editor completion and diagnostics](luau-reference.md#game-editor-setup), get the matching Game definitions with `ax-devkit types`. In your editor change `local reward = 1` to `local reward = 2` in `moved/main.luau`, save and run the following commands.
+The editable project includes `ax.toml`, [round.luau](../examples/pickup/round.luau) as `main.luau`, `mesh.json` and an optional [session.json](../examples/pickup/session.json) for scripted runs. Without that file, DevKit check, play, tests and Workshop previews use the first smallest layout in ROM order, seed 0, empty saves and the cartridge's default parameters. DevKit stages the settings only in the run folder. An invalid file still fails. Keep the example's session to reproduce its specific seed and teams. Ordinary Console Play chooses a fresh seed.
+
+For [editor completion and diagnostics](luau-reference.md#game-editor-setup), get the matching Game definitions with `ax-devkit types`. In your editor change `local reward = 1` to `local reward = 2` in `moved/main.luau`, save and run the following commands.
 
 ```powershell
 Start-Process .\ax-devkit.exe -ArgumentList 'play moved edited' -Wait -PassThru

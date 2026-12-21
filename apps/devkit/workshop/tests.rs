@@ -1199,7 +1199,9 @@ fn project_input_status() -> Result<()> {
             painted_error(&mut app, root, 250, &format!("{label}: {why}"))
         };
         fs::remove_file(&path)?;
-        check("missing; restore file")?;
+        if name != "session.json" {
+            check("missing; restore file")?;
+        }
         fs::create_dir(&path)?;
         check("folder; check path")?;
         fs::remove_dir(&path)?;
@@ -2431,9 +2433,12 @@ fn paired_preview() -> Result<()> {
     let valid = fs::read_to_string(&session)?;
     fs::remove_file(&session)?;
     app.click("check")?;
-    let error = app.serve(root).unwrap_err().to_string();
-    assert!(error.starts_with("session.json: missing; restore file") && error.contains("os error"));
-    assert!(app.play.is_none());
+    app.serve(root)?;
+    let selected: serde_json::Value =
+        serde_json::from_slice(&fs::read(stage(&app).join("run/session.json"))?)?;
+    assert_eq!(selected["teams"], serde_json::json!([null, null]));
+    assert_eq!(finish(&mut app)?, "Scores: 9 / 0");
+    assert!(!session.exists() && app.play.is_none());
     app.check("not s.running and s.dirty and r.training.properties.target==25")?;
     fs::write(&session, valid.replace("pickup-duel", "other"))?;
     app.click("check")?;

@@ -68,6 +68,10 @@ Use `bit32` for 32-bit masks, shifts, rotations, field operations, bit counts an
 
 ## Game
 
+For a solo game put `entry = "main.luau"` in `ax.toml` and return the three functions below from `main.luau`. Add `actions = [["jump", "button"]]` for a jump button. Read it with `ax.pressed(1, 1)` in `update()`. Neither a session file nor a result call is required.
+
+To play the same game with friends, add `contract = 1` above a `[modes]` table and put `race = [[1], [2], [3], [4]]` in it. Choose the number of seats in Console. Use ordinary input for car selection, track votes and sitting out a race. Those decisions belong in game code.
+
 **[Run the pickup duel in the Console](console.md#try-the-pickup-duel).** The [project](../examples/pickup/ax.toml) declares `actions = [["move", "button"]]` and `default_params = { spawn_distance = 60 }` before `[modes]` (manifest schema 6). Its [playable entry](../examples/pickup/round.luau), copied to `main.luau` by `ax-devkit copy pickup race`, returns a table with three required functions. None takes a frame delta or returns a score to the host.
 
 | Contract | When it runs | What it does |

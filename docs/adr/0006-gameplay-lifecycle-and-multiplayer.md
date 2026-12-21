@@ -22,6 +22,12 @@ Use a small, versioned AX contract for three things. Its meaning must not depend
 
 Keep the public surface to the three callbacks, a read-only session accessor and an optional result call; reuse the existing input and rendering APIs. For example, `local match = ax.session()` and `ax.finish_match({ winners = {slot} })` illustrate the Luau shape, not final accessor names or wire encoding. No registration framework or per-field callback is needed.
 
+### Ordinary play and competitive starts
+
+Omitting `[modes]` exports a normal one-seat, unteamed `solo` layout. A game can ignore `ax.session()` entirely. Play starts with the smallest declared layout, breaking ties in canonical cartridge order. Local players can choose another supported layout and assign controllers before Play. A host selects connected seats before sharing a room. Guests receive the same settings. A different roster requires a fresh start.
+
+Connected slots stay fixed. The game can let a connected player sit out a race. Use normal synchronized inputs in `update()` for the garage, ready screen and votes. Filter a stable list of tracks by active players and use the agreed random stream to break ties. Keep display names and controller assignments out of this choice. A future competitive host can lock a validated preset before launch and skip only the menus it settles. No second simulation path is needed.
+
 ## When an outcome may leave the simulation
 
 A result reported during a predicted `update()` is only a candidate. Tag it with its session and originating tick; restore, discard or replace it with that tick's work on correction. The host publishes the first valid terminal result **only when its tick is confirmed by the same finality rule as input history**. Repeated updates, confirmations, seeks or retries must not generate another logical result for that match. A live host may expose an idempotent result record; offline replay/debugging observes it locally and never republishes it to a live consumer. Publication cannot influence a subsequent tick. The cart may draw a results screen, reset an internal round, or keep playing; nothing here imposes a menu or stops the VM.
