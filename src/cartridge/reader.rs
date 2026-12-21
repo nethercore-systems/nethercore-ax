@@ -180,6 +180,18 @@ pub struct Rom<'a> {
     _resident: Reservation<'a>,
 }
 
+fn part_range(
+    first: mesh::Entry,
+    rest: &[mesh::Entry],
+    index: usize,
+) -> (mesh::Entry, mesh::Entry) {
+    let entry = |i: usize| if i == 0 { first } else { rest[i - 1] };
+    (
+        index.checked_sub(1).map(entry).unwrap_or_default(),
+        entry(index),
+    )
+}
+
 fn raw_part<'a>(
     bytes: &'a [u8],
     rigs: &'a [u8],
@@ -187,9 +199,7 @@ fn raw_part<'a>(
     rest: &[mesh::Entry],
     index: usize,
 ) -> mesh::StaticMesh<'a> {
-    let entry = |i: usize| if i == 0 { first } else { rest[i - 1] };
-    let from = index.checked_sub(1).map(entry).unwrap_or_default();
-    let to = entry(index);
+    let (from, to) = part_range(first, rest, index);
     let body = &bytes[from.end as usize..to.end as usize];
     let rig = if rigs.is_empty() {
         &[]
@@ -375,8 +385,8 @@ impl Artwork {
         self.uploaded
     }
 
-    /// Call once after a successful upload and drain. Keep exact geometry
-    /// for coverage checks and leave GPU charges alive with the installation.
+    /// Call once after a successful upload and drain. The GPU reservation
+    /// and playback data survive, decoded geometry and pixels do not.
     pub fn finish_upload(&mut self) {
         if self.uploaded {
             return;
@@ -388,32 +398,34 @@ impl Artwork {
         self._resident.shrink_to(
             self.rest.capacity() * size_of::<mesh::Entry>() + self.sky_directory.capacity(),
         );
-        // A standalone skin may still have live pointers into the payload.
-        let Some(storage) = std::rc::Rc::get_mut(&mut self.mesh) else {
-            return;
-        };
-        if self.first.end == 0 {
-            return;
+        // On the low-memory path an inline rig still points into this allocation.
+        if let Some(storage) = std::rc::Rc::get_mut(&mut self.mesh) {
+            storage.trim(0);
         }
-        let mut start = 0;
-        let mut out = 0;
-        let mut from = 0;
-        let rigs = self.skins.as_ref().map_or(&[][..], |s| s.bytes.as_slice());
-        for entry in std::iter::once(&mut self.first).chain(&mut self.rest) {
-            let to = entry.skin_end as usize;
-            out = mesh::retain_geometry(
-                &mut storage.bytes,
-                start,
-                entry.end as usize,
-                out,
-                &rigs[from..to],
-            );
-            from = to;
-            start = entry.end as usize;
-            entry.end = out as u32;
-            entry.paint = 0;
+    }
+
+    fn inline_skin(&self, index: usize) -> Option<super::Skin<'_>> {
+        self.skins.as_ref()?;
+        if !self.mesh.bytes.is_empty() {
+            return self.part(index).skin;
         }
-        storage.trim(out);
+        let (from, to) = part_range(self.first, &self.rest, index);
+        let rig = &self.rigs()[from.skin_end as usize..to.skin_end as usize];
+        (!rig.is_empty())
+            .then(|| super::Skin::layout(rig, to.skin_version).expect("validated inline rig"))
+    }
+
+    fn primitive_count(&self) -> usize {
+        usize::from(self.first.end != 0) + self.rest.len()
+    }
+
+    /// Playback order matches the uploaded primitives, including every part
+    /// of a model that uses a shared palette. No vertex data is needed.
+    pub fn playback_skins(&self) -> impl Iterator<Item = Option<super::Skin<'_>>> {
+        groups(self.primitive_count(), self.models()).flat_map(move |(base, group)| match group {
+            Some(model) => std::iter::repeat_n(model.rig, model.parts),
+            None => std::iter::repeat_n(self.inline_skin(base), 1),
+        })
     }
 
     pub fn sky_names(&self) -> impl Iterator<Item = (&str, u32)> {
@@ -435,8 +447,13 @@ impl Artwork {
         let mut bytes = self.atlases.as_slice();
         (0..self.atlas_count).map(move |_| atlas(&mut bytes).expect("validated atlas"))
     }
+    /// Number of CPU meshes available for inspection or a new upload.
     pub fn mesh_count(&self) -> usize {
-        usize::from(self.first.end != 0) + self.rest.len()
+        if self.uploaded {
+            0
+        } else {
+            self.primitive_count()
+        }
     }
     pub fn mesh(&self) -> Option<mesh::StaticMesh<'_>> {
         self.meshes().next()
@@ -1025,6 +1042,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 let entry = mesh::Entry {
                     end: mesh.len() as u32,
                     skin_end: 0,
+                    skin_version: mesh[start],
                     stored: stored as u32,
                     paint: 0,
                     packing: record.encoding(),

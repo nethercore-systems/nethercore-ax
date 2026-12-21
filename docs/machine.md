@@ -34,7 +34,7 @@ The [development profile](https://github.com/nethercore-systems/nethercore-ax/is
 
 Cartridges choose how to spend each pool. Prefer direct accounting over object quotas. Document the reason for each host or format limit. Measure retained assets separately from peak decode and upload memory. Rollback history belongs to the host. The approved graphics profile excludes screen output, depth, HDR, swapchain and other resolution-dependent host costs. Device limits and safe allocation still apply. Preserve the scene and layout at equal aspect from 720p to 4K.
 
-After a successful GPU upload and drain, release CPU copies of texture pixels and GPU-only vertex attributes. Retain indexed positions and skin weights for exact coverage checks. Prepare inline rig storage before Game startup. If a rig cannot be separated within available memory, keep its original allocation charged and visible in the [Console report](console.md). Resize, draw and rollback use the installed assets. A new graphics installation needs the exact cartridge again.
+After a successful GPU upload and drain, release CPU copies of texture pixels, vertices and indices. Retain compact bounds for ordering and shadow projections. A screen-space work estimate must never reject a game or lower its rendering resolution. Prepare inline rig storage before Game startup. If a rig cannot be separated within available memory, keep its original allocation charged and visible in the [Console report](console.md). Resize, draw and rollback use the installed assets. A new graphics installation needs the exact cartridge again.
 
 ## Accepted architectural constraints
 

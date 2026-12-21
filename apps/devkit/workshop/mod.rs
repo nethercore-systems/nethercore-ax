@@ -945,7 +945,6 @@ impl App {
             let mut draws = Vec::with_capacity(count);
             let mut factors = Vec::with_capacity(count);
             let mut indices = Vec::with_capacity(count);
-            let mut triangles = 0;
             let assets = if let Some(model) = model {
                 std::slice::from_ref(&model.placement)
             } else {
@@ -967,7 +966,6 @@ impl App {
                     for part in group.parts.clone() {
                         let uploaded = &placement.parts[part].0;
                         let mesh = &uploaded.mesh;
-                        triangles += mesh.triangles(1);
                         let origin = world.w_axis.truncate();
                         let (mut draw, surface) = if layer != 0 {
                             (
@@ -1001,6 +999,10 @@ impl App {
                             (Draw::unlit(origin, color), Surface::default())
                         };
                         let basis = Mat3::from_mat4(world);
+                        uploaded
+                            .footprint
+                            .project(clip, origin, basis, pose, None)
+                            .ok()?;
                         let order = uploaded.order(surface, clip, origin, basis, pose).ok()?;
                         layers.include(order);
                         indices.push((index, part, order));
@@ -1050,24 +1052,6 @@ impl App {
             let glass = layers.transmitting != 0;
             let Some((target, charge)) =
                 Self::preview_target(budgets, [w as u32, h as u32], buffers, glass, |size| {
-                    if !surface::fits_frame(size[0] as usize * size[1] as usize, triangles, 0) {
-                        let mut remaining = surface::MAX_TRIANGLE_PIXELS;
-                        for (&(id, part, _), draw) in indices.iter().zip(&draws) {
-                            let part = &assets[id].parts[part].0;
-                            let (cost, _) = part
-                                .footprint
-                                .project(
-                                    clip,
-                                    draw.offset(),
-                                    Mat3::from_cols_array(&draw.basis),
-                                    pose,
-                                    part.mesh.triangles(1),
-                                    Some(size),
-                                )
-                                .ok()?;
-                            remaining = remaining.checked_sub(cost)?;
-                        }
-                    }
                     surface::targets(device, size, false, glass).ok()
                 })
             else {

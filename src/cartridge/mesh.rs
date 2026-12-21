@@ -23,53 +23,11 @@ pub(super) struct Entry {
     // Both streams together fit the decoded 256 MiB allowance.
     pub end: u32,
     pub skin_end: u32,
+    // Inline clip layout must survive the GPU upload, unlike the mesh header.
+    pub skin_version: u8,
     pub stored: u32,
     pub paint: u32,
     pub packing: &'static str,
-}
-
-/// After upload only indexed positions (and skin weights) are needed for
-/// exact coverage. Reuse the admitted position-only layouts. Each write
-/// ends before the next input row, including across adjacent records.
-pub(super) fn retain_geometry(
-    bytes: &mut [u8],
-    start: usize,
-    end: usize,
-    mut out: usize,
-    rig: &[u8],
-) -> usize {
-    let mesh = StaticMesh::with_rig(&bytes[start..end], rig).expect("admitted mesh");
-    let header = HEADER + mesh.id.len();
-    let stride = mesh.stride;
-    let vertices = mesh.vertex_bytes;
-    let indices = mesh.indices().len() * 4;
-    let skinned = matches!(stride, SKIN_SURFACE | SKINNED);
-    let compact = if skinned { SKINNED } else { STATIC };
-    debug_assert!(out <= start && (mesh.skin.is_none() || !rig.is_empty()));
-    bytes.copy_within(start..start + header, out);
-    bytes[out] = match bytes[out] {
-        2 | 6 | 8 | 11 => bytes[out],
-        7 => 6, // two-clip skin without the surface rows
-        9 | 10 if skinned => 8,
-        _ => 1,
-    };
-    bytes[out + 2] = compact as u8;
-    let data = start + header;
-    out += header;
-    if compact == stride {
-        let size = vertices + indices;
-        bytes.copy_within(data..data + size, out);
-        return out + size;
-    }
-    for at in (data..data + vertices).step_by(stride) {
-        bytes.copy_within(at..at + STATIC, out);
-        if skinned {
-            bytes.copy_within(at + SURFACE..at + stride, out + STATIC);
-        }
-        out += compact;
-    }
-    bytes.copy_within(data + vertices..data + vertices + indices, out);
-    out + indices
 }
 
 pub(super) fn directory_bytes(count: usize) -> usize {
@@ -150,57 +108,28 @@ impl<'a> StaticMesh<'a> {
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
     }
 
-    fn faces<T>(&self, mut read: impl FnMut(u32, &[u8]) -> T) -> impl Iterator<Item = [T; 3]> {
+    fn faces<T>(&self, mut read: impl FnMut(&[u8]) -> T) -> impl Iterator<Item = [T; 3]> {
         let mut corners = self.indices().map(move |i| {
             let start = i as usize * self.stride;
-            read(i, &self.vertices()[start..start + self.stride])
+            read(&self.vertices()[start..start + self.stride])
         });
         std::iter::from_fn(move || Some([corners.next()?, corners.next()?, corners.next()?]))
     }
 
     /// Read admitted faces in index order with a direct lookup per corner.
     pub fn triangles(&self) -> impl Iterator<Item = [[f32; 3]; 3]> + '_ {
-        self.faces(|_, row| point(row))
+        self.faces(point)
     }
 
     /// Indexed skin corners in the same order and layout used by the vertex shader.
     pub fn skinned_triangles(&self) -> impl Iterator<Item = [SkinCorner; 3]> + '_ {
-        self.skin
-            .into_iter()
-            .flat_map(|_| self.faces(|_, row| skin_corner(row)))
+        self.skin.into_iter().flat_map(|_| self.faces(skin_corner))
     }
 
     /// The same indexed faces after applying one sampled skin palette.
     pub fn posed_triangles(&self, palette: &[[f32; 16]]) -> impl Iterator<Item = [[f32; 3]; 3]> {
-        self.skin
-            .into_iter()
-            .flat_map(move |_| self.map_triangles(palette, |p| p))
-    }
-
-    /// Reuse recently projected corners of adjacent triangles. A miss simply
-    /// recomputes the same vertex. No mesh-sized scratch or cross-pose state.
-    pub fn map_triangles<T: Copy>(
-        &self,
-        palette: &[[f32; 16]],
-        project: impl Fn([f32; 3]) -> T,
-    ) -> impl Iterator<Item = [T; 3]> {
-        let mut recent = [None; 256];
-        self.faces(move |index, row| {
-            let slot = index as usize % recent.len();
-            if let Some((key, value)) = recent[slot]
-                && key == index
-            {
-                return value;
-            }
-            let p = if self.skin.is_some() {
-                weighted_point(skin_corner(row), palette)
-            } else {
-                point(row)
-            };
-            let value = project(p);
-            recent[slot] = Some((index, value));
-            value
-        })
+        self.skinned_triangles()
+            .map(move |face| face.map(|corner| weighted_point(corner, palette)))
     }
 
     /// Contiguous LE vertex and index buffers, without metadata or animation.

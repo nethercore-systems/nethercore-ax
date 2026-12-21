@@ -138,7 +138,7 @@ fn admission_and_recovery() {
 }
 
 #[test]
-fn weighted_coverage_bounds_the_posed_faces() {
+fn weighted_pose_stays_within_projected_ordering_bounds() {
     let mut mesh = source();
     mesh["skin"]["influences"][8] = json!([[0, 0.25], [1, 0.75]]);
     let rom = package(&mesh, include_str!("../../../examples/pickup/main.luau")).unwrap();
@@ -153,18 +153,18 @@ fn weighted_coverage_bounds_the_posed_faces() {
     let mut pose = [[0.; 16]; 2];
     for time in [None, Some(0.75), Some(2.25)] {
         asset.skin.unwrap().sample(time, &mut pose).unwrap();
-        let (work, _) = bounds
+        let [lo, hi] = bounds
             .project(
                 clip,
                 Vec3::ZERO,
                 glam::Mat3::IDENTITY,
                 &pose,
-                3,
                 Some([1920, 1080]),
             )
             .unwrap();
-        let mut direct = 0.;
-        let mut projected = asset.map_triangles(&pose, |p| clip.project_point3(Vec3::from(p)));
+        let mut projected = asset
+            .posed_triangles(&pose)
+            .map(|face| face.map(|p| clip.project_point3(Vec3::from(p))));
         for face in asset.skinned_triangles() {
             let [a, b, c] = face.map(|(point, joints, weights)| {
                 let mut p = Vec3::ZERO;
@@ -175,14 +175,12 @@ fn weighted_coverage_bounds_the_posed_faces() {
                 clip.project_point3(p)
             });
             assert_eq!(projected.next(), Some([a, b, c]));
-            let span = a.max(b).max(c) - a.min(b).min(c);
-            direct += ((span.x * 960.).ceil() + 2.) * ((span.y * 540.).ceil() + 2.);
+            for p in [a, b, c] {
+                let p = p.truncate().clamp(Vec2::NEG_ONE, Vec2::ONE);
+                assert!(lo.cmple(p).all() && hi.cmpge(p).all());
+            }
         }
         assert!(projected.next().is_none());
-        assert!(
-            direct as usize <= work && work < 1920 * 1080,
-            "{time:?} {direct} {work}"
-        );
     }
 }
 

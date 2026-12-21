@@ -983,31 +983,17 @@ fn moved_rom() -> Result<()> {
 }
 
 #[test]
-fn preview_work() {
+fn preview_uses_native_size_until_allocation_fails() {
     let budgets = Budgets::new(32 << 20);
-    assert!(surface::fits_frame(1024 * 1024, 1022, 1));
-    assert!(!surface::fits_frame(1024 * 1024, 1023, 1));
-    let full = |triangles| {
-        move |[w, h]: [u32; 2]| {
-            surface::fits_frame(w as usize * h as usize, triangles, 0).then_some([w, h])
-        }
-    };
-    assert!(App::preview_target(&budgets, SIZE, 0, false, full(usize::MAX)).is_none());
-    for (size, triangles, expected) in [
-        ([1024, 1024], 1023, [1024, 1024]),
-        ([1024, 1024], 1024, [1024, 1024]),
-        ([1024, 1024], 1025, [512, 512]),
-        ([1136, 614], 1600, [568, 307]),
-        ([704, 446], 1600, [704, 446]),
-    ] {
-        assert_eq!(
-            App::preview_target(&budgets, size, 0, false, full(triangles))
-                .unwrap()
-                .0,
-            expected
-        );
+    let size = [1136, 614];
+    for (limit, expected) in [(1136, Some(size)), (900, Some([568, 307])), (0, None)] {
+        let result = App::preview_target(&budgets, size, 0, false, |[w, h]| {
+            (w <= limit).then_some([w, h])
+        });
+        assert_eq!(result.map(|(s, _)| s), expected);
+        assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
+        assert_eq!(budgets.usage(Pool::Display).live, 0);
     }
-    assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
 }
 
 // Check the visible bitmap, not the unbounded Luau label.
@@ -4166,8 +4152,7 @@ fn placed_viewport() -> Result<()> {
         let dense = model.is_some_and(|m| m.placement.parts[0].0.mesh.triangles(1) == 1600);
         if dense {
             let bytes = budgets.usage(Pool::PlannedGraphics).live - prior;
-            // The sampled shape fits both native preview sizes. The same
-            // triangle count at full coverage still halves in preview_work.
+            // A denser pose uses the same native preview target.
             let pixels = if size == SIZE { 1136 * 614 } else { 704 * 446 };
             let buffers = size_of::<Draw>() + size_of::<Surface>() + size_of::<[f32; 16]>();
             assert_eq!(bytes, MeshPass::VIEW_BYTES + buffers);
@@ -4525,10 +4510,9 @@ fn placed_viewport() -> Result<()> {
             let size = [1280, 900];
             project.click_at("assets", size)?;
             let pixels = sample_view(&project, &props, size, None)?;
-            // Force the projected estimate for the unanimated project preview.
             let [_, _, w, h]: [u32; 4] = project.state.get("view")?;
             let faces = props[0].parts[0].0.mesh.triangles(1);
-            assert!(!surface::fits_frame(w as usize * h as usize, faces, 0));
+            assert_eq!(faces, 1600);
             println!("Dense project bind preview {w}x{h} {pixels:?}");
             assert_ne!(pixels[0], pixels[1]);
         }

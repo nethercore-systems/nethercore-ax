@@ -1,7 +1,7 @@
 //! Optional per-view light projections. The color view is admitted first.
 //! Reduce shadow detail under pressure without dropping lights or redrawing Game.
 use super::*;
-use ax_graphics::{MeshBatch, ShadowMaps, ShadowProjection, ShadowViews};
+use ax_graphics::{MeshBatch, ShadowMaps, ShadowViews};
 
 const PREFERRED_SIDE: u32 = 1024;
 
@@ -32,7 +32,6 @@ pub(super) struct Frame<'a> {
     _uploads: Option<(Reservation<'a>, Reservation<'a>)>,
     fallback: Option<&'static str>,
     pub requested: usize,
-    pub work: usize,
     pub passes: usize,
     pub uploads: usize,
     pub bytes: usize,
@@ -52,7 +51,7 @@ impl Frame<'_> {
         let layers = self.targets.map_or(0, |t| t.layers);
         json!({"requested":self.requested, "passes":self.passes, "side":side,
             "depth_bytes":side*side*layers*4, "upload_bytes":self.bytes, "views":&self.depth[..count],
-            "triangle_pixels":self.work, "fallback":self.fallback})
+            "fallback":self.fallback})
     }
 }
 
@@ -104,7 +103,6 @@ impl<'a> Scene<'a> {
             return frame;
         }
 
-        let mut full_work = 0usize;
         let mut commands = plan.commands.as_slice();
         let (mut layers, mut bytes, mut uploads, mut scratch, mut passes) = (0, 0, 0, 0, 0);
         for (i, view) in plan.views.iter().enumerate() {
@@ -163,13 +161,20 @@ impl<'a> Scene<'a> {
                 Some(_) => Depth::ProjectionsChanged,
             };
             if frame.needs_depth(i) {
+                // A finite color transform can still overflow in a light's space.
                 v.retain(|projection| {
-                    let Some(work) = self.projection_work(plan, batch, projection, PREFERRED_SIDE)
-                    else {
-                        return false;
-                    };
-                    full_work = full_work.saturating_add(work);
-                    true
+                    batch.iter().filter(|c| c.draw.casts_shadow()).all(|cmd| {
+                        let part = &self.assets[cmd.draw.asset];
+                        part.part
+                            .footprint
+                            .bounds_and_error(
+                                projection.clip,
+                                Vec3::from(cmd.draw.offset) - projection.origin,
+                                glam::Mat3::from_cols_array(&cmd.draw.basis),
+                                cmd.pose(&plan.palettes, part.joints()),
+                            )
+                            .is_ok()
+                    })
                 });
                 passes += v.projections().len();
                 layers = layers.max(v.projections().len());
@@ -200,18 +205,8 @@ impl<'a> Scene<'a> {
             return frame;
         };
 
-        // Preserve the existing total raster guard. Only retry the optional
-        // light views. Color, HUD, poses and cluster assignment stay fixed.
+        // Lower shadow resolution only when the device cannot allocate the target.
         for side in [PREFERRED_SIDE, 512, 256, 128] {
-            let work = if side == PREFERRED_SIDE {
-                full_work
-            } else {
-                self.reduced_work(plan, &frame, side)
-            };
-            if work > surface::MAX_TRIANGLE_PIXELS - plan.triangle_pixels {
-                frame.fallback = Some("frame_work");
-                continue;
-            };
             *cache = previous
                 .take()
                 .filter(|t| t.side == side && t.layers == layers);
@@ -238,66 +233,11 @@ impl<'a> Scene<'a> {
             }
             frame.targets = cache.as_ref();
             frame._uploads = Some((graphics, temp));
-            frame.work = work;
             frame.passes = passes;
             frame.uploads = uploads;
             frame.bytes = bytes;
             return frame;
         }
         frame
-    }
-
-    fn projection_work(
-        &self,
-        plan: &PreparedViews<'_>,
-        batch: &[Command<'_>],
-        projection: ShadowProjection,
-        side: u32,
-    ) -> Option<usize> {
-        let mut work = 0usize;
-        for cmd in batch.iter().filter(|c| c.draw.casts_shadow()) {
-            let part = &self.assets[cmd.draw.asset];
-            let pose = cmd.pose(&plan.palettes, part.joints());
-            let (area, _) = part
-                .part
-                .footprint
-                .project(
-                    projection.clip,
-                    Vec3::from(cmd.draw.offset) - projection.origin,
-                    glam::Mat3::from_cols_array(&cmd.draw.basis),
-                    pose,
-                    part.part.mesh.triangles(1),
-                    Some([side; 2]),
-                )
-                .ok()?;
-            work = work.saturating_add(area);
-        }
-        Some(work)
-    }
-
-    fn reduced_work(&self, plan: &PreparedViews<'_>, frame: &Frame<'_>, side: u32) -> usize {
-        let mut work = 0usize;
-        let mut commands = plan.commands.as_slice();
-        for (i, view) in plan.views.iter().enumerate() {
-            let (batch, rest) = commands.split_at(view.meshes.len());
-            commands = rest;
-            if !frame.needs_depth(i) {
-                continue;
-            }
-            let Some(projections) = &frame.views[i] else {
-                continue;
-            };
-            for &projection in projections.projections() {
-                // The same transforms already passed at full size.
-                let cost = self
-                    .projection_work(plan, batch, projection, side)
-                    .unwrap_or(usize::MAX);
-                work = work.saturating_add(cost);
-                if work > surface::MAX_TRIANGLE_PIXELS - plan.triangle_pixels {
-                    return work;
-                }
-            }
-        }
-        work
     }
 }
