@@ -287,6 +287,7 @@ struct Window<'a> {
     events: &'a mut winit::event_loop::EventLoop<()>,
     muted: bool,
     invited: bool,
+    controls: &'a [u8],
 }
 
 #[cfg(windows)]
@@ -295,6 +296,7 @@ pub(super) fn window(
     budgets: &Budgets,
     wire: Wire,
     round: Round<'_>,
+    controls: &[u8],
 ) -> (Option<Frame>, Result<Vec<String>>) {
     let seats = crate::local::seat_names(round.locals.as_deref().unwrap_or(&[wire.slot]));
     let mut run = Run::default();
@@ -311,6 +313,7 @@ pub(super) fn window(
             events,
             muted: false,
             invited,
+            controls,
         }),
     );
     (run.last_confirmed, result.map(|()| report(run, seats)))
@@ -793,6 +796,7 @@ pub(super) fn execute<'a>(
             events,
             muted,
             invited,
+            controls: &[],
         }),
     )
 }
@@ -1246,6 +1250,7 @@ fn play<'a>(
                     schema: &source,
                 },
                 mute,
+                window.controls,
             )?;
         }
         if !desktop {

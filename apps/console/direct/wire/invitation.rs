@@ -2,6 +2,8 @@
 //! layout. Only the private pipes carry ports and tickets. Wire checks the
 //! complete agreement, including every seat, before Game starts.
 use super::*;
+use crate::input;
+use ax_core::game::Context;
 use std::{
     io::Write,
     os::windows::io::AsRawHandle,
@@ -17,7 +19,7 @@ pub struct Invitation {
     announced: bool,
     pub(crate) roster: Vec<u8>,
     // Non-secret menu hints only. The agreement still checks the full context.
-    pub(crate) preset: Option<(usize, u16)>,
+    pub(crate) preset: Option<([u8; 32], usize, Context)>,
 }
 
 impl Invitation {
@@ -32,8 +34,10 @@ impl Invitation {
         let (id, list) = hint.split_once(':')?;
         let (list, preset) = match list.split_once(':') {
             Some((list, hint)) => {
-                let (index, seed) = hint.split_once(':')?;
-                (list, Some((index.parse().ok()?, seed.parse().ok()?)))
+                let (digest, index, session): ([u8; 32], usize, input::Session) =
+                    serde_json::from_str(hint).ok()?;
+                let context = input::checked_session(session).ok()?;
+                (list, Some((digest, index, context)))
             }
             None => (list, None),
         };
@@ -57,10 +61,13 @@ impl Invitation {
         &mut self,
         owners: &[u8],
         remotes: usize,
-        preset: Option<(usize, u16)>,
+        preset: Option<([u8; 32], usize, &Context)>,
     ) -> Result<()> {
         // A rejected seed or cartridge can be corrected in the same windows.
-        if self.roster == owners && self.children.len() == remotes && self.preset == preset {
+        if self.roster == owners
+            && self.children.len() == remotes
+            && self.preset.as_ref().map(|(digest, i, c)| (*digest, *i, c)) == preset
+        {
             let mut alive = true;
             for child in &mut self.children {
                 alive &= child.try_wait().map_err(lost)?.is_none();
@@ -76,7 +83,10 @@ impl Invitation {
             .map(u8::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let hint = preset.map_or_else(String::new, |(index, seed)| format!(":{index}:{seed}"));
+        let hint = preset.map_or_else(String::new, |(digest, index, context)| {
+            let choice = (digest, index, input::Session::from(context));
+            format!(":{}", serde_json::to_string(&choice).unwrap())
+        });
         for id in 1..=remotes {
             self.children.push(
                 Command::new(&exe)
@@ -88,7 +98,7 @@ impl Invitation {
             );
         }
         self.roster = owners.to_vec();
-        self.preset = preset;
+        self.preset = preset.map(|(digest, i, c)| (digest, i, c.clone()));
         Ok(())
     }
 
@@ -96,7 +106,7 @@ impl Invitation {
         &mut self,
         owners: &[u8],
         owner: u8,
-        preset: Option<(usize, u16)>,
+        preset: Option<([u8; 32], usize, &Context)>,
     ) -> Result<Option<Wire>> {
         let remotes = usize::from(*owners.iter().max().expect("validated multiplayer seats"));
         if !self.announced {

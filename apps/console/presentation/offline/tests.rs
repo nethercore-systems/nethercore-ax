@@ -255,7 +255,10 @@ fn reset_and_switch() {
             assert_eq!(menu.slots(), 1);
             menu.owner = 1;
             assert!(menu.button("friends").is_none());
-            menu.click("mode", None);
+            menu.click("settings", None);
+            menu.click("layouts", None);
+            menu.click("2", None);
+            menu.click("return", None);
             assert!(menu.button("join").is_some());
             menu.owner = 0;
             menu.select(path.clone()).unwrap();

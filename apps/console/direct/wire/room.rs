@@ -433,6 +433,11 @@ impl Invite {
         let context = input::checked_session(session)?;
         let here = usize::from(owner);
         if !(1..=MAX_PACKAGED_BYTES).contains(&bytes)
+            || !ax_core::cartridge::valid_id(&context.mode)
+            || context
+                .params
+                .keys()
+                .any(|key| !ax_core::cartridge::valid_id(key))
             || !direct::valid_owners(&owners, context.teams.len())
             || !owners.contains(&owner)
             || title.chars().count() > 48

@@ -61,6 +61,9 @@ pub struct Seats<Id = DeviceId> {
     ready: bool,
     pads_unavailable: bool,
     samplers: Box<[ActionSampler]>,
+    // Physical keyboard, mouse and pad bindings stay put. Only the destination
+    // of a newly sampled row changes, never the order of recorded player slots.
+    players: Vec<usize>,
     focused: bool,
     inside: bool,
     enabled: [bool; 2],
@@ -121,6 +124,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         Ok(Self {
             layout,
             samplers,
+            players: (0..slots).collect(),
             pads: (0..slots).map(|_| Pad::default()).collect(),
             apartment: None,
             start_on_focus: false,
@@ -346,6 +350,15 @@ impl<Id: Copy + Eq> Seats<Id> {
         Ok(())
     }
 
+    pub fn assign(&mut self, slots: &[u8], order: &[u8]) {
+        self.players.sort_by_key(|&i| {
+            order
+                .iter()
+                .position(|&id| id == slots[i])
+                .unwrap_or(usize::MAX)
+        });
+    }
+
     pub fn row(&mut self, frame: Frame) -> std::result::Result<&[Sample], GgrsError> {
         let width = self.samplers.len();
         let start = if self.live_frame.is_some() {
@@ -366,11 +379,12 @@ impl<Id: Copy + Eq> Seats<Id> {
             }
             // All samplers advance across the same tick boundary.
             let mut consumed = 0;
-            for (sampler, count) in self.samplers.iter_mut().zip(&mut self.presses) {
+            self.samples.resize(start + width, Sample::default());
+            for (sampler, &player) in self.samplers.iter_mut().zip(&self.players) {
                 let mut events = self.pending.as_slice();
                 let sample = sampler.sample(&mut events).map_err(invalid)?;
-                *count += sample.buttons.pressed.count_ones() as usize;
-                self.samples.push(sample);
+                self.presses[player] += sample.buttons.pressed.count_ones() as usize;
+                self.samples[start + player] = sample;
                 consumed = self.pending.len() - events.len();
             }
             // Track physical state at this boundary, not at the end of a catch-up batch.
@@ -486,11 +500,9 @@ impl<Id: Copy + Eq> Seats<Id> {
             if !self.start_on_focus && !self.desktop_ready() {
                 title.push_str("F8: reconnect input | ");
             }
-            title.push_str(
-                &self
-                    .layout
-                    .summary(self.shared, slots.get(1).copied().unwrap_or(2)),
-            );
+            title.push_str(&format!("P{} ", slots[self.players[0]]));
+            let second = self.players.get(1).map_or(2, |&i| slots[i]);
+            title.push_str(&self.layout.summary(self.shared, second));
             self.pad_status(&mut title, |i| slots[i]);
         }
         title.push_str(" | Esc: Disconnect");
@@ -499,10 +511,11 @@ impl<Id: Copy + Eq> Seats<Id> {
 
     fn pad_status(&self, title: &mut String, slot: impl Fn(usize) -> u8) {
         for (i, pad) in self.pads.iter().enumerate() {
+            let player = slot(self.players[i]);
             if pad.joined() {
-                title.push_str(&format!(" | P{} pad {}", slot(i), pad.number));
+                title.push_str(&format!(" | P{player} pad {}", pad.number));
             } else if i >= self.layout.desktop_seats() {
-                title.push_str(&format!(" | P{} needs pad (F8)", slot(i)));
+                title.push_str(&format!(" | P{player} needs pad (F8)"));
             }
         }
         if self.pads_unavailable {
@@ -530,13 +543,15 @@ impl<Id: Copy + Eq> Seats<Id> {
         } else {
             ""
         };
+        let keyboard = self.players[0] + 1;
+        let second = self.players.get(1).map_or(2, |&i| i as u8 + 1);
         if !self.layout.single
             || width > 2
             || self.pads.iter().any(Pad::joined)
             || self.pads_unavailable
         {
-            let mut title = format!("Nethercore AX Console | {controls}{join}P1 ");
-            title.push_str(&self.layout.summary(self.shared, 2));
+            let mut title = format!("Nethercore AX Console | {controls}{join}P{keyboard} ");
+            title.push_str(&self.layout.summary(self.shared, second));
             self.pad_status(&mut title, |i| (i + 1) as u8);
             return title;
         }
@@ -547,9 +562,9 @@ impl<Id: Copy + Eq> Seats<Id> {
                 self.presses[0]
             );
         }
-        let mouse = if self.shared { 1 } else { 2 };
+        let mouse = if self.shared { keyboard as u8 } else { second };
         format!(
-            "Nethercore AX Console | {controls}{join}Space: 1 | Right mouse: {mouse} (F2) | 1: {} ({}) | 2: {} ({})",
+            "Nethercore AX Console | {controls}{join}Space: {keyboard} | Right mouse: {mouse} (F2) | 1: {} ({}) | 2: {} ({})",
             state(0),
             self.presses[0],
             state(1),

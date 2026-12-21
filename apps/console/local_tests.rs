@@ -216,6 +216,62 @@ fn pair(s: &mut Seats<u8>, tick: Frame) -> [char; 2] {
 }
 
 #[test]
+fn device_order_is_local_and_a_retry_keeps_the_sealed_row() {
+    let mut s = armed(false);
+    s.assign(&[2, 4], &[1, 4, 3, 2]);
+    assert!(
+        s.peer_title(&[2, 4], false)
+            .contains("P4 Space | P2 right mouse")
+    );
+    assert!(s.title().contains("Space: 2 | Right mouse: 1"));
+    s.device(1, 1, key(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['I', 'P']);
+    s.device(at(1), 1, key(Released)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['I', 'P']);
+    assert_eq!(pair(&mut s, 1), ['I', 'R']);
+    s.command(at(2), KeyCode::F2, |_| unreachable!()).unwrap();
+    assert_eq!(pair(&mut s, 2), ['I', 'I']);
+    s.device(at(3), 2, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 3), ['I', 'P']);
+    assert_eq!(s.presses, [0, 2]);
+}
+
+#[test]
+fn four_seats_route_keyboard_mouse_and_pads_after_a_swap() {
+    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+    let schema = focused().layout.schema;
+    let mut s = Seats::<u8>::local(&schema, 4, 0).unwrap();
+    s.assign(&[1, 2, 3, 4], &[4, 2, 1, 3]);
+    s.inside = true;
+    s.focus(0, true, state(false, false)).unwrap();
+    let neutral = Some(GamepadReading::default());
+    let down = Some(GamepadReading {
+        Buttons: GamepadButtons::A,
+        ..Default::default()
+    });
+    for pad in [2, 3] {
+        s.pad_report(0, pad, neutral).unwrap();
+    }
+    s.device(1, 1, key(Pressed)).unwrap();
+    s.pad_report(2, 2, down).unwrap();
+    let held = |s: &mut Seats<u8>, frame| {
+        s.row(frame)
+            .unwrap()
+            .iter()
+            .map(|p| p.buttons.held)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(held(&mut s, 0), [1, 0, 0, 1]);
+    s.pad_report(at(1), 2, None).unwrap();
+    s.device(at(1), 2, mouse(Pressed)).unwrap();
+    s.pad_report(at(1), 3, down).unwrap();
+    assert_eq!(held(&mut s, 1), [0, 1, 1, 1]);
+    s.pad_report(at(2), 2, neutral).unwrap();
+    s.pad_report(at(2) + 1, 2, down).unwrap();
+    assert_eq!(held(&mut s, 2), [1, 1, 1, 1]);
+}
+
+#[test]
 fn local_edges_and_transfer_share_tick_boundaries() {
     let mut s = armed(false);
     s.device(8_333_333, 1, key(Pressed)).unwrap();

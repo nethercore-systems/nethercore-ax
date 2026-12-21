@@ -87,7 +87,7 @@ impl Task {
     }
 }
 
-fn clipboard() -> Result<String> {
+pub(super) fn clipboard() -> Result<String> {
     use clipboard_win::{Clipboard, formats, raw};
     let _open = Clipboard::new_attempts(4).map_err(|_| PASTE)?;
     let size = raw::size(formats::CF_UNICODETEXT).ok_or(PASTE)?;
@@ -198,6 +198,7 @@ impl Lobby {
             Page::Connecting => "connecting",
             Page::Review(p) => {
                 data.set("title", p.title.as_str())?;
+                data.set("game", super::settings::view(lua, &p.context)?)?;
                 data.set("bytes", p.bytes)?;
                 digest(&p.digest)?;
                 data.set("seats", direct::local_seats(&p.owners, p.owner))?;
@@ -231,9 +232,11 @@ impl Lobby {
             data.set("reuse", self.host.as_ref().is_some_and(|h| !h.expired()))?;
             if let Some(g) = self.last.as_ref() {
                 data.set("last", files::hex(&g.digest)[..12].to_owned())?;
+                data.set("lastGame", super::settings::view(lua, &g.context)?)?;
             }
             if let Some(g) = self.offering.as_ref() {
                 data.set("title", g.title.as_str())?;
+                data.set("game", super::settings::view(lua, &g.context)?)?;
                 data.set("bytes", g.size())?;
                 digest(&g.digest)?;
                 data.set("count", *g.owners.iter().max().unwrap())?;
@@ -656,6 +659,14 @@ fn invite_again_after_decline_and_file_replacement() {
         }
         if first.is_none() {
             click(&mut host, 32., 138.); // Host player 2.
+            host.click("settings", None);
+            host.click("seed", None);
+            super::tests::enter(&mut host, "42");
+            host.click("params", None);
+            host.click("1", None);
+            super::tests::enter(&mut host, "20");
+            host.click("return", None);
+            host.click("return", None);
         }
         assert_eq!(host.owners, [1, 0]);
         if !yes {
@@ -690,13 +701,25 @@ fn invite_again_after_decline_and_file_replacement() {
         assert_eq!(p.owners, if yes { [1, 0] } else { [0, 1] });
         assert_eq!(p.bytes, offered);
         if name == "pickup" || again {
-            assert_eq!(p.context.params["spawn_distance"], 60);
+            assert_eq!(p.context.seed, 42);
+            assert_eq!(p.context.params["spawn_distance"], 20);
         }
         assert_eq!(guest.lobby.storage.usage().live, 0);
         assert_eq!(guest.lobby.storage.usage().peak, guest_peak);
         assert_eq!(p.digest, if again { first.unwrap() } else { host.digest });
         assert!(!guest.paint(&guest_budget).unwrap().0.is_empty());
         let digest = p.digest;
+        for menu in [&mut host, &mut guest] {
+            menu.click("settings", None);
+            assert!(menu.button("seed").is_none());
+            if name == "pickup" || again {
+                let rows = menu.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
+                assert!(rows.sequence_values::<mlua::Table>().any(|row| {
+                    row.unwrap().get::<String>(5).unwrap().trim() == "spawn_distance    20"
+                }));
+            }
+            menu.click("return", None);
+        }
         host.click("build", None);
         let details = host.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
         let text = details
