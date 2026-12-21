@@ -40,6 +40,9 @@ pub(super) struct Receipt {
     queue_peak: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     room_peak_bytes: Option<usize>,
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<presentation::WindowWork>,
     peak_unconfirmed: Frame,
     max_step_us: u128,
     elapsed_us: u128,
@@ -895,14 +898,21 @@ pub(super) fn load<'a>(
     Installation::read(budgets, file, context).map_err(admission)
 }
 
+// Only the explicit delayed-input inspection requires both sides of a
+// correction on screen. Ordinary rollback replaces the current picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Inspection {
+    Ordinary,
+    Predicted,
+    Corrected,
+}
+
 pub(super) enum PeerFrame<'a> {
     #[cfg(windows)]
     Controls(bool),
     Tick(&'a [Sample]),
     #[cfg(windows)]
-    Redraw {
-        correction: bool,
-    },
+    Redraw(&'a mut presentation::Recording, Screen),
 }
 
 fn play<'a>(
@@ -1114,25 +1124,19 @@ fn play<'a>(
         let mut saved = replay::Boundaries::default();
         #[cfg(windows)]
         let counters = window.as_ref().map(|w| w.player.live.counters.clone());
-        let mut step = |request: PeerFrame<'_>, screen: Screen| -> Result<_> {
+        let mut step = |request: PeerFrame<'_>| -> Result<_> {
             let (sample, controls) = match request {
                 PeerFrame::Tick(sample) => (Some(sample), None),
                 #[cfg(windows)]
                 PeerFrame::Controls(ready) => (None, Some(ready)),
                 #[cfg(windows)]
-                PeerFrame::Redraw { correction } => {
+                PeerFrame::Redraw(frame, screen) => {
                     let begin = Instant::now();
-                    let previous = if correction {
-                        let tick = game.frame() - 2;
-                        Some(saved.record(&mut game, tick, &screens, screen, budgets)?)
-                    } else {
-                        None
-                    };
-                    let current = game.record_at(&screens, screen, budgets)?;
+                    frame.draw_peer(&mut game, &saved, &screens, screen, budgets)?;
                     if let Some(counters) = &counters {
                         counters.draw(begin.elapsed());
                     }
-                    return Ok(Some((game.frame() - 1, (previous, Some(current), false))));
+                    return Ok(None);
                 }
             };
             if waiting_for_display {
@@ -1225,7 +1229,6 @@ fn play<'a>(
             let confirmed = run.last_confirmed.unwrap_or(-1);
             receipt.peak_unconfirmed = receipt.peak_unconfirmed.max(run.forward - confirmed - 1);
             let after = late.map(i32::from) == Some(tick - 1);
-            let mut previous = None;
             // Only the explicit delayed-tick control asks for a speculative
             // spectator picture. Ordinary receipts hash confirmed rows once,
             // after the whole correction, including a confirmation-only step.
@@ -1303,22 +1306,17 @@ fn play<'a>(
                     startup = None;
                 }
             }
-            let mut current = None;
-            if desktop {
-                #[cfg(windows)]
-                let begin = Instant::now();
-                if after {
-                    previous =
-                        Some(saved.record(&mut game, tick - 1, &screens, screen, budgets)?);
-                }
-                current = Some(game.record_at(&screens, screen, budgets)?);
-                #[cfg(windows)]
-                if let Some(counters) = &counters {
-                    counters.draw(begin.elapsed());
-                }
-            }
-            Ok(Some((run.forward - 1, (previous, current, predict))))
+            let inspection = if predict {
+                Inspection::Predicted
+            } else if after {
+                Inspection::Corrected
+            } else {
+                Inspection::Ordinary
+            };
+            Ok(Some((run.forward - 1, inspection)))
         };
+        #[cfg(windows)]
+        let mut window_work = None;
         #[cfg(windows)]
         if let Some(window) = window {
             presentation::peer(
@@ -1326,6 +1324,7 @@ fn play<'a>(
                 display.take().unwrap(),
                 budgets,
                 presentation::Peer {
+                    work: window_work.insert(Default::default()),
                     ready_route,
                     roster: &roster,
                     slots: &locals,
@@ -1344,13 +1343,17 @@ fn play<'a>(
                 if paced {
                     std::thread::sleep(tick_wait(tick as Frame, origin.elapsed()));
                 }
-                while step(PeerFrame::Tick(sample), probe)?.is_none() {
+                while step(PeerFrame::Tick(sample))?.is_none() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 if let Some(start) = realign.take() {
                     origin = start;
                 }
             }
+        }
+        #[cfg(windows)]
+        {
+            receipt.window = window_work;
         }
         if let Some(output) = sound {
             output.finish(dir, run)?;
