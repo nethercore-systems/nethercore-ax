@@ -266,13 +266,11 @@ struct Command<'a> {
     palette_start: u32,
     coverage: [Vec2; 2],
     work: usize,
-    refine_faces: bool,
+    refined: bool,
     order: MeshOrder,
 }
 
 impl Command<'_> {
-    const REFINE_PIXELS: usize = 128 * 128;
-
     fn pose<'a>(&self, palettes: &'a [[f32; 16]], count: usize) -> &'a [[f32; 16]] {
         &palettes[self.palette_start as usize..][..count]
     }
@@ -285,19 +283,9 @@ impl Command<'_> {
         pose: &[[f32; 16]],
         clip: Mat4,
         size: [u32; 2],
-        remaining: &mut usize,
+        available: usize,
     ) -> Result<()> {
         let asset = retained.asset();
-        let faces = asset.indices().len() / 3;
-        if faces > *remaining || !self.refine_faces {
-            return Ok(());
-        }
-        // Reserve the same faces in submission order even if clipping
-        // alone proves this draw is already at the per-face minimum.
-        *remaining -= faces;
-        if self.work <= faces {
-            return Ok(());
-        }
         let basis = glam::Mat3::from_cols_array(&self.draw.basis);
         let origin = Vec3::from(self.draw.offset);
         let (_, round) = retained
@@ -305,19 +293,19 @@ impl Command<'_> {
             .footprint
             .bounds_and_error(clip, origin, basis, pose)
             .map_err(unsupported)?;
-        let area = |face: [[f32; 3]; 3]| {
-            let corners = face.map(|p| clip * (basis * Vec3::from(p) + origin).extend(1.));
-            face_pixels(corners, round, size)
-        };
-        let sum = if pose.is_empty() {
-            asset.triangles().map(area).fold(0, usize::saturating_add)
-        } else {
-            asset
-                .posed_triangles(pose)
-                .map(area)
-                .fold(0, usize::saturating_add)
-        };
-        self.work = self.work.min(sum);
+        let project = |p| clip * (basis * Vec3::from(p) + origin).extend(1.);
+        // Stop when even a partial sum cannot improve admission. Keep
+        // the conservative whole-draw estimate for an incomplete scan.
+        let limit = available.min(self.work - 1);
+        let add = |sum: usize, pixels| sum.checked_add(pixels).filter(|&n| n <= limit);
+        let sum = asset
+            .map_triangles(pose, project)
+            .map(|face| face_pixels(face, round, size))
+            .try_fold(0, add);
+        if let Some(cost) = sum {
+            self.work = cost;
+        }
+        self.refined = true;
         Ok(())
     }
 
@@ -853,7 +841,10 @@ impl<'a> Scene<'a> {
         let mut commands: Vec<Command<'v>> =
             Vec::with_capacity(views.iter().map(|v| v.meshes.len()).sum());
         let layout = Viewports::for_views(views);
-        let mut work = hud_pixels.saturating_mul(2);
+        // Keep the full sum until refinement has subtracted replaced bounds.
+        let hud = hud_pixels.saturating_mul(2);
+        let mut work = hud as u128;
+        let mut faces = 0usize;
         for (i, view) in views.iter().enumerate() {
             let [_, _, width, height] = layout.rect(size, i);
             let [_, _, w, h] = layout.rect(display, i);
@@ -908,11 +899,12 @@ impl<'a> Scene<'a> {
                     .project(cameras[i].1, origin, basis, pose, triangles, bounds_size)
                     .map_err(unsupported)?;
                 let cost = if bounds_size.is_some() {
-                    estimate.visible
+                    estimate
                 } else {
                     triangles.saturating_mul(width as usize * height as usize)
                 };
-                work = work.saturating_add(cost);
+                work += cost as u128;
+                faces = faces.saturating_add(triangles);
 
                 // Join the most recent compatible run only if every crossed
                 // draw is disjoint. Never cross a pose (palette order), a
@@ -922,9 +914,7 @@ impl<'a> Scene<'a> {
                     palette_start: palette_start as u32,
                     coverage,
                     work: cost,
-                    // A tighter clip bound must not demote an eye-crossing
-                    // mesh that still needs a per-face check to fit.
-                    refine_faces: estimate.whole > triangles.saturating_mul(Command::REFINE_PIXELS),
+                    refined: false,
                     order: retained
                         .part
                         .order(
@@ -962,27 +952,47 @@ impl<'a> Scene<'a> {
                 commands.insert(slot, command);
             }
         }
-        // Spend CPU only on would-be refusals. Recheck at most 65,536
-        // faces across all views, prioritizing high cost per face.
-        if work > surface::MAX_TRIANGLE_PIXELS {
-            let mut remaining_faces = surface::MAX_TRIANGLE_PIXELS / Command::REFINE_PIXELS;
-            let mut recorded = commands.as_mut_slice();
-            work = hud_pixels.saturating_mul(2);
-            for (i, view) in views.iter().enumerate() {
-                let [_, _, width, height] = layout.rect(size, i);
-                let (batch, rest) = recorded.split_at_mut(view.meshes.len());
-                recorded = rest;
-                for command in batch {
-                    let retained = &self.assets[command.draw.asset];
-                    let pose = command.pose(&palettes, retained.joints());
-                    command.refine(
-                        retained,
-                        pose,
-                        cameras[i].1,
-                        [width, height],
-                        &mut remaining_faces,
-                    )?;
-                    work = work.saturating_add(command.work);
+        // On a would-be refusal, check expensive faces first so a nearby
+        // character doesn't force a scan of all the distant scenery.
+        // The second pass can still refine every remaining draw.
+        let limit = surface::MAX_TRIANGLE_PIXELS;
+        if work > limit as u128 {
+            let share = limit.saturating_sub(hud) / faces.max(1);
+            // Unchecked faces cost at least one unit even when clipped.
+            let mut minimum = hud.saturating_add(faces);
+            let shadows = views.iter().any(|v| v.shadows[0].is_some());
+            'search: for threshold in [share, 1] {
+                // Finish the expensive group for shadow headroom, but
+                // avoid visiting distant geometry once color already fits.
+                if work <= limit as u128 {
+                    break;
+                }
+                let mut recorded = commands.as_mut_slice();
+                for (i, view) in views.iter().enumerate() {
+                    let [_, _, width, height] = layout.rect(size, i);
+                    let (batch, rest) = recorded.split_at_mut(view.meshes.len());
+                    recorded = rest;
+                    for command in batch {
+                        if minimum > limit || (!shadows && work <= limit as u128) {
+                            break 'search;
+                        }
+                        let retained = &self.assets[command.draw.asset];
+                        let count = retained.part.mesh.triangles(1);
+                        if command.refined || command.work <= count * threshold {
+                            continue;
+                        }
+                        let pose = command.pose(&palettes, retained.joints());
+                        let old = command.work;
+                        command.refine(
+                            retained,
+                            pose,
+                            cameras[i].1,
+                            [width, height],
+                            limit - minimum + count,
+                        )?;
+                        work -= (old - command.work) as u128;
+                        minimum = (minimum - count).saturating_add(command.work);
+                    }
                 }
             }
         }
@@ -994,7 +1004,7 @@ impl<'a> Scene<'a> {
             palettes,
             commands,
             layers,
-            triangle_pixels: work,
+            triangle_pixels: work.try_into().unwrap_or(usize::MAX),
         })
     }
 

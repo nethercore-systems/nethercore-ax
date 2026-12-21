@@ -11,42 +11,19 @@ pub struct Footprint<'a> {
     spans: Rc<Spans<'a>>,
 }
 
-// The whole-mesh estimate prioritizes the limited per-face checks.
-// Only the part surviving clipping counts against the frame.
-#[derive(Debug, PartialEq)]
-pub struct Work {
-    pub whole: usize,
-    pub visible: usize,
-}
-
-impl Work {
-    fn both(pixels: usize) -> Self {
-        Self {
-            whole: pixels,
-            visible: pixels,
-        }
+// The minimum W of a visible point is bounded by both the entire
+// geometry and the near plane. Each span decreases as depth increases.
+fn by_depth(w: f64, clipped_w: f64, estimate: impl FnOnce(f64) -> f64) -> usize {
+    let depth = w.max(clipped_w);
+    if depth <= 0. {
+        return usize::MAX;
     }
-
-    fn by_depth(w: f64, clipped_w: f64, estimate: impl Fn(f64) -> f64) -> Self {
-        let pixels = |depth| {
-            if depth <= 0. {
-                return usize::MAX;
-            }
-            let sum = estimate(depth);
-            if sum.is_finite() {
-                // Round outwards, including accumulation over the admitted index stream.
-                (sum * 1.000001).ceil() as usize
-            } else {
-                usize::MAX
-            }
-        };
-        let whole = pixels(w);
-        let visible = if clipped_w > w {
-            whole.min(pixels(clipped_w))
-        } else {
-            whole
-        };
-        Self { whole, visible }
+    let sum = estimate(depth);
+    if sum.is_finite() {
+        // Round outwards, including accumulation over the admitted index stream.
+        (sum * 1.000001).ceil() as usize
+    } else {
+        usize::MAX
     }
 }
 
@@ -161,7 +138,7 @@ fn skin_work(
     clipped_w: f64,
     faces: usize,
     [width, height]: [u32; 2],
-) -> Work {
+) -> usize {
     let offset = projection.w_axis;
     projection.w_axis = DVec4::ZERO;
     let mut lo = DVec4::INFINITY;
@@ -186,9 +163,9 @@ fn skin_work(
     let lo = lo + offset - round.as_dvec4();
     let hi = hi + offset + round.as_dvec4();
     if Footprint::outside(lo.as_vec4(), hi.as_vec4()) {
-        return Work::both((faces as f64 * 1.000001).ceil() as usize);
+        return (faces as f64 * 1.000001).ceil() as usize;
     }
-    Work::by_depth(lo.w, clipped_w, |min_w| {
+    by_depth(lo.w, clipped_w, |min_w| {
         // For visible points, w1 |x1-x2| ≤ |ΔX| + |Δw|. Bound the L2
         // norm of those pixel spans across all faces, adding rounding at
         // both ends plus ceil and raster padding. Cauchy bounds total area.
@@ -333,10 +310,10 @@ impl<'a> Footprint<'a> {
         pose: &[[f32; 16]],
         triangles: usize,
         size: Option<[u32; 2]>,
-    ) -> Result<(Work, Coverage)> {
+    ) -> Result<(usize, Coverage)> {
         let ([lo, hi], round) = self.bounds_and_error(clip, origin, basis, pose)?;
         let Some([width, height]) = size else {
-            return Ok((Work::both(0), FULL)); // The caller already charged the entire view.
+            return Ok((0, FULL)); // The caller already charged the entire view.
         };
         // A Blender object's pivot can be metres from all its vertices.
         // Bound around the geometry while allowing for transform cancellation.
@@ -346,11 +323,11 @@ impl<'a> Footprint<'a> {
         let radius = clip.abs() * (basis.abs() * extent).extend(0.) + round;
         let full = (width as usize * height as usize).saturating_mul(triangles);
         if !radius.is_finite() || !center.is_finite() {
-            return Ok((Work::both(full), FULL));
+            return Ok((full, FULL));
         }
         let far_w = center.w + radius.w;
         if far_w < 0. || center.x.abs() > far_w + radius.x || center.y.abs() > far_w + radius.y {
-            return Ok((Work::both(triangles), FULL));
+            return Ok((triangles, FULL));
         }
         // Test the combined clip planes in object space. Near the eye
         // the extrema of X (or Y) and W can be on opposite sides of the
@@ -395,7 +372,7 @@ impl<'a> Footprint<'a> {
             FULL
         };
 
-        let mut work = match &self.spans.sum {
+        let work = match &self.spans.sum {
             Summary::Skin(joints) => skin_work(
                 joints,
                 pose,
@@ -419,7 +396,7 @@ impl<'a> Footprint<'a> {
                 } else {
                     0.
                 };
-                Work::by_depth(whole_w, clipped_w, |min_w| {
+                by_depth(whole_w, clipped_w, |min_w| {
                     let linear = linear.abs();
                     let limit = coverage[0].abs().max(coverage[1].abs());
                     let axis = |i: usize, n: u32| -> DVec4 {
@@ -433,9 +410,7 @@ impl<'a> Footprint<'a> {
                 })
             }
         };
-        work.whole = work.whole.min(cap);
-        work.visible = work.visible.min(if outside { triangles } else { cap });
-        Ok((work, coverage))
+        Ok((work.min(if outside { triangles } else { cap }), coverage))
     }
 }
 
@@ -521,7 +496,7 @@ fn projected_rigid_work_bounds_each_face_even_with_a_distant_pivot() {
             let extent = a.max(b).max(c) - a.min(b).min(c);
             direct += ((extent.x * 960.).ceil() + 2.) * ((extent.y * 540.).ceil() + 2.);
         }
-        assert!(work.visible >= direct as usize && work.visible < 1920 * 1080);
+        assert!(work >= direct as usize && work < 1920 * 1080);
     }
     // The bottom of this box is closest to the screen edge. Its top
     // crosses the eye, so projecting X, Y and W separately loses the gap.
@@ -534,19 +509,9 @@ fn projected_rigid_work_bounds_each_face_even_with_a_distant_pivot() {
             .project(clip, position, tilted, &[], 32, Some(size))
             .unwrap()
     };
-    assert_eq!(
-        project(-0.55),
-        (
-            Work {
-                whole: 32 * 1920 * 1080,
-                visible: 32
-            },
-            FULL
-        )
-    );
+    assert_eq!(project(-0.55), (32, FULL));
     let (work, order) = project(-0.45);
-    assert_eq!(work.whole, 32 * 1920 * 1080);
-    assert!(work.visible > 32 && work.visible < work.whole);
+    assert!(work > 32 && work < 32 * 1920 * 1080);
     assert_eq!(order, FULL);
 
     let mut eye = Mat4::IDENTITY;
@@ -556,6 +521,6 @@ fn projected_rigid_work_bounds_each_face_even_with_a_distant_pivot() {
         rigid
             .project(eye, offset, basis, &[], 32, Some(size))
             .unwrap(),
-        (Work::both(32 * 1920 * 1080), FULL)
+        (32 * 1920 * 1080, FULL)
     );
 }

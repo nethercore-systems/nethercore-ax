@@ -163,8 +163,8 @@ fn weighted_coverage_bounds_the_posed_faces() {
                 Some([1920, 1080]),
             )
             .unwrap();
-        let work = work.visible;
         let mut direct = 0.;
+        let mut projected = asset.map_triangles(&pose, |p| clip.project_point3(Vec3::from(p)));
         for face in asset.skinned_triangles() {
             let [a, b, c] = face.map(|(point, joints, weights)| {
                 let mut p = Vec3::ZERO;
@@ -174,9 +174,11 @@ fn weighted_coverage_bounds_the_posed_faces() {
                 }
                 clip.project_point3(p)
             });
+            assert_eq!(projected.next(), Some([a, b, c]));
             let span = a.max(b).max(c) - a.min(b).min(c);
             direct += ((span.x * 960.).ceil() + 2.) * ((span.y * 540.).ceil() + 2.);
         }
+        assert!(projected.next().is_none());
         assert!(
             direct as usize <= work && work < 1920 * 1080,
             "{time:?} {direct} {work}"

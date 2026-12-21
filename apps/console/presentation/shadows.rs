@@ -270,7 +270,7 @@ impl<'a> Scene<'a> {
                     Some([side; 2]),
                 )
                 .ok()?;
-            work = work.saturating_add(area.visible);
+            work = work.saturating_add(area);
         }
         Some(work)
     }
