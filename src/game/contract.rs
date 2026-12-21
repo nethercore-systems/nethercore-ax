@@ -81,7 +81,9 @@ impl Context {
         }) {
             return Err("session slots and teams do not match a declared layout");
         }
-        if self.params.len() > 32 || self.params.keys().any(|key| !valid_id(key)) {
+        if self.params.len() > crate::cartridge::MAX_PARAMS
+            || self.params.keys().any(|key| !valid_id(key))
+        {
             return Err("invalid session parameters");
         }
         Ok(())

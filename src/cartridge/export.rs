@@ -496,6 +496,10 @@ impl Build {
         &self.bytes
     }
 
+    pub fn manifest_version(&self) -> u16 {
+        u16::from_le_bytes(self.bytes[6..8].try_into().unwrap())
+    }
+
     /// The ordered declarations used to write this exact ROM. An absent
     /// schema differs from an explicitly empty action list.
     pub fn actions(&self) -> Option<&ActionSchema> {
@@ -830,6 +834,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     let Declarations {
         actions,
         titled,
+        defaults,
         manifest,
         trackers,
         streams,
@@ -905,7 +910,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         2
     };
     bytes.extend(envelope.to_le_bytes());
-    let schema = super::manifest_schema(actions.is_some(), titled);
+    let schema = super::manifest_schema(actions.is_some(), titled, defaults);
     bytes.extend(schema.to_le_bytes());
     bytes.extend(word(manifest.len())?);
     bytes.extend(word(compressed.len())?);
@@ -1137,6 +1142,7 @@ struct Declarations {
     streams: streams::Inputs,
     actions: Option<ActionSchema>,
     titled: bool,
+    defaults: bool,
     manifest: Vec<u8>,
     mesh: Vec<MeshInput>,
     scene: Vec<u8>,
@@ -1209,6 +1215,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 | "title"
                 | "entry"
                 | "duration_seconds"
+                | "default_params"
                 | "modes"
                 | "actions"
                 | "mesh"
@@ -1524,6 +1531,34 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     } else {
         None
     };
+    // The editor's test session is private. Only explicit game defaults ship.
+    let mut defaults = BTreeMap::new();
+    if let Some(item) = root.get("default_params") {
+        let table = item
+            .as_table_like()
+            .filter(|t| t.len() <= super::MAX_PARAMS)
+            .ok_or_else(|| field("default_params", "expected up to 32 integer parameters"))?;
+        for (key, value) in table.iter() {
+            let value = value
+                .as_integer()
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|_| valid_id(key))
+                .ok_or_else(|| {
+                    field(
+                        "default_params",
+                        "expected parameter IDs and signed 32-bit integers",
+                    )
+                })?;
+            defaults.insert(key, value);
+        }
+    }
+    if !defaults.is_empty() {
+        bytes.push(defaults.len() as u8);
+        for (&key, &value) in &defaults {
+            bytes.extend(bitcode::encode(&key));
+            bytes.extend(value.to_le_bytes());
+        }
+    }
     if let Some(title) = title {
         bytes.extend_from_slice(title.as_bytes());
     }
@@ -1532,6 +1567,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         atlases,
         actions,
         titled: title.is_some(),
+        defaults: !defaults.is_empty(),
         streams,
         trackers,
         manifest: bytes,

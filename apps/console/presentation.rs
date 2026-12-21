@@ -2236,7 +2236,8 @@ impl<'a> Host<'a> {
             .with_inner_size(PhysicalSize::<u32>::from(size));
         #[cfg(windows)]
         let attrs = if let Some((_, seats)) = &self.local {
-            events.listen_device_events(winit::event_loop::DeviceEvents::WhenFocused);
+            // winit already registers focused raw input. Registering again here
+            // reports attached devices as new hotplugs just after first focus.
             attrs
                 .with_active(self.offline.is_some())
                 .with_title(if let Some(p) = &self.peer {

@@ -564,6 +564,11 @@ fn agreed_start_matches_local_console() {
         fs::copy(Path::new("examples/pickup").join(file), project.join(file)).unwrap();
     }
     fs::write(root.join("idle"), [0; 4 * 44]).unwrap();
+    let session = include_str!("../examples/pickup/session.json");
+    fs::write(root.join("explicit.json"), session).unwrap();
+    let mut implicit: Value = serde_json::from_str(session).unwrap();
+    implicit["params"] = json!({});
+    fs::write(root.join("implicit.json"), implicit.to_string()).unwrap();
     let pickup = include_str!("../examples/pickup/main.luau");
     let missing = pickup.replace("draw = function()", "not_draw = function()");
     let fault = pickup.replace(
@@ -588,7 +593,7 @@ fn agreed_start_matches_local_console() {
             "run",
             "pickup.axrom",
             "--session",
-            "duel.json",
+            "implicit.json",
             "--ticks",
             "4",
             "--neutral",
@@ -604,13 +609,21 @@ fn agreed_start_matches_local_console() {
         assert_eq!(local["limits"]["updates"], 8192);
         assert_eq!(local["limits"]["consecutive_stalls"], 32);
         assert!(local["limits"].get("sync_timeout_seconds").is_none());
-        let launch = |id| {
+        // Explicitly supplying a cartridge default must not split the match.
+        let launch = |id, session| {
             let out = format!("{name}-{id}");
-            Console::launch(root, &out, 0, "duel.json", "idle", false)
+            Console::launch(root, &out, 0, session, "idle", false)
         };
-        for r in finish_pair(launch('a'), launch('b'), [0, 0], false, [exit; 2]) {
+        let a = launch('a', "implicit.json");
+        let b = launch('b', "explicit.json");
+        for r in finish_pair(a, b, [0, 0], false, [exit; 2]) {
             peer_limits(&r, "rects", u16::MAX);
             assert_eq!(r["peer"]["agreed"], true);
+            assert!(r["identity"]["context_sha256"].is_string());
+            assert_eq!(
+                r["identity"]["context_sha256"],
+                local["identity"]["context_sha256"]
+            );
             assert_eq!(r["identity"]["rom_sha256"], local["identity"]["rom_sha256"]);
             for field in ["status", "reason", "field", "phase"] {
                 assert_eq!(r[field], local[field], "{name}: {field}");

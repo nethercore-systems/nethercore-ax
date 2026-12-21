@@ -42,6 +42,25 @@ fn focused() -> Seats<u8> {
 }
 
 #[test]
+fn local_play_starts_ready_but_ignores_held_controls() {
+    let schema = ActionSchema::new(&[ax_core::input::Action {
+        name: "move",
+        kind: ActionKind::Button,
+    }])
+    .unwrap();
+    let mut seats = Seats::<u8>::local(&schema, 2, 8).unwrap();
+    seats.inside = true;
+    seats.focus(0, true, state(true, true)).unwrap();
+    for event in [key(Pressed), mouse(Pressed), key(Released), mouse(Released)] {
+        seats.device(1, 1, event).unwrap();
+    }
+    assert_eq!(pair(&mut seats, 0), ['I', 'I']);
+    seats.device(at(1), 1, key(Pressed)).unwrap();
+    seats.device(at(1), 1, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut seats, 1), ['P', 'P']);
+}
+
+#[test]
 fn one_local_seat_owns_only_space() {
     let schema = ActionSchema::new(&[ax_core::input::Action {
         name: "move",
@@ -557,7 +576,7 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
 // tick 0. P2 blocks it, drops guard and shoots back on tick 1.
 #[test]
 fn pulse_in_the_offline_launcher() {
-    use crate::launcher::{Choice, Launcher};
+    use crate::launcher::Launcher;
     use ax_core::cartridge::export::build;
     use windows::Gaming::Input::{GamepadButtons as PadKey, GamepadReading};
     crate::ax_compile_worker();
@@ -570,17 +589,11 @@ fn pulse_in_the_offline_launcher() {
         .unwrap();
     menu.select(cart.clone()).unwrap();
     std::fs::remove_file(cart).unwrap();
-    menu.event("Enter", [-1.; 2], |which| {
-        assert_eq!(which, Choice::Session);
-        Ok(Some("examples/pulse/session.json".into()))
-    })
-    .unwrap();
     assert!(!menu.paint(&budgets).unwrap().0.is_empty());
     assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
     menu.play(|menu, mut game, schema| {
-        let mut s = Seats::<u8>::new(&schema, menu.slots(), 2).unwrap();
-        s.focus(0, true, |_| unreachable!()).unwrap();
-        s.command(0, KeyCode::F8, state(false, false)).unwrap();
+        let mut s = Seats::<u8>::local(&schema, menu.slots(), 2).unwrap();
+        s.focus(0, true, state(false, false)).unwrap();
         s.pad_report(0, 1, Some(GamepadReading::default())).unwrap();
         for key in [KeyCode::KeyD, KeyCode::ArrowRight, KeyCode::Space] {
             s.device(1, 1, physical(key, Pressed)).unwrap();

@@ -133,8 +133,8 @@ impl<Id: Copy + Eq> Seats<Id> {
             return Ok(());
         }
         if self.apartment.is_none() {
-            // SAFETY: initialize only when explicitly armed on the window
-            // thread. A failed activation leaves keyboard and mouse available.
+            // SAFETY: initialize on the focused window thread. A failed
+            // activation leaves keyboard and mouse available.
             if unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.is_err() {
                 self.pads_unavailable = true;
                 return Ok(());
@@ -159,7 +159,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             }
         }
         // A list index can change at hotplug. Keep every existing assignment
-        // by controller identity. Only an explicit F8 can fill an empty seat.
+        // by controller identity. After startup, F8 fills vacant seats.
         if join && let Some(list) = connected {
             let first = self.layout.desktop_seats();
             for i in 0..list.Size().unwrap_or(0) {

@@ -29,7 +29,7 @@ and rust walls above the globes. Use interior colors, not exact edge or
 lighting bytes. At tick 179 moving/frame-2.raw keeps the left camera fixed
 but changes the right camera. Both views show the new progress and winner.
 For live play use ax-devkit play source play1,
-release controls, focus the window, press F8, then Space and right mouse.
+release controls, focus the window, then use Space and right mouse.
 
 Framing a view
 

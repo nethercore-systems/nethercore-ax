@@ -68,7 +68,8 @@ def rig(doc, view):
 def project(source, packed, edited=False, *, green=None, animated=False, extra_count=None, hidden=False):
     source.mkdir()
     name = 'mesh.glb' if packed else 'mesh.gltf'
-    (source/'ax.toml').write_text(f'mesh_source="{name}"\n'+(PICKUP/'ax.toml').read_text(), newline='\n')
+    manifest = Path('tests/support/pickup.toml').read_text()
+    (source/'ax.toml').write_text(f'mesh_source="{name}"\n'+manifest, newline='\n')
     draw = ANIMATED_DRAW if animated else DRAW
     (source/'main.luau').write_text((PICKUP/'main.luau').read_text().split('    draw = function()')[0]+draw, newline='\n')
     data, views, accessors, images = bytearray(), [], [], []

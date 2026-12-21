@@ -1,0 +1,8 @@
+# Shared schema 2 reference for byte-level cartridge and graphics checks.
+contract = 1
+entry = "main.luau"
+mesh = "pickup"
+actions = [["move", "button"]]
+
+[modes]
+pickup-duel = [[2], [2, 1, 1]]

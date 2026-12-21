@@ -61,7 +61,7 @@ pub const EXAMPLES: &[Example] = &[
     Example {
         name: "pickup",
         capability: "Local play",
-        description: "Playable (Windows GPU): focus with pointer inside, release both controls, press F8. Hold Space (1) or right mouse (2) to race. A pickup scores one point. Release both, press together, release to restart.",
+        description: "Focus the game window. Hold Space (1) or right mouse (2) to race. A pickup scores one point. Release both, press together, release to restart.",
         window: true,
         files: &[
             ("ax.toml", include_bytes!("../../examples/pickup/ax.toml")),
@@ -105,7 +105,7 @@ pub const EXAMPLES: &[Example] = &[
     Example {
         name: "room",
         capability: "3D room",
-        description: "Press F8 with both controls released. Hold Space or right mouse to orbit each view. First to reach the target wins.",
+        description: "Hold Space or right mouse to orbit each view. First to reach the target wins.",
         window: true,
         files: &[
             ("ax.toml", include_bytes!("../../examples/pickup/room.toml")),
@@ -136,7 +136,7 @@ pub const EXAMPLES: &[Example] = &[
     Example {
         name: "riders",
         capability: "2D race",
-        description: "Release both controls and press F8. Hold Space or right mouse to race to the gate. Restart for another race.",
+        description: "Hold Space or right mouse to race to the gate. Restart for another race.",
         window: true,
         files: &[
             (
@@ -165,7 +165,7 @@ pub const EXAMPLES: &[Example] = &[
     Example {
         name: "flight",
         capability: "3D race",
-        description: "Release both controls and press F8. Hold Space or right mouse to move the kites and race. Restart to reset.",
+        description: "Hold Space or right mouse to move the kites and race. Restart to reset.",
         window: true,
         files: &[
             (
@@ -210,7 +210,7 @@ pub const EXAMPLES: &[Example] = &[
     Example {
         name: "pulse",
         capability: "Inputs",
-        description: "Pulse: F8 to join. P1 WASD to steer, arrows to aim, Space to fire, E to guard. P2 pad sticks, South and East. Test dodge or bank. Hear the engine move and the shot ring off the rail.",
+        description: "Pulse. P1 WASD to steer, arrows to aim, Space to fire, E to guard. P2 pad sticks, South and East. Test dodge or bank. Hear the engine move and the shot ring off the rail.",
         window: cfg!(windows),
         files: &[
             ("ax.toml", include_bytes!("../../examples/pulse/ax.toml")),
@@ -250,7 +250,7 @@ pub const EXAMPLES: &[Example] = &[
     Example {
         name: "winch",
         capability: "Articulated models",
-        description: "Release both controls and press F8. Press Space or right mouse as your marker crosses white. Closest drop wins.",
+        description: "Press Space or right mouse as your marker crosses white. Closest drop wins.",
         window: true,
         files: &[
             ("ax.toml", include_bytes!("../../examples/winch/ax.toml")),
@@ -280,7 +280,7 @@ pub const EXAMPLES: &[Example] = &[
     Example {
         name: "cue",
         capability: "Soundtrack",
-        description: "Cue Desk. Release the controls and press F8. Tap Space as the square crosses white. A second player on this computer uses right mouse. Tap after the last beat to play again. Test encore for a late note across the music loop.",
+        description: "Cue Desk. Tap Space as the square crosses white. A second player on this computer uses right mouse. Tap after the last beat to play again. Test encore for a late note across the music loop.",
         window: cfg!(windows),
         files: &[
             ("ax.toml", include_bytes!("../../examples/cue/ax.toml")),

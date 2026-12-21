@@ -694,21 +694,21 @@ pub(super) fn execute<'a>(
     run.requested = ticks;
     run.limits["timeout_seconds"] = json!(ticks.map(|t| timed_run_timeout(t).as_secs()));
     let mut locals = None;
-    let (wire, installation, owners, hash) = if let Some(expected) = receive {
+    let (wire, installation, owners) = if let Some(expected) = receive {
         let invite = room::receive_code()?;
-        let (wire, (installation, owners, hash)) = invite.receive(
+        let (wire, (installation, owners)) = invite.receive(
             &ax_core::cartridge::budget::Packages::default(),
             owner,
             &room::Stop::default(),
             |preview, _| Ok(preview.owner == owner && files::hex(&preview.digest) == expected),
             |preview, rom| {
                 let installation = preview.admit(budgets, &rom)?;
-                Ok((installation, preview.owners, preview.hash))
+                Ok((installation, preview.owners))
             },
         )?;
-        (wire, installation, Some(owners), hash)
+        (wire, installation, Some(owners))
     } else {
-        let (context, hash) = input::session(session.unwrap())?;
+        let context = input::session(session.unwrap())?;
         let owners = owner_list
             .map(|list| seat_owners(list, context.teams.len()))
             .transpose()?;
@@ -749,7 +749,7 @@ pub(super) fn execute<'a>(
             let wire = Wire::open(dir, remotes, port, host, join)?;
             (wire, load(budgets, files::open(path, "rom")?, &context)?)
         };
-        (wire, installation, owners, hash)
+        (wire, installation, owners)
     };
     if let Some(transport) = wire.transport() {
         run.identity["transport"] = json!(transport);
@@ -757,7 +757,7 @@ pub(super) fn execute<'a>(
     if let Some(ids) = &owners {
         locals = Some(local_seats(ids, wire.local.peer));
     }
-    run.identity["context_sha256"] = json!(hash);
+    run.identity["context_sha256"] = json!(input::context_hash(installation.context()));
     let samples = if let Some((schema, input, count)) = recording {
         let source = input::script_schema(schema, installation.schema())?;
         let width = locals.as_ref().map_or(1, Vec::len);

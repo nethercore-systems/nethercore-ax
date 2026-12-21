@@ -108,12 +108,17 @@ impl<'a> Installation<'a> {
             .actions()
             .map_err(|e| e.to_string())?
             .ok_or("missing action schema")?;
+        let context = rom.resolve_params(context).into_owned();
         Ok(Self {
             cart,
-            context: context.clone(),
+            context,
             schema,
             digest,
         })
+    }
+    /// The exact settings offered to peers and passed to Game, including cartridge defaults.
+    pub fn context(&self) -> &Context {
+        &self.context
     }
     pub fn schema(&self) -> &ActionSchema {
         &self.schema

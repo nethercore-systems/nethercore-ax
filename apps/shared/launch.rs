@@ -59,7 +59,6 @@ pub const WINDOW: usize = 3;
 // tick. With a window of one, GGRS stalls even on consecutive on-time rows.
 pub const REPLAY_WINDOWS: std::ops::RangeInclusive<usize> = 2..=ax_core::MAX_PREDICTION;
 pub const INPUT_DELAY: usize = 0;
-pub const MANIFEST_VERSION: u16 = 2;
 
 pub fn file_hash(file: fs::File) -> io::Result<sha2::digest::Output<Sha256>> {
     let mut reader = ax_core::peer::Hashed(file, Sha256::new());
@@ -163,13 +162,14 @@ Timed --split-kbm accepts 1-{LIVE_TICKS}. DevKit play stops after {PLAY_TICKS} t
 and local seats. For a timed window on Windows, run this from stage
   ax-console window game.axrom --session session.json --ticks {PLAY_TICKS} --split-kbm --out live
 
-For longer Windows play, run ax-console game.axrom from stage. In the launcher
-choose session.json and Play. Focus the window with the pointer inside.
-Release controls and press F8 to join. For 1-5 buttons alone use Space,
+For longer Windows play, run ax-console game.axrom and choose Play locally.
+The ROM is the only game file needed. Controls start on focus. Release any
+held controls before playing. For 1-5 buttons alone use Space,
 E, Q, F, R (P1) and right, left, middle, side mouse buttons (P2). Otherwise
 P1 shares keyboard/mouse. WASD and arrows drive the first two vectors.
 Standard gamepads fill remaining seats first. Scalars need a pad per seat.
-See the launcher for bindings.
+Choose Controls in the launcher for bindings. F8 reconnects missing devices.
+In an invited multiplayer room, press F8 when ready to start.
 F11 toggles fullscreen. F10 alternates integer and fractional scaling
 for games that use a logical canvas. The 3D scene uses native pixels.
 

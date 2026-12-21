@@ -2,6 +2,7 @@ contract = 1
 entry = "main.luau"
 mesh = "pickup"
 actions = [["move", "button"]]
+default_params = { spawn_distance = 60 }
 
 [modes]
 pickup-duel = [[2], [2, 1, 1]]

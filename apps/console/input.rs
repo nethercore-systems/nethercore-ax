@@ -75,15 +75,15 @@ pub fn parse<T: de::DeserializeOwned>(bytes: &[u8], field: &'static str) -> Resu
     serde_json::from_slice(bytes).map_err(|_| Failure::input("invalid_json", field))
 }
 
-pub fn session(file: &str) -> Result<(Context, String)> {
+pub fn session(file: &str) -> Result<Context> {
     session_bytes(&files::bytes(file, "session", JSON_LIMIT)?)
 }
 
-pub fn session_bytes(bytes: &[u8]) -> Result<(Context, String)> {
+pub fn session_bytes(bytes: &[u8]) -> Result<Context> {
     checked_session(parse(bytes, "session")?)
 }
 
-pub(super) fn checked_session(s: Session) -> Result<(Context, String)> {
+pub(super) fn checked_session(s: Session) -> Result<Context> {
     let n = usize::from(s.player_count);
     if !(1..=MAX_SLOTS).contains(&n) {
         return Err(Failure::input("invalid_roster", "session.player_count"));
@@ -105,17 +105,19 @@ pub(super) fn checked_session(s: Session) -> Result<(Context, String)> {
     if s.slots.iter().copied().ne(1..=s.player_count) {
         return Err(Failure::input("invalid_roster", "session.slots"));
     }
-    let hash = files::hash(&serde_json::to_vec(&s).unwrap());
-    Ok((
-        Context {
-            version: s.version,
-            mode: s.mode,
-            teams: s.teams,
-            seed: s.seed,
-            params: s.params,
-        },
-        hash,
-    ))
+    Ok(Context {
+        version: s.version,
+        mode: s.mode,
+        teams: s.teams,
+        seed: s.seed,
+        params: s.params,
+    })
+}
+
+// The original session bytes remain part of the replay. Compare the resolved
+// settings only after the cartridge has supplied any omitted parameters.
+pub fn context_hash(resolved: &Context) -> String {
+    files::hash(&serde_json::to_vec(&Session::from(resolved)).unwrap())
 }
 
 // Require named JSON fields. A derived struct also accepts a positional array.

@@ -131,7 +131,7 @@ impl Game {
             Installation::staged(budgets, &rom, context).map_err(direct::admission)?;
         let game = Self {
             title: title(&installation),
-            context: context.clone(),
+            context: installation.context().clone(),
             owners: owners.to_vec(),
             digest: installation.rom_sha256().try_into().unwrap(),
             rom: Arc::new(rom),
@@ -154,7 +154,6 @@ pub(crate) struct Preview {
     pub bytes: usize,
     pub digest: [u8; 32],
     pub context: Context,
-    pub hash: String,
     pub owners: Vec<u8>,
     pub owner: u8,
     pub peers: Vec<Ipv4Addr>,
@@ -173,6 +172,9 @@ impl Preview {
             Installation::staged(budgets, bytes, &self.context).map_err(direct::admission)?;
         if installation.rom_sha256() != self.digest || title(&installation) != self.title {
             return Err(Failure::input("changed_rom", "rom"));
+        }
+        if installation.context() != &self.context {
+            return Err(invalid());
         }
         Ok(installation)
     }
@@ -428,7 +430,7 @@ impl Invite {
             owners,
             peers,
         } = input::parse(&card, "offer")?;
-        let (context, hash) = input::checked_session(session)?;
+        let context = input::checked_session(session)?;
         let here = usize::from(owner);
         if !(1..=MAX_PACKAGED_BYTES).contains(&bytes)
             || !direct::valid_owners(&owners, context.teams.len())
@@ -457,7 +459,6 @@ impl Invite {
             bytes,
             digest,
             context,
-            hash,
             owners,
             owner,
             peers,
@@ -513,8 +514,7 @@ fn changed_offer_stops_before_pairing_and_allows_retry() {
         .unwrap()
         .publish(&file)
         .unwrap();
-    let (context, _) =
-        input::session_bytes(&std::fs::read(root.join("session.json")).unwrap()).unwrap();
+    let context = input::session_bytes(&std::fs::read(root.join("session.json")).unwrap()).unwrap();
     let budget = crate::Budgets::new(32 << 20);
     let (game, _installation) = Game::read(
         &budget,
