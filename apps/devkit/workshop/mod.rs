@@ -364,8 +364,15 @@ impl Fit {
 struct Placement<'a> {
     parts: Vec<(surface::Uploaded<'a>, Reservation<'a>)>,
     groups: Vec<ax_core::cartridge::Placement>,
+    _group_memory: Reservation<'a>,
     count: usize,
     fit: Fit,
+}
+
+fn staging_bytes(count: usize) -> usize {
+    count.saturating_mul(
+        size_of::<Draw>() + size_of::<Surface>() + size_of::<(usize, usize, MeshOrder)>(),
+    )
 }
 
 fn placement<'a>(
@@ -381,7 +388,38 @@ fn placement<'a>(
     let mut count = 0;
     // Cache each referenced mesh's bounds once even if many nodes share it.
     let mut bounds = vec![None; asset.parts.len()];
-    for group in &asset.groups {
+    let placements = asset.placements();
+    // A group always needs at least one instance. Refuse an unrenderable
+    // preview before expanding a compact directory into editor transforms.
+    if staging_bytes(placements.len()) > budgets.remaining(Pool::Temporary) {
+        return Err("mesh_staging".into());
+    }
+    let memory = budgets
+        .reserve(
+            Pool::Resident,
+            placements.len() * size_of::<ax_core::cartridge::Placement>(),
+        )
+        .map_err(|_| "placement budget")?;
+    let mut groups = Vec::new();
+    groups
+        .try_reserve_exact(placements.len())
+        .map_err(|_| "placement allocation")?;
+    groups.extend(placements);
+    if groups.iter().any(|g| g.joint.is_some()) {
+        let rig = asset.parts[0].skin.ok_or("Missing attachment rig")?;
+        let _pose = budgets
+            .reserve(Pool::Resident, rig.joint_count() * 64)
+            .map_err(|_| "pose budget")?;
+        let mut rest = vec![[0.; 16]; rig.joint_count()];
+        rig.sample(None, &mut rest)?;
+        for group in &mut groups {
+            if let Some(joint) = group.joint {
+                group.world =
+                    Affine3A::from_mat4(Mat4::from_cols_array(&rest[joint])).to_cols_array();
+            }
+        }
+    }
+    for group in &groups {
         let (a, b) = *bounds[group.parts.start].get_or_insert_with(|| {
             asset.parts[group.parts.clone()].iter().fold(
                 (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
@@ -436,7 +474,8 @@ fn placement<'a>(
     prepared?;
     Ok(Placement {
         parts,
-        groups: asset.groups.clone(),
+        groups,
+        _group_memory: memory,
         fit,
         count,
     })
@@ -942,9 +981,7 @@ impl App {
             let buffers = count
                 .saturating_mul(size_of::<Draw>() + size_of::<Surface>())
                 .saturating_add(size_of_val(pose));
-            let staging =
-                buffers
-                    .saturating_add(count.saturating_mul(size_of::<(usize, usize, MeshOrder)>()));
+            let staging = staging_bytes(count).saturating_add(size_of_val(pose));
             let Ok(_staging) = budgets.reserve(Pool::Temporary, staging) else {
                 return Ok(None);
             };
@@ -965,7 +1002,13 @@ impl App {
             let mut emit = |index: usize, base: Mat4, rgb: Option<u32>, selected: bool| {
                 let placement = &assets[index];
                 for group in &placement.groups {
-                    let world = base * Mat4::from(Affine3A::from_cols_array(&group.world));
+                    let local = group
+                        .joint
+                        .and_then(|j| pose.get(j))
+                        .map(Mat4::from_cols_array)
+                        .unwrap_or_else(|| Mat4::from(Affine3A::from_cols_array(&group.world)));
+                    let world = base * local;
+                    let pose = if group.joint.is_some() { &[][..] } else { pose };
                     if !(clip * world).is_finite() {
                         continue;
                     }
@@ -1085,13 +1128,14 @@ impl App {
                     for batch in indices.chunk_by(|&(a, i, a_order), &(b, j, b_order)| {
                         let left = &assets[a].parts[i].0;
                         let right = &assets[b].parts[j].0;
-                        pose.is_empty()
+                        (pose.is_empty() || (!left.weighted && !right.weighted))
                             && a_order == b_order
                             && left.renderer == right.renderer
                             && left.mesh.same_bindings(&right.mesh)
                     }) {
                         let (id, part, order) = batch[0];
                         let part = &assets[id].parts[part].0;
+                        let pose = if part.weighted { pose } else { &[][..] };
                         let end = start + batch.len();
                         pass.draw(
                             &part.renderer,

@@ -19,6 +19,7 @@ pub use coverage::Footprint;
 
 pub struct Uploaded<'a> {
     pub renderer: MeshRenderer,
+    pub weighted: bool,
     pub mesh: Mesh,
     pub footprint: Footprint<'a>,
     image_alpha: Option<Rc<LayerAlpha<'a>>>,
@@ -449,7 +450,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
     where
         'b: 'm,
     {
-        let skin = if asset.skin.is_some() {
+        let skin = if asset.has_weights() {
             self.skin
         } else {
             Skinning::Static
@@ -608,6 +609,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             ));
         }
         Ok(Uploaded {
+            weighted: asset.has_weights(),
             renderer,
             mesh,
             footprint,

@@ -299,13 +299,50 @@ struct Retained<'a> {
     part: surface::Uploaded<'a>,
 }
 
-impl Retained<'_> {
+impl<'a> Retained<'a> {
     fn joints(&self) -> usize {
-        self.skin.map_or(0, |s| s.joint_count())
+        self.skin
+            .filter(|_| self.part.weighted)
+            .map_or(0, |s| s.joint_count())
     }
 
-    fn shares_pose(&self) -> bool {
-        self.skin_part.is_some_and(|part| part > 0)
+    // One motion per submission, even when the first primitive is a prop
+    // or occurs more than once. Both planning and recording walk VM order.
+    fn placement(&self, next: &mut usize) -> Result<(Option<Skin<'a>>, Option<usize>)> {
+        let Some(skin) = self.skin else {
+            return Ok((None, None));
+        };
+        let mut links = skin.placements();
+        if links.len() == 0 {
+            let first = self.skin_part.unwrap_or(0) == 0;
+            return Ok((first.then_some(skin), None));
+        }
+        let first = *next == 0;
+        let (_, joint) = links
+            .nth(*next)
+            .filter(|(part, _)| self.skin_part == Some(*part))
+            .ok_or_else(|| fault("rig_placement"))?;
+        *next = if links.len() == 0 { 0 } else { *next + 1 };
+        Ok((first.then_some(skin), joint))
+    }
+
+    fn transform(
+        &self,
+        draw: &MeshDraw,
+        palettes: &[[f32; 16]],
+        start: usize,
+    ) -> (Vec3, glam::Mat3) {
+        let origin = Vec3::from(draw.offset);
+        let basis = glam::Mat3::from_cols_array(&draw.basis);
+        if self.skin.is_some() && !self.part.weighted {
+            let joint = Mat4::from_cols_array(&palettes[start]);
+            (
+                origin + basis * joint.w_axis.truncate(),
+                basis * glam::Mat3::from_mat4(joint),
+            )
+        } else {
+            (origin, basis)
+        }
     }
 
     fn compatible(&self, other: &Self) -> bool {
@@ -943,9 +980,14 @@ impl<'a> Scene<'a> {
     }
 
     fn compatible(&self, a: &Command<'_>, b: &Command<'_>) -> bool {
+        let first = &self.assets[a.draw.asset];
         a.order == b.order
-            && (a.draw.asset == b.draw.asset
-                || self.assets[a.draw.asset].compatible(&self.assets[b.draw.asset]))
+            && if a.draw.asset == b.draw.asset {
+                !first.part.weighted
+                    || a.palette_start as usize + first.joints() == b.palette_start as usize
+            } else {
+                first.compatible(&self.assets[b.draw.asset])
+            }
     }
 
     fn prepare_views<'v>(
@@ -982,9 +1024,11 @@ impl<'a> Scene<'a> {
                 cluster_build += start.elapsed();
             }
             let start = commands.len();
+            let mut next = 0;
             for draw in &view.meshes {
                 let retained = &self.assets[draw.asset];
-                if let Some(skin) = retained.skin.filter(|_| !retained.shares_pose()) {
+                let (sample, joint) = retained.placement(&mut next)?;
+                if let Some(skin) = sample {
                     let pose = &mut palettes[cursor..cursor + skin.joint_count()];
                     cursor += pose.len();
                     match draw.motion {
@@ -1003,11 +1047,10 @@ impl<'a> Scene<'a> {
                     }
                     .map_err(|_| unsupported("pose_range"))?;
                 }
-                // The VM expands a placement into consecutive parts in ROM order.
-                let palette_start = cursor - retained.joints();
-                let pose = &palettes[palette_start..cursor];
-                let origin = draw.offset.into();
-                let basis = glam::Mat3::from_cols_array(&draw.basis);
+                let palette_start =
+                    cursor - retained.skin.map_or(0, |s| s.joint_count()) + joint.unwrap_or(0);
+                let pose = &palettes[palette_start..][..retained.joints()];
+                let (origin, basis) = retained.transform(draw, &palettes, palette_start);
                 let coverage = retained
                     .part
                     .footprint
@@ -1079,6 +1122,7 @@ impl<'a> Scene<'a> {
     fn instances(
         &self,
         commands: &[Command<'_>],
+        palettes: &[[f32; 16]],
         extended: bool,
     ) -> Result<(Vec<Draw>, Vec<Surface>)> {
         let mut draws = Vec::with_capacity(commands.len());
@@ -1086,7 +1130,8 @@ impl<'a> Scene<'a> {
         for command in commands {
             let draw = command.draw;
             let retained = &self.assets[draw.asset];
-            let offset = Vec3::from(draw.offset);
+            let (offset, basis) =
+                retained.transform(draw, palettes, command.palette_start as usize);
             let s = draw.color_surface();
             if !s.glow.is_finite() || s.glow < 0. {
                 return Err(fault("material"));
@@ -1124,7 +1169,7 @@ impl<'a> Scene<'a> {
                 surfaces.push(retained.part.draw_surface(surface));
                 Draw::at(offset, material)
             };
-            placed.basis = draw.basis;
+            placed.basis = basis.to_cols_array();
             draws.push(placed);
         }
         Ok((draws, surfaces))
@@ -1167,7 +1212,7 @@ impl<'a> Scene<'a> {
             let (visible_commands, rest) = commands.split_at(view.meshes.len());
             commands = rest;
             let mut streams = MeshStreams::default();
-            let (draws, surfaces) = self.instances(visible_commands, extended)?;
+            let (draws, surfaces) = self.instances(visible_commands, &plan.palettes, extended)?;
             streams.upload(device, &draws, &surfaces);
             let mut batches =
                 visible_commands
@@ -1398,6 +1443,7 @@ impl<'a> Scene<'a> {
             streams += bytes;
             largest_stream = largest_stream.max(bytes);
             let mut stride = None;
+            let mut next = 0;
             for d in &view.meshes {
                 let retained = self
                     .assets
@@ -1407,8 +1453,8 @@ impl<'a> Scene<'a> {
                 if stride.replace(joints) != Some(joints) {
                     view_uploads += 1;
                 }
-                if !retained.shares_pose() {
-                    palette_bytes += joints * 64;
+                if let (Some(skin), _) = retained.placement(&mut next)? {
+                    palette_bytes += skin.joint_count() * 64;
                 }
             }
         }

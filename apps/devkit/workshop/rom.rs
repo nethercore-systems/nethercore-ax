@@ -386,20 +386,6 @@ impl<'a> Model<'a> {
                 poses.push(pose);
             }
         }
-        let fit = if asset.is_model && m.skin.is_none() {
-            None
-        } else {
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
-            for part in &asset.parts {
-                let [a, b] = part.displayed_bounds(&poses, budgets)?;
-                lo = lo.min(a.into());
-                hi = hi.max(b.into());
-            }
-            let mut fit = super::Fit::new([lo.to_array(), hi.to_array()]);
-            fit.extent = fit.extent.max(arithmetic_extent);
-            Some(fit)
-        };
         let mut placement = placement(
             device,
             queue,
@@ -408,6 +394,48 @@ impl<'a> Model<'a> {
             asset,
             ax_graphics::Skinning::Animated,
         )?;
+        let fit = if asset.is_model && m.skin.is_none() {
+            None
+        } else {
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            // Fit the occupied geometry, including every attachment at each
+            // sampled time. Scan a linked part's vertices only once.
+            let mut bounds = vec![None; asset.parts.len()];
+            for group in &placement.groups {
+                for i in group.parts.clone() {
+                    let [a, b] = if let Some(pair) = bounds[i] {
+                        pair
+                    } else {
+                        let sample = if group.joint.is_some() {
+                            &[][..]
+                        } else {
+                            &poses
+                        };
+                        let pair = asset.parts[i]
+                            .displayed_bounds(sample, budgets)?
+                            .map(Vec3::from);
+                        bounds[i] = Some(pair);
+                        pair
+                    };
+                    if let Some(joint) = group.joint {
+                        for pose in &poses {
+                            let m = glam::Mat4::from_cols_array(&pose[joint]);
+                            let center = m.transform_point3((a + b) * 0.5);
+                            let radius = m.abs().transform_vector3((b - a) * 0.5);
+                            lo = lo.min(center - radius);
+                            hi = hi.max(center + radius);
+                        }
+                    } else {
+                        lo = lo.min(a);
+                        hi = hi.max(b);
+                    }
+                }
+            }
+            let mut fit = super::Fit::new([lo.to_array(), hi.to_array()]);
+            fit.extent = fit.extent.max(arithmetic_extent);
+            Some(fit)
+        };
         if let Some(fit) = fit {
             placement.fit = fit;
         }

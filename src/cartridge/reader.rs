@@ -112,6 +112,18 @@ impl ModelData {
         let start = offset + part * 4;
         u32::from_le_bytes(self.bytes[start..start + 4].try_into().unwrap())
     }
+
+    pub(crate) fn link_offset(&self, skin: super::Skin<'_>) -> usize {
+        skin.links.as_ptr().addr() - self.bytes.as_ptr().addr()
+    }
+
+    pub(crate) fn linked_parts(
+        &self,
+        offset: usize,
+        count: usize,
+    ) -> impl Iterator<Item = usize> + '_ {
+        super::skin::placements(&self.bytes[offset..offset + count * 8]).map(|(part, _)| part)
+    }
 }
 
 /// Asset ordinal shared by the Game catalog and the confirmed mixer.
@@ -1020,6 +1032,12 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let table = models.as_ref().map_or(&[][..], |m| m.bytes.as_slice());
             let mut rig_end = 0;
             for (start, group) in groups(count, model_directory(table)) {
+                if let Some(rig) = group.and_then(|m| m.rig) {
+                    rig.check_geometry(|i| {
+                        part_range(first, &rest, start + i).1.skin_version == 11
+                    })
+                    .map_err(|e| invalid(model_at, e))?;
+                }
                 for i in 0..group.map_or(1, |m| m.parts) {
                     let index = start + i;
                     let part = raw_part(&mesh, &[], first, &rest, index)

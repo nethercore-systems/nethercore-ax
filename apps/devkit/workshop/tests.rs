@@ -4192,6 +4192,13 @@ fn placed_viewport() -> Result<()> {
             ]
         } else if app.state.get::<bool>("assets")? {
             [center - h / 10, center + h / 10].map(|x| (x, top + h / 2))
+        } else if model.is_some_and(|m| m.placement.groups.iter().any(|g| g.joint.is_some())) {
+            // Flight: two diamonds at ±3/16, rest Y=0 and half-Rise Y=1/8.
+            // Fit spans x ±1/4 and y [-1/8, 3/16], centered at y=1/32.
+            [
+                (center - h * 28 / 100, top + h * 54 / 100),
+                (center + h * 28 / 100, top + h * 37 / 100),
+            ]
         } else if model.is_some_and(|m| m.placement.parts.len() > 1) {
             // Winch's hanging crate and crane base are separate child meshes.
             [
@@ -4259,6 +4266,61 @@ fn placed_viewport() -> Result<()> {
         for (channel, expected) in unlit.into_iter().zip([187, 77, 65, 255]) {
             assert!(channel.abs_diff(expected) <= 1, "{unlit:?}");
         }
+    }
+    {
+        // The same Flight mesh is both a weighted kite and two rigid wings.
+        // A prop comes first. Only the weighted kite uses the offset bind.
+        let flight = scratch.0.join("flight");
+        crate::examples::EXAMPLES
+            .iter()
+            .find(|e| e.name == "flight")
+            .unwrap()
+            .copy(&flight)?;
+        let kite = flight.join("kite/mesh.gltf");
+        let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&kite)?)?;
+        doc["animations"].as_array_mut().unwrap().truncate(1);
+        doc["nodes"] = serde_json::json!([
+            {"mesh":0, "translation":[-0.1875,0,0]},
+            {"name":"pivot", "children":[0,3]},
+            {"mesh":0, "skin":0},
+            {"mesh":0, "translation":[0.1875,0,0]}
+        ]);
+        doc["scenes"][0]["nodes"] = serde_json::json!([2, 1]);
+        fs::write(&kite, doc.to_string())?;
+        let mut bin = fs::read(kite.with_extension("bin"))?;
+        bin[180..184].copy_from_slice(&(-0.0625f32).to_le_bytes());
+        fs::write(kite.with_extension("bin"), &bin)?;
+        let cart = flight.join("flight.axrom");
+        crate::devkit::Job::export(&flight, &cart)?.publish()?;
+        let model = inspector
+            .preview(Some(&cart), |asset| {
+                let short = Budgets::new(staging_bytes(3) - 1);
+                let error = placement(
+                    &device,
+                    &queue,
+                    usage,
+                    &short,
+                    asset,
+                    ax_graphics::Skinning::BindPose,
+                )
+                .err();
+                assert_eq!(error.as_deref(), Some("mesh_staging"));
+                assert_eq!(short.usage(Pool::Resident).peak, 0);
+                load(asset)
+            })?
+            .unwrap();
+        assert_eq!(model.placement.parts.len(), 2);
+        assert_eq!(model.placement.count, 3);
+        inspector.click("model")?;
+        let rest = sample_view(&inspector, &[], SIZE, Some(&model))?;
+        inspector.click("pose")?;
+        let raised = sample_view(&inspector, &[], SIZE, Some(&model))?;
+        assert!(rest[0][0] > rest[1][0].saturating_add(40), "{rest:?}");
+        assert_eq!(rest, [raised[1], raised[0]]);
+        bin[48] = 1;
+        fs::write(kite.with_extension("bin"), bin)?;
+        let error = crate::devkit::Job::export(&flight, &cart).err().unwrap();
+        assert!(error.to_string().contains("joint index"), "{error}");
     }
     let mut samples = Vec::new();
     for path in room_roms(&detached.0)? {

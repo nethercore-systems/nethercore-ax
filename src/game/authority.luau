@@ -799,6 +799,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
             if source then table.move(source, 1, 4, 28, entry) end
             meshes[#meshes + 1] = entry
             if rest or asset[4] then entry[0] = rest or asset[4] end
+            if asset[0] then entry[-2] = asset[0] end
             if rest and rest.parents > (meshes.parents or 0) then meshes.parents = rest.parents end
             meshes[0] += if rest then rest.parts else asset[4] or 1
         end,

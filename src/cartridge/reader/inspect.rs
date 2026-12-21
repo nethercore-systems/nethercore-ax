@@ -85,8 +85,11 @@ pub fn inspect_mesh(
                     "slots": m.materials.slots().collect::<Vec<_>>(),
                 });
             }
-            if m.rig.is_some() {
+            if let Some(rig) = m.rig {
                 models[id]["skin"] = json!(m.first + 1);
+                if !rig.links.is_empty() {
+                    models[id]["placements"] = json!(rig.placements().len());
+                }
                 continue;
             }
             let mut instances = 0u64;

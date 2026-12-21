@@ -88,6 +88,11 @@ impl<'a> StaticMesh<'a> {
         self.stride == SMOOTH || self.has_surface()
     }
 
+    /// A rigid prop uses its rig for the instance transform only.
+    pub fn has_weights(&self) -> bool {
+        matches!(self.stride, SKINNED | SKIN_SURFACE)
+    }
+
     pub fn has_surface(&self) -> bool {
         matches!(self.stride, SURFACE | SKIN_SURFACE)
     }
@@ -126,7 +131,10 @@ impl<'a> StaticMesh<'a> {
 
     /// Indexed skin corners in the same order and layout used by the vertex shader.
     pub fn skinned_triangles(&self) -> impl Iterator<Item = [SkinCorner; 3]> + '_ {
-        self.skin.into_iter().flat_map(|_| self.faces(skin_corner))
+        self.skin
+            .filter(|_| self.has_weights())
+            .into_iter()
+            .flat_map(|_| self.faces(skin_corner))
     }
 
     /// The same indexed faces after applying one sampled skin palette.
@@ -145,9 +153,11 @@ impl<'a> StaticMesh<'a> {
         group: Option<super::model::Model<'a>>,
         part: usize,
     ) -> Result<Self, &'static str> {
-        let linked = matches!(self.stride, SKINNED | SKIN_SURFACE) && self.skin.is_none();
         let rig = group.and_then(|m| m.rig);
-        if linked != rig.is_some() || (group.is_some() && self.skin.is_some()) {
+        let shared = self.has_weights() && self.skin.is_none();
+        if (shared != rig.is_some() && rig.is_none_or(|s| s.links.is_empty()))
+            || (group.is_some() && self.skin.is_some())
+        {
             return Err("skin and model primitive do not match");
         }
         if let Some(skin) = rig {
@@ -163,7 +173,7 @@ impl<'a> StaticMesh<'a> {
     }
 
     pub(super) fn validate_weights(&self) -> Result<(), &'static str> {
-        if let Some(skin) = self.skin {
+        if let Some(skin) = self.skin.filter(|_| self.has_weights()) {
             skin.validate_vertices(self.vertices().chunks_exact(self.stride))?;
         }
         Ok(())
@@ -209,8 +219,11 @@ impl<'a> StaticMesh<'a> {
         poses: &[Vec<[f32; 16]>],
         budgets: &Budgets,
     ) -> Result<[[f32; 3]; 2], &'static str> {
-        let joints = self.skin.map_or(0, |s| s.joint_count());
-        if matches!(self.stride, SKINNED | SKIN_SURFACE) != (joints != 0)
+        let joints = self
+            .skin
+            .filter(|_| self.has_weights())
+            .map_or(0, |s| s.joint_count());
+        if self.has_weights() != (joints != 0)
             || poses.is_empty() != (joints == 0)
             || poses.iter().any(|p| p.len() != joints)
         {

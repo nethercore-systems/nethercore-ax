@@ -547,6 +547,53 @@ return {init=function() end, update=function() end, draw=draw}
     };
     let b = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&b);
+    if parts == 3 {
+        // Exercise admission after the checksum, including a reference to
+        // the wrist's inverse bind instead of the unbound attachment row.
+        let good = fs::read(&cart).unwrap();
+        let at = good.len() - c.inspect()["models"]["stored"].as_u64().unwrap() as usize;
+        let raw = zstd::stream::decode_all(&good[at + 4..good.len() - 32]).unwrap();
+        for (offset, value, reason) in [
+            (28, 23u32, "placement table"),
+            (32, 1, "placement order"),
+            (40, 2, "placement order"),
+            (44, 0, "vertex layout"),
+            (52, 3, "attachment joint"),
+            (52, u32::MAX, "attachment joint"),
+        ] {
+            let mut directory = raw.clone();
+            directory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            let mut bytes = good[..at + 4].to_vec();
+            bytes.extend(frame::encode(&directory, 1));
+            bytes.extend(Sha256::digest(&bytes[at..]));
+            let error = slot.read_rom(&bytes[..], None).unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(b.usage(Resident).live, 0);
+        }
+        // A highly compressible row can refer to the same prop many times.
+        // Inspection must retain the directory, not a transform per reference.
+        let copies = 1 << 18;
+        let mut directory = raw[..48].to_vec();
+        directory.extend(raw[40..48].repeat(copies));
+        directory.extend(&raw[48..]);
+        let len = directory.len() as u32;
+        directory[..4].copy_from_slice(&(len - 4).to_le_bytes());
+        directory[28..32].copy_from_slice(&(24 + 8 * copies as u32).to_le_bytes());
+        let mut large = good[..at].to_vec();
+        large.extend(len.to_le_bytes());
+        large.extend(frame::encode(&directory, 1));
+        large.extend(Sha256::digest(&large[at..]));
+        slot.read_rom(large.as_slice(), None).unwrap();
+        let asset = slot.installed().unwrap().assets().next().unwrap();
+        assert!(asset.groups.is_empty());
+        assert_eq!(asset.placements().len(), copies + 3);
+        fs::write(&cart, large).unwrap();
+        assert_eq!(
+            c.inspect()["models"]["assets"]["pickup"]["placements"],
+            copies + 3
+        );
+        fs::write(&cart, good).unwrap();
+    }
     slot.read_rom(fs::File::open(cart).unwrap(), Some(&ctx))
         .unwrap();
     let rom = slot.installed().unwrap();
@@ -562,8 +609,9 @@ return {init=function() end, update=function() end, draw=draw}
     let mut view = game.draw(&[Some(1)]).unwrap().remove(0);
     assert_eq!(view.meshes.len(), parts * 2);
     assert_eq!(view.joints.len(), 2 * joints);
+    let physical = parts.min(2);
     for (i, draw) in view.meshes.iter().enumerate() {
-        assert_eq!(draw.asset, i % parts);
+        assert_eq!(draw.asset, (i % parts).min(physical - 1));
         assert_eq!(
             draw.motion,
             Motion::Joints {
@@ -577,12 +625,18 @@ return {init=function() end, update=function() end, draw=draw}
     assert_eq!(view.joints[..joints], reference);
     // See the original posed geometry before upload. Playback then needs
     // just the animation in the same primitive order.
-    assert_eq!(rom.meshes().count(), parts);
+    assert_eq!(rom.meshes().count(), physical);
     assert!(
         rom.meshes()
+            .filter(|mesh| mesh.has_weights())
             .all(|mesh| mesh.posed_triangles(&reference).next().is_some())
     );
     if parts == 3 {
+        let prop = rom.meshes().nth(1).unwrap();
+        assert!(!prop.has_weights());
+        assert_eq!(prop.skinned_triangles().count(), 0);
+        assert_eq!(skin.placements().next(), Some((0, None)));
+        assert_eq!(skin.placements().len(), 3);
         // The wrist's inverse bind must not cancel its translation on either
         // attachment. Use the unbound wrist from each independent pose.
         for pose in before.chunks_exact(joints) {
@@ -593,15 +647,14 @@ return {init=function() end, update=function() end, draw=draw}
                 * Mat4::from_scale(Vec3::new(2., 1., 1.));
             let mut palette = pose.to_vec();
             skin.apply_binds(&mut palette).unwrap();
-            for (mesh, world) in rom.meshes().skip(1).zip([grip, cap]) {
-                let corners = mesh
-                    .triangles()
-                    .flatten()
-                    .zip(mesh.posed_triangles(&palette).flatten());
-                for (local, actual) in corners {
+            for ((part, row), world) in skin.placements().skip(1).zip([grip, cap]) {
+                assert_eq!(part, 1);
+                let transform = Mat4::from_cols_array(&palette[row.unwrap()]);
+                for local in prop.triangles().flatten() {
+                    let actual = transform.transform_point3(local.into());
                     let expected = world.transform_point3(local.into());
                     assert!(
-                        expected.distance(actual.into()) < METRES as f32,
+                        expected.distance(actual) < METRES as f32,
                         "{expected:?} != {actual:?}"
                     );
                 }
@@ -611,7 +664,7 @@ return {init=function() end, update=function() end, draw=draw}
     let (_, mut art) = slot.take_media().unwrap();
     art.finish_upload();
     assert_eq!(art.meshes().count(), 0);
-    assert_eq!(art.playback_skins().count(), parts);
+    assert_eq!(art.playback_skins().count(), physical);
     assert!(art.upload_bytes() <= without_geometry);
     for skin in art.playback_skins() {
         let mut palette = vec![[0.; 16]; joints];

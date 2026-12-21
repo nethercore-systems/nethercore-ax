@@ -356,9 +356,15 @@ impl Vm {
                     }
                     ffi::lua_rawseti(l, -2, 3);
                 }
-                // One primitive can be placed repeatedly in a rigid hierarchy.
-                // Its image IDs still have just one meaning.
-                if let Some(model) = model {
+                // Charge and reserve every placement. Keep the immutable
+                // primitive references in the same directory as material slots.
+                if let Some(skin) = mesh.skin.filter(|s| !s.links.is_empty()) {
+                    let table = rom.and_then(|r| r.models.as_deref()).expect("model table");
+                    ffi::lua_pushinteger(l, table.link_offset(skin) as _);
+                    ffi::lua_rawseti(l, -2, 0);
+                    ffi::lua_pushinteger(l, skin.placements().len() as _);
+                    ffi::lua_rawseti(l, -2, 4);
+                } else if let Some(model) = model {
                     ffi::lua_pushinteger(l, model.parts as _);
                     ffi::lua_rawseti(l, -2, 4);
                 }
@@ -873,9 +879,21 @@ impl Vm {
                         if parts > total - meshes.len() {
                             ffi::lua_error(l);
                         }
-                        for asset in draw.asset..draw.asset + parts {
-                            meshes.push(super::MeshDraw { asset, ..draw });
+                        if ffi::lua_rawgeti(l, -2, -2) == ffi::LUA_TNUMBER {
+                            let offset = ffi::lua_tointeger(l, -1) as usize;
+                            let table = directory.as_ref().expect("model table");
+                            for part in table.linked_parts(offset, parts) {
+                                meshes.push(super::MeshDraw {
+                                    asset: draw.asset + part,
+                                    ..draw
+                                });
+                            }
+                        } else {
+                            for asset in draw.asset..draw.asset + parts {
+                                meshes.push(super::MeshDraw { asset, ..draw });
+                            }
                         }
+                        ffi::lua_pop(l, 1);
                     }
                     _ => ffi::lua_error(l),
                 }

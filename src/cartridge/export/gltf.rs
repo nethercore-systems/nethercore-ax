@@ -342,6 +342,13 @@ impl Document {
         let mut owners = vec![None; paints.len()];
         let mut remaining = super::workspace().min(super::RESIDENT_BYTES);
         let mut parts = Vec::new();
+        // A mesh can be used both with authored weights and as a rigid prop.
+        // In either role, retain its geometry once and preserve the original
+        // placement/primitive order separately from the upload directory.
+        let linked = bindings
+            .as_ref()
+            .is_some_and(|b| b.placements.iter().any(|rows| rows.as_slice() != [None]));
+        let mut ranges = vec![[None; 2]; if linked { self.meshes.len() } else { 0 }];
         let meshes = self
             .inner
             .meshes()
@@ -355,6 +362,22 @@ impl Document {
                     .map(move |&rigid| (mesh.clone(), raw, rigid))
             });
         for (mesh, raw, rigid) in meshes {
+            if linked {
+                let group = model.as_mut().expect("shared rig");
+                let range = &mut ranges[mesh.index()][usize::from(rigid.is_some())];
+                let first = range.unwrap_or(parts.len());
+                let count = raw.primitives.len();
+                remaining = remaining
+                    .checked_sub(count * 8)
+                    .ok_or("expanded placements exceed import allowance")?;
+                group.placements.extend(
+                    (first..first + count)
+                        .map(|part| [part as u32, rigid.map_or(0, |row| row + 1)]),
+                );
+                if range.replace(first).is_some() {
+                    continue;
+                }
+            }
             for (index, (primitive, p)) in mesh.primitives().zip(&raw.primitives).enumerate() {
                 if let Some(group) = &mut model {
                     group.paints.push(0);
@@ -397,16 +420,13 @@ impl Document {
                     )))
                 };
                 check_faces(&source)?;
-                if let Some(bindings) = &bindings {
+                if let Some(bindings) = &bindings
+                    && rigid.is_none()
+                {
                     let vertices = source.positions.len();
-                    let influences = if let Some(row) = rigid {
-                        let mut weight = skin::Influences::default();
-                        weight.push(row, 1.)?;
-                        vec![weight; vertices]
-                    } else {
-                        self.influences(p, &primitive, data, vertices, &bindings.palette)
-                            .map_err(locate)?
-                    };
+                    let influences = self
+                        .influences(p, &primitive, data, vertices, &bindings.palette)
+                        .map_err(locate)?;
                     source.skin = Some(if let Some(mut rig) = inline.take() {
                         rig.influences = influences;
                         skin::Binding::Inline(rig)

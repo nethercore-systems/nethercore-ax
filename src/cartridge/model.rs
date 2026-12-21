@@ -42,6 +42,8 @@ const MATERIALS: usize = 1 << 31;
 pub(super) struct Source {
     pub nodes: Vec<Part>,
     pub rig: Option<skin::Source>,
+    // Physical primitive and attachment row + 1 (zero for vertex weights).
+    pub placements: Vec<[u32; 2]>,
     pub clips: Vec<String>,
     // A zero owns its paint. Positive indices reference an earlier primitive.
     pub paints: Vec<u32>,
@@ -80,7 +82,12 @@ impl Source {
         } else {
             parts | MATERIALS
         };
-        for n in [0, first, tagged, self.nodes.len(), clips] {
+        let nodes = if self.placements.is_empty() {
+            self.nodes.len()
+        } else {
+            LINKED_RIG
+        };
+        for n in [0, first, tagged, nodes, clips] {
             out.extend(word(n)?);
         }
         debug_assert_eq!(self.paints.len(), parts);
@@ -106,6 +113,15 @@ impl Source {
             out.extend(self.slots.iter().copied().flat_map(u32::to_le_bytes));
         }
         if let Some(rig) = self.rig {
+            if !self.placements.is_empty() {
+                out.extend(word(self.placements.len() * 8)?);
+                out.extend(
+                    self.placements
+                        .into_iter()
+                        .flatten()
+                        .flat_map(u32::to_le_bytes),
+                );
+            }
             rig.encode(out, false)?;
         } else {
             self.encode_rigid(out)?;
@@ -418,6 +434,10 @@ impl<'a> Node<'a> {
     }
 }
 
+// A node needs at least 60 bytes in a u32-sized record. This count cannot
+// describe a rigid hierarchy. Zero retains the implicit one-draw-per-part rig.
+const LINKED_RIG: usize = u32::MAX as usize;
+
 impl<'a> Model<'a> {
     pub(crate) fn read(data: &mut &'a [u8]) -> Result<Self> {
         let mut body = block(data)?;
@@ -435,14 +455,25 @@ impl<'a> Model<'a> {
         } else {
             Materials::default()
         };
-        if node_count == 0 {
+        if matches!(node_count, 0 | LINKED_RIG) {
+            let links = if node_count == LINKED_RIG {
+                let bytes = block(&mut body)?;
+                if bytes.is_empty() || !bytes.len().is_multiple_of(8) {
+                    return Err("invalid rig placement table");
+                }
+                bytes
+            } else {
+                &[]
+            };
+            let mut rig = skin::Skin::read(body, None, clip_count)?;
+            rig.links = links;
             return Ok(Self {
                 first,
                 parts,
                 paints,
                 materials,
-                rig: Some(skin::Skin::read(body, None, clip_count)?),
-                node_count,
+                rig: Some(rig),
+                node_count: 0,
                 clip_count: 0,
                 clip_bytes: &[],
                 node_bytes: &[],
@@ -504,7 +535,8 @@ impl<'a> Model<'a> {
             }
         }
         if let Some(rig) = self.rig {
-            return rig.validate();
+            rig.validate()?;
+            return rig.validate_placements(self.parts);
         }
         let mut bytes = self.node_bytes;
         let mut worlds = Vec::with_capacity(self.node_count);
@@ -644,6 +676,7 @@ pub struct MeshAsset<'a> {
     pub id: &'a str,
     pub parts: Vec<super::StaticMesh<'a>>,
     pub images: super::ImageScope<'a>,
+    /// Rigid node ranges. Rigged models keep links in the borrowed directory.
     pub groups: Vec<Placement>,
 }
 
@@ -651,22 +684,41 @@ pub struct MeshAsset<'a> {
 pub struct Placement {
     pub parts: std::ops::Range<usize>,
     pub world: [f32; 12],
+    pub joint: Option<usize>,
 }
 
 impl<'a> MeshAsset<'a> {
+    /// Enumerate placements without expanding the entire rig during inspection.
+    pub fn placements(&self) -> impl ExactSizeIterator<Item = Placement> + '_ {
+        let mut links = skin::placements(self.parts[0].skin.map_or(&[], |s| s.links));
+        (0..links.len() + self.groups.len()).map(move |i| match links.next() {
+            Some((part, joint)) => Placement {
+                parts: part..part + 1,
+                world: Affine3A::IDENTITY.to_cols_array(),
+                joint,
+            },
+            None => self.groups[i].clone(),
+        })
+    }
+
     pub(super) fn new(parts: Vec<super::StaticMesh<'a>>, model: Option<Model<'_>>) -> Self {
         let id = parts[0].id;
         let Some(m) = model.filter(|m| m.rig.is_none()) else {
-            let count = parts.len();
+            let groups = if parts[0].skin.is_some_and(|s| !s.links.is_empty()) {
+                Vec::new()
+            } else {
+                vec![Placement {
+                    parts: 0..parts.len(),
+                    world: Affine3A::IDENTITY.to_cols_array(),
+                    joint: None,
+                }]
+            };
             return Self {
                 is_model: model.is_some(),
                 images: Default::default(),
                 id,
                 parts,
-                groups: vec![Placement {
-                    parts: 0..count,
-                    world: Affine3A::IDENTITY.to_cols_array(),
-                }],
+                groups,
             };
         };
         let mut worlds = Vec::with_capacity(m.node_count);
@@ -679,6 +731,7 @@ impl<'a> MeshAsset<'a> {
                 groups.push(Placement {
                     parts: node.first..node.first + node.count,
                     world: world.to_cols_array(),
+                    joint: None,
                 });
             }
         }
