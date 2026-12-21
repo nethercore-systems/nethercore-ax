@@ -318,6 +318,7 @@ impl Diagnostics {
         setup: usize,
         catalog: usize,
         nodes: usize,
+        scene: usize,
         heap: Option<LoadHeap>,
     ) {
         self.0.loaded.set(None);
@@ -325,10 +326,10 @@ impl Diagnostics {
         let max = Game::BASE_WORK;
         let cause = match fault {
             Fault::Guest("load", Some(Stop::Work)) if setup > max as usize => format!(
-                "load needs {setup} setup units before Game code, including {catalog} for assets ({nodes} model nodes). Budget {max}"
+                "load needs {setup} setup units before Game code, including {catalog} for assets ({nodes} model nodes) and {scene} for scene records. Budget {max}"
             ),
             Fault::Guest("load", Some(Stop::Work)) => format!(
-                "load exhausted {max} work units. Setup used {setup}, including {catalog} for assets ({nodes} model nodes)"
+                "load exhausted {max} work units. Setup used {setup}, including {catalog} for assets ({nodes} model nodes) and {scene} for scene records"
             ),
             Fault::Guest("load", Some(Stop::Memory)) => {
                 let mut detail = String::from("Game heap full during load.");
