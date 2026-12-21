@@ -673,9 +673,21 @@ fn changed_offer_stops_before_pairing_and_allows_retry() {
                 assert_eq!(received.err().unwrap().reason, "changed_rom");
                 assert!(sent.is_err());
             } else {
-                let roster = sent.unwrap().roster;
-                assert_eq!(roster, ["Rook", "Nix 2"]);
-                assert_eq!(received.unwrap().0.roster, roster);
+                let mut host = sent.unwrap();
+                let mut guest = received.unwrap().0;
+                assert_eq!(host.roster, ["Rook", "Nix 2"]);
+                assert_eq!(guest.roster, host.roster);
+                // Even after a valid transfer, different Ready digests must
+                // stop both ends before the game starts. Reuse then succeeds.
+                let ready = scope.spawn(move || host.ready([1; 32]));
+                let joined = guest.ready([if reuse { 1 } else { 2 }; 32]);
+                for result in [joined, ready.join().unwrap()] {
+                    if reuse {
+                        result.unwrap();
+                    } else {
+                        assert_eq!(result.unwrap_err().reason, "incompatible_setup");
+                    }
+                }
             }
         });
     }

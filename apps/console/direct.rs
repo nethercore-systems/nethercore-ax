@@ -184,6 +184,52 @@ fn startup_ignores_a_late_packet_and_allows_for_transit() {
     assert_eq!(startup.aligned(ms(500)), None);
 }
 
+fn ready_digest<'a>(
+    local: Endpoint,
+    offer: &'a [u8],
+    n: usize,
+    mut others: Vec<(Endpoint, &'a [u8])>,
+) -> [u8; 32] {
+    if others.iter().all(|(_, bytes)| *bytes == &offer[..n]) {
+        return Sha256::digest(offer).into();
+    }
+    // Bind each owner's actual offer, including our own, then the common
+    // diagnostics and schedule. Owner numbers never index the transcript.
+    others.push((local, &offer[..n]));
+    others.sort_unstable_by_key(|(owner, _)| owner.peer);
+    let mut digest = Sha256::new();
+    digest.update(b"AX.direct.paired.1");
+    for (_, bytes) in others {
+        digest.update(bytes);
+    }
+    digest.update(&offer[n..]);
+    digest.finalize().into()
+}
+
+#[test]
+fn ready_binds_who_runs_each_approved_build() {
+    let [a, b, c] = [0, 1, 2].map(|peer| Endpoint { session: 1, peer });
+    // One byte stands for each complete, admitted offer. The suffix is
+    // the common schedule. Swapping B and C keeps the same pair of builds.
+    let expected = ready_digest(a, b"W1", 1, vec![(b, b"L"), (c, b"W")]);
+    assert_eq!(
+        expected,
+        ready_digest(b, b"L1", 1, vec![(a, b"W"), (c, b"W")])
+    );
+    assert_eq!(
+        expected,
+        ready_digest(c, b"W1", 1, vec![(a, b"W"), (b, b"L")])
+    );
+    assert_ne!(
+        expected,
+        ready_digest(a, b"W1", 1, vec![(b, b"W"), (c, b"L")])
+    );
+    assert_ne!(
+        expected,
+        ready_digest(a, b"W2", 1, vec![(b, b"L"), (c, b"W")])
+    );
+}
+
 fn agree<'a>(
     wire: &mut Wire,
     setup: Setup<'a>,
@@ -210,7 +256,7 @@ fn agree<'a>(
     let replies = wire.exchange(Phase::Offer, &offer)?;
     let n = setup.offer().len();
     let mut ticks = ticks;
-    let mut offers = Vec::with_capacity(replies.len());
+    let mut offers = Vec::with_capacity(replies.len() + 1);
     for (from, reply) in &replies {
         if reply[n..length] != offer[n..length] {
             let field = fields
@@ -238,21 +284,7 @@ fn agree<'a>(
     if wire.slot != first_slot {
         return Err(Failure::input("invalid_ticket", "peer"));
     }
-    let agreement = if offers.iter().all(|(_, bytes)| *bytes == &offer[..n]) {
-        Sha256::digest(&offer)
-    } else {
-        // Bind the actual offer from each owner, including this one. Wire
-        // returns all other owners in order. The agreed schedule comes last.
-        offers.insert(usize::from(wire.local.peer), (wire.local, &offer[..n]));
-        let mut digest = Sha256::new();
-        digest.update(b"AX.direct.paired.1");
-        for (_, bytes) in offers {
-            digest.update(bytes);
-        }
-        digest.update(&offer[n..]);
-        digest.finalize()
-    };
-    wire.ready(agreement.into())?;
+    wire.ready(ready_digest(wire.local, &offer, n, offers))?;
     wire.timeout = ticks.map(timed_run_timeout);
     Ok((peers, ticks))
 }
