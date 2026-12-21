@@ -271,7 +271,7 @@ dependencies = [
  "clipboard-win",
  "cpal",
  "font8x8",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "ggrs",
  "glam",
  "gltf",
