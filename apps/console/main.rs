@@ -1145,6 +1145,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
         ["peer", ..] => {
             15 + 2 * usize::from(args.contains(&"--local-slots") || args.contains(&"--owners"))
                 + 2 * usize::from(args.contains(&"--lan-join") && args.contains(&"--lan-host"))
+                + usize::from(args.contains(&"--mute"))
         }
         ["window", ..] => {
             13 + 2 * usize::from(args.contains(&"--expect"))
@@ -1268,13 +1269,18 @@ Use --split-kbm without --paced. F10 toggles canvas scaling and F11 toggles full
         ("check-window", &[" ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR"],
          "INPUT is --neutral or --input-schema FILE --inputs FILE."),
         ("check-texture", &[VIEW_ARGS], VIEW_HELP),
-        ("peer", &[" ROM --session FILE --ticks N SCRIPT LINK [--local-slots LIST | --owners LIST] [--paced | --late T] [--no-draw | --check-slow | --check-texture] --out NEW_DIR"],
+        ("peer", &[
+            " ROM --session FILE --ticks N SCRIPT LINK [SEATS] [--paced | --late T] [--no-draw | --check-slow | --check-texture | --window [--mute]] --out NEW_DIR",
+            " ROM --session FILE --live [--ticks N] LINK [SEATS] [--mute] --out NEW_DIR",
+        ],
          "Requires a trusted parent. SCRIPT is --input-schema FILE --inputs FILE.
 LINK is --bind PORT for loopback. On a private LAN use --lan-join HOST_IP,...
 for lower owners and --lan-host LOCAL_IP:PORT,GUEST_IP,... for higher owners.
 List private IPv4 addresses in owner order. With two Consoles either may host.
-Supply only local seats in ascending order each tick. For three or more Consoles
-give every Console the same owner per slot, e.g. --owners 0,0,1,2."),
+SEATS is --local-slots LIST or --owners LIST. Supply local seats in ascending order.
+For three or more Consoles use the same list everywhere, e.g. --owners 0,0,1,2.
+On Windows, --window shows a recording. Use --live instead of SCRIPT for local
+controls at 120 ticks/s. Press F8 to enable input. Esc leaves the match."),
     ],
     guide: "
 Keep COMMAND and ROM first and --out NEW_DIR last. Other options can go in any order.
@@ -1298,7 +1304,7 @@ draw and check-texture --local-slots 1,3 preview this screen. Supply every playe
 peer --local-slots 1,3 sends only seats 1 and 3. Supply those two inputs per tick, in order.
 draw uses a 1920x1080 target by default without a GPU. Use --size WxH for a different size.
 check-texture --size checks final display pixels at that size. --fit allows fractional canvas scaling.
-Peer requires a provisioned loopback session.",
+Peer requires a provisioned loopback or private LAN session.",
 };
 
 #[cfg(windows)]
@@ -1323,7 +1329,7 @@ fn pipe_bytes(pipe: &impl std::os::windows::io::AsRawHandle) -> Option<u32> {
 fn main() -> ExitCode {
     ax_core::game::init_compiler();
     // Keep one argument past the longest command so trailing input fails.
-    let args: Vec<_> = env::args_os().skip(1).take(22).collect();
+    let args: Vec<_> = env::args_os().skip(1).take(23).collect();
     if let Some(path) = launcher::route(&args) {
         return desktop::open(path);
     }
