@@ -547,7 +547,7 @@ if ($replay.ExitCode -ne 0) { throw 'Playback failed. Check replay/report.json.'
 
 ## Local controls on Windows
 
-Open a cartridge and its session in Console to see the assignments. Select **More controls** to page through longer lists. Focus the game, move the pointer inside and press **F8** with controls released. For a timed recording, the existing `--split-kbm` flag uses the same assignments. The game chooses its own views.
+Open a cartridge and its session in Console to see the assignments. Select **More controls** to page through longer lists. Focus the game, move the pointer inside and press **F8** with controls released. In a [LAN playtest](peer-input.md#private-lan-playtests), the round waits for every Console to do this with all required pads connected. For a timed recording, the existing `--split-kbm` flag uses the same assignments. The game chooses its own views.
 
 Try **Inputs** in Workshop or run `ax-devkit copy pulse arena` and `ax-devkit play arena staged`. In Pulse, player one steers with WASD, aims with the arrows, fires with Space or left mouse and guards with E or right mouse. Player two uses the left and right sticks, South and East. Guard to block a shot, release and fire back.
 

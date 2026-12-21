@@ -250,6 +250,24 @@ impl Wire {
         matches!(self.links[0].socket, Socket::Lan(_))
     }
 
+    // A person can take longer to enable controls than a network exchange.
+    // Also check peers whose Loaded message has already been consumed.
+    pub fn check_room(&self) -> Result<()> {
+        if self.started.elapsed() >= room::LIFETIME {
+            return Err(timeout());
+        }
+        for link in &self.links {
+            if let Socket::Lan(tcp) = &link.socket {
+                lan::pending(tcp)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn partial_record(&self) -> bool {
+        self.partial != 0
+    }
+
     pub fn remotes(&self) -> impl Iterator<Item = Endpoint> + '_ {
         self.links.iter().map(|link| link.remote)
     }

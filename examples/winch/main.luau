@@ -69,7 +69,10 @@ local function draw()
         bar(x-61, 148, 122, 8, 0x0b1725ff)
         bar(x-1, 146, 2, 12, 0xffffffff)
         bar(x-60+math.floor(sweep*120)-2, 148, 4, 8, color*256+255)
-        local key = if seat == 1 then "P1 SPACE" else "P2 RMB"
+        local key = "P" .. seat
+        if ax.is_local(seat) then
+            key ..= if seat == v.local_slots[1] then " SPACE" else " RMB"
+        end
         ax.text(2, key, x - 4 * key:len(), 162, color*256+255)
     end
     local label = "DROP ON WHITE"

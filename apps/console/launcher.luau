@@ -62,7 +62,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         line(nil, 'Unverified    '..room.bytes..' bytes', 48)
         line(nil, 'SHA256  '..room.digest[1], 70)
         line(nil, '        '..room.digest[2], 92)
-        line(nil, 'Each tester can keep and share this game.', 114)
+        line(nil, 'Testers can keep and share it. F8 when ready.', 114)
         line(nil, if room.joined == room.count then 'All joined. Waiting for approval and transfer.' else 'Joined  '..room.joined..' / '..room.count, 136)
         line('lan_copy', 'Copy private invite    Expires 15 min after creation', 158)
         line('lan_stop', 'Stop offering    Keep room for a retry', 180)
@@ -89,7 +89,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         local peers = 'Peers '
         for j=i,i+2 do if room.peers[j] then peers ..= ' '..room.peers[j] end end
         line(if #room.peers > 3 then 'routes' else nil, peers, 108)
-        line(nil, if #room.peers > 3 then 'Select Peers for more. F8 enables local controls.' else 'F8 enables local controls. Esc disconnects.', 129)
+        line(nil, if #room.peers > 3 then 'Select Peers for more. F8 in game to ready up.' else 'Press F8 when ready. Esc disconnects.', 129)
         line(nil, 'You receive the game. Ask before sharing it.', 150)
         line('lan_decline', 'Decline', 176)
         line('lan_accept', 'Receive and play', 198)

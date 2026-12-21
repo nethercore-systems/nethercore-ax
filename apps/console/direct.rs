@@ -284,6 +284,7 @@ pub(super) fn prepare<'a>(
 struct Window<'a> {
     events: &'a mut winit::event_loop::EventLoop<()>,
     muted: bool,
+    invited: bool,
 }
 
 #[cfg(windows)]
@@ -295,6 +296,8 @@ pub(super) fn window(
 ) -> (Option<Frame>, Result<Vec<String>>) {
     let seats = crate::local::seat_names(round.locals.as_deref().unwrap_or(&[wire.slot]));
     let mut run = Run::default();
+    // Of the launcher's two paths, only a private invitation uses TCP.
+    let invited = wire.is_lan();
     let result = play(
         &mut run,
         budgets,
@@ -305,6 +308,7 @@ pub(super) fn window(
         Some(Window {
             events,
             muted: false,
+            invited,
         }),
     );
     (run.last_confirmed, result.map(|()| report(run, seats)))
@@ -365,6 +369,7 @@ fn history_error(_: GgrsError) -> Failure {
 
 struct Source {
     owner: Endpoint,
+    loaded: bool,
     // Game slot and its position in the combined remote row.
     slots: Vec<(u8, usize)>,
 }
@@ -385,23 +390,36 @@ struct Inputs<'a> {
 impl Inputs<'_> {
     // The window is already pumping events. Use the same one-record cursor
     // as input delivery so waiting for another display never blocks it.
-    fn poll_loaded(&mut self, wire: &mut Wire) -> Result<bool> {
-        if let Some(start) = self.missing {
-            if start.elapsed() >= wire::WAIT {
-                return Err(wire::timeout());
-            }
-        } else {
+    fn poll_loaded(&mut self, wire: &mut Wire, controls: Option<bool>) -> Result<bool> {
+        if controls.is_some() {
+            wire.check_room()?;
+        } else if self
+            .missing
+            .is_some_and(|start| start.elapsed() >= wire::WAIT)
+        {
+            return Err(wire::timeout());
+        }
+        if self.missing.is_none() && controls != Some(false) {
             self.missing = Some(Instant::now());
             wire.send(Phase::Loaded, &[], None)?;
         }
-        while self.next_source < self.sources.len() {
-            if wire
-                .receive(self.next_source, Phase::Loaded, 0, None)?
-                .is_none()
-            {
-                return Ok(false);
+        // Read invitations in any order. A later player can ready up and
+        // leave while an earlier player is still finding a controller.
+        // Finish a partial record before reusing the single wire buffer.
+        for _ in 0..self.sources.len() {
+            let source = &mut self.sources[self.next_source];
+            if !source.loaded {
+                source.loaded = wire
+                    .receive(self.next_source, Phase::Loaded, 0, None)?
+                    .is_some();
+                if !source.loaded && (controls.is_none() || wire.partial_record()) {
+                    return Ok(false);
+                }
             }
-            self.next_source += 1;
+            self.next_source = (self.next_source + 1) % self.sources.len();
+        }
+        if self.missing.is_none() || self.sources.iter().any(|s| !s.loaded) {
+            return Ok(false);
         }
         self.next_source = 0;
         self.missing = None;
@@ -556,6 +574,8 @@ pub(super) fn execute<'a>(
     };
     let mut options = Options::new(words);
     let share = options.value("--share")?;
+    #[cfg(windows)]
+    let invited = share.is_some() || receive.is_some();
     let session = if receive.is_none() {
         Some(options.required("--session")?)
     } else {
@@ -752,7 +772,11 @@ pub(super) fn execute<'a>(
         dir,
         sink,
         #[cfg(windows)]
-        events.as_mut().map(|events| Window { events, muted }),
+        events.as_mut().map(|events| Window {
+            events,
+            muted,
+            invited,
+        }),
     )
 }
 
@@ -778,6 +802,8 @@ pub(super) fn load<'a>(
 }
 
 pub(super) enum PeerFrame<'a> {
+    #[cfg(windows)]
+    Controls(bool),
     Tick(&'a [Sample]),
     #[cfg(windows)]
     Redraw {
@@ -927,6 +953,7 @@ fn play<'a>(
             .remotes()
             .map(|owner| Source {
                 owner,
+                loaded: false,
                 slots: producer
                     .local_slots()
                     .enumerate()
@@ -980,11 +1007,11 @@ fn play<'a>(
         let realign = std::cell::Cell::new(None);
         let mut saved = replay::Boundaries::default();
         let mut step = |request: PeerFrame<'_>, screen: Screen| -> Result<_> {
-            #[cfg(not(windows))]
-            let PeerFrame::Tick(sample) = request;
-            #[cfg(windows)]
-            let sample = match request {
-                PeerFrame::Tick(sample) => sample,
+            let (sample, controls) = match request {
+                PeerFrame::Tick(sample) => (Some(sample), None),
+                #[cfg(windows)]
+                PeerFrame::Controls(ready) => (None, Some(ready)),
+                #[cfg(windows)]
                 PeerFrame::Redraw { correction } => {
                     let previous = if correction {
                         let tick = game.frame() - 2;
@@ -1003,9 +1030,8 @@ fn play<'a>(
                 }
             };
             if waiting_for_display {
-                // Only now has the window opened and uploaded its scene.
-                // Tick zero is sealed. Start its clock here on every display.
-                if !inputs.poll_loaded(&mut wire)? {
+                // An open playtest also waits for the people at each display.
+                if !inputs.poll_loaded(&mut wire, controls)? {
                     return Ok(None);
                 }
                 waiting_for_display = false;
@@ -1013,6 +1039,10 @@ fn play<'a>(
                 realign.set(Some(start));
                 startup = Some(Startup::new(start));
             }
+            let Some(sample) = sample else {
+                // The caller rebases physical inputs before sampling tick zero.
+                return Ok(None);
+            };
             let tick = game.frame();
             let predict = late.map(i32::from) == Some(tick);
             let packet = if !inputs.sent {
@@ -1180,6 +1210,7 @@ fn play<'a>(
                 display.take().unwrap(),
                 budgets,
                 presentation::Peer {
+                    wait_for_controls: window.invited && end_frame.is_none(),
                     slots: &locals,
                     end_frame,
                     samples: &samples,

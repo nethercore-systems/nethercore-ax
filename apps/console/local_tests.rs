@@ -76,6 +76,54 @@ fn one_local_seat_owns_only_space() {
     assert!(s.transfers.is_empty() && !s.shared);
 }
 
+#[test]
+fn invited_controls_begin_at_tick_zero_without_lobby_edges() {
+    let mut s = focused();
+    assert!(!s.controls_ready().unwrap());
+    let wait = at(1200);
+    s.command(wait, KeyCode::F8, state(false, false)).unwrap();
+    s.device(wait, 2, key(Pressed)).unwrap();
+    s.command(wait, KeyCode::F2, |_| unreachable!()).unwrap();
+    assert!(s.controls_ready().unwrap());
+    assert!(s.samples.is_empty());
+    s.device(wait, 1, mouse(Pressed)).unwrap();
+    s.device(wait, 1, mouse(Released)).unwrap();
+    s.begin_with(state(true, false)).unwrap();
+    s.device(0, 2, key(Pressed)).unwrap();
+    assert_eq!(s.row(0).unwrap(), &[Sample::default(); 2]);
+    assert!(!s.shared && s.transfers.is_empty());
+    s.device(at(1), 2, key(Released)).unwrap();
+    s.device(at(1), 2, key(Pressed)).unwrap();
+    s.device(at(1), 1, mouse(Pressed)).unwrap();
+    let next = s.row(1).unwrap();
+    assert!(next.iter().all(|s| s.buttons.pressed == 1));
+}
+
+#[test]
+fn invited_seats_require_pads_and_keep_readiness_across_focus_changes() {
+    let schema = ActionSchema::new(&[ax_core::input::Action {
+        name: "throttle",
+        kind: ActionKind::Scalar,
+    }])
+    .unwrap();
+    let mut wheel = Seats::<u8>::new(&schema, 1, 0).unwrap();
+    wheel.focus(0, true, |_| unreachable!()).unwrap();
+    wheel.command(0, KeyCode::F8, state(false, false)).unwrap();
+    assert!(!wheel.controls_ready().unwrap());
+    assert!(wheel.ready_prompt().contains("gamepad"));
+
+    let mut s = focused();
+    s.command(0, KeyCode::F8, state(false, false)).unwrap();
+    assert!(s.controls_ready().unwrap());
+    s.focus(at(5), false, |_| unreachable!()).unwrap();
+    assert!(s.controls_ready().unwrap());
+    s.begin_with(|_| unreachable!()).unwrap();
+    assert_eq!(s.row(0).unwrap(), &[Sample::default(); 2]);
+    s.focus(at(1), true, state(false, false)).unwrap();
+    s.device(at(1), 2, key(Pressed)).unwrap();
+    assert_eq!(s.row(1).unwrap()[0].buttons.pressed, 1);
+}
+
 fn armed(right: bool) -> Seats<u8> {
     let mut s = focused();
     s.command(0, KeyCode::F8, state(false, right)).unwrap();
