@@ -1,5 +1,5 @@
 //! One authenticated, fixed-width record per remote owner and phase.
-//! Loopback uses datagrams. A private two-Console LAN uses an ordered stream.
+//! Loopback uses datagrams. A private LAN uses one stream per pair.
 mod lan;
 use super::{Failure, Instant, Result, TIMEOUT, files};
 use ax_core::{
@@ -51,7 +51,8 @@ pub struct Wire {
     pub started: Instant,
     pub(super) timeout: Option<Duration>,
     agreement: [u8; 32],
-    // Only one record can be in progress. One extra byte detects oversized datagrams.
+    // Both exchange and the input cursor finish the current owner before
+    // advancing. One partial record suffices, plus one byte for oversized UDP.
     partial: usize,
     incoming: [u8; TAG + MAX_PAYLOAD + 1],
 }
@@ -112,11 +113,12 @@ impl Wire {
             (Some(port), None, None) => port
                 .parse()
                 .map_err(|_| crate::usage("Supply a port number after --bind."))?,
-            (None, Some(value), None) if count == 1 => return lan::Route::host(value)?.open(dir),
-            (None, None, Some(value)) if count == 1 => return lan::Route::join(value)?.open(dir),
+            (None, _, _) if host.is_some() || join.is_some() => {
+                return lan::open(dir, count, host, join);
+            }
             _ => {
                 return Err(crate::usage(
-                    "Choose --bind PORT or, for two Consoles, --lan-host or --lan-join.",
+                    "Choose --bind PORT for loopback or --lan-host and/or --lan-join for a private LAN.",
                 ));
             }
         };

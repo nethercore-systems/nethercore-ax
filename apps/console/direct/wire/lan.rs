@@ -1,5 +1,5 @@
-//! One private stream for two provisioned Consoles. TCP owns ordering and retries.
-//! The listener is gone before the first offer. Neither side transmits a ticket.
+//! One private TCP stream per provisioned pair. TCP owns ordering and retries.
+//! Listeners close before the first offer. No ticket travels over the network.
 use super::{Failure, Instant, Result, Socket, WAIT, Wire, io, lost, thread, tickets, timeout};
 use crate::usage;
 use std::{
@@ -23,84 +23,137 @@ fn private(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip == Ipv4Addr::LOCALHOST
 }
 
-pub(super) enum Route {
+enum Route {
     Host(TcpListener, Ipv4Addr),
     Join(Ipv4Addr),
 }
 
-impl Route {
-    pub(super) fn host(value: &str) -> Result<Self> {
-        let invalid =
-            || usage("Use --lan-host LOCAL_IP:PORT,GUEST_IP with private IPv4 addresses.");
-        let (address, guest) = value.split_once(',').ok_or_else(invalid)?;
-        let local: SocketAddrV4 = address.parse().map_err(|_| invalid())?;
-        let guest: Ipv4Addr = guest.parse().map_err(|_| invalid())?;
-        if !private(*local.ip())
-            || !private(guest)
-            || local.ip().is_loopback() != guest.is_loopback()
-        {
-            return Err(invalid());
+// In remote owner order, join the lower IDs and listen for the higher ones.
+// Validate the whole list before opening any sockets.
+fn routes(count: usize, host: Option<&str>, join: Option<&str>) -> Result<(Vec<Route>, usize)> {
+    let invalid = || {
+        usage(
+            "Supply one private IPv4 address per other Console in owner order. Use --lan-join HOST_IP,... then --lan-host LOCAL_IP:PORT,GUEST_IP,... as needed.",
+        )
+    };
+    let (local, guests) = match host {
+        Some(value) => {
+            let (addr, guests) = value.split_once(',').ok_or_else(invalid)?;
+            (
+                Some(addr.parse::<SocketAddrV4>().map_err(|_| invalid())?),
+                Some(guests),
+            )
         }
+        None => (None, None),
+    };
+    let hosts = join.into_iter().flat_map(|s| s.split(','));
+    let joins = hosts.clone().count();
+    let addresses = hosts.chain(guests.into_iter().flat_map(|s| s.split(',')));
+    if addresses.clone().count() != count {
+        return Err(invalid());
+    }
+    let peers = addresses
+        .map(|s| s.parse::<Ipv4Addr>().map_err(|_| invalid()))
+        .collect::<Result<Vec<_>>>()?;
+    let first = peers.first().ok_or_else(invalid)?;
+    if peers
+        .iter()
+        .chain(local.iter().map(|addr| addr.ip()))
+        .any(|ip| !private(*ip) || ip.is_loopback() != first.is_loopback())
+    {
+        return Err(invalid());
+    }
+
+    let mut routes = Vec::with_capacity(count);
+    routes.extend(peers[..joins].iter().copied().map(Route::Join));
+    if let Some(mut addr) = local {
         #[cfg(test)]
         crate::compile_tests::device_boundary();
-        Ok(Self::Host(TcpListener::bind(local).map_err(lost)?, guest))
+        for &ip in &peers[joins..] {
+            routes.push(Route::Host(TcpListener::bind(addr).map_err(lost)?, ip));
+            addr.set_port(0);
+        }
     }
+    Ok((routes, joins))
+}
 
-    pub(super) fn join(value: &str) -> Result<Self> {
-        value
-            .parse()
-            .ok()
-            .filter(|&ip| private(ip))
-            .map(Self::Join)
-            .ok_or_else(|| usage("Use --lan-join HOST_IP with a private IPv4 address."))
-    }
-
-    pub(super) fn open(self, dir: &Path) -> Result<Wire> {
-        let started = Instant::now();
-        let port = match &self {
-            Self::Host(s, _) => s.local_addr().map_err(lost)?.port(),
-            Self::Join(_) => 0,
+pub(super) fn open(
+    dir: &Path,
+    count: usize,
+    host: Option<&str>,
+    join: Option<&str>,
+) -> Result<Wire> {
+    let started = Instant::now();
+    let (routes, joins) = routes(count, host, join)?;
+    let mut ports = Vec::with_capacity(2 * count);
+    for route in &routes {
+        let port = match route {
+            Route::Host(s, _) => s.local_addr().map_err(lost)?.port(),
+            Route::Join(_) => 0,
         };
-        Wire::connect(tickets(dir, &port.to_le_bytes())?, started, |target| {
-            let stream = match &self {
-                Self::Host(listener, guest) => {
-                    if target != port {
-                        return Err(Failure::input("invalid_ticket", "peer"));
+        ports.extend(port.to_le_bytes());
+    }
+    let tickets = tickets(dir, &ports)?;
+    // In the original two-Console form either owner can listen.
+    if count > 1 && usize::from(tickets[0][0]) != joins {
+        return Err(Failure::input("invalid_ticket", "peer"));
+    }
+    let mut routes = routes.into_iter();
+    let deadline = Instant::now() + WAIT;
+    Wire::connect(tickets, started, |target| {
+        // All listeners are bound before any tickets. Pair in ascending owner
+        // order with a single connection deadline for the entire group.
+        routes.next().unwrap().connect(target, deadline)
+    })
+}
+
+impl Route {
+    fn connect(self, target: u16, deadline: Instant) -> Result<Socket> {
+        let stream = match self {
+            Self::Host(listener, guest) => {
+                if target != listener.local_addr().map_err(lost)?.port() {
+                    return Err(Failure::input("invalid_ticket", "peer"));
+                }
+                listener.set_nonblocking(true).map_err(lost)?;
+                loop {
+                    if Instant::now() >= deadline {
+                        return Err(timeout());
                     }
-                    listener.set_nonblocking(true).map_err(lost)?;
-                    let wait = Instant::now();
-                    loop {
-                        if wait.elapsed() >= WAIT {
-                            return Err(timeout());
+                    match listener.accept() {
+                        Ok((stream, addr)) if addr.ip() == guest => break stream,
+                        Ok(_) => return Err(Failure::input("unexpected_guest", "peer")),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1))
                         }
-                        match listener.accept() {
-                            Ok((stream, addr)) if addr.ip() == *guest => break stream,
-                            Ok(_) => return Err(Failure::input("unexpected_guest", "peer")),
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                                thread::sleep(Duration::from_millis(1))
-                            }
-                            Err(e) => return Err(lost(e)),
-                        }
+                        Err(e) => return Err(lost(e)),
                     }
                 }
-                Self::Join(host) => {
-                    TcpStream::connect_timeout(&(*host, target).into(), WAIT).map_err(io_error)?
+            }
+            Self::Join(host) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(timeout());
                 }
-            };
-            stream.set_nonblocking(false).map_err(lost)?;
-            stream.set_nodelay(true).map_err(lost)?;
-            Ok(Socket::Lan(stream))
-        })
+                TcpStream::connect_timeout(&(host, target).into(), left).map_err(io_error)?
+            }
+        };
+        stream.set_nonblocking(false).map_err(lost)?;
+        stream.set_nodelay(true).map_err(lost)?;
+        Ok(Socket::Lan(stream))
     }
 }
 
 #[test]
 fn only_explicit_private_endpoints() {
     for addr in ["0.0.0.0", "192.0.2.42", "224.0.0.1", "localhost", "::1"] {
-        assert!(Route::join(addr).is_err());
-        assert!(Route::host(&format!("{addr}:0,10.0.0.1")).is_err());
-        assert!(Route::host(&format!("10.0.0.1:0,{addr}")).is_err());
+        assert!(routes(1, None, Some(addr)).is_err());
+        assert!(routes(1, Some(&format!("{addr}:0,10.0.0.1")), None).is_err());
+        assert!(routes(1, Some(&format!("10.0.0.1:0,{addr}")), None).is_err());
+        assert!(routes(2, None, Some(&format!("10.0.0.1,{addr}"))).is_err());
     }
-    assert!(Route::host("127.0.0.1:0,10.0.0.1").is_err());
-    assert!(Route::join("172.16.0.1").is_ok());
+    assert!(routes(1, Some("127.0.0.1:0,10.0.0.1"), None).is_err());
+    assert!(routes(2, Some("10.0.0.1:0,10.0.0.2"), Some("127.0.0.1")).is_err());
+    assert!(routes(2, None, Some("10.0.0.1")).is_err());
+    assert!(routes(1, None, Some("10.0.0.1,10.0.0.2")).is_err());
+    assert!(routes(2, None, Some("172.16.0.1,192.168.1.3")).is_ok());
 }

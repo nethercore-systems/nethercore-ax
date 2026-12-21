@@ -87,7 +87,19 @@ For automated play on two machines, use the **same Console executable**, exporte
 3. A trusted parent reads each two-byte `match/bound` file, waiting for both before writing either ticket. The listener publishes its selected port. The joining side publishes zero. Write the **listener’s port in both** [44-byte tickets](#consoles-on-private-loopback-223). For example, in the parent use `pair = os.urandom(40)` once per match and send `struct.pack("<BBH", owner, owner + 1, port) + pair` to each private stdin, with `owner` 0 then 1 for this roster. Use existing trusted pipes to both machines. Never put these bytes in a command, file or log. The direct link carries authenticated setup, input and completion records. Traffic is unencrypted.
 4. Require two successful exits, `last_confirmed = 1554`, one publication per Console, 2–1 at tick 1525, and matching confirmed HUDs through the rematch at 1540. Compare `peer.confirmed_inputs_sha256` to the SHA-256 of the original `inputs-0.bin`. Check 1,555 mixed ticks, five starts and two music starts. The CLI uses silent mixing. To test correction, delay delivery across a button edge and require positive `restores` and `resimulated`. To test a disconnect, terminate one process during the round. Require a bounded failure without a result on the other, then retry with fresh tickets and output directories.
 
-The stream carries the same fixed-size authenticated records as loopback, with no length fields from the network. Read sizes follow the agreed phase and roster. Only the LAN Done body differs. It carries the 32-byte digest of confirmed inputs and the 32-byte SHA-256 of the compact JSON result (including `null` if unfinished). A mismatch reports `peer_disagreement` before returning a result. Confirmed input and outcome agreement cannot prove equality of every internal variable. Compare the spectator traces as an independent observation.
+### More than two Consoles (#482)
+
+For three to sixteen Consoles use the same command with the full `--owners` list. A Console joins every lower owner and listens for every higher one. List the remote addresses in owner order, skipping yourself. Omit an option when its list is empty. For example, put four players on three machines with `--owners 0,0,1,2` and a four-player session.
+
+| Console | Local slots | LINK |
+| --- | --- | --- |
+| 0 | 1, 2 | `--lan-host 10.61.0.1:0,10.61.0.2,10.61.0.3` |
+| 1 | 3 | `--lan-join 10.61.0.1 --lan-host 10.61.0.2:0,10.61.0.3` |
+| 2 | 4 | `--lan-join 10.61.0.1,10.61.0.2` |
+
+Wait for all `bound` files. Each lists one little-endian `u16` per remote in the same order. The first listener uses the requested port (0 selects a free one), additional listeners use free ports and joins publish zero. For each pair copy the listener's published port into **both** tickets. Use the same random eight-byte session across the group, a fresh 32-byte key per pair and the lowest local slot on each ticket (here 1, 3 and 4). Send one ticket per remote, in order, over each Console's private stdin. All links share one five-second connection deadline after provisioning. Seats on the same Console share one input file in ascending slot order. The Game chooses its local camera layout.
+
+Each stream carries the same fixed-size authenticated records as loopback, with no length fields from the network. Read sizes follow the agreed phase and roster. Only the LAN Done body differs. It carries the 32-byte digest of confirmed inputs and the 32-byte SHA-256 of the compact JSON result (including `null` if unfinished). A mismatch reports `peer_disagreement` before returning a result. Confirmed input and outcome agreement cannot prove equality of every internal variable. Compare the spectator traces as an independent observation.
 
 ## Consoles on private loopback (#223)
 
