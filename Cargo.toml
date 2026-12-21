@@ -53,7 +53,7 @@ serde = { version = "1", features = ["derive"] }
 serde_ignored = "0.1"
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
-hmac = "0.12"
+hmac = "0.13"
 # Use the same signer and verifier already linked by rustls for offline release pairs.
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 # Private invitations and cartridge delivery. Keep default traffic local and offline.
