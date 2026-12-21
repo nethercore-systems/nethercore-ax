@@ -237,6 +237,162 @@ fn device_order_is_local_and_a_retry_keeps_the_sealed_row() {
 }
 
 #[test]
+fn restoring_either_side_of_a_swap_returns_the_default_buttons() {
+    let schema = focused().layout.schema;
+    let defaults = Profile::default();
+    let layout = Layout::with_profile(&schema, 2, &defaults);
+    let first = Target { seat: 0, action: 0 };
+    let second = Target { seat: 1, action: 0 };
+    let (swapped, conflict) = defaults
+        .edit(&layout, first, 0, Some(Control::Mouse(1)))
+        .unwrap();
+    assert_eq!(conflict, Some(second));
+    let split = Layout::with_profile(&schema, 2, &swapped);
+    for seat in 0..2 {
+        assert!(split.reclaims(seat));
+        let mut reset = swapped.clone();
+        reset.reset(seat, &split);
+        assert_eq!(reset, defaults);
+    }
+    // If P2 moves a default key to an alternate, P1 has no override of
+    // their own. Reset must still be available and leave other keys alone.
+    let (extra, _) = defaults
+        .edit(&layout, second, 2, Control::keyboard(KeyCode::KeyI))
+        .unwrap();
+    let layout = Layout::with_profile(&schema, 2, &extra);
+    let (mut moved, _) = extra
+        .edit(&layout, second, 3, Control::keyboard(KeyCode::Space))
+        .unwrap();
+    let split = Layout::with_profile(&schema, 2, &moved);
+    assert!(!moved.changed(0) && split.reclaims(0));
+    assert!(!split.desktop(0));
+    moved.reset(0, &split);
+    assert_eq!(moved, extra);
+    assert!(Layout::with_profile(&schema, 2, &moved).desktop(0));
+}
+
+#[test]
+fn alternate_controls_follow_the_local_set_across_solo_and_invited_seats() {
+    use ax_core::input::Action;
+    use windows::Gaming::Input::{GamepadButtons as Key, GamepadReading};
+    let schema = ActionSchema::new(&["hit", "tag"].map(|name| Action {
+        name,
+        kind: ActionKind::Button,
+    }))
+    .unwrap();
+    let defaults = Profile::default();
+    let solo = Layout::with_profile(&schema, 1, &defaults);
+    let first = Target { seat: 0, action: 0 };
+    // Replacing the solo mouse must not mute the same button on player two.
+    let (replaced, _) = defaults
+        .edit(&solo, first, 1, Control::keyboard(KeyCode::KeyI))
+        .unwrap();
+    let split = Layout::with_profile(&schema, 2, &replaced);
+    let second = Target { seat: 1, action: 1 };
+    assert!(split.controls(second).unwrap().contains(&Control::Mouse(0)));
+    assert!(split.desktop(0) && split.desktop(1));
+    // A split partner's mouse can be a different solo default. Neither
+    // side of a solo swap may silently steal their saved binding.
+    let original = Layout::with_profile(&schema, 2, &defaults);
+    let (partner, _) = defaults
+        .edit(&original, second, 0, Some(Control::Mouse(1)))
+        .unwrap();
+    let solo_partner = Layout::with_profile(&schema, 1, &partner);
+    let e = Control::keyboard(KeyCode::KeyE);
+    assert!(partner.edit(&solo_partner, first, 1, e).is_err());
+    assert!(
+        partner
+            .edit(
+                &solo_partner,
+                Target { seat: 0, action: 1 },
+                0,
+                Some(Control::Mouse(0))
+            )
+            .is_err()
+    );
+    let (mut changed, _) = partner
+        .edit(&solo_partner, first, 1, Control::keyboard(KeyCode::KeyI))
+        .unwrap();
+    let split = Layout::with_profile(&schema, 2, &changed);
+    assert_eq!(split.controls(second).unwrap()[0], Control::Mouse(1));
+    assert!(split.desktop(1));
+    changed.reset(0, &split);
+    assert_eq!(changed, partner);
+    let (also, _) = replaced
+        .edit(&split, second, 0, Control::keyboard(KeyCode::KeyL))
+        .unwrap();
+    assert!(also.valid(&schema));
+    let mut reset = also.clone();
+    reset.reset(1, &Layout::with_profile(&schema, 2, &also));
+    assert_eq!(reset, replaced);
+    assert!(
+        !Layout::with_profile(&schema, 1, &reset)
+            .controls(first)
+            .unwrap()
+            .contains(&Control::Mouse(0))
+    );
+    let (custom, _) = defaults
+        .edit(&solo, first, 0, Control::keyboard(KeyCode::KeyI))
+        .unwrap();
+    let solo = Layout::with_profile(&schema, 1, &custom);
+    assert!(solo.controls(first).unwrap().contains(&Control::Mouse(0)));
+    let (custom, _) = custom
+        .edit(&solo, first, 3, Control::keyboard(KeyCode::Semicolon))
+        .unwrap();
+    let mut s = Seats::<u8>::live(
+        &schema,
+        &[2, 4],
+        Controls {
+            order: &[4, 1, 3, 2],
+            profile: custom,
+        },
+        true,
+    )
+    .unwrap();
+    s.inside = true;
+    s.focus(0, true, |l| {
+        l.snapshot(false, |vk| vk == layout::virtual_key(KeyCode::KeyI))
+    })
+    .unwrap();
+    s.device(1, 1, physical(KeyCode::KeyI, Pressed)).unwrap();
+    s.device(2, 1, key(Pressed)).unwrap(); // old Space
+    assert_eq!(s.row(0).unwrap(), &[Sample::default(); 2]);
+    s.device(at(1), 1, physical(KeyCode::KeyI, Released))
+        .unwrap();
+    s.device(at(1), 1, physical(KeyCode::KeyI, Pressed))
+        .unwrap();
+    s.device(at(1), 1, physical(KeyCode::KeyE, Pressed))
+        .unwrap();
+    s.device(at(1), 1, physical(KeyCode::Semicolon, Pressed))
+        .unwrap();
+    s.device(at(1), 2, mouse(Pressed)).unwrap();
+    let row = s.row(1).unwrap();
+    assert_eq!((row[0].buttons.pressed, row[1].buttons.pressed), (1, 3));
+    s.device(at(2), 1, physical(KeyCode::KeyI, Released))
+        .unwrap();
+    assert_eq!(s.row(2).unwrap()[1].buttons.released, 0);
+    s.device(at(3), 1, physical(KeyCode::Semicolon, Released))
+        .unwrap();
+    assert_eq!(s.row(3).unwrap()[1].buttons.released, 1);
+
+    let mut pad = ButtonCapture::default();
+    let held = GamepadReading {
+        Buttons: Key::X,
+        ..Default::default()
+    };
+    assert_eq!(pad.read(held), None);
+    assert_eq!(pad.read(GamepadReading::default()), None);
+    assert_eq!(pad.read(held), Some(2));
+    assert_eq!(
+        pad.read(GamepadReading {
+            RightTrigger: 1.,
+            ..Default::default()
+        }),
+        Some(15)
+    );
+}
+
+#[test]
 fn four_seats_route_keyboard_mouse_and_pads_after_a_swap() {
     use windows::Gaming::Input::{GamepadButtons, GamepadReading};
     let schema = focused().layout.schema;
@@ -498,7 +654,26 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
         let mut game = pickup(&mut slot);
         let schema = slot.installed().unwrap().actions().unwrap().unwrap();
         let mut history = local_history(&schema, 2, WINDOW).unwrap();
-        let mut s = Seats::new(&schema, 2, 13).unwrap();
+        // The same two-player match, including F2 transfer and reacquisition,
+        // must emit the identical 44-byte rows under a different local profile.
+        let mut profile = Profile::default();
+        let code = if batch == 3 {
+            let layout = Layout::with_profile(&schema, 2, &profile);
+            profile = profile
+                .edit(
+                    &layout,
+                    Target { seat: 0, action: 0 },
+                    0,
+                    Control::keyboard(KeyCode::KeyI),
+                )
+                .unwrap()
+                .0;
+            KeyCode::KeyI
+        } else {
+            KeyCode::Space
+        };
+        let key = |state| physical(code, state);
+        let mut s = Seats::configured(&schema, 2, 13, &profile).unwrap();
         let up = state(false, false);
         let no_query = |_: &Layout| -> Snapshot { panic!("unexpected physical snapshot") };
         s.focus(0, true, no_query).unwrap();
@@ -552,7 +727,7 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
                     send(&mut s, 1, key(Pressed));
                 }
                 7 => {
-                    send(&mut s, 4, DeviceEvent::Removed); // Space still holds 1
+                    send(&mut s, 4, DeviceEvent::Removed); // The key still holds 1
                     s.command(ns, KeyCode::F8, up).unwrap();
                     s.command(ns, KeyCode::F2, no_query).unwrap();
                 }
@@ -563,7 +738,10 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
                     s.command(ns, KeyCode::F2, no_query).unwrap();
                 }
                 10 => {
-                    s.focus(ns, true, state(true, false)).unwrap();
+                    s.focus(ns, true, |layout| {
+                        layout.snapshot(false, |vk| vk == layout::virtual_key(code))
+                    })
+                    .unwrap();
                     send(&mut s, 1, key(Pressed));
                     send(&mut s, 5, mouse(Pressed));
                 }

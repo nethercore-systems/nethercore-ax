@@ -193,6 +193,43 @@ impl ApplicationHandler for Desktop<'_> {
         if events.exiting() || id != idle.window.id() {
             return;
         }
+        #[cfg(windows)]
+        if self.menu.listening() {
+            match &event {
+                WindowEvent::Focused(false) => self.menu.cancel_binding(),
+                WindowEvent::KeyboardInput {
+                    event,
+                    is_synthetic: false,
+                    ..
+                } if idle.window.has_focus() && event.state.is_pressed() && !event.repeat => {
+                    use winit::keyboard::PhysicalKey::Code;
+                    match event.physical_key {
+                        Code(KeyCode::Escape) => self.menu.cancel_binding(),
+                        Code(KeyCode::Backspace) => self.menu.bind_button(None),
+                        key => {
+                            if let Code(code) = key
+                                && !crate::local::shortcut_held()
+                                && let Some(c) = crate::local::Control::keyboard(code)
+                            {
+                                self.menu.bind_button(Some(c));
+                            } else {
+                                self.menu.message = "Reserved or unsupported key. Choose another.";
+                            }
+                        }
+                    }
+                    return idle.window.request_redraw();
+                }
+                WindowEvent::MouseInput { button, state, .. }
+                    if state.is_pressed() && idle.window.has_focus() =>
+                {
+                    if let Some(c) = crate::local::pointer_button(*button) {
+                        self.menu.bind_button(Some(c));
+                    }
+                    return idle.window.request_redraw();
+                }
+                _ => {}
+            }
+        }
         let action = match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => return events.exit(),
             WindowEvent::Resized(_) => {
@@ -226,7 +263,10 @@ impl ApplicationHandler for Desktop<'_> {
                 is_synthetic: false,
                 ..
             } if idle.window.has_focus() && event.state.is_pressed() && !event.repeat => {
+                use winit::keyboard::{Key, NamedKey};
                 match event.physical_key {
+                    _ if event.logical_key == Key::Named(NamedKey::ArrowDown) => "Down",
+                    _ if event.logical_key == Key::Named(NamedKey::ArrowUp) => "Up",
                     winit::keyboard::PhysicalKey::Code(code) => match code {
                         KeyCode::Enter | KeyCode::NumpadEnter => "Enter",
                         KeyCode::ArrowDown | KeyCode::Tab => "Down",
@@ -293,7 +333,17 @@ impl ApplicationHandler for Desktop<'_> {
 
     #[cfg(windows)]
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
-        if !self.menu.waiting {
+        if self.menu.listening()
+            && let Some(idle) = &self.idle
+            && idle.window.has_focus()
+        {
+            if self.menu.poll_binding() {
+                idle.window.request_redraw();
+            }
+            events.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                std::time::Instant::now() + std::time::Duration::from_millis(8),
+            ));
+        } else if !self.menu.waiting {
             events.set_control_flow(winit::event_loop::ControlFlow::Wait);
         } else if !events.exiting() {
             let ready = self.menu.poll();
@@ -423,7 +473,7 @@ fn run(path: Option<PathBuf>) -> Result<()> {
                     game,
                     schema,
                     menu.slots(),
-                    &menu.controls,
+                    menu.local_controls(),
                 )
                 .map_err(|_| "Game stopped. Check cartridge and display settings.")
             }

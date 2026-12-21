@@ -754,6 +754,18 @@ fn invite_again_after_decline_and_file_replacement() {
         std::fs::write(&path, build.bytes()).unwrap();
         if first.is_none() {
             host.select(path.clone()).unwrap();
+            // Preferences can precede a download. Only the guest customized
+            // the original ROM, with no saved game or selection on joining.
+            let mut earlier = Launcher::new(&guest_budget).unwrap();
+            earlier.open_library(dir.path());
+            earlier.select(path.clone()).unwrap();
+            for id in ["controls", "1", "1"] {
+                earlier.click(id, None);
+            }
+            earlier.bind_button(crate::local::Control::keyboard(
+                winit::keyboard::KeyCode::KeyI,
+            ));
+            assert!(earlier.local_controls().profile.changed(0));
         } else {
             assert_eq!(host.recent.len(), 1);
             click(&mut host, 32., 72.); // Reopen the host's replaced export.
@@ -860,6 +872,15 @@ fn invite_again_after_decline_and_file_replacement() {
             click(&mut guest, 32., if yes { 208. } else { 186. });
         }
         poll(&mut host, &mut guest, false);
+        if yes {
+            let changed = |m: &Launcher<'_>| {
+                m.peer_controls(&m.pending.as_ref().unwrap().0)
+                    .profile
+                    .changed(0)
+            };
+            assert!(!changed(&host));
+            assert_eq!(changed(&guest), first == Some(digest));
+        }
         for m in [&mut host, &mut guest] {
             assert_eq!(m.connection.is_some(), yes, "{}", m.message);
             assert_eq!(m.pending.is_some(), yes);

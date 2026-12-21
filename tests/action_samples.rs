@@ -350,6 +350,33 @@ fn schema_bounds_names_kinds_and_all_sample_fields() {
         .collect::<Vec<_>>();
     assert_eq!(ActionSchema::new(&buttons), Err(ActionError::Schema));
     let schema = ActionSchema::new(&buttons[..64]).unwrap();
+    // A second physical control for the last button uses the same action bit.
+    let mut routes: Vec<_> = (0..64)
+        .map(|i| {
+            (
+                names[i].as_str(),
+                Source::Button(Button {
+                    device: 0,
+                    control: i as u16,
+                }),
+            )
+        })
+        .collect();
+    let alternate = Button {
+        device: 1,
+        control: 0,
+    };
+    routes.push((names[63].as_str(), Source::Button(alternate)));
+    let mut mapper = ActionSampler::new(120, schema.clone(), None, &routes).unwrap();
+    let press = [TimedDigitalEvent {
+        ns: 0,
+        event: DigitalEvent::Button(alternate, true),
+    }];
+    let row = mapper.sample(&mut &press[..]).unwrap();
+    assert_eq!(row.buttons.pressed, 1 << 63);
+    mapper.rebind(None, &routes).unwrap();
+    assert_eq!(mapper.sample(&mut &[][..]).unwrap().buttons.held, 1 << 63);
+
     let mut sample = ActionSample::default();
     sample.buttons.held = 1 << 63;
     assert_eq!(schema.bind(sample), Ok(sample));

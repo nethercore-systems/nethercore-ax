@@ -172,6 +172,90 @@ fn renamed_workshop_game_keeps_its_title() {
 }
 
 #[test]
+fn controls_follow_the_same_game_and_local_player_across_launches() {
+    use crate::local::Control;
+    use std::os::windows::fs::OpenOptionsExt;
+    use winit::keyboard::KeyCode;
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let rom = dir.path().join("pulse.axrom");
+    let pulse = build(Path::new("examples/pulse")).unwrap();
+    pulse.publish(&rom).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let open = || {
+        let mut menu = Launcher::new(&budgets).unwrap();
+        menu.open_library(dir.path());
+        menu.select(rom.clone()).unwrap();
+        menu.click("controls", None);
+        menu
+    };
+    let mut menu = open();
+    menu.click("2", None); // Fire, currently Space, left mouse and pad South
+    menu.click("1", None);
+    assert!(menu.listening());
+    menu.bind_button(Control::keyboard(KeyCode::KeyW));
+    assert!(menu.message.contains("movement"));
+    menu.click("1", None);
+    menu.bind_button(Control::keyboard(KeyCode::KeyE));
+    assert!(menu.shows("bound to guard"));
+    menu.click("cancel", None);
+    assert!(menu.shows("Space"));
+    menu.click("1", None);
+    menu.bind_button(Control::keyboard(KeyCode::KeyE));
+    menu.click("swap", None);
+    menu.click("add", None);
+    menu.bind_button(Control::keyboard(KeyCode::Semicolon));
+    menu.click("return", None);
+    assert!(menu.shows("E/Semicolon/Left/Pad South"));
+    assert!(menu.shows("Space/Right/Pad East"));
+    let saved = menu.local_controls().profile;
+    let schema = menu.schema().unwrap();
+    let other = menu.load_profile(&[0; 32], &schema);
+    assert_ne!(saved, other);
+    let file = dir
+        .path()
+        .join("Nethercore/AX/Library")
+        .join(crate::files::hex(&menu.digest))
+        .with_extension("controls");
+    let locked = File::options()
+        .read(true)
+        .share_mode(1)
+        .open(&file)
+        .unwrap();
+    menu.click("2", None);
+    menu.click("1", None);
+    menu.bind_button(Control::keyboard(KeyCode::KeyI));
+    assert!(menu.message.contains("Could not save"));
+    assert_eq!(menu.local_controls().profile, saved);
+    drop(locked);
+    drop(menu);
+
+    let mut menu = open();
+    assert_eq!(menu.local_controls().profile, saved);
+    menu.click("seat", None);
+    assert!(menu.shows("P2") && !menu.shows("Semicolon"));
+    menu.click("2", None);
+    menu.click("1", None);
+    menu.bind_button(Some(Control::Pad(1)));
+    menu.click("swap", None);
+    menu.click("return", None);
+    menu.click("seat", None);
+    assert!(menu.shows("E/Semicolon/Left/Pad South"));
+    menu.click("defaults", None);
+    menu.click("reset", None);
+    assert!(menu.shows("Space/Left/Pad South"));
+    drop(menu);
+    let mut menu = open();
+    assert!(menu.shows("Space/Left/Pad South"));
+    menu.click("seat", None);
+    assert!(menu.shows("fire    Pad East"));
+    menu.click("defaults", None);
+    menu.click("reset", None);
+    assert!(!file.exists());
+    assert_eq!(fs::read(rom).unwrap(), pulse.bytes());
+}
+
+#[test]
 fn local_library_tracks_reexports_and_never_removes_the_original() {
     crate::ax_compile_worker();
     let dir = tempfile::tempdir().unwrap();

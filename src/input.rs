@@ -77,11 +77,17 @@ pub enum DigitalError {
 
 const DIRECTION_ONLY: u8 = 64;
 
+// Several physical routes can feed one action. Only actions occupy bits in a sample.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Level {
+    WaitingForNeutral,
+    Up,
+    Down,
+}
+
 /// Digital contributions for one seat. The host routes and timestamps events.
 struct DigitalSampler {
-    bindings: Vec<Binding>,
-    held: u64,
-    wait_neutral: u64,
+    bindings: Vec<(Binding, Level)>,
     released: u64,
     focused: bool,
     tick: u64,
@@ -112,9 +118,6 @@ impl SeatPad {
 }
 
 impl DigitalSampler {
-    /// Development bound: at most 64 bindings and 64 named-action
-    /// indices per seat. A source may feed several actions, but not the same
-    /// action twice. These limits are local to this sampler, not a ROM ABI.
     #[cfg(test)]
     fn new(hz: u16, bindings: &[Binding]) -> Result<Self, DigitalError> {
         if bindings.iter().any(|b| b.action >= DIRECTION_ONLY) {
@@ -127,21 +130,14 @@ impl DigitalSampler {
         if hz == 0 {
             return Err(DigitalError::TickRate);
         }
-        if bindings.len() > 64 {
-            return Err(DigitalError::Bindings);
-        }
-        let mut bindings = bindings.to_vec();
-        bindings.sort_unstable_by_key(|b| (b.button, b.action));
-        if bindings
-            .windows(2)
-            .any(|w| (w[0].button, w[0].action) == (w[1].button, w[1].action))
-        {
+        let mut bindings: Vec<_> = bindings.iter().map(|&b| (b, Level::Up)).collect();
+        let key = |(b, _): &(Binding, Level)| (b.button, b.action);
+        bindings.sort_unstable_by_key(key);
+        if bindings.windows(2).any(|w| key(&w[0]) == key(&w[1])) {
             return Err(DigitalError::Bindings);
         }
         Ok(Self {
             bindings,
-            held: 0,
-            wait_neutral: 0,
             released: 0,
             focused: true,
             tick: 0,
@@ -213,15 +209,14 @@ impl DigitalSampler {
                 DigitalEvent::FocusLost => {
                     self.focused = false;
                     // A button that looked idle can be pressed while we are unfocused.
-                    self.wait_neutral = u64::MAX;
-                    self.held = 0;
+                    for (_, level) in &mut self.bindings {
+                        *level = Level::WaitingForNeutral;
+                    }
                 }
                 DigitalEvent::FocusGained => self.focused = true,
                 _ => {}
             }
-            // ponytail: scan at most 64 bindings; index by device only if this shows up in profiles.
-            for (i, binding) in self.bindings.iter().enumerate() {
-                let bit = 1 << i;
+            for (binding, level) in &mut self.bindings {
                 let trigger_index = self
                     .pad
                     .as_ref()
@@ -235,13 +230,10 @@ impl DigitalSampler {
                     (_, DigitalEvent::ButtonState(button, down))
                         if button == binding.button && trigger_index.is_none() =>
                     {
-                        if down {
-                            if self.held & bit == 0 {
-                                self.wait_neutral |= bit;
-                            }
-                        } else {
-                            self.held &= !bit;
-                            self.wait_neutral &= !bit;
+                        if !down {
+                            *level = Level::Up;
+                        } else if *level != Level::Down {
+                            *level = Level::WaitingForNeutral;
                         }
                     }
                     (true, DigitalEvent::Pad(device, report))
@@ -249,16 +241,13 @@ impl DigitalSampler {
                     {
                         if let Some(index) = trigger_index {
                             let value = report.triggers[index];
-                            if value == 0 {
-                                self.wait_neutral &= !bit;
-                            }
-                            if value <= 24_575 {
-                                self.held &= !bit;
+                            if value == 0 || (value <= 24_575 && *level == Level::Down) {
+                                *level = Level::Up;
                             } else if value >= 32_768
-                                && self.wait_neutral & bit == 0
+                                && *level == Level::Up
                                 && self.pad.as_ref().is_some_and(|p| p.trigger_ready[index])
                             {
-                                self.held |= bit;
+                                *level = Level::Down;
                             }
                         }
                     }
@@ -266,15 +255,13 @@ impl DigitalSampler {
                         if button == binding.button && trigger_index.is_none() =>
                     {
                         if !down {
-                            self.held &= !bit;
-                            self.wait_neutral &= !bit;
-                        } else if self.wait_neutral & bit == 0 {
-                            self.held |= bit;
+                            *level = Level::Up;
+                        } else if *level == Level::Up {
+                            *level = Level::Down;
                         }
                     }
                     (_, DigitalEvent::DeviceLost(device)) if device == binding.button.device => {
-                        self.wait_neutral |= bit;
-                        self.held &= !bit;
+                        *level = Level::WaitingForNeutral;
                     }
                     _ => {}
                 }
@@ -290,23 +277,21 @@ impl DigitalSampler {
         Ok(sample)
     }
 
-    fn update_bindings(&mut self, next: Self) {
+    fn update_bindings(&mut self, mut next: Self) {
         let old_actions = self.actions();
         let old_pad = self.pad.as_ref().map(|p| p.device);
         let new_pad = next.pad.as_ref().map(|p| p.device);
         let changed_pad = old_pad != new_pad;
-        let (mut held, mut wait) = (0, 0);
-        for (i, b) in next.bindings.iter().enumerate() {
-            let previous = self
+        for (b, state) in &mut next.bindings {
+            if let Ok(i) = self
                 .bindings
-                .iter()
-                .position(|prev| prev.button == b.button && prev.action == b.action);
-            if let Some(j) = previous
+                .binary_search_by_key(&(b.button, b.action), |(prev, _)| {
+                    (prev.button, prev.action)
+                })
                 && !(changed_pad
                     && (Some(b.button.device) == old_pad || Some(b.button.device) == new_pad))
             {
-                held |= ((self.held >> j) & 1) << i;
-                wait |= ((self.wait_neutral >> j) & 1) << i;
+                *state = self.bindings[i].1;
             } else {
                 let already_neutral = !changed_pad
                     && self
@@ -319,13 +304,11 @@ impl DigitalSampler {
                             _ => false,
                         });
                 if !already_neutral {
-                    wait |= 1 << i;
+                    *state = Level::WaitingForNeutral;
                 }
             }
         }
         self.bindings = next.bindings;
-        self.held = held;
-        self.wait_neutral = wait;
         if changed_pad {
             self.pad = next.pad;
         }
@@ -335,13 +318,12 @@ impl DigitalSampler {
     fn down(&self, button: Button, action: u8) -> bool {
         self.bindings
             .iter()
-            .enumerate()
-            .any(|(i, b)| b.button == button && b.action == action && self.held & (1 << i) != 0)
+            .any(|(b, level)| b.button == button && b.action == action && *level == Level::Down)
     }
 
     fn actions(&self) -> u64 {
-        self.bindings.iter().enumerate().fold(0, |out, (i, b)| {
-            if b.action < DIRECTION_ONLY && self.held & (1 << i) != 0 {
+        self.bindings.iter().fold(0, |out, (b, level)| {
+            if b.action < DIRECTION_ONLY && *level == Level::Down {
                 out | (1 << b.action)
             } else {
                 out
