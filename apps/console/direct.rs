@@ -1,5 +1,6 @@
 //! Direct peers and player-hosted rooms. Only validated #29 seat rows cross
 //! into the in-process GGRS link; the remote input producer has no Game.
+mod release;
 mod wire;
 
 use super::*;
@@ -10,6 +11,7 @@ use ax_core::{
     peer::{Endpoint, Installation, Peers, Setup, TICK_PACKET},
 };
 use ggrs::SessionState;
+use release::Build;
 use std::path::Path;
 #[cfg(windows)]
 pub(super) use wire::Invitation;
@@ -185,6 +187,7 @@ fn startup_ignores_a_late_packet_and_allows_for_transit() {
 fn agree<'a>(
     wire: &mut Wire,
     setup: Setup<'a>,
+    companion: Option<[u8; 32]>,
     first_slot: u8,
     ticks: Option<u16>,
     late: Option<u16>,
@@ -229,13 +232,27 @@ fn agree<'a>(
     }
     offer[length..length + 2].copy_from_slice(&ticks.unwrap_or(0).to_le_bytes());
     let peers = setup
-        .agree(&offers)
+        .agree_with_companion(&offers, companion)
         .map_err(|_| Failure::input("incompatible_setup", "peer"))?;
     // Each owner needs a ticket for its first seat before anyone can start.
     if wire.slot != first_slot {
         return Err(Failure::input("invalid_ticket", "peer"));
     }
-    wire.ready(Sha256::digest(&offer).into())?;
+    let agreement = if offers.iter().all(|(_, bytes)| *bytes == &offer[..n]) {
+        Sha256::digest(&offer)
+    } else {
+        // Bind the actual offer from each owner, including this one. Wire
+        // returns all other owners in order. The agreed schedule comes last.
+        offers.insert(usize::from(wire.local.peer), (wire.local, &offer[..n]));
+        let mut digest = Sha256::new();
+        digest.update(b"AX.direct.paired.1");
+        for (_, bytes) in offers {
+            digest.update(bytes);
+        }
+        digest.update(&offer[n..]);
+        digest.finalize()
+    };
+    wire.ready(agreement.into())?;
     wire.timeout = ticks.map(timed_run_timeout);
     Ok((peers, ticks))
 }
@@ -874,7 +891,7 @@ fn play<'a>(
         paced,
         samples,
     } = round;
-    let build = launch::current_hash().map_err(|_| Failure::host("hash_failed", "console"))?;
+    let build = Build::current()?;
     let local_capture = locals.is_some();
     let locals = locals.unwrap_or_else(|| vec![wire.slot]);
     let count = installation.slot_count();
@@ -900,11 +917,11 @@ fn play<'a>(
     });
     let seats: Vec<_> = (1..=count as u8).zip(owners).collect();
     let setup = installation
-        .bind(&seats, wire.local, build.into())
+        .bind(&seats, wire.local, build.local)
         .map_err(admission)?;
     let source = setup.schema().clone();
     let graphics = matches!(sink, Sink::Slow | Sink::Texture);
-    run.identity["player_sha256"] = json!(format!("{build:x}"));
+    run.identity["player_sha256"] = json!(files::hex(&build.local));
     run.identity["rom_sha256"] = json!(files::hex(setup.rom_sha256()));
     run.identity["hz"] = json!(TICK_HZ);
     run.identity["owners"] = json!(seats);
@@ -934,7 +951,7 @@ fn play<'a>(
     let link = link::Link::new(64);
     let result = (|| {
         let offered = Instant::now();
-        let (mut peers, ticks) = agree(&mut wire, setup, locals[0], ticks, late)?;
+        let (mut peers, ticks) = agree(&mut wire, setup, build.companion, locals[0], ticks, late)?;
         let agreement = offered.elapsed();
         receipt.agreed = true;
         // A live Console can join a timed recording. Report its agreed end.

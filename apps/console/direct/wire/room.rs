@@ -5,8 +5,8 @@ mod tls;
 use super::{Failure, Result, WAIT, Wire, issue, lan, lost, timeout};
 use crate::{
     MAX_PACKAGED_BYTES,
-    direct::{self, Installation},
-    input, launch, usage,
+    direct::{self, Build, Installation},
+    input, usage,
 };
 use ax_core::{
     cartridge::budget::{Package, Packages},
@@ -70,6 +70,7 @@ pub(crate) fn receive_code() -> Result<Invite> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Offer {
+    consoles: [[u8; 32]; 2],
     title: String,
     bytes: usize,
     digest: [u8; 32],
@@ -200,11 +201,6 @@ fn invalid() -> Failure {
 }
 fn incompatible() -> Failure {
     Failure::input("incompatible_setup", "peer")
-}
-fn build() -> Result<[u8; 32]> {
-    launch::current_hash()
-        .map(Into::into)
-        .map_err(|_| Failure::host("hash_failed", "console"))
 }
 fn send(stream: &mut impl Write, bytes: &[u8]) -> Result<()> {
     stream
@@ -365,7 +361,8 @@ impl Host {
     ) -> Result<Wire> {
         let remotes = usize::from(*game.owners.iter().max().unwrap());
         let mut guests: Vec<tls::Guest> = Vec::with_capacity(remotes);
-        let build = build()?;
+        let build = Build::current()?;
+        let mut consoles = [build.local; 2];
         while guests.len() < remotes {
             let (addr, mut stream) = self.accept(&listener, stop, || {
                 for (_, _, stream) in &guests {
@@ -380,9 +377,12 @@ impl Host {
             let next = (1..=remotes as u8).find(|&id| {
                 (seat[0] == 0 || seat[0] == id) && !guests.iter().any(|(n, _, _)| *n == id)
             });
-            if build != other || next.is_none() {
+            if !build.accepts(other) || next.is_none() {
                 send(&mut stream, &[0])?;
                 return Err(incompatible());
+            }
+            if other != build.local {
+                consoles[1] = other;
             }
             let id = next.unwrap();
             send(&mut stream, &[id])?;
@@ -406,6 +406,7 @@ impl Host {
             }
         }
         let offer = Offer {
+            consoles,
             bytes: game.bytes().len(),
             title: game.title,
             digest: game.digest,
@@ -435,6 +436,7 @@ impl Host {
                     match *request {
                         0 => return Err(Failure::input("invite_declined", "peer")),
                         1 | 2 => {}
+                        3 => return Err(incompatible()),
                         _ => return Err(invalid()),
                     }
                     for slot in direct::local_seats(&offer.owners, *owner) {
@@ -475,9 +477,9 @@ impl Invite {
         approve: impl FnOnce(&Preview, &dyn Fn() -> Result<()>) -> Result<Option<Approval>>,
         admit: impl FnOnce(Preview, Package) -> Result<T>,
     ) -> Result<(Wire, T)> {
-        let build = build()?;
+        let build = Build::current()?;
         let mut link = self.join(stop)?;
-        send(&mut link, &build)?;
+        send(&mut link, &build.local)?;
         send(&mut link, &[requested])?;
         let mut assigned = [0];
         read(&mut link, &mut assigned)?;
@@ -491,6 +493,7 @@ impl Invite {
         let mut card = vec![0; u16::from_le_bytes(header) as usize];
         read(&mut link, &mut card)?;
         let Offer {
+            consoles,
             title,
             bytes,
             digest,
@@ -498,6 +501,12 @@ impl Invite {
             owners,
             peers,
         } = input::parse(&card, "offer")?;
+        // A same-platform guest still needs its own signed list when
+        // another guest runs the companion. Check before accepting bytes.
+        if !consoles.contains(&build.local) || !consoles.into_iter().all(|h| build.accepts(h)) {
+            send(&mut link, &[3])?;
+            return Err(incompatible());
+        }
         let context = input::checked_session(session)?;
         let here = usize::from(owner);
         if !(1..=MAX_PACKAGED_BYTES).contains(&bytes)

@@ -190,7 +190,7 @@ fn message(e: &Failure) -> &'static str {
     match e.reason {
         "invalid_invite" | "invalid_offer" => "Invalid invite or offer. Ask for a new invite.",
         "invite_declined" => "Offer declined. You can try again.",
-        "incompatible_setup" => "Use the same Console build on every computer.",
+        "incompatible_setup" => "Extract the same Console release on every PC.",
         "peer_io" | "peer_timeout" | "peer_disconnected" => RETRY,
         "changed_rom" => "Build changed. Open the cartridge again.",
         _ => peer_message(e),

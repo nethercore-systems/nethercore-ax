@@ -261,6 +261,7 @@ name = "ax-core"
 version = "0.0.0"
 dependencies = [
  "assetc-ibl",
+ "aws-lc-rs",
  "ax-graphics",
  "ax-tracker",
  "base64",
