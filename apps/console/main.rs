@@ -20,6 +20,8 @@ mod replay;
 mod rows;
 #[path = "../shared/surface.rs"]
 mod surface;
+#[cfg(windows)]
+mod video;
 
 use ax_core::{
     InputSession, Sample,

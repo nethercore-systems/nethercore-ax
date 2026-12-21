@@ -51,13 +51,20 @@ fn local_play_starts_ready_but_ignores_held_controls() {
     let mut seats = Seats::<u8>::local(&schema, 2, 8).unwrap();
     seats.inside = true;
     seats.focus(0, true, state(true, true)).unwrap();
+    assert!(seats.title_change(false, false));
     for event in [key(Pressed), mouse(Pressed), key(Released), mouse(Released)] {
         seats.device(1, 1, event).unwrap();
     }
     assert_eq!(pair(&mut seats, 0), ['I', 'I']);
+    assert!(!seats.title_change(false, false));
     seats.device(at(1), 1, key(Pressed)).unwrap();
     seats.device(at(1), 1, mouse(Pressed)).unwrap();
     assert_eq!(pair(&mut seats, 1), ['P', 'P']);
+    assert!(seats.title_change(false, false));
+    assert!(!seats.title_change(false, false));
+    seats.pads_unavailable = true;
+    assert!(seats.title_change(false, false));
+    assert!(seats.title().contains("service unavailable"));
 }
 
 #[test]
@@ -73,9 +80,12 @@ fn one_local_seat_owns_only_space() {
     let mut s = Seats::<u8>::new(&schema, 1, 0).unwrap();
     s.focus(0, true, |_| unreachable!()).unwrap();
     s.inside = true;
+    assert!(s.title_change(false, false));
     assert!(s.title().contains("F8") && !s.title().contains("mouse"));
     s.command(0, KeyCode::F8, state(false, false)).unwrap();
     assert!(!s.title().contains("F8"));
+    assert!(s.title_change(false, false));
+    assert!(!s.title_change(false, false));
     s.command(0, KeyCode::F2, |_| unreachable!()).unwrap();
     s.device(0, 1, mouse(Pressed)).unwrap();
     s.device(0, 2, key(Pressed)).unwrap();
@@ -234,6 +244,30 @@ fn device_order_is_local_and_a_retry_keeps_the_sealed_row() {
     s.device(at(3), 2, mouse(Pressed)).unwrap();
     assert_eq!(pair(&mut s, 3), ['I', 'P']);
     assert_eq!(s.presses, [0, 2]);
+}
+
+#[test]
+fn monitor_shortcuts_leave_saved_game_buttons_alone() {
+    let mut seats = focused();
+    let schema = &seats.layout.schema;
+    let mut profile = Profile::default();
+    let mut layout = Layout::with_profile(schema, 2, &profile);
+    let target = Target { seat: 1, action: 0 };
+    for key in [KeyCode::KeyI, KeyCode::F3, KeyCode::F4] {
+        let control = Control::keyboard(key).unwrap();
+        let end = layout.controls(target).unwrap().len();
+        profile = profile.edit(&layout, target, end, Some(control)).unwrap().0;
+        layout = Layout::with_profile(schema, 2, &profile);
+    }
+    assert!(profile.valid(schema));
+    assert!(layout.keyboard(KeyCode::KeyI).is_some());
+    assert!(seats.monitor_key(KeyCode::F3, |_| false));
+    seats.layout = layout;
+    for key in [KeyCode::F3, KeyCode::F4] {
+        assert!(!seats.monitor_key(key, |_| false));
+        assert!(seats.monitor_key(key, |vk| vk == VK_LCONTROL));
+        assert!(!seats.monitor_key(key, |vk| vk == VK_RMENU));
+    }
 }
 
 #[test]

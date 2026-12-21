@@ -63,7 +63,20 @@ pub fn seat_names(slots: &[u8]) -> String {
     }
 }
 
+// Compare only fields the window actually displays. The schema, player
+// order, bindings, route and network seats are fixed for this window.
+#[derive(PartialEq, Eq)]
+struct Caption {
+    ready: Option<&'static str>,
+    reconnect: bool,
+    unavailable: bool,
+    shared: bool,
+    pads: [Option<u32>; ax_core::input::MAX_SLOTS],
+    counters: [(bool, usize); 2],
+}
+
 pub struct Seats<Id = DeviceId> {
+    caption: Option<Caption>,
     layout: Layout,
     pads: Vec<Pad>,
     apartment: Option<Apartment>,
@@ -201,6 +214,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             samples: Vec::with_capacity(usize::from(ticks.max(1)) * slots),
             live_frame: (ticks == 0).then_some(-1),
             input_floor_ns: 0,
+            caption: None,
         })
     }
 
@@ -568,6 +582,64 @@ impl<Id: Copy + Eq> Seats<Id> {
         }
     }
 
+    // Unmodified F3/F4 still belong to the game if a player bound them.
+    // Modified keys already stay out of the raw action stream.
+    pub fn monitor_shortcut(&self, code: KeyCode) -> bool {
+        self.monitor_key(code, down)
+    }
+
+    fn monitor_key(&self, code: KeyCode, held: impl Fn(u16) -> bool) -> bool {
+        let mut ctrl = false;
+        for (key, vk) in SHORTCUTS {
+            if held(vk) {
+                if !matches!(key, KeyCode::ControlLeft | KeyCode::ControlRight) {
+                    return false;
+                }
+                ctrl = true;
+            }
+        }
+        ctrl || self.layout.keyboard(code).is_none()
+    }
+
+    fn show_presses(&self) -> bool {
+        self.layout.single
+            && self.samplers.len() <= 2
+            && !self.pads_unavailable
+            && !self.pads.iter().any(Pad::joined)
+    }
+
+    pub fn title_change(&mut self, peer: bool, ready: bool) -> bool {
+        let mut caption = Caption {
+            ready: ready.then(|| self.ready_prompt()),
+            reconnect: !self.start_on_focus && !self.desktop_ready(),
+            unavailable: self.pads_unavailable,
+            shared: self.shared,
+            pads: [None; ax_core::input::MAX_SLOTS],
+            counters: [(false, 0); 2],
+        };
+        for (slot, pad) in caption.pads.iter_mut().zip(&self.pads) {
+            *slot = pad.joined().then_some(pad.number);
+        }
+        if !peer
+            && self.show_presses()
+            && let Some(row) = self.samples.rchunks_exact(self.samplers.len()).next()
+        {
+            for ((held, presses), (sample, count)) in caption
+                .counters
+                .iter_mut()
+                .zip(row.iter().zip(&self.presses))
+            {
+                *held = sample.buttons.held != 0;
+                *presses = *count;
+            }
+        }
+        if self.caption.as_ref() == Some(&caption) {
+            return false;
+        }
+        self.caption = Some(caption);
+        true
+    }
+
     pub fn ready_title(&self, slots: &[u8], route: &str) -> String {
         let prompt = self.ready_prompt();
         let mut title = format!(
@@ -632,11 +704,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         };
         let keyboard = self.players[0] + 1;
         let second = self.players.get(1).map_or(2, |&i| i as u8 + 1);
-        if !self.layout.single
-            || width > 2
-            || self.pads.iter().any(Pad::joined)
-            || self.pads_unavailable
-        {
+        if !self.show_presses() {
             let mut title = format!("Nethercore AX Console | {controls}{join}P{keyboard} ");
             title.push_str(&self.layout.summary(self.shared, second));
             self.pad_status(&mut title, |i| (i + 1) as u8);

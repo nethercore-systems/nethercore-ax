@@ -64,10 +64,10 @@ pub fn play(
     game: Game,
     schema: ActionSchema,
     slots: usize,
-    controls: crate::local::Controls<'_>,
+    player: crate::video::Player<'_>,
 ) -> Result<bool> {
     let players: Vec<_> = (1..=slots as u8).collect();
-    let seats = Seats::live(&schema, &players, controls, true)?;
+    let seats = Seats::live(&schema, &players, player.controls, true)?;
     let (audio, mut art) = media;
     let mut offline = Offline::new(game, schema, slots)?;
     offline.sound = crate::audio::Output::new(
@@ -77,7 +77,15 @@ pub fn play(
         crate::audio::Route::Live,
     )?;
     let mute = offline.sound.as_ref().and_then(crate::audio::Output::mute);
-    install(events, &mut art, budgets, seats, Some(offline), None, mute)
+    install(
+        events,
+        &mut art,
+        budgets,
+        (seats, player.live),
+        Some(offline),
+        None,
+        mute,
+    )
 }
 
 pub(super) type Views = (Option<Picture>, Option<Picture>, bool);
@@ -168,26 +176,35 @@ pub(crate) fn peer(
     budgets: &Budgets,
     peer: Peer<'_>,
     mute: Option<crate::audio::Mute>,
-    controls: crate::local::Controls<'_>,
+    player: crate::video::Player<'_>,
 ) -> Result<()> {
     let seats = if peer.samples.is_empty() {
         Seats::live(
             peer.schema,
             peer.slots,
-            controls,
+            player.controls,
             peer.ready_route.is_none(),
         )?
     } else {
         Seats::new(peer.schema, peer.slots.len(), 0)?
     };
-    install(events, asset, budgets, seats, None, Some(peer), mute).map(|_| ())
+    install(
+        events,
+        asset,
+        budgets,
+        (seats, player.live),
+        None,
+        Some(peer),
+        mute,
+    )
+    .map(|_| ())
 }
 
 fn install<'a>(
     events: &mut EventLoop<()>,
     asset: &'a mut Artwork,
     budgets: &'a Budgets,
-    seats: Seats,
+    (seats, live): (Seats, crate::video::Live),
     offline: Option<Offline<'a>>,
     peer: Option<Peer<'_>>,
     mute: Option<crate::audio::Mute>,
@@ -206,6 +223,7 @@ fn install<'a>(
             artifacts: &mut artifacts,
         },
     );
+    host.live = Some(live);
     host.mute = mute;
     host.offline = offline;
     host.display.required = peer.is_some();

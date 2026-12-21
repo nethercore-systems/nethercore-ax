@@ -71,7 +71,7 @@ impl Display {
     }
 }
 
-fn output_format(formats: &[w::TextureFormat]) -> Result<w::TextureFormat, &'static str> {
+pub fn output_format(formats: &[w::TextureFormat]) -> Result<w::TextureFormat, &'static str> {
     formats
         .iter()
         .copied()

@@ -56,7 +56,7 @@ impl<'a> Idle<'a> {
         events: &ActiveEventLoop,
         errors: EventLoopProxy<()>,
         budgets: &'a Budgets,
-        menu: &Launcher<'_>,
+        menu: &mut Launcher<'_>,
     ) -> Result<Self> {
         let attrs = Window::default_attributes()
             .with_title(title(menu))
@@ -64,6 +64,16 @@ impl<'a> Idle<'a> {
             .with_min_inner_size(LogicalSize::new(480, 270));
         let window = Arc::new(events.create_window(attrs).map_err(|_| "window")?);
         let (instance, surface) = surface::create(events, window.clone(), false)?;
+        #[cfg(windows)]
+        {
+            menu.video.adapters = crate::video::available(&instance, &surface)
+                .into_iter()
+                .map(|a| {
+                    let info = a.get_info();
+                    (crate::video::key(&info), crate::video::label(&info))
+                })
+                .collect();
+        }
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let owner = Arc::downgrade(&failed);
         let (adapter, device, queue) =
@@ -166,7 +176,7 @@ struct Desktop<'a> {
 impl ApplicationHandler for Desktop<'_> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.idle.is_none() && !events.exiting() {
-            match Idle::open(events, self.errors.clone(), self.budgets, &self.menu) {
+            match Idle::open(events, self.errors.clone(), self.budgets, &mut self.menu) {
                 Ok(idle) => self.idle = Some(idle),
                 Err(e) => {
                     self.result = Err(e);
@@ -473,7 +483,7 @@ fn run(path: Option<PathBuf>) -> Result<()> {
                     game,
                     schema,
                     menu.slots(),
-                    menu.local_controls(),
+                    crate::video::Player::new(menu.local_controls(), &menu.video.settings),
                 )
                 .map_err(|_| "Game stopped. Check cartridge and display settings.")
             }
@@ -566,6 +576,11 @@ fn idle_surface() {
             let host = &mut self.0;
             host.resumed(events);
             host.result.unwrap();
+            let mut seen = std::collections::BTreeSet::new();
+            for (id, label) in &host.menu.video.adapters {
+                assert!(seen.insert(id), "duplicate graphics choice {label}");
+                eprintln!("graphics choice {label}");
+            }
             let b = host.budgets;
             let idle = host.idle.as_mut().unwrap();
             let window = Arc::downgrade(&idle.window);

@@ -1,6 +1,8 @@
 //! The Console's mesh and bitmap sink. The VM has already returned value-only recordings;
 //! neither the window nor a readback owns a tick, a callback or a guest handle.
 mod capture;
+#[cfg(windows)]
+mod monitor;
 mod shadows;
 use super::surface::{self, Native};
 use super::{Budgets, Failure, Result, Value, View, files, json};
@@ -254,7 +256,10 @@ fn map_ready(rx: Completion) -> Result<()> {
         .map_err(|_| fault("map_failed"))
 }
 
-fn formats(output: w::TextureFormat, uses: impl Fn(w::TextureFormat) -> U) -> Result<()> {
+pub(crate) fn formats(
+    output: w::TextureFormat,
+    uses: impl Fn(w::TextureFormat) -> U,
+) -> Result<()> {
     if !matches!(
         output,
         w::TextureFormat::Bgra8UnormSrgb | w::TextureFormat::Rgba8UnormSrgb
@@ -299,6 +304,8 @@ impl Retained<'_> {
 
 enum Target {
     Standard,
+    #[cfg(windows)]
+    Live(crate::video::Live),
     CheckTexture,
     Display,
     Capture(capture::Request),
@@ -409,15 +416,14 @@ fn upload_skies(
 // split views and recorded output. Borrow the installed
 // font when available. A game with no HUD needs it only while waiting.
 #[cfg(windows)]
-struct Prompt<'a> {
+struct Prompt {
     text: &'static str,
     players: Vec<canvas::Quad>,
     footer: [i32; 4],
-    font: Option<(Bitmap, Reservation<'a>)>,
 }
 
 #[cfg(windows)]
-impl<'a> Prompt<'a> {
+impl Prompt {
     fn new(text: &'static str, roster: &[String], local: &[u8], route: &str) -> Self {
         let mut rows = vec![];
         let columns = if roster.len() > 8 { 2 } else { 1 };
@@ -453,58 +459,96 @@ impl<'a> Prompt<'a> {
             text,
             players: rows,
             footer: [x, y + lines * 18 + 6, w, 24],
-            font: None,
         }
     }
+}
 
+#[cfg(windows)]
+enum Panel<'a> {
+    Message(&'a Prompt),
+    Monitor(&'a [canvas::Quad]),
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct Overlay<'a> {
+    font: Option<(Bitmap, Reservation<'a>)>,
+}
+
+#[cfg(windows)]
+struct OverlayFrame<'a> {
+    _draw: [Reservation<'a>; 3],
+    _font_upload: Option<Reservation<'a>>,
+}
+
+#[cfg(windows)]
+impl<'a> Overlay<'a> {
     fn draw(
         &mut self,
-        device: &w::Device,
-        queue: &w::Queue,
+        panel: Panel,
+        (device, queue): (&w::Device, &w::Queue),
         encoder: &mut w::CommandEncoder,
         target: &w::Texture,
         installed: Option<&Bitmap>,
         budgets: &'a Budgets,
-    ) -> Result<[Reservation<'a>; 3]> {
-        let bitmap = if let Some(bitmap) = installed {
-            bitmap
-        } else {
-            if self.font.is_none() {
-                let charge = budgets
-                    .reserve(Pool::Display, 2 * canvas::TEXTURE_BYTES)
-                    .map_err(|_| unsupported("target_memory"))?;
-                let bitmap = surface::Staging::for_bitmap(device, queue, budgets, [])
-                    .map_err(unsupported)?
-                    .install_bitmap(target.format(), [])
-                    .map_err(fault)?;
-                self.font = Some((bitmap, charge));
-            }
-            &self.font.as_ref().unwrap().0
-        };
+    ) -> Result<OverlayFrame<'a>> {
         let display = [target.width(), target.height()];
-        let grid = Canvas::new([0, 0, display[0], display[1]], Some([400, 225]));
-        let mut quads = self.players.clone();
-        crate::rows::line(&mut quads, self.text, self.footer, 0x10263bff);
+        let viewport = [0, 0, display[0], display[1]];
+        let mut message;
+        let (grid, quads) = match panel {
+            Panel::Message(p) => {
+                message = p.players.clone();
+                crate::rows::line(&mut message, p.text, p.footer, 0x10263bff);
+                (Canvas::new(viewport, Some([400, 225])), message.as_slice())
+            }
+            Panel::Monitor(rows) => (Canvas::scaled(viewport, Some([960, 540]), Scale::Fit), rows),
+        };
         let (mut ui, [vertices, lookup]) =
-            surface::hud_frame(device, budgets, quads.len(), grid.texels(&quads))
+            surface::hud_frame(device, budgets, quads.len(), grid.texels(quads))
                 .map_err(unsupported)?;
-        ui.view(display, grid, &quads);
+        ui.view(display, grid, quads);
         let charge = budgets
             .reserve(Pool::Display, 2 * ui.planned_bytes())
             .map_err(|_| unsupported("target_memory"))?;
+        // A game with no HUD may need a font for its first prompt or F3.
+        // Admit the whole panel first, then use the game's normal submission.
+        let font = if installed.is_none() && self.font.is_none() {
+            let memory = budgets
+                .reserve(Pool::Display, 2 * canvas::TEXTURE_BYTES)
+                .map_err(|_| unsupported("target_memory"))?;
+            let staging =
+                surface::Staging::for_bitmap(device, queue, budgets, []).map_err(unsupported)?;
+            Some((memory, staging))
+        } else {
+            None
+        };
         let data = surface::hud_upload(device, &ui).map_err(unsupported)?;
+        let mut upload = None;
+        if let Some((memory, mut staging)) = font {
+            let bitmap = staging.bitmap(target.format(), []).map_err(fault)?;
+            self.font = Some((bitmap, memory));
+            upload = Some(staging.into_charge());
+        }
+        let bitmap = installed.unwrap_or_else(|| &self.font.as_ref().unwrap().0);
         let view = target.create_view(&Default::default());
         bitmap.draw(device, encoder, &view, &data);
 
-        Ok([vertices, lookup, charge])
+        Ok(OverlayFrame {
+            _draw: [vertices, lookup, charge],
+            _font_upload: upload,
+        })
     }
 }
 
 pub(super) struct Scene<'a> {
     #[cfg(windows)]
-    prompt: Option<Prompt<'a>>,
+    prompt: Option<Prompt>,
     #[cfg(windows)]
-    mouse_notice: Option<Prompt<'a>>,
+    mouse_notice: Option<Prompt>,
+    #[cfg(windows)]
+    overlay: Overlay<'a>,
+    #[cfg(windows)]
+    monitor: Option<monitor::Monitor>,
     generation: Generation,
     assets: Vec<Retained<'a>>,
     atlases: Vec<canvas::AtlasInfo>,
@@ -545,7 +589,6 @@ impl<'a> Scene<'a> {
                     text,
                     players: vec![],
                     footer: [50, 12, 300, 24],
-                    font: None,
                 })
                 .text = text;
         } else {
@@ -605,6 +648,7 @@ impl<'a> Scene<'a> {
         self.report
     }
 
+    #[cfg(test)]
     fn open(
         instance: &w::Instance,
         surface: Option<w::Surface<'static>>,
@@ -638,20 +682,25 @@ impl<'a> Scene<'a> {
         }
         let observe = matches!(target, Target::CheckTexture);
         let display_only = matches!(target, Target::Display);
-        let capture = match target {
-            Target::Capture(request) => Some(request),
-            _ => None,
+        let selected = match &target {
+            #[cfg(windows)]
+            Target::Live(live) => crate::video::open(
+                instance,
+                surface.as_ref().ok_or_else(|| fault("surface"))?,
+                &live.settings,
+                generation.failure_callback(),
+            ),
+            _ => surface::select_device(
+                instance,
+                surface.as_ref(),
+                check,
+                matches!(&target, Target::Capture(request) if request.software()),
+                generation.failure_callback(),
+            ),
         };
-        let (adapter, device, queue) = surface::select_device(
-            instance,
-            surface.as_ref(),
-            check,
-            capture.as_ref().is_some_and(capture::Request::software),
-            generation.failure_callback(),
-        )
-        .map_err(|reason| {
+        let (adapter, device, queue) = selected.map_err(|reason| {
             let mut error = unsupported(reason);
-            if let Some(request) = &capture
+            if let Target::Capture(request) = &target
                 && let Some(hint) = request.adapter_help(reason)
             {
                 error.detail = Some(format!("{}. {hint}", request.resources()));
@@ -659,6 +708,15 @@ impl<'a> Scene<'a> {
             error
         })?;
         let info = adapter.get_info();
+        #[cfg(windows)]
+        let monitor = match &target {
+            Target::Live(live) => Some(monitor::Monitor::new(live, &info, &device, &queue)),
+            _ => None,
+        };
+        let capture = match target {
+            Target::Capture(request) => Some(request),
+            _ => None,
+        };
         let display = surface
             .map(|s| {
                 Display::unconfigured(&adapter, device.clone(), queue.clone(), s, [1, 1], check)
@@ -788,6 +846,10 @@ impl<'a> Scene<'a> {
             prompt: None,
             #[cfg(windows)]
             mouse_notice: None,
+            #[cfg(windows)]
+            overlay: Overlay::default(),
+            #[cfg(windows)]
+            monitor,
             atlases,
             skies,
             sky_renderer,
@@ -1150,6 +1212,14 @@ impl<'a> Scene<'a> {
         Ok(stats)
     }
 
+    fn reports_frames(&self) -> bool {
+        #[cfg(windows)]
+        if self.monitor.is_some() {
+            return false;
+        }
+        true
+    }
+
     fn frame(
         &mut self,
         frame: &Recording,
@@ -1173,14 +1243,15 @@ impl<'a> Scene<'a> {
                 .map_err(|e| e.at(frame.tick))
             {
                 Ok(()) => {
-                    if self.submissions != before
+                    if self.reports_frames()
+                        && self.submissions != before
                         && let Some(reason) = fallback
                     {
                         let last = &mut self.report["last_frame"];
                         last["fallback_reason"] = json!(reason);
                         self.report["last_fallback"] = json!({
                             "submission": self.submissions, "tick": frame.tick, "reason": reason,
-                            "size": display, "render_size": last["render_size"],
+                            "size": display, "render_size": display.map(|v| v.div_ceil(divisor)),
                         });
                     }
                     return Ok(());
@@ -1201,10 +1272,12 @@ impl<'a> Scene<'a> {
                             "frame_memory" | "bitmap_staging" | "target_memory"
                         )
                     {
-                        self.report["refused_resize"] = json!(display);
-                        self.report["refused_tick"] = json!(frame.tick);
-                        self.report["resize_reason"] = json!(err.reason);
-                        self.report["refused_work"] = json!(err.detail);
+                        if self.reports_frames() {
+                            self.report["refused_resize"] = json!(display);
+                            self.report["refused_tick"] = json!(frame.tick);
+                            self.report["resize_reason"] = json!(err.reason);
+                            self.report["refused_work"] = json!(err.detail);
+                        }
                         return Ok(());
                     }
                     return Err(err);
@@ -1223,6 +1296,8 @@ impl<'a> Scene<'a> {
         proof: &mut Proof,
     ) -> Result<()> {
         let views = &frame.views;
+        #[cfg(windows)]
+        let rendering = Instant::now();
         let presentation_ns = self.origin.elapsed().as_nanos();
         let size @ [width, height] = display.map(|v| v.div_ceil(divisor));
         let layout = Viewports::for_views(views);
@@ -1477,6 +1552,8 @@ impl<'a> Scene<'a> {
         let begin = Instant::now();
         let shadows = self.prepare_shadows(&plan, &mut attachments.shadows);
         mesh_plan_ns += begin.elapsed().as_nanos();
+        #[cfg(windows)]
+        let acquiring = Instant::now();
         let surface = if let Some((window, native)) = native {
             let Some(frame) = native
                 .acquire(window, display, self.budgets)
@@ -1488,6 +1565,8 @@ impl<'a> Scene<'a> {
         } else {
             None
         };
+        #[cfg(windows)]
+        let acquire = acquiring.elapsed();
         // Unmapping an initialized wgpu buffer queues a staging copy.
         // Skip all such uploads when the surface isn't ready to present.
         let hud_data = surface::hud_upload(device, &hud).map_err(unsupported)?;
@@ -1500,6 +1579,10 @@ impl<'a> Scene<'a> {
             .unwrap_or_else(|| &surface.as_ref().unwrap().1.texture);
         let output_view = image.create_view(&Default::default());
         let mut encoder = device.create_command_encoder(&Default::default());
+        #[cfg(windows)]
+        if let Some(monitor) = &mut self.monitor {
+            monitor.begin(&mut encoder, self.submissions);
+        }
         let queries = timed.then(|| {
             let set = device.create_query_set(&w::QuerySetDescriptor {
                 label: None,
@@ -1552,18 +1635,34 @@ impl<'a> Scene<'a> {
             blit.draw_regions(&mut pass, &source, edges);
         }
         #[cfg(windows)]
-        let _prompt = if let (Some(prompt), Some((_, frame))) = (
-            self.prompt.as_mut().or(self.mouse_notice.as_mut()),
+        let _prompt = if let (Some(panel), Some((_, frame))) = (
+            self.prompt
+                .as_ref()
+                .or(self.mouse_notice.as_ref())
+                .map(Panel::Message)
+                .or_else(|| {
+                    self.monitor
+                        .as_ref()
+                        .filter(|m| !m.quads.is_empty())
+                        .map(|m| Panel::Monitor(&m.quads))
+                }),
             &surface,
         ) {
-            Some(prompt.draw(
-                device,
-                &self.queue,
+            let optional = matches!(panel, Panel::Monitor(_));
+            match self.overlay.draw(
+                panel,
+                (device, &self.queue),
                 &mut encoder,
                 &frame.texture,
                 self.bitmap.as_ref().map(|(b, ..)| b),
                 self.budgets,
-            )?)
+            ) {
+                Ok(guards) => Some(guards),
+                // Stats are optional. Never refuse a playable game or lower
+                // its resolution to make room for the monitor.
+                Err(e) if optional && e.status == "unsupported" => None,
+                Err(e) => return Err(e),
+            }
         } else {
             None
         };
@@ -1609,15 +1708,30 @@ impl<'a> Scene<'a> {
                 image.size(),
             );
         }
+        #[cfg(windows)]
+        if let Some(monitor) = &self.monitor {
+            monitor.resolve(&mut encoder);
+        }
         let commands = encoder.finish();
+        #[cfg(windows)]
+        let cpu = rendering.elapsed().saturating_sub(acquire);
         let begin = Instant::now();
         self.queue.submit([commands]);
-        let submit_ns = begin.elapsed().as_nanos();
+        let submit = begin.elapsed();
+        let submit_ns = submit.as_nanos();
         self.submissions += 1;
         let presented = surface.is_some();
+        #[cfg(windows)]
+        let presenting = Instant::now();
         if let Some((window, frame)) = surface {
             window.pre_present_notify();
             self.queue.present(frame);
+        }
+        #[cfg(windows)]
+        let now = Instant::now();
+        #[cfg(windows)]
+        if let Some(monitor) = &mut self.monitor {
+            monitor.submitted();
         }
         let pending = readback.map(|buffer| {
             #[cfg(test)]
@@ -1627,7 +1741,34 @@ impl<'a> Scene<'a> {
             let rx = map_readback(&buffer);
             (buffer, rx)
         });
+        #[cfg(windows)]
+        let waiting = Instant::now();
         self.drain()?;
+        // Only diagnostics consume a frame receipt. Interactive play keeps
+        // numeric observations, never a JSON tree or copied pixel data.
+        #[cfg(windows)]
+        if let Some(monitor) = &mut self.monitor {
+            drop(shadows);
+            monitor.finish(
+                now,
+                monitor::Rendering {
+                    size: display,
+                    internal: size,
+                    instances,
+                    draws: stats.draws,
+                    views: count,
+                    cpu,
+                    acquire,
+                    submit,
+                    present: now.duration_since(presenting),
+                    wait: waiting.elapsed(),
+                },
+            );
+            if keep {
+                self.attachments = Some(attachments);
+            }
+            return Ok(());
+        }
         // Report installation on the first frame, including transfers that
         // needed intermediate submissions before the scene was ready.
         let mesh_upload = self.submissions == 1 && !self.assets.is_empty();
@@ -2041,6 +2182,8 @@ struct Host<'a> {
     preview: Option<(&'a mut super::Game, &'a [Option<u8>])>,
     #[cfg(windows)]
     offline: Option<offline::Offline<'a>>,
+    #[cfg(windows)]
+    live: Option<crate::video::Live>,
     playback: bool,
     mute: Option<crate::audio::Mute>,
     #[cfg(windows)]
@@ -2077,6 +2220,8 @@ impl<'a> Host<'a> {
             local: None,
             #[cfg(windows)]
             offline: None,
+            #[cfg(windows)]
+            live: None,
             playback: false,
             mute: None,
             #[cfg(windows)]
@@ -2108,7 +2253,11 @@ impl<'a> Host<'a> {
             })
             .with_inner_size(PhysicalSize::<u32>::from(size));
         #[cfg(windows)]
-        let attrs = if let Some((_, seats)) = &self.local {
+        let attrs = if let Some((_, seats)) = &mut self.local {
+            seats.title_change(
+                self.peer.is_some(),
+                self.peer.as_ref().is_some_and(|p| p.ready_route.is_some()),
+            );
             // winit already registers focused raw input. Registering again here
             // reports attached devices as new hotplugs just after first focus.
             attrs
@@ -2139,13 +2288,17 @@ impl<'a> Host<'a> {
         }
         let (instance, surface) =
             surface::create(events, window.clone(), self.proof.check).map_err(unsupported)?;
-        let (scene, display) = Scene::open(
+        let target = Target::Standard;
+        #[cfg(windows)]
+        let target = self.live.take().map_or(target, Target::Live);
+        let (scene, display) = Scene::open_target(
             &instance,
             Some(surface),
             asset,
             self.budgets,
             self.proof.check,
             generation,
+            target,
         )?;
         window.request_redraw();
         let native = Native::new(display.ok_or_else(|| fault("surface"))?);
@@ -2201,9 +2354,8 @@ impl<'a> Host<'a> {
                     prompt.text = seats.ready_prompt();
                     window.request_redraw();
                 }
-                let title = seats.ready_title(peer.slots, route);
-                if window.title() != title {
-                    window.set_title(&title);
+                if seats.title_change(true, true) {
+                    window.set_title(&seats.ready_title(peer.slots, route));
                 }
                 events.set_control_flow(ControlFlow::WaitUntil(
                     Instant::now() + Duration::from_millis(16),
@@ -2213,6 +2365,7 @@ impl<'a> Host<'a> {
             *origin = start;
             seats.begin_match()?;
             scene.prompt = None;
+            seats.title_change(true, false);
             window.set_title(&seats.peer_title(peer.slots, false));
         }
         if !self.display.required {
@@ -2236,7 +2389,7 @@ impl<'a> Host<'a> {
                 .display
                 .record(&scene.generation, current, screen, batch)?;
             if redraw && visible {
-                if peer.samples.is_empty() {
+                if peer.samples.is_empty() && seats.title_change(true, false) {
                     window.set_title(&seats.peer_title(peer.slots, false));
                 }
                 window.request_redraw();
@@ -2289,6 +2442,21 @@ impl<'a> Host<'a> {
             use winit::keyboard::KeyCode;
             if self.playback && event.physical_key == KeyCode::Escape {
                 events.exit();
+                return Ok(());
+            }
+            #[cfg(windows)]
+            if let Some(monitor) = &mut scene.monitor
+                && let winit::keyboard::PhysicalKey::Code(code @ (KeyCode::F3 | KeyCode::F4)) =
+                    event.physical_key
+                && let Some((_, seats)) = &self.local
+                && seats.monitor_shortcut(code)
+            {
+                if code == KeyCode::F3 {
+                    monitor.cycle();
+                    window.request_redraw();
+                } else {
+                    monitor.copy();
+                }
                 return Ok(());
             }
             if event.physical_key == KeyCode::F9
@@ -2399,7 +2567,12 @@ impl<'a> Host<'a> {
                 }
                 #[cfg(windows)]
                 if let Some(offline) = &mut self.offline {
-                    frame.refresh(&mut offline.game, &offline.locals, screen, self.budgets)?;
+                    let begin = Instant::now();
+                    if frame.refresh(&mut offline.game, &offline.locals, screen, self.budgets)?
+                        && let Some(monitor) = &scene.monitor
+                    {
+                        monitor.counters.draw(begin.elapsed());
+                    }
                 } else if let Some(peer) = &mut self.peer {
                     self.display.refresh(frame, peer, screen)?;
                 } else if self.local.is_some() && (frame.views.is_empty() || frame.screen != screen)
@@ -2498,7 +2671,16 @@ impl ApplicationHandler for Host<'_> {
             && let Some((origin, seats)) = &mut self.local
             && let Some((window, _, scene)) = &self.active
         {
+            let (before, tick, begin) = (offline.game.work(), offline.game.frame(), Instant::now());
             match offline.advance(origin.elapsed(), seats).and_then(|()| {
+                if let Some(monitor) = &scene.monitor {
+                    monitor.counters.update(
+                        begin.elapsed(),
+                        offline.game.frame() - tick,
+                        before,
+                        offline.game.work(),
+                    );
+                }
                 refresh(
                     &mut self.frames[0],
                     &mut offline.game,
@@ -2534,7 +2716,7 @@ fn refresh(
     game: &mut super::Game,
     scene: &Scene<'_>,
     window: &Window,
-    seats: &super::local::Seats,
+    seats: &mut super::local::Seats,
     slots: &[Option<u8>],
 ) -> Result<()> {
     let size = window.inner_size().into();
@@ -2542,8 +2724,14 @@ fn refresh(
         size,
         scale: scene.scale,
     };
+    let begin = Instant::now();
     if !screen.size.contains(&0) && current.refresh(game, slots, screen, scene.budgets)? {
-        window.set_title(&seats.title());
+        if let Some(monitor) = &scene.monitor {
+            monitor.counters.draw(begin.elapsed());
+        }
+        if seats.title_change(false, false) {
+            window.set_title(&seats.title());
+        }
         window.request_redraw();
     }
     Ok(())
@@ -2712,7 +2900,14 @@ impl Desktop<'_> {
         let host = &mut self.host;
         let local = host.local.as_mut().unwrap();
         if let Some((window, _, scene)) = &host.active {
-            refresh(&mut host.frames[0], game, scene, window, &local.1, slots)?;
+            refresh(
+                &mut host.frames[0],
+                game,
+                scene,
+                window,
+                &mut local.1,
+                slots,
+            )?;
         }
         self.poll(Duration::from_millis(1))?;
         if self.host.active.is_none() {
@@ -2925,6 +3120,31 @@ fn surface_admission() {
                     b.usage(PlannedGraphics).live
                 );
             }
+            // This cartridge has no HUD. In the live path a tight frame
+            // may skip stats, then install the font on a normal submission.
+            let (_, _, scene) = host.active.as_mut().unwrap();
+            assert!(scene.bitmap.is_none() && scene.overlay.font.is_none());
+            let prior = scene.report.clone();
+            let before = scene.submissions;
+            let mut monitor = monitor::Monitor::default();
+            monitor.cycle();
+            monitor.finish(Instant::now(), monitor::Rendering::default());
+            scene.monitor = Some(monitor);
+            let pressure = b
+                .reserve(Pool::Temporary, b.remaining(Pool::Temporary) - staging)
+                .unwrap();
+            host.event(events, WindowEvent::RedrawRequested).unwrap();
+            let scene = &host.active.as_ref().unwrap().2;
+            assert_eq!(scene.submissions, before + 1);
+            assert!(scene.overlay.font.is_none());
+            drop(pressure);
+            let available = b.remaining(Pool::Temporary);
+            host.event(events, WindowEvent::RedrawRequested).unwrap();
+            let scene = &host.active.as_ref().unwrap().2;
+            assert!(scene.overlay.font.is_some());
+            assert_eq!(scene.submissions, before + 2);
+            assert_eq!(scene.report, prior);
+            assert_eq!(b.remaining(Pool::Temporary), available);
             self.1 = true;
         }
     }

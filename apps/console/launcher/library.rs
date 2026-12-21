@@ -41,9 +41,7 @@ impl Library {
         id: &[u8; 32],
         schema: &crate::ActionSchema,
     ) -> Option<crate::local::Profile> {
-        let f = file(&self.path(id, "controls"), "controls").ok()?;
-        let bytes = files::bounded(f, "controls", RECORD_BYTES).ok()?;
-        let profile: crate::local::Profile = serde_json::from_slice(&bytes).ok()?;
+        let profile: crate::local::Profile = self.read(&self.path(id, "controls"))?;
         profile.valid(schema).then_some(profile)
     }
 
@@ -53,14 +51,32 @@ impl Library {
         profile: &crate::local::Profile,
     ) -> io::Result<()> {
         let path = self.path(id, "controls");
-        if *profile == crate::local::Profile::default() {
-            return remove(&path);
+        self.write_preferences(&path, profile)
+    }
+
+    pub(super) fn save_display(&self, settings: &crate::video::Settings) -> io::Result<()> {
+        self.write_preferences(&self.0.join("console.display"), settings)
+    }
+
+    fn read<T: serde::de::DeserializeOwned>(&self, path: &Path) -> Option<T> {
+        let f = file(path, path.extension()?.to_str()?).ok()?;
+        let bytes = files::bounded(f, "preferences", RECORD_BYTES).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn write_preferences<T: serde::Serialize + Default + PartialEq>(
+        &self,
+        path: &Path,
+        value: &T,
+    ) -> io::Result<()> {
+        if *value == T::default() {
+            return remove(path);
         }
-        let bytes = serde_json::to_vec(profile)?;
+        let bytes = serde_json::to_vec(value)?;
         if bytes.len() > RECORD_BYTES {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        publish(&path, |f| f.write_all(&bytes))
+        publish(path, |f| f.write_all(&bytes))
     }
 
     fn entries(&self) -> Vec<Cartridge> {
@@ -252,6 +268,7 @@ fn remove(path: &Path) -> io::Result<()> {
 impl Launcher<'_> {
     pub(crate) fn open_library(&mut self, base: &Path) {
         if let Some(lib) = Library::open(base) {
+            self.video.settings = lib.read(&lib.0.join("console.display")).unwrap_or_default();
             self.recent = lib.entries();
             self.library = Some(lib);
         }

@@ -566,6 +566,14 @@ $replay = Start-Process ..\ax-console.exe -ArgumentList 'run game.axrom --sessio
 if ($replay.ExitCode -ne 0) { throw 'Playback failed. Check replay/report.json.' }
 ```
 
+## Graphics on Windows
+
+Choose **Graphics** in **My games** or on a game's setup screen. **Automatic** prefers a compatible high-performance GPU. You can select a GPU and backend for the next game window. Console remembers your preference on this PC. If that option is unavailable, it tries another compatible adapter. The monitor shows which one opened.
+
+Set **Performance monitor** here or press **F3** during play to cycle between compact, detailed and off for this window. **F4** with the monitor visible copies the details and a short Console build fingerprint. No player names, addresses or invitations are included. If a game button uses **F3** or **F4**, hold **Ctrl** with that key for the monitor.
+
+FPS and p95/p99 measure the last 120 intervals between returns from presenting a frame. Simulation runs at 120 Hz. **Update** includes repeated ticks, **Game draw** records views and **Render** prepares GPU commands. Detailed timings are averages per presented frame. **GPU** samples GPU work when supported and reads **n/a** otherwise. **GPU wait** is time the CPU spent waiting for completion. Catch-up counts extra forward ticks beyond one per frame. Rollbacks and repeated ticks are separate. Compare the same scene windowed and fullscreen with **F11** and note both output and render sizes.
+
 ## Local controls on Windows
 
 Open the game in Windows Console and choose **Controls**. Use **Next player** to select a local player and **Next** to see more actions. Choose a button, choose an existing control to change or **Add another control**, then press the key, mouse button or assigned controller button. **Esc** cancels. **Backspace** removes the selected binding. A conflict names the other action so you can swap or cancel. **Reset** restores the selected player's defaults. Console warns before reclaiming a default button another player uses. Movement keys and Console shortcuts stay reserved.

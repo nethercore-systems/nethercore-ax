@@ -320,7 +320,9 @@ fn mapped_surface(s: Surface, front: bool, nearest: bool, p: Coordinates, author
 }
 
 fn coverage(s: Surface, f: Factors, sampled: f32, back: bool) -> f32 {
-    if back && (f.flags & 2u) != 0u { discard; }
+    // A culled face has zero coverage in both passes. Keep one discard per
+    // fragment entry so FXC can compile textured materials on DX12.
+    if back && (f.flags & 2u) != 0u { return 0; }
     if frame.mode == 0 || s.specular < 0 { return 1; }
     let a = f.opacity * sampled * select(1., s.color.a, (f.flags & 1u) != 0u);
     // glTF MASK includes equality, even at a zero cutoff.
@@ -472,8 +474,8 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     unit = select(unit, -unit, back && (f.flags & 4u) != 0u);
     let dx = dpdxFine(unit); let dy = dpdyFine(unit);
     let opacity = coverage(s, f, rgba.a, back);
-    if frame.mode == 0 || s.specular < 0 { return vec4f(s.base_metal.rgb, 1); }
     if opacity == 0 { discard; }
+    if frame.mode == 0 || s.specular < 0 { return vec4f(s.base_metal.rgb, 1); }
     if (f.flags & 64u) != 0u {
         let color = min(base * (1 + f.glow), vec3f(65504));
         return vec4f(color * opacity, opacity);
