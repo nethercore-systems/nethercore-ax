@@ -97,6 +97,10 @@ impl<S: 'static> InputSession<S> {
             lost: false,
         })
     }
+    /// GGRS's smoothed estimate of the local lead over its other endpoint.
+    pub fn frames_ahead(&self) -> Frame {
+        self.session.frames_ahead()
+    }
     pub fn tick(&self) -> Frame {
         self.session.current_frame()
     }

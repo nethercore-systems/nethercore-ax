@@ -199,9 +199,9 @@ fn paced_release() {
         );
         socket
     });
-    // Offer, Ready, the withheld inputs, last input, Done. Forward only
+    // Offer, Ready, Loaded, the withheld inputs, last input, Done. Forward only
     // exact opaque datagrams between these two private loopback endpoints.
-    for count in [1, 1, 19, 1, 1] {
+    for count in [1, 1, 1, 19, 1, 1] {
         let mut held = Vec::new();
         for _ in 0..count {
             for i in [0, 1] {

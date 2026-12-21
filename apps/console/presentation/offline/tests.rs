@@ -363,6 +363,7 @@ fn peer_progress() {
     // Feed actual Pickup updates through the peer pacing and display path.
     // Mark the boundary here; direct_peer independently proves restoration.
     let mut peer = Peer {
+        realign: &Default::default(),
         slots: &[1],
         schema: &schema,
         end_frame: Some(18),
@@ -567,6 +568,7 @@ fn every_redraw() {
         let mut calls = 0;
         let mut waits = 0;
         let mut peer = Peer {
+            realign: &Default::default(),
             slots: if multi { &[2] } else { &[1] },
             schema: &schema,
             end_frame: (recorded || late.is_some()).then_some(count),

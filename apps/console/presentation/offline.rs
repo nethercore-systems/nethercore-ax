@@ -88,6 +88,7 @@ pub(crate) struct Peer<'a> {
     pub schema: &'a ActionSchema,
     pub end_frame: Option<i32>,
     pub samples: &'a [crate::Sample],
+    pub realign: &'a std::cell::Cell<Option<Instant>>,
     pub step: Box<Step<'a>>,
 }
 
@@ -141,6 +142,10 @@ impl Peer<'_> {
             if shown != tick {
                 debug_assert_eq!(shown, tick - 1);
                 return Ok(Some((shown, step, Paint::Request)));
+            }
+            if self.realign.get().is_some() {
+                // Stop this catch-up burst before sampling against the old clock.
+                return Ok(Some((tick, step, Paint::Request)));
             }
             let last = Some(tick + 1) == self.end_frame;
             if let Some(draw) = redraw(

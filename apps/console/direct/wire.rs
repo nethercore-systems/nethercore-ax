@@ -29,6 +29,7 @@ pub enum Phase {
     Ready,
     Input,
     Done,
+    Loaded,
 }
 
 enum Socket {

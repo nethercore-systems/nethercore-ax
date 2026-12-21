@@ -699,14 +699,14 @@ fn direct_peer() {
                 assert_eq!(r["identity"]["hz"], 120);
                 let correction = late && peer["slot"] == 2;
                 assert_eq!(peer["agreed"], true);
-                assert_eq!(peer["sent_bytes"], 779);
+                assert_eq!(peer["sent_bytes"], 811);
                 assert_eq!(peer["hud_trace"]["rows"], 4);
                 assert_eq!(peer["hud_trace"]["quads"], 0);
                 assert_eq!(
                     peer["hud_trace"]["sha256"],
                     format!("{:x}", Sha256::digest([0; 4 * 12]))
                 );
-                assert_eq!(peer["received_bytes"], 779);
+                assert_eq!(peer["received_bytes"], 811);
                 assert!((1..=64).contains(&peer["queue_peak"].as_u64().unwrap()));
                 assert_eq!(r["last_confirmed"], 3);
                 assert_eq!(r["forward"], 4);
@@ -763,6 +763,7 @@ fn direct_peer() {
         ("invalid-sample", "peer_packet"),
         ("bad-offer", "peer_authentication"),
         ("bad-ready", "peer_authentication"),
+        ("bad-loaded", "peer_authentication"),
     ] {
         refusal(root, fault, reason);
     }
@@ -794,7 +795,7 @@ fn refusal(root: &Path, fault: &str, reason: &str) -> [u16; 2] {
     console.provision(0, 2, ports[1], &key);
     let mut agreement = [0; 32];
     let mut previous = Vec::new();
-    for (round, phase) in [1, 2, 3, 3].into_iter().enumerate() {
+    for (round, phase) in [1, 2, 5, 3, 3].into_iter().enumerate() {
         let mut buf = [0; 512];
         let n = socket.recv(&mut buf).unwrap();
         let (tag, data) = buf[..n].split_at(32);
@@ -817,7 +818,7 @@ fn refusal(root: &Path, fault: &str, reason: &str) -> [u16; 2] {
         }
         let mut kind = phase;
         let mut sender = 1;
-        if round == 3 {
+        if round == 4 {
             match fault {
                 "owner" => body[9] = 2,
                 "session" => body[1] ^= 1,
@@ -831,12 +832,17 @@ fn refusal(root: &Path, fault: &str, reason: &str) -> [u16; 2] {
         }
         let mut response = auth(sender, kind, &body).finalize().into_bytes().to_vec();
         response.extend(&body);
+        if phase == 5 && fault == "bad-loaded" {
+            // Replay a valid empty Ready. It must not stand in for Loaded.
+            socket.send(&previous).unwrap();
+            break;
+        }
         if (phase == 1 && fault == "bad-offer") || (phase == 2 && fault == "bad-ready") {
             response[0] ^= 1;
             socket.send(&response).unwrap();
             break;
         }
-        if round == 3 {
+        if round == 4 {
             match fault {
                 "stale" => response = previous.clone(),
                 "tamper" => response[51] ^= 1,
@@ -863,6 +869,11 @@ fn refusal(root: &Path, fault: &str, reason: &str) -> [u16; 2] {
         assert_eq!(report["initialized"], false);
         assert_eq!(report["peer"]["agreed"], false);
         assert_eq!(report["peer"]["queue_peak"], 0);
+        assert_eq!(report["last_confirmed"], Value::Null);
+    } else if fault == "bad-loaded" {
+        assert_eq!(report["initialized"], true);
+        assert_eq!(report["peer"]["agreed"], true);
+        assert_eq!(report["forward"], 0);
         assert_eq!(report["last_confirmed"], Value::Null);
     } else {
         assert_eq!(report["failed_tick"], 1);

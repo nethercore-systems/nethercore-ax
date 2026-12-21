@@ -2233,6 +2233,10 @@ impl<'a> Host<'a> {
                 ));
                 return Ok(());
             };
+            if let Some(start) = peer.realign.take() {
+                *origin = start;
+                seats.realign();
+            }
             let redraw = self
                 .display
                 .record(&scene.generation, current, screen, batch)?;
