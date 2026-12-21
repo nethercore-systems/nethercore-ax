@@ -1282,16 +1282,27 @@ fn play<'a>(
                 // Withhold the entire row until the speculative step is complete.
                 deliver(history.tick())?;
             }
-            if run.forward == tick {
+            let inspection = if run.forward == tick {
                 // The first real row can correct the entire startup window
                 // without freeing the next tick. Replace the discarded view,
                 // but keep the already sent local sample for that tick.
                 if !desktop || run.work.restores == restores {
                     return Ok(None);
                 }
+                // --late requires lockstep, which rejects a stalled step above.
+                // A restore alone replaces this tick, never its predecessor.
+                debug_assert!(paced && late.is_none());
+                Inspection::Ordinary
             } else {
                 inputs.sent = false;
-            }
+                if predict {
+                    Inspection::Predicted
+                } else if after {
+                    Inspection::Corrected
+                } else {
+                    Inspection::Ordinary
+                }
+            };
             if let Some(clock) = &mut startup
                 && confirmed >= 0
             {
@@ -1306,13 +1317,6 @@ fn play<'a>(
                     startup = None;
                 }
             }
-            let inspection = if predict {
-                Inspection::Predicted
-            } else if after {
-                Inspection::Corrected
-            } else {
-                Inspection::Ordinary
-            };
             Ok(Some((run.forward - 1, inspection)))
         };
         #[cfg(windows)]

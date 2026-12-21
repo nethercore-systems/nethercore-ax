@@ -2159,6 +2159,12 @@ struct PeerDisplay {
 
 #[cfg(windows)]
 impl PeerDisplay {
+    // A shared camera can split on the next tick. At most the corrected
+    // picture and the current one coexist, each with a view per local seat.
+    fn max_views(seats: usize) -> usize {
+        2 * seats
+    }
+
     fn visible(&self, size: [u32; 2], minimized: Option<bool>) -> bool {
         !self.occluded && !size.contains(&0) && minimized != Some(true)
     }
@@ -2385,15 +2391,16 @@ impl<'a> Host<'a> {
         self.active = Some((window, native, scene));
         #[cfg(windows)]
         if let Some((origin, seats)) = &mut self.local {
-            // A shared camera can split on the next tick. Peers release
-            // old recordings before building at most a corrected picture
-            // and the current one, each with up to one view per local seat.
             let scene = &mut self.active.as_mut().unwrap().2;
             scene.recording_room = self
                 .offline
                 .as_ref()
                 .map(|o| o.locals.len())
-                .or_else(|| self.peer.as_ref().map(|p| 2 * p.slots.len()))
+                .or_else(|| {
+                    self.peer
+                        .as_ref()
+                        .map(|p| PeerDisplay::max_views(p.slots.len()))
+                })
                 .map(|views| views * View::RECORDING_BYTES);
             if let Some(peer) = &self.peer
                 && let Some(route) = peer.ready_route
@@ -3253,6 +3260,25 @@ fn surface_admission() {
             assert_eq!(scene.retire().unwrap(), Duration::ZERO);
             assert_eq!(b.remaining(Pool::Temporary), available);
             drop(rest);
+            // With two split cameras, leave room for both pictures of a
+            // correction while the GPU still owns this frame's upload.
+            scene.monitor = Some(monitor::Monitor::default());
+            let pair = PeerDisplay::max_views(2) * View::RECORDING_BYTES;
+            scene.recording_room = Some(pair);
+            for short in [1, 0] {
+                let pressure = b
+                    .reserve(Pool::Temporary, available - staging - pair + short)
+                    .unwrap();
+                host.event(events, WindowEvent::RedrawRequested).unwrap();
+                let scene = &mut host.active.as_mut().unwrap().2;
+                assert_eq!(scene.submitted.is_some(), short == 0);
+                if short == 0 {
+                    assert_eq!(b.remaining(Pool::Temporary), 4 * View::RECORDING_BYTES);
+                }
+                scene.retire().unwrap();
+                drop(pressure);
+                assert_eq!(b.remaining(Pool::Temporary), available);
+            }
             self.1 = true;
         }
     }

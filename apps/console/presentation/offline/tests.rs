@@ -332,7 +332,7 @@ fn peer_progress() {
     let game = crate::pickup(&mut slot);
     let asset = slot.installed().unwrap();
     let schema = asset.actions().unwrap().unwrap();
-    let mut seats = Seats::<u8>::new(&schema, 1, 0).unwrap();
+    let mut seats = Seats::<u8>::new(&schema, 2, 0).unwrap();
     seats.queue_sprint();
     let mut live = Offline::new(game, schema.clone(), 2).unwrap();
     let (_, mut art) = slot.take_media().unwrap();
@@ -343,6 +343,7 @@ fn peer_progress() {
     let mut ticks = vec![];
     let mut screen = Screen::new([640, 256]);
     let mut current = scene.generation.pending();
+    let available = budgets.remaining(Pool::Temporary);
     let mut saved = crate::replay::Boundaries::default();
     let mut display = super::super::PeerDisplay {
         required: true,
@@ -377,7 +378,7 @@ fn peer_progress() {
         ready_route: None,
         roster: &[],
         realign: &Default::default(),
-        slots: &[1],
+        slots: &[1, 2],
         schema: &schema,
         end_frame: Some(18),
         samples: &[],
@@ -385,7 +386,7 @@ fn peer_progress() {
             let sample = match request {
                 PeerFrame::Tick(sample) => sample,
                 PeerFrame::Redraw(frame, screen) => {
-                    frame.draw_peer(&mut live.game, &saved, &[Some(1)], screen, &budgets)?;
+                    frame.draw_peer(&mut live.game, &saved, &live.locals, screen, &budgets)?;
                     return Ok(None);
                 }
                 PeerFrame::Controls(_) => unreachable!(),
@@ -395,11 +396,7 @@ fn peer_progress() {
                 Duration::MAX,
                 1,
                 |f| {
-                    let step = live.history.step(
-                        f,
-                        &live.schema,
-                        &[sample[0], crate::Sample::default()],
-                    )?;
+                    let step = live.history.step(f, &live.schema, sample)?;
                     saved.remember(0, &step.0);
                     Ok(step)
                 },
@@ -437,8 +434,12 @@ fn peer_progress() {
                 if display.correction.is_some() {
                     // Resize during a refused correction. Both pictures must be
                     // repainted at the same ticks before the retry deadline.
+                    let room = super::super::PeerDisplay::max_views(2)
+                        * ax_core::game::View::RECORDING_BYTES;
+                    let pressure = budgets.reserve(Pool::Temporary, available - room).unwrap();
                     screen.size[0] += 1;
                     display.refresh(&mut current, &mut peer, screen).unwrap();
+                    drop(pressure);
                     assert_eq!(current.screen, screen);
                     assert_eq!(display.correction.as_ref().unwrap().screen, screen);
                 }
@@ -475,7 +476,7 @@ fn peer_progress() {
     // Include the initial frame. Resizing each refused correction repaints
     // two pictures. Retries at an unchanged size reuse the same recordings.
     assert_eq!(peer.work.recordings, scene.submissions + 4);
-    assert_eq!(peer.work.draws, peer.work.recordings);
+    assert_eq!(peer.work.draws, 2 * peer.work.recordings);
     scene.drain().unwrap();
     // A slow exchange may yield an extra ordinary frame; never miss a
     // mandatory one, or submit a stale tick on the next redraw.
@@ -527,6 +528,8 @@ fn peer_progress() {
         .unwrap_err();
     assert_eq!(err.reason, "presentation_timeout");
     assert!(!display.finished(&current, peer.end_frame));
+    drop(current);
+    assert_eq!(budgets.remaining(Pool::Temporary), available);
     // Capture numbers include the initial frame and may vary with yields.
     let pixels = |tick| {
         let index = ticks.iter().position(|&(t, _)| t >= tick).unwrap() + 1;
