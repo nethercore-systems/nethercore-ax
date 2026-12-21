@@ -154,36 +154,7 @@ fn host(owners: &[u8], mut guests: Vec<(&mut dyn Read, &mut dyn Write)>) -> Resu
         output.read_exact(&mut row).map_err(lost)?;
         ports.push(row);
     }
-    let random = |bytes: &mut [u8]| {
-        getrandom::getrandom(bytes).map_err(|_| Failure::host("peer_random", "peer"))
-    };
-    let mut session = [0; 8];
-    random(&mut session)?;
-    let mut tickets = vec![vec![]; remotes + 1];
-    let first: Vec<_> = (0..=remotes)
-        .map(|id| {
-            owners
-                .iter()
-                .position(|&peer| usize::from(peer) == id)
-                .expect("dense ownership") as u8
-                + 1
-        })
-        .collect();
-    // Visit each pair once. This fills both lists in ascending remote order,
-    // the same order as the provisioned peer command. Skip each row's own ID.
-    for a in 0..remotes {
-        for b in a + 1..=remotes {
-            let mut bytes = [0; 44];
-            bytes[4..12].copy_from_slice(&session);
-            random(&mut bytes[12..])?;
-            for (local, other) in [(a, b), (b, a)] {
-                let k = 2 * (local - usize::from(local > other));
-                bytes[..2].copy_from_slice(&[local as u8, first[local]]);
-                bytes[2..4].copy_from_slice(&ports[other][k..k + 2]);
-                tickets[local].push(bytes);
-            }
-        }
-    }
+    let mut tickets = issue(owners, &ports, false)?;
     for ((_, input), row) in guests.iter_mut().zip(&tickets[1..]) {
         input.write_all(row.as_flattened()).map_err(lost)?;
     }

@@ -77,7 +77,7 @@ The Console shows the title on selection and in Recent, even after you open the 
 
 Drop a local `.axrom` onto DevKit to inspect it read-only. Back returns to the editor without replacing your project. Dropping another ROM replaces the report, even on failure. Use Previous/Next and Left/Right for longer reports. Preview uses the selected mesh’s imported material when present. See [Blender export and drawing](luau-reference.md#use-a-blender-material). Use Previous mesh or Next mesh to select a complete asset. [Rigid models](luau-reference.md#draw-an-intact-blender-model) show their assembled rest pose. Run Winch to see animated controls. Switching checks the ROM against the inspected bytes before loading the selected mesh. For individual meshes, cycle RGBA layers as base color and step through two poses per skinned clip (start and midpoint for named clips, otherwise start and 0.5 s). Game-selected materials, continuous animation and audio playback are unavailable.
 
-Open in Console checks the file against the inspected bytes and opens a private copy in the matching Console. Choose a matching session there, then select Play. The report describes inspection only; closing Console does not certify a successful game. Stop closes the separate process and removes its copy.
+Open in Console checks the file against the inspected bytes and opens a private copy in the matching Console. Choose a matching session there. Select **Play** for a local game or [**Share on LAN**](peer-input.md#private-lan-playtests) to invite testers. Only the host needs the cartridge and session. The report covers inspection only. Closing Console does not certify a successful game. Stop closes the separate process and removes its copy.
 
 ### Race in 2D and 3D
 

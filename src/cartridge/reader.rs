@@ -577,13 +577,28 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
         input: impl Read,
         session: Option<&Context>,
     ) -> Result<(), RomError> {
+        self.install(
+            |budgets| {
+                let staging = budgets
+                    .reserve(Pool::Temporary, ACQUISITION)
+                    .map_err(temporary)?;
+                Ok((acquire(input)?, Some(staging)))
+            },
+            session,
+        )
+    }
+
+    // A peer may already own the entire bounded package. Charge it once and
+    // run the same reader without allocating a second acquisition buffer.
+    pub(crate) fn install<B: AsRef<[u8]>>(
+        &mut self,
+        package: impl FnOnce(&'a Budgets) -> Result<(B, Option<Reservation<'a>>), RomError>,
+        session: Option<&Context>,
+    ) -> Result<(), RomError> {
         self.replace(|budgets| {
-            // Charge the staging allocation, not file metadata or claimed section lengths.
-            let _staging = budgets
-                .reserve(Pool::Temporary, ACQUISITION)
-                .map_err(temporary)?;
-            let bytes = acquire(input)?;
-            check_packaged_size(&bytes).map_err(|_| {
+            let (package, staging) = package(budgets)?;
+            let bytes = package.as_ref();
+            check_packaged_size(bytes).map_err(|_| {
                 RomError(
                     MAX_PACKAGED_BYTES,
                     "exceeds 16777216 bytes",
@@ -605,7 +620,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 atlases,
                 scene,
                 mesh,
-            } = sections(&bytes)?;
+            } = sections(bytes)?;
             let _scratch = budgets
                 .reserve(Pool::Temporary, scratch())
                 .map_err(temporary)?;
@@ -1106,9 +1121,9 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     _resident: art_charge,
                 },
             };
-            drop(bytes);
             drop(_decoder);
-            drop(_staging);
+            drop(package);
+            drop(staging);
             rom.art.detach_rigs(budgets)?;
             Ok(rom)
         })

@@ -1,5 +1,6 @@
 //! One private TCP stream per provisioned pair. TCP owns ordering and retries.
-//! Listeners close before the first offer. No ticket travels over the network.
+//! Gameplay listeners close before setup agreement. Tickets arrive separately
+//! through private parent pipes or the authenticated invitation channel.
 use super::{Failure, Instant, Result, Socket, WAIT, Wire, io, lost, thread, tickets, timeout};
 use crate::usage;
 use std::{
@@ -19,11 +20,11 @@ pub(super) fn io_error(e: io::Error) -> Failure {
     }
 }
 
-fn private(ip: Ipv4Addr) -> bool {
+pub(super) fn private(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip == Ipv4Addr::LOCALHOST
 }
 
-enum Route {
+pub(super) enum Route {
     Host(TcpListener, Ipv4Addr),
     Join(Ipv4Addr),
 }
@@ -55,6 +56,11 @@ fn routes(count: usize, host: Option<&str>, join: Option<&str>) -> Result<(Vec<R
     let peers = addresses
         .map(|s| s.parse::<Ipv4Addr>().map_err(|_| invalid()))
         .collect::<Result<Vec<_>>>()?;
+    Ok((bind(local, joins, &peers)?, joins))
+}
+
+fn bind(local: Option<SocketAddrV4>, joins: usize, peers: &[Ipv4Addr]) -> Result<Vec<Route>> {
+    let invalid = || usage("Only private IPv4 addresses on the same network type are allowed.");
     let first = peers.first().ok_or_else(invalid)?;
     if peers
         .iter()
@@ -64,7 +70,7 @@ fn routes(count: usize, host: Option<&str>, join: Option<&str>) -> Result<(Vec<R
         return Err(invalid());
     }
 
-    let mut routes = Vec::with_capacity(count);
+    let mut routes = Vec::with_capacity(peers.len());
     routes.extend(peers[..joins].iter().copied().map(Route::Join));
     if let Some(mut addr) = local {
         #[cfg(test)]
@@ -74,7 +80,27 @@ fn routes(count: usize, host: Option<&str>, join: Option<&str>) -> Result<(Vec<R
             addr.set_port(0);
         }
     }
-    Ok((routes, joins))
+    Ok(routes)
+}
+
+// The invitation supplies the same ordered peers as the provisioned CLI.
+pub(super) fn group(ips: &[Ipv4Addr], owner: usize) -> Result<Vec<Route>> {
+    let mut peers = ips.to_vec();
+    let here = peers.remove(owner);
+    let addr = (owner < peers.len()).then(|| SocketAddrV4::new(here, 0));
+    bind(addr, owner, &peers)
+}
+
+pub(super) fn ports(routes: &[Route]) -> Result<Vec<u8>> {
+    let mut ports = Vec::with_capacity(2 * routes.len());
+    for route in routes {
+        let port = match route {
+            Route::Host(s, _) => s.local_addr().map_err(lost)?.port(),
+            Route::Join(_) => 0,
+        };
+        ports.extend(port.to_le_bytes());
+    }
+    Ok(ports)
 }
 
 pub(super) fn open(
@@ -85,19 +111,19 @@ pub(super) fn open(
 ) -> Result<Wire> {
     let started = Instant::now();
     let (routes, joins) = routes(count, host, join)?;
-    let mut ports = Vec::with_capacity(2 * count);
-    for route in &routes {
-        let port = match route {
-            Route::Host(s, _) => s.local_addr().map_err(lost)?.port(),
-            Route::Join(_) => 0,
-        };
-        ports.extend(port.to_le_bytes());
-    }
-    let tickets = tickets(dir, &ports)?;
+    let tickets = tickets(dir, &ports(&routes)?)?;
     // In the original two-Console form either owner can listen.
     if count > 1 && usize::from(tickets[0][0]) != joins {
         return Err(Failure::input("invalid_ticket", "peer"));
     }
+    connect(routes, tickets, started)
+}
+
+pub(super) fn connect(
+    routes: Vec<Route>,
+    tickets: Vec<[u8; 44]>,
+    started: Instant,
+) -> Result<Wire> {
     let mut routes = routes.into_iter();
     let deadline = Instant::now() + WAIT;
     Wire::connect(tickets, started, |target| {

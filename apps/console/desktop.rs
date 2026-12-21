@@ -286,7 +286,13 @@ impl ApplicationHandler for Desktop<'_> {
         if !self.menu.waiting {
             events.set_control_flow(winit::event_loop::ControlFlow::Wait);
         } else if !events.exiting() {
-            if self.menu.poll() {
+            let ready = self.menu.poll();
+            if self.menu.take_redraw()
+                && let Some(idle) = &self.idle
+            {
+                idle.window.request_redraw();
+            }
+            if ready {
                 self.play = true;
                 events.exit();
             } else if self.menu.close {
