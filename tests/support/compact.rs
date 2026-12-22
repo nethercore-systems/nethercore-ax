@@ -215,8 +215,7 @@ fn check_moved_mesh(measure: bool) {
             assert_eq!(b.usage(PlannedGraphics).live, upload);
             let resident = b.usage(Resident).live - entry.len() - 35;
             let extra = if skin {
-                let index = c.inspect()["animation_index_bytes"].as_u64().unwrap() as usize;
-                9 + 4 * (109 + 38) + index
+                9 + 4 * (109 + 38) + animation_index(4, 1, 4)
             } else {
                 20
             };

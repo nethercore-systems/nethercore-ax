@@ -267,7 +267,7 @@ fn skinned_variable_clip_directory() {
         assert!(skin.sample(Some(0.), &mut [[0.; 16]; 5]).is_err());
         c.run("rest", "1", "--neutral", 0);
 
-        let mut sample_work = None;
+        assert!(c.inspect().get("animation_index_bytes").is_none());
         for count in [1, 2, 3, 256] {
             // Reuse a single sampler for the identical intervening holds.
             let mut animations = vec![
@@ -298,9 +298,11 @@ fn skinned_variable_clip_directory() {
                 dir.join("main.luau"),
                 GAME.replace(
                     "n = 99",
-                    r#"ax.sample_pose("pickup")
-            ax.sample_pose("pickup", "clip-1", 0.5)
-            n = 99"#,
+                    r#"local pivot = ax.nodes("pickup").index.pivot
+        local rest = ax.sample_pose("pickup")
+        local moving = ax.sample_pose("pickup", "clip-1", 0.5)
+        assert(rest[pivot].scale[1] == 1 and math.abs(moving[pivot].scale[1] - 1.1) < 0.000001)
+        n = 99"#,
                 )
                 .replace("clip-1", &format!("clip-{}", count - 1)),
             )
@@ -330,14 +332,13 @@ fn skinned_variable_clip_directory() {
                 }
             }
             let run = c.run(&format!("clips-{count}"), "2", "--neutral", 0);
-            if count > 1 {
-                // The same Slide is last, regardless of the intervening holds.
-                let work = run["limits"]["draw_breakdown"][0]["model"]
-                    .as_u64()
-                    .unwrap();
-                assert!(work > 0);
-                assert_eq!(*sample_work.get_or_insert(work), work);
-            }
+            // The combined clip has all five channels. Otherwise Slide is
+            // always last with two, regardless of the intervening holds.
+            let active = if count == 1 { 5 } else { 2 };
+            assert_eq!(
+                run["limits"]["draw_breakdown"][0]["model"],
+                (1 + 6 * 5) + (1 + 7 * 5 + active)
+            );
         }
         let good = hash(&cart);
         doc["animations"].as_array_mut().unwrap().push(turn);
@@ -450,7 +451,8 @@ fn skinned_gltf_moved() {
         let names = 4 + labels.iter().map(|n| 4 + n.len()).sum::<usize>();
         let decoded =
             43 + 400 + (6 + 11 + 6 + 5) + 4 + names + 5 * (64 + 46) + (46 + 54 + 38 + 126 + 38);
-        let index = view["animation_index_bytes"].as_u64().unwrap() as usize;
+        let index = animation_index(5, 2, 5);
+        assert_eq!(view["animation_index_bytes"], index);
         assert_eq!(b.usage(Resident).live, 35 + GAME.len() + decoded + index);
         assert!(report.contains(&format!("resident={decoded} planned_gpu=400")));
         assert_eq!(b.usage(Temporary).live, 0);
@@ -695,7 +697,8 @@ return {init=function() end, update=function() end, draw=draw}
     assert_eq!(b.usage(PlannedGraphics).live, 0);
     assert_eq!(game.draw(&[Some(1)]).unwrap()[0].joints, before);
     let report = c.inspect();
-    let index = report["animation_index_bytes"].as_u64().unwrap() as usize;
+    let index = animation_index(joints, 2, 5);
+    assert_eq!(report["animation_index_bytes"], index);
     if parts == 1 {
         // Clip bindings must not pin the original vertex and index buffers.
         assert!(retained <= without_geometry + index);
