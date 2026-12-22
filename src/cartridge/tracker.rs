@@ -359,7 +359,7 @@ fn s3m(mut data: &[u8]) -> Check {
     if h[28..30] != [26, 16]
         || !matches!(word(h, 42), 1 | 2)
         || !(1..=255).contains(&s)
-        || !(1..=254).contains(&p)
+        || !(1..=255).contains(&p)
         || h[48] > 64
         || h[49] == 0
         || h[50] < 32
@@ -446,13 +446,12 @@ fn xm(mut data: &[u8]) -> Check {
         || !(1..=256).contains(&n)
         || !(20 + n..=276).contains(&size)
         || word(h, 66) >= n
-        || !(2..=32).contains(&c)
-        || c % 2 != 0
+        || !(1..=64).contains(&c)
         || !(1..=256).contains(&p)
-        || !(1..=128).contains(&i)
+        || !(1..=255).contains(&i)
         || word(h, 74) > 1
         || !(1..=31).contains(&word(h, 76))
-        || !(32..=255).contains(&word(h, 78))
+        || !(32..=1000).contains(&word(h, 78))
     {
         return Err("invalid XM 1.04 header");
     }

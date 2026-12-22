@@ -249,13 +249,14 @@ fn play_the_score_and_jump_to_its_second_order() {
                             song[60..64].copy_from_slice(&22u32.to_le_bytes());
                             song.drain(82..336);
                             let header = song.len() - 32 - 40;
-                            song[header + 14] |= 16;
-                            song[header] = 64; // Length and loop in bytes.
-                            song[header + 8] = 64;
+                            song[header + 14] |= 16 | 32; // Stereo 16-bit.
+                            song[header] = 128; // Length and loop in bytes.
+                            song[header + 8] = 128;
                         }
                         let pcm = song.split_off(song.len() - 32);
                         song.extend(pcm.into_iter().flat_map(|sample| [0, sample]));
                         if source == "riverside.xm" {
+                            song.extend_from_within(song.len() - 64..);
                             song.extend_from_slice(b"XTPMSTPM");
                         }
                     }
@@ -567,16 +568,17 @@ fn malformed_and_retry() {
         }
         refuse(&replace_block(bytes, &data[..data.len() - 1], |_| {}));
     }
-    // Extend the S3M order list, moving the sample and pattern 16 paragraphs.
-    // The pinned player counts the terminator against its 255-order limit.
+    // All 255 pattern slots can exist even though order values 254 and 255
+    // are reserved. The player counts the terminator toward its order limit.
     let mut s3m = fixtures()[1].1.clone();
+    s3m[36] = 255;
     s3m[96..102].fill(0);
-    s3m.splice(96..96, [0; 256]);
-    s3m[126 + 256] += 16;
+    s3m.splice(96..96, [0; 768]); // Move the body by 48 paragraphs.
+    s3m[126 + 768] += 48;
     for n in [255u16, 256] {
         s3m[32..34].copy_from_slice(&n.to_le_bytes());
         let end = 96 + usize::from(n) - 1;
-        s3m[end - 1..end + 5].copy_from_slice(&[0, 255, 23, 0, 28, 0]);
+        s3m[end - 1..end + 5].copy_from_slice(&[0, 255, 7 + 48, 0, 12 + 48, 0]);
         fs::write(&path, &s3m).unwrap();
         let player = ax_tracker::Player::open(&s3m, "S3M", 256 << 20);
         if n == 255 {

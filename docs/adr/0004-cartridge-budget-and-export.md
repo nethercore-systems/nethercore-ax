@@ -221,8 +221,8 @@ Keep the original module, including embedded samples. AX checks the layout, play
 | Source | Supported self-contained forms |
 | --- | --- |
 | MOD | `M.K.`, numeric `xCHN` and `xxCH` tags for 1–32 channels, 8-bit PCM. |
-| S3M | Signed or unsigned 8/16-bit mono or stereo PCM, optional channel panning. Pattern lengths include the length word. The player accepts up to 255 declared orders including any end marker. |
-| XM 1.04 | Short or padded order tables, empty instrument slots, volume and pan envelopes, 8/16-bit mono or stereo delta samples. After the complete sample data AX preserves an optional opaque suffix starting with `XTPM`. The core player ignores the entire suffix. |
+| S3M | Signed or unsigned 8/16-bit mono or stereo PCM, optional channel panning. Pattern lengths include the length word. The player accepts up to 255 patterns and 255 declared orders including any end marker. Order values 254 and 255 remain reserved. |
+| XM 1.04 | Short or padded order tables, 1–64 channels, up to 255 instruments with 0–32 samples each, volume and pan envelopes, 8/16-bit mono or stereo delta samples. Lengths and loop offsets count bytes across both channels. After the complete sample data AX preserves an optional opaque suffix starting with `XTPM`. The core player ignores the entire suffix. |
 | IT 2.x through 2.15 | Sample or instrument mode, envelopes, sustain loops, 8/16-bit mono or stereo PCM and native compressed samples. Edit history, highlights and song messages are allowed. |
 
 Sample headers, patterns and sample data in S3M and IT may be stored out of order. Sections must be complete, disjoint and separated only by zero padding. A zero pattern pointer denotes an empty pattern. Use a single order list without gaps or skip markers. Trailing unused pattern numbers are outside the playable range and cannot be used for seeking. External samples, MIDI instruments, ADPCM and arbitrary tracker extensions are outside this subset. An extension or file suffix alone does not establish compatibility.
