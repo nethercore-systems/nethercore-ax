@@ -498,8 +498,10 @@ impl Artwork {
     }
     fn part(&self, index: usize) -> mesh::StaticMesh<'_> {
         let mut part = raw_part(&self.mesh.bytes, self.rigs(), self.first, &self.rest, index);
-        if let Some(skin) = &mut part.skin {
-            skin.tracks = self.tracks(index);
+        // Only standalone meshes carry a skin here. link_rig copies the
+        // model's already indexed palette onto every shared primitive.
+        if let Some(inline) = &mut part.skin {
+            inline.tracks = self.tracks(index);
         }
         part
     }

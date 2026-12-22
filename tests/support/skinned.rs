@@ -621,6 +621,16 @@ return {init=function() end, update=function() end, draw=draw}
     let joints = if parts == 3 { 7 } else { 6 };
     let mut reference = vec![[0.; 16]; joints];
     skin.sample_clip(0, Some(0.75), &mut reference).unwrap();
+    let mut rest = vec![[0.; 16]; joints];
+    skin.sample(None, &mut rest).unwrap();
+    assert_ne!(rest, reference);
+    let check_palette = |part: ax_core::cartridge::Skin<'_>| {
+        let mut palette = vec![[0.; 16]; joints];
+        part.sample(None, &mut palette).unwrap();
+        assert_eq!(palette, rest);
+        part.sample_clip(0, Some(0.75), &mut palette).unwrap();
+        assert_eq!(palette, reference);
+    };
     let resident = b.usage(Resident).live;
     let mut game = Game::from_rom(rom, &ctx, Delivery::Live).unwrap();
     assert_eq!(b.usage(Resident).live, resident);
@@ -644,6 +654,9 @@ return {init=function() end, update=function() end, draw=draw}
     // See the original posed geometry before upload. Playback then needs
     // just the animation in the same primitive order.
     assert_eq!(rom.meshes().count(), physical);
+    for part in rom.meshes() {
+        check_palette(part.skin.unwrap());
+    }
     assert!(
         rom.meshes()
             .filter(|mesh| mesh.has_weights())
@@ -685,11 +698,7 @@ return {init=function() end, update=function() end, draw=draw}
     assert_eq!(art.playback_skins().count(), physical);
     assert!(art.upload_bytes() <= without_geometry);
     for skin in art.playback_skins() {
-        let mut palette = vec![[0.; 16]; joints];
-        skin.unwrap()
-            .sample_clip(0, Some(0.75), &mut palette)
-            .unwrap();
-        assert_eq!(palette, reference);
+        check_palette(skin.unwrap());
     }
     drop(art);
     let retained = b.usage(Resident).live;
