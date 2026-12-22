@@ -868,6 +868,24 @@ fn choose_nonconsecutive_seats_before_inviting() {
 }
 
 #[test]
+fn graphics_errors_on_return_to_library() {
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    for (reason, hint) in [
+        ("frame_memory", "game's graphics memory limit"),
+        ("target_memory", "smaller window"),
+        ("bitmap_staging", "smaller window"),
+    ] {
+        let error = crate::Failure::new(6, "unsupported", reason, "graphics").phase("presentation");
+        for text in [play_message(&error), peer_message(&error)] {
+            menu.back(text);
+            key(&mut menu, "reset");
+            assert!(menu.shows(hint));
+        }
+    }
+}
+
+#[test]
 fn peer_schema_message() {
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();

@@ -3265,13 +3265,6 @@ fn surface_admission() {
                 assert_eq!(scene.report["refused_resize"], json!(CHECK_SIZES[1]));
                 assert_eq!(scene.report["refused_tick"], host.frames[0].tick);
                 assert_eq!(scene.report["resize_reason"], "frame_memory");
-                // One redraw preserves the prior picture. Don't hide a
-                // persistent failure behind the pending configuration.
-                let err = host
-                    .event(events, WindowEvent::RedrawRequested)
-                    .unwrap_err();
-                assert_eq!((err.exit, err.reason), (6, "frame_memory"));
-                assert_eq!(host.active.as_ref().unwrap().1.acquisitions, i + 1);
                 drop(one);
                 host.event(events, WindowEvent::RedrawRequested).unwrap();
                 drop(pressure);
@@ -3369,6 +3362,22 @@ fn surface_admission() {
                 drop(pressure);
                 assert_eq!(b.remaining(Pool::Temporary), available);
             }
+
+            // Leave the surface pending this time. The first refusal keeps
+            // the picture, but the retry must report persistent pressure.
+            host.event(events, WindowEvent::Resized(size)).unwrap();
+            let (_, native, scene) = host.active.as_ref().unwrap();
+            let counts = (native.acquisitions, scene.submissions);
+            let _pressure = b
+                .reserve(PlannedGraphics, b.remaining(PlannedGraphics) - DRAWS + 1)
+                .unwrap();
+            host.event(events, WindowEvent::RedrawRequested).unwrap();
+            let err = host
+                .event(events, WindowEvent::RedrawRequested)
+                .unwrap_err();
+            assert_eq!((err.exit, err.reason), (6, "frame_memory"));
+            let (_, native, scene) = host.active.as_ref().unwrap();
+            assert_eq!((native.acquisitions, scene.submissions), counts);
             self.1 = true;
         }
     }
