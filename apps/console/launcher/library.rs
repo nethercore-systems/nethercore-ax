@@ -167,6 +167,7 @@ impl Library {
         &self,
         played: &Cartridge,
         offered: Option<&[u8]>,
+        entries: &[Cartridge],
     ) -> io::Result<Option<Cartridge>> {
         use ax_core::cartridge::MAX_PACKAGED_BYTES;
         use sha2::{Digest, Sha256};
@@ -175,9 +176,13 @@ impl Library {
             return Ok(None);
         }
         let Some(saved) = self.find(played.digest) else {
-            // An unreadable record may still own a download. Do not turn it
-            // into a reference to the file the player just opened.
-            if self.path(&played.digest, "game").try_exists()? {
+            // Losing access to a record or its whole folder must not turn a
+            // download into an external shortcut, even in the current menu.
+            if self.path(&played.digest, "game").try_exists()?
+                || entries
+                    .iter()
+                    .any(|g| g.downloaded && g.digest == played.digest)
+            {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             return Ok(None);
@@ -284,6 +289,7 @@ fn remove(path: &Path) -> io::Result<()> {
 }
 
 impl Launcher<'_> {
+    // Desktop opens one profile at startup, before the first player action.
     pub(crate) fn open_library(&mut self, base: &Path) {
         self.library_warning = Some("Library unavailable. Check folder access.");
         let Some(lib) = Library::open(base) else {

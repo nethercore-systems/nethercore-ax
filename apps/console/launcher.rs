@@ -873,7 +873,7 @@ impl<'a> Launcher<'a> {
         if let Some(selected) = self.selected.clone() {
             #[cfg(windows)]
             let selected = if let Some(lib) = &self.library {
-                let Ok(saved) = lib.saved_copy(&selected, _offered) else {
+                let Ok(saved) = lib.saved_copy(&selected, _offered, &self.recent) else {
                     self.library_warning =
                         Some("Cannot repair saved copy. Check access and retry.");
                     return;

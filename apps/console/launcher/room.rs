@@ -953,27 +953,30 @@ fn invite_again_after_decline_and_file_replacement() {
         .unwrap()
         .publish(&good)
         .unwrap();
-    // Allow reads but keep Windows from replacing or deleting the file.
-    let lock = |p: &Path| {
+    let lock = |p: &Path, share| {
         std::fs::File::options()
             .read(true)
-            .share_mode(1)
+            .share_mode(share)
             .open(p)
             .unwrap()
     };
     let record = cached.with_extension("game");
     let owned = std::fs::read(&record).unwrap();
-    let held = lock(&cached);
-    guest.select(good.clone()).unwrap();
-    guest.start().unwrap();
-    guest.back("");
-    assert!(guest.shows("repair") && guest.recent[0].path == cached);
-    assert_eq!(std::fs::read(&record).unwrap(), owned);
-    drop(held);
+    // Deny reading the index, then allow reads but deny replacing the ROM.
+    for (target, share) in [(&record, 0), (&cached, 1)] {
+        let held = lock(target, share);
+        guest.select(good.clone()).unwrap();
+        guest.start().unwrap();
+        guest.back("");
+        assert!(guest.shows("repair") && guest.recent[0].path == cached);
+        drop(held);
+        assert_eq!(std::fs::read(&record).unwrap(), owned);
+        guest = Launcher::new(&guest_budget).unwrap();
+        guest.open_library(dir.path());
+        assert!(guest.recent[0].downloaded);
+    }
     let moved = dir.path().join("moved.axrom");
     std::fs::rename(good, &moved).unwrap();
-    guest = Launcher::new(&guest_budget).unwrap();
-    guest.open_library(dir.path());
     guest.click("1", None);
     assert!(guest.selected.is_none() && guest.shows("rejoin"));
     guest.select(moved.clone()).unwrap();
@@ -987,10 +990,22 @@ fn invite_again_after_decline_and_file_replacement() {
     guest.start().unwrap();
     guest.back("");
     assert!(moved.is_file());
+    // Lose the whole library while playing an external copy. Manage must
+    // still delete the saved copy when access returns in the same process.
+    let library = dir.path().join("Nethercore");
+    let offline = dir.path().join("offline");
+    std::fs::rename(&library, &offline).unwrap();
+    guest.select(moved.clone()).unwrap();
+    guest.start().unwrap();
+    guest.back("");
+    assert!(guest.library_warning.is_some());
+    std::fs::rename(offline, library).unwrap();
+    assert!(guest.recent[0].downloaded && guest.recent[0].path == cached);
     for target in [&cached, &record] {
-        let held = lock(target);
+        let held = lock(target, 1);
         guest.click("manage", None);
         guest.click("1", None);
+        assert!(guest.shows("Delete game"));
         guest.click("remove_game", None);
         assert!(guest.shows("Cannot remove") && guest.recent.len() == 1);
         drop(held);
