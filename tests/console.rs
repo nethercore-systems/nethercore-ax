@@ -604,10 +604,21 @@ fn staged_examples_use_portable_projects_and_fresh_outputs() {
         "Space",
         "right mouse",
         "queries: Nonvisual",
+        "tide",
+        "fleet",
+        "ax.toml",
+        "ax-devkit check",
     ] {
         assert!(list.contains(label));
     }
     assert!(!list.contains("F8"));
+    for args in ["copy tide work", "try fleet work"] {
+        let hint = cli(args, false);
+        for label in ["unknown example", "ax-devkit examples", "ax-devkit check"] {
+            assert!(hint.contains(label), "{args}: {hint}");
+        }
+        assert!(!c.root.join("work").exists());
+    }
     for invalid in ["../escape", "NUL.txt", "a:b", "a/b", "a."] {
         cli(&format!("copy pickup {invalid}"), false);
     }
