@@ -455,8 +455,18 @@ fn disconnect_keeps_a_failed_library_write_visible() {
     fs::rename(&profile, dir.path().join("unavailable")).unwrap();
     menu.start().unwrap();
     assert!(menu.library_warning.is_some());
-    menu.back("Disconnected. Resume or rejoin the playtest.");
-    assert!(menu.shows("Disconnected") && menu.shows("not saved"));
+    menu.back(playtest_disconnect(0, None));
+    assert!(menu.shows("Disconnected. Open the cartridge to retry."));
+    let open = menu.button("open").unwrap().get::<String>(5).unwrap();
+    assert!(open.contains("Open cartridge"));
+    assert!(menu.button("lan_resume").is_none());
+    assert!(menu.shows("not saved"));
+    menu.back(playtest_disconnect(0, Some(0)));
+    assert!(menu.shows("Disconnected. Choose Resume your room."));
+    for confirmed in [None, Some(0)] {
+        menu.back(playtest_disconnect(1, confirmed));
+        assert!(menu.shows("Disconnected. Rejoin when the host is ready."));
+    }
     menu.click("1", None);
     assert!(!menu.shows("not saved"));
 }
