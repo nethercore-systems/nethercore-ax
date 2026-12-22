@@ -594,9 +594,10 @@ impl Vm {
         slot: Option<u8>,
         locals: &[u8],
         screen: Screen,
-        index: usize,
+        previous: &[View],
     ) -> Result<View, Fault> {
         const RESULTS: usize = 8;
+        let index = previous.len();
         // Local light count, screen mapping and at most one canvas transform (three results).
         // List work shares the interpreter budget through record_draw.
         if screen.size.contains(&0) {
@@ -958,6 +959,14 @@ impl Vm {
         let layout = if tiled { grid } else { split };
         let painted = match painted {
             Ok(()) if !shared && !layout.fits(screen.size) => Err(Fault::TargetSize),
+            // Local cameras must agree on who owns each pixel. Check this
+            // before marking the current view complete in the receipt.
+            Ok(()) if previous.first().is_some_and(|first| first.grid != tiled) => {
+                if let Some(capture) = &self.diagnostics {
+                    capture.layout_mismatch();
+                }
+                Err(Fault::Guest("draw", None))
+            }
             other => other,
         };
         if let Some(capture) = &self.diagnostics {
@@ -1230,19 +1239,19 @@ return {
         let mut ordinary = Vm::new(source, &context, None, None, None)?;
         let initial = local.save();
         for vm in [&mut local, &mut ordinary] {
-            vm.draw(None, &[], Screen::HEADLESS, 0)?;
+            vm.draw(None, &[], Screen::HEADLESS, &[])?;
             vm.update(&[Sample::default()], &mut Vec::new())?;
         }
         assert_eq!(local.requested_bytes(), ordinary.requested_bytes());
         assert!(diagnostics.take().is_none());
         for _ in 0..2 {
             assert!(matches!(
-                local.draw(None, &[], Screen::HEADLESS, 0),
+                local.draw(None, &[], Screen::HEADLESS, &[]),
                 Err(Fault::Guest("draw", None))
             ));
             assert_eq!(diagnostics.take(), Some((Some(6), "bad pose".into())));
             local.restore(&initial)?;
-            local.draw(None, &[], Screen::HEADLESS, 0)?;
+            local.draw(None, &[], Screen::HEADLESS, &[])?;
             assert!(diagnostics.take().is_none());
             local.update(&[Sample::default()], &mut Vec::new())?;
         }

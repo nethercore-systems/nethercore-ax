@@ -319,6 +319,13 @@ impl Diagnostics {
         });
     }
 
+    pub(super) fn layout_mismatch(&self) {
+        self.0.last.set(Some((
+            None,
+            "Use the same ax.view layout for all local views.".into(),
+        )));
+    }
+
     pub(super) fn finish_view(&self, remaining: u32, complete: bool) {
         let mut draws = self.0.draws.borrow_mut();
         let v = draws.last_mut().unwrap();

@@ -653,18 +653,13 @@ impl Game {
             if let Some(past) = confirmed {
                 vm.restore(past).map_err(Fault::Host)?;
             }
-            let result = vm.draw(slot, locals, screen, i);
+            let result = vm.draw(slot, locals, screen, &views);
             vm.restore(&image).map_err(Fault::Host)?;
             if let Err(error @ Fault::Guest(_, Some(Stop::HostTimeout))) = result {
                 self.vm = None;
                 return Err(error);
             }
             let view = result?;
-            // Each draw starts from the same image. A seat-dependent choice
-            // would give different cameras ownership of the same pixels.
-            if views.first().is_some_and(|first| first.grid != view.grid) {
-                return Err(Fault::Guest("draw", None));
-            }
             if let Some((_, charge)) = &mut recording {
                 retained += view.payload_bytes();
                 charge.shrink_to(retained);

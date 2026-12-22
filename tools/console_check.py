@@ -845,6 +845,10 @@ def check_distribution(bin_dir, root, env):
                                      b'local s = view.sample\n    assert(view.slot ~= 2 or s.ticks[1] ~= 1)'))
     failure = run('test edited --scenario tie', 1).stdout
     assert b'main.luau:' in failure and b'draw tick 0, view 2' in failure, failure
+    entry.write_bytes(source.replace(b'local view = ax.view()',
+                                     b'local view = ax.view(if ax.view().slot == 2 then "grid" else "split")'))
+    failure = run('test edited --scenario tie', 1).stdout
+    assert b'draw tick 0, view 2: Use the same ax.view layout' in failure, failure
     entry.write_bytes(source)
     assert passed(run('test edited --scenario tie').stdout, b'tie')
     spec.write_bytes(saved)
