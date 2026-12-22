@@ -1007,9 +1007,11 @@ impl<'a> Run<'a> {
             if let Some(Render::Smoke(slots, budgets)) = &render
                 && self.last_confirmed.is_some()
             {
-                saved
-                    .record(game, 0, slots, Screen::HEADLESS, budgets)
-                    .map_err(|e| e.at(0))?;
+                drop(
+                    saved
+                        .record(game, 0, slots, Screen::HEADLESS, budgets)
+                        .map_err(|e| e.at(0))?,
+                );
                 self.limits["draw_tick"] = json!(0);
                 render = None;
             }
