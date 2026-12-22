@@ -129,6 +129,68 @@ fn invited_controls_begin_at_tick_zero_without_lobby_edges() {
 }
 
 #[test]
+fn second_seat_key_needs_no_pad_for_mouse_delta_but_not_for_a_vector() {
+    use ax_core::input::Action;
+    let up = state(false, false);
+    for kind in [ActionKind::Vector, ActionKind::Delta] {
+        let schema = ActionSchema::new(&[
+            Action {
+                name: "fire",
+                kind: ActionKind::Button,
+            },
+            Action { name: "aim", kind },
+        ])
+        .unwrap();
+        let pad_only = Seats::<u8>::new(&schema, 2, 0).unwrap();
+        assert!(pad_only.needs_pad());
+        assert_eq!(pad_only.layout.pad_order().next(), Some(1));
+        let second = Target { seat: 1, action: 0 };
+        let (profile, _) = Profile::default()
+            .edit(
+                &pad_only.layout,
+                second,
+                1,
+                Control::keyboard(KeyCode::KeyI),
+            )
+            .unwrap();
+        let mut s = Seats::<u8>::configured(&schema, 2, 0, &profile).unwrap();
+        s.inside = true;
+        s.focus(0, true, |_| unreachable!()).unwrap();
+        s.command(0, KeyCode::F8, up).unwrap();
+        if kind == ActionKind::Vector {
+            assert!(s.needs_pad());
+            assert!(!s.controls_ready().unwrap());
+            continue;
+        }
+        assert!(!s.needs_pad());
+        assert!(s.controls_ready().unwrap());
+        s.begin_with(up).unwrap();
+        s.device(1, 1, physical(KeyCode::KeyI, Pressed)).unwrap();
+        s.device(2, 2, DeviceEvent::MouseMotion { delta: (23., -51.) })
+            .unwrap();
+        let row = s.row(0).unwrap();
+        assert_eq!((row[0].buttons.pressed, row[1].buttons.pressed), (0, 1));
+        assert_eq!(row[0].deltas[0], [23, 51]);
+        assert_eq!(row[1].deltas, [[0; 2]; 2]);
+    }
+}
+
+#[test]
+fn invited_empty_schema_requires_commitment_but_not_a_keyboard() {
+    let schema = ActionSchema::new(&[]).unwrap();
+    let mut s = Seats::<u8>::new(&schema, 1, 0).unwrap();
+    s.focus(0, true, |_| unreachable!()).unwrap();
+    assert!(!s.controls_ready().unwrap());
+    s.command(0, KeyCode::F8, state(false, false)).unwrap();
+    assert!(s.controls_ready().unwrap());
+    s.device(1, 1, DeviceEvent::Added).unwrap();
+    assert!(s.controls_ready().unwrap());
+    assert!(!s.ready_prompt().contains("reconnect"));
+    assert!(!s.peer_title(&[1], false).contains("reconnect"));
+    assert!(!s.title().contains("reconnect"));
+}
+
+#[test]
 fn invited_seats_require_pads_and_keep_readiness_across_focus_changes() {
     let schema = ActionSchema::new(&[ax_core::input::Action {
         name: "throttle",
@@ -151,6 +213,10 @@ fn invited_seats_require_pads_and_keep_readiness_across_focus_changes() {
     s.focus(at(1), true, state(false, false)).unwrap();
     s.device(at(1), 2, key(Pressed)).unwrap();
     assert_eq!(s.row(1).unwrap()[0].buttons.pressed, 1);
+    s.device(at(2), 2, DeviceEvent::Removed).unwrap();
+    assert!(s.ready_prompt().contains("reconnect"));
+    s.command(at(3), KeyCode::F8, state(false, false)).unwrap();
+    assert!(!s.ready_prompt().contains("reconnect"));
 }
 
 fn armed(right: bool) -> Seats<u8> {
