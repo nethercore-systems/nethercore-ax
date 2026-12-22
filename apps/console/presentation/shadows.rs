@@ -103,6 +103,15 @@ impl<'a> Scene<'a> {
             return frame;
         }
 
+        // A rigid attachment follows its joint through the instance transform.
+        // Only weighted vertices carry a palette into the depth pass.
+        let caster = |cmd: &Command<'_>| {
+            let asset = &self.assets[cmd.draw.asset];
+            let (offset, basis) =
+                asset.transform(cmd.draw, &plan.palettes, cmd.palette_start as usize);
+            let pose = cmd.pose(&plan.palettes, asset.joints());
+            (&asset.part.footprint, offset, basis, pose)
+        };
         let mut commands = plan.commands.as_slice();
         let (mut layers, mut bytes, mut uploads, mut scratch, mut passes) = (0, 0, 0, 0, 0);
         for (i, view) in plan.views.iter().enumerate() {
@@ -121,19 +130,14 @@ impl<'a> Scene<'a> {
                 .then_some([Vec3::INFINITY, Vec3::NEG_INFINITY]);
             // Parallel rays outside the caster footprint have nothing to hit.
             for cmd in batch.iter().filter(|c| c.draw.casts_shadow()) {
-                let part = &self.assets[cmd.draw.asset];
-                let n = part.joints();
+                let (footprint, offset, basis, pose) = caster(cmd);
+                let n = pose.len();
                 if stride.replace(n) != Some(n) {
                     uniforms += 1;
                 }
                 if let Some([lo, hi]) = &mut bounds {
-                    let pose = cmd.pose(&plan.palettes, n);
-                    let basis = glam::Mat3::from_cols_array(&cmd.draw.basis);
-                    let offset = Vec3::from(cmd.draw.offset);
                     let Ok(([a, b], _)) =
-                        part.part
-                            .footprint
-                            .bounds_and_error(Mat4::IDENTITY, offset, basis, pose)
+                        footprint.bounds_and_error(Mat4::IDENTITY, offset, basis, pose)
                     else {
                         bounds = None;
                         continue;
@@ -164,14 +168,13 @@ impl<'a> Scene<'a> {
                 // A finite color transform can still overflow in a light's space.
                 v.retain(|projection| {
                     batch.iter().filter(|c| c.draw.casts_shadow()).all(|cmd| {
-                        let part = &self.assets[cmd.draw.asset];
-                        part.part
-                            .footprint
+                        let (footprint, offset, basis, pose) = caster(cmd);
+                        footprint
                             .bounds_and_error(
                                 projection.clip,
-                                Vec3::from(cmd.draw.offset) - projection.origin,
-                                glam::Mat3::from_cols_array(&cmd.draw.basis),
-                                cmd.pose(&plan.palettes, part.joints()),
+                                offset - projection.origin,
+                                basis,
+                                pose,
                             )
                             .is_ok()
                     })
