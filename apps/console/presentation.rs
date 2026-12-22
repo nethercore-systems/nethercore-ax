@@ -638,6 +638,7 @@ pub(super) struct Scene<'a> {
     capture: Option<capture::Request>,
     report: Value,
     submissions: u64,
+    retry_resize: Option<[u32; 2]>,
     #[cfg(test)]
     capture_work: [usize; 2], // readback layouts, completion channels
     origin: Instant,
@@ -945,6 +946,7 @@ impl<'a> Scene<'a> {
             format,
             report,
             submissions: 0,
+            retry_resize: None,
             #[cfg(test)]
             capture_work: [0; 2],
             origin: Instant::now(),
@@ -1354,6 +1356,9 @@ impl<'a> Scene<'a> {
                 .map_err(|e| e.at(frame.tick))
             {
                 Ok(()) => {
+                    if self.submissions != before {
+                        self.retry_resize = None;
+                    }
                     if self.reports_frames()
                         && self.submissions != before
                         && let Some(reason) = fallback
@@ -1377,12 +1382,23 @@ impl<'a> Scene<'a> {
                         divisor *= 2;
                         continue;
                     }
-                    if before != 0
+                    // Keep the last picture for one redraw while the surface
+                    // changes. A refused scene must not freeze play silently.
+                    if let Some((window, surface)) = native.as_ref()
+                        && before != 0
+                        && self.retry_resize != Some(display)
+                        && (surface.reconfigure
+                            || surface
+                                .output
+                                .as_ref()
+                                .is_some_and(|(old, _)| *old != display))
                         && matches!(
                             err.reason,
                             "frame_memory" | "bitmap_staging" | "target_memory"
                         )
                     {
+                        self.retry_resize = Some(display);
+                        window.request_redraw();
                         if self.reports_frames() {
                             self.report["refused_resize"] = json!(display);
                             self.report["refused_tick"] = json!(frame.tick);
@@ -3249,6 +3265,13 @@ fn surface_admission() {
                 assert_eq!(scene.report["refused_resize"], json!(CHECK_SIZES[1]));
                 assert_eq!(scene.report["refused_tick"], host.frames[0].tick);
                 assert_eq!(scene.report["resize_reason"], "frame_memory");
+                // One redraw preserves the prior picture. Don't hide a
+                // persistent failure behind the pending configuration.
+                let err = host
+                    .event(events, WindowEvent::RedrawRequested)
+                    .unwrap_err();
+                assert_eq!((err.exit, err.reason), (6, "frame_memory"));
+                assert_eq!(host.active.as_ref().unwrap().1.acquisitions, i + 1);
                 drop(one);
                 host.event(events, WindowEvent::RedrawRequested).unwrap();
                 drop(pressure);
@@ -3265,6 +3288,27 @@ fn surface_admission() {
                     scene.submissions,
                     b.usage(PlannedGraphics).live
                 );
+            }
+            // Refuse the same scene at a fixed size, both with and without
+            // live stats. The caller must see the fault even without JSON.
+            for monitored in [false, true] {
+                let (_, native, scene) = host.active.as_mut().unwrap();
+                assert!(!native.reconfigure);
+                scene.monitor = monitored.then(monitor::Monitor::default);
+                let before = scene.submissions;
+                let pressure = b
+                    .reserve(PlannedGraphics, b.remaining(PlannedGraphics) - DRAWS + 1)
+                    .unwrap();
+                for _ in 0..2 {
+                    let err = host
+                        .event(events, WindowEvent::RedrawRequested)
+                        .unwrap_err();
+                    assert_eq!((err.exit, err.reason), (6, "frame_memory"));
+                    assert_eq!(host.active.as_ref().unwrap().2.submissions, before);
+                }
+                drop(pressure);
+                host.event(events, WindowEvent::RedrawRequested).unwrap();
+                assert_eq!(host.active.as_ref().unwrap().2.submissions, before + 1);
             }
             // This cartridge has no HUD. In the live path a tight frame
             // may skip stats, then install the font on a normal submission.

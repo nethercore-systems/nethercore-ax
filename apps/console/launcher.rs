@@ -910,6 +910,17 @@ impl<'a> Launcher<'a> {
     }
 }
 #[cfg(windows)]
+pub(super) fn graphics_message(reason: &str) -> Option<&'static str> {
+    match reason {
+        "frame_memory" => Some("Scene exceeds the game's graphics memory limit."),
+        "bitmap_staging" | "target_memory" => {
+            Some("Not enough display memory. Try a smaller window.")
+        }
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
 fn peer_message(e: &super::Failure) -> &'static str {
     match e.reason {
         "changed_rom" => "Cartridge changed. Open it again.",
@@ -931,7 +942,8 @@ fn peer_message(e: &super::Failure) -> &'static str {
         "recording_length" | "invalid_sample" => {
             "Choose a valid seat recording for this cartridge."
         }
-        _ => "Session stopped. Check game and display settings.",
+        _ => graphics_message(e.reason)
+            .unwrap_or("Session stopped. Check game and display settings."),
     }
 }
 #[cfg(windows)]

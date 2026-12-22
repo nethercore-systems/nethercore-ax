@@ -98,7 +98,7 @@ impl<'a> Scene<'a> {
             requested,
             ..Default::default()
         };
-        let mut previous = cache.take();
+        let previous = cache.take();
         if requested == 0 {
             return frame;
         }
@@ -208,11 +208,10 @@ impl<'a> Scene<'a> {
             return frame;
         };
 
-        // Lower shadow resolution only when the device cannot allocate the target.
+        // Keep a compatible fallback while trying to return to full resolution.
+        let mut previous = previous.filter(|t| t.layers == layers);
         for side in [PREFERRED_SIDE, 512, 256, 128] {
-            *cache = previous
-                .take()
-                .filter(|t| t.side == side && t.layers == layers);
+            *cache = previous.take_if(|t| t.side == side);
             if cache.is_none() {
                 let Ok(depth) = self
                     .budgets
