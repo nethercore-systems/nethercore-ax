@@ -804,7 +804,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             } else {
                 0
             };
-            let _decoder = if expanded.is_some() {
+            let _decoder = if expanded.is_some() || tracker_len != 0 {
                 Some(
                     budgets
                         .reserve(Pool::Temporary, codec::SCRATCH)
@@ -1086,7 +1086,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let mut modules = Vec::new();
             if tracker_len != 0 {
                 let _work = budgets
-                    .reserve(Pool::Temporary, tracker::NATIVE_SCRATCH)
+                    .reserve(Pool::Temporary, tracker::SCRATCH)
                     .map_err(temporary)?;
                 modules
                     .try_reserve_exact(tracker_len)

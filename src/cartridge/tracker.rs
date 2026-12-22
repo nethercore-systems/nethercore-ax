@@ -107,12 +107,13 @@ pub(super) fn orders_len(kind: &str, data: &[u8]) -> u32 {
     }
 }
 
-// The second pass also checks native sections, IT channel history and the
-// largest compressed sample block. The reader charges Zstd separately.
 type Payloads<'a> = [&'a [u8]; u8::MAX as usize];
 pub(super) const SCRATCH: usize = size_of::<Sha256>() + 64 + size_of::<Payloads>();
-pub(super) const NATIVE_SCRATCH: usize =
-    SCRATCH + size_of::<Sections>() + 2 * 64 + ax_tracker::IT_SCRATCH;
+
+// decode drops its Zstd context before identify borrows the result. Even
+// IT's section table, channel history and largest compressed block fit in
+// the same temporary reservation. The directory stays live across both.
+const _: () = assert!(size_of::<Sections>() + 2 * 64 + ax_tracker::IT_SCRATCH <= codec::SCRATCH);
 
 /// First pass checks all framing without expansion. Second pass writes directly
 /// into the reserved installation and checks each native slice independently.
@@ -351,9 +352,12 @@ fn s3m(mut data: &[u8]) -> Check {
     let file = data;
     let h = take(&mut data, 96)?;
     let (n, s, p) = (word(h, 32), word(h, 34), word(h, 36));
+    // libxmp checks the declared length before reading the end marker.
+    if n > 255 {
+        return Err("S3M player supports at most 255 orders including the end marker");
+    }
     if h[28..30] != [26, 16]
         || !matches!(word(h, 42), 1 | 2)
-        || n > 255
         || !(1..=255).contains(&s)
         || !(1..=254).contains(&p)
         || h[48] > 64

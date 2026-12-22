@@ -567,6 +567,36 @@ fn malformed_and_retry() {
         }
         refuse(&replace_block(bytes, &data[..data.len() - 1], |_| {}));
     }
+    // Extend the S3M order list, moving the sample and pattern 16 paragraphs.
+    // The pinned player counts the terminator against its 255-order limit.
+    let mut s3m = fixtures()[1].1.clone();
+    s3m[96..102].fill(0);
+    s3m.splice(96..96, [0; 256]);
+    s3m[126 + 256] += 16;
+    for n in [255u16, 256] {
+        s3m[32..34].copy_from_slice(&n.to_le_bytes());
+        let end = 96 + usize::from(n) - 1;
+        s3m[end - 1..end + 5].copy_from_slice(&[0, 255, 23, 0, 28, 0]);
+        fs::write(&path, &s3m).unwrap();
+        let player = ax_tracker::Player::open(&s3m, "S3M", 256 << 20);
+        if n == 255 {
+            player.unwrap().0.seek(253).unwrap();
+            build(dir).unwrap();
+        } else {
+            assert!(matches!(player, Err(ax_tracker::Error::Decode)));
+            assert!(build(dir).err().unwrap().contains("255 orders"));
+            refuse(&replace_block(bytes, &s3m, |_| {}));
+        }
+    }
+    let mut xm = fixtures()[2].1.clone();
+    xm.extend(b"XTPM\x01");
+    fs::write(&path, &xm).unwrap();
+    assert_eq!(
+        build(dir).unwrap().bytes(),
+        replace_block(bytes, &xm, |_| {})
+    );
+    xm.truncate(xm.len() - 2);
+    refuse(&replace_block(bytes, &xm, |_| {}));
     let mut external = original.clone();
     external[248] = 0x80;
     fs::write(&path, &external).unwrap();
@@ -574,13 +604,23 @@ fn malformed_and_retry() {
     refuse(&replace_block(bytes, &external, |_| {}));
     // The module loader tolerates a short compressed block as silence. Its
     // decoder rejects it, even when the declared byte count fits exactly.
-    let mut short = original[..358].to_vec();
-    short[202 + 18] |= 8;
-    short.extend([1, 0, 1]);
-    fs::write(&path, &short).unwrap();
-    assert!(build(dir).err().unwrap().contains("compressed sample"));
-    refuse(&replace_block(bytes, &short, |_| {}));
-    short[202 + 18] |= 6; // 16-bit stereo expands beyond the resident pool.
+    // Fail the first block, the partial block after 32K frames, then the
+    // right channel after a valid 16-bit left channel. Zero deltas are valid.
+    for (flags, frames, prefix) in [(8, 32u32, 0u16), (8, 32768 + 32, 36864), (14, 32, 68)] {
+        let mut short = original[..358].to_vec();
+        short[220] |= flags;
+        short[250..254].copy_from_slice(&frames.to_le_bytes());
+        if prefix != 0 {
+            short.extend(prefix.to_le_bytes());
+            short.resize(short.len() + usize::from(prefix), 0);
+        }
+        short.extend([1, 0, 1]);
+        fs::write(&path, &short).unwrap();
+        assert!(build(dir).err().unwrap().contains("compressed sample"));
+        refuse(&replace_block(bytes, &short, |_| {}));
+    }
+    let mut short = original.clone();
+    short[220] |= 14; // 16-bit stereo expands beyond the resident pool.
     short[250..254].copy_from_slice(&(1u32 << 27).to_le_bytes());
     fs::write(&path, &short).unwrap();
     assert!(build(dir).err().unwrap().contains("resident"));
