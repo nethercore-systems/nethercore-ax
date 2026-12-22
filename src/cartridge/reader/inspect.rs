@@ -99,13 +99,9 @@ pub fn inspect_mesh(
                 .nodes()
                 .map(|n| {
                     instances += n.count as u64;
-                    let previous = channels;
-                    n.sample(|_| {
-                        channels += 1;
-                        Ok(None)
-                    })
-                    .expect("validated model channels");
-                    animated += u64::from(channels != previous);
+                    let count = n.channels().count();
+                    channels += count as u64;
+                    animated += u64::from(count != 0);
                     json!({
                         "name":n.name, "parent":n.parent.map(|i|i+1), "local":n.local,
                         "first":n.first+1, "count":n.count
@@ -173,6 +169,9 @@ pub fn inspect_mesh(
     }
     if let Some(models) = report_models {
         report["models"] = models;
+    }
+    if let Some(index) = &rom.animations {
+        report["animation_index_bytes"] = json!(index.bytes());
     }
     if rom.sky_stored != 0 {
         let assets: Vec<_> = rom

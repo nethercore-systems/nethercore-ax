@@ -13,6 +13,8 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::{fmt, io::Read, time::Duration};
 
+mod animation;
+pub(crate) use animation::{Animations, Channel as MotionChannel, Tracks};
 mod inspect;
 pub use inspect::inspect_mesh;
 
@@ -156,6 +158,7 @@ pub struct Artwork {
     mesh: std::rc::Rc<AssetBytes>,
     pub(crate) skins: Option<std::rc::Rc<AssetBytes>>,
     pub(crate) models: Option<std::rc::Rc<ModelData>>,
+    pub(crate) animations: Option<std::rc::Rc<Animations>>,
     sky_directory: Vec<u8>,
     sky_pixels: Vec<u8>,
     atlases: Vec<u8>,
@@ -416,6 +419,10 @@ impl Artwork {
         }
     }
 
+    pub(crate) fn tracks(&self, first: usize) -> Option<&Tracks> {
+        self.animations.as_ref()?.get(first)
+    }
+
     fn inline_skin(&self, index: usize) -> Option<super::Skin<'_>> {
         self.skins.as_ref()?;
         if !self.mesh.bytes.is_empty() {
@@ -423,8 +430,11 @@ impl Artwork {
         }
         let (from, to) = part_range(self.first, &self.rest, index);
         let rig = &self.rigs()[from.skin_end as usize..to.skin_end as usize];
-        (!rig.is_empty())
-            .then(|| super::Skin::layout(rig, to.skin_version).expect("validated inline rig"))
+        (!rig.is_empty()).then(|| {
+            let mut skin = super::Skin::layout(rig, to.skin_version).expect("validated inline rig");
+            skin.tracks = self.tracks(index);
+            skin
+        })
     }
 
     fn primitive_count(&self) -> usize {
@@ -474,13 +484,26 @@ impl Artwork {
         self.entries().map(|(m, _, _)| m)
     }
     pub(crate) fn models(&self) -> impl Iterator<Item = model::Model<'_>> {
-        model_directory(self.models.as_ref().map_or(&[][..], |m| m.bytes.as_slice()))
+        model_directory(self.models.as_ref().map_or(&[][..], |m| m.bytes.as_slice())).map(
+            |mut m| {
+                if let Some(rig) = &mut m.rig {
+                    rig.tracks = self.tracks(m.first);
+                }
+                m
+            },
+        )
     }
     fn groups(&self) -> impl Iterator<Item = (usize, Option<model::Model<'_>>)> {
         groups(self.mesh_count(), self.models())
     }
     fn part(&self, index: usize) -> mesh::StaticMesh<'_> {
-        raw_part(&self.mesh.bytes, self.rigs(), self.first, &self.rest, index)
+        let mut part = raw_part(&self.mesh.bytes, self.rigs(), self.first, &self.rest, index);
+        // Only standalone meshes carry a skin here. link_rig copies the
+        // model's already indexed palette onto every shared primitive.
+        if let Some(inline) = &mut part.skin {
+            inline.tracks = self.tracks(index);
+        }
+        part
     }
     /// Game needs just the logical catalog, without walking each internal primitive.
     pub(crate) fn declarations(
@@ -1156,6 +1179,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     rest,
                     models,
                     skins: None,
+                    animations: None,
                     mesh: std::rc::Rc::new(AssetBytes {
                         bytes: mesh,
                         _resident: mesh_charge,
@@ -1172,6 +1196,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             drop(package);
             drop(staging);
             rom.art.detach_rigs(budgets)?;
+            rom.art.animations = Animations::prepare(&rom.art, budgets)?;
             Ok(rom)
         })
     }

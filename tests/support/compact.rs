@@ -214,10 +214,12 @@ fn check_moved_mesh(measure: bool) {
             let upload = view.geometry().len() + if skin { 0 } else { 8 };
             assert_eq!(b.usage(PlannedGraphics).live, upload);
             let resident = b.usage(Resident).live - entry.len() - 35;
-            assert_eq!(
-                resident,
-                43 + view.geometry().len() + if skin { 9 + 4 * (109 + 38) } else { 20 }
-            );
+            let extra = if skin {
+                9 + 4 * (109 + 38) + animation_index(4, 1, 4)
+            } else {
+                20
+            };
+            assert_eq!(resident, 43 + view.geometry().len() + extra);
             let (errors, coarse) = compare(&mesh, &view, mode == "ordered");
             let miss = misses(view.indices());
             writeln!(

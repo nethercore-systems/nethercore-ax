@@ -58,6 +58,12 @@ fn hash(path: impl AsRef<Path>) -> String {
     format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
 }
 
+// One logical asset: first primitive, three Vec headers and two reservations.
+// Then one offset per joint, one end per clip and a target/offset per channel.
+fn animation_index(joints: usize, clips: usize, channels: usize) -> usize {
+    14 * size_of::<usize>() + 4 * (joints + clips) + 8 * channels
+}
+
 fn script(pairs: &[u8; 8]) -> Vec<u8> {
     let mut data = vec![0; 352];
     for (sample, pair) in data.chunks_exact_mut(44).zip(pairs) {
@@ -308,9 +314,12 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     assert!(view[0].work_units as u64 > draw[0]["model"].as_u64().unwrap());
     slot.unload();
     assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
+    let index = animation_index(0, 4, 5) as u64;
+    assert_eq!(report["animation_index_bytes"], index);
     assert_eq!(
         report["models"]["decoded"].as_u64().unwrap()
-            + report["models"]["prepared"].as_u64().unwrap(),
+            + report["models"]["prepared"].as_u64().unwrap()
+            + index,
         budgets.usage(Pool::Resident).live as u64
     );
     assert_eq!(game.draw(&[Some(1), Some(2)]).unwrap(), view);
@@ -368,6 +377,15 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     for i=1,12 do
         assert(a.Lamp[i] == b.Lamp[i] and a.Lamp[i] == hidden.Lamp[i] and a.Lamp[i] == rest.Lamp[i])
     end
+    local swing = ax.model("bay40", w, {visible=false, clips={SwingMotion=0.5}})
+    local clocks = {SwingMotion=0.5, ReachMotion=0.5}
+    local moving = ax.model("bay40", w, {visible=false, clips=clocks})
+    local held = ax.model("bay40", w, {visible=false, clips=clocks, nodes={Reach={translation={0,0,2}}}})
+    assert(swing.Swing[1] ~= rest.Swing[1] and swing.Swing[1] == moving.Swing[1])
+    assert(swing.Reach[10] ~= moving.Reach[10] and moving.Reach[10] ~= held.Reach[10])
+    for i=1,3 do
+        assert(math.abs(held.Reach[9+i] - (moving.Boom[9+i] + 2*moving.Boom[6+i])) < 0.000001)
+    end
     ax.canvas(320, 180)"#;
     fs::write(
         &entry,
@@ -410,11 +428,11 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
         draw[0]["mesh"],
         original_mesh + work["mesh"].as_u64().unwrap() + 2 * 27
     );
-    // These controls only change shadow casting and visibility. No local
-    // matrix needs rebuilding, and even hidden parts return the full pose.
+    // Four resting poses and three hidden animated poses. Each active
+    // clock has one channel and rebuilds one local matrix, even with an override.
     assert_eq!(
         draw[0]["model"],
-        original_model + 4 * work["rest"].as_u64().unwrap()
+        original_model + 7 * work["rest"].as_u64().unwrap() + 3 * (1 + 2 + 2)
     );
     assert_eq!(game.draw(&[Some(1)]).unwrap(), views);
     drop(game);

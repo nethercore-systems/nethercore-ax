@@ -33,6 +33,7 @@ pub(super) struct Vm {
     hud: Box<hud::List>,
     models: Option<Rc<crate::cartridge::ModelData>>,
     _skins: Option<Rc<crate::cartridge::AssetBytes>>,
+    _animations: Option<Rc<crate::cartridge::Animations>>,
     diagnostics: Option<Diagnostics>,
     #[cfg(test)]
     pub(super) calls: Vec<&'static str>,
@@ -195,13 +196,24 @@ impl Vm {
         let mut catalog_work = rom.map_or(0, |r| {
             r.samples().len() + 4 * r.audio().music_count() + r.sky_names().count()
         });
-        for (_, mesh, model) in assets() {
+        for (first, mesh, model) in assets() {
             catalog_work += 3;
             if let Some(skin) = mesh.skin {
+                // Only raw inspection and admission may walk unindexed clips.
+                if skin.clip_count() != 0
+                    && skin
+                        .tracks
+                        .is_none_or(|t| t.joints.len() != skin.joint_count())
+                {
+                    return Err("missing skin animation index".into());
+                }
                 nodes += skin.joint_count();
                 catalog_work += skin.clip_count();
             }
             if let Some(model) = model {
+                if model.clip_count != 0 && rom.and_then(|r| r.tracks(first)).is_none() {
+                    return Err("missing model animation index".into());
+                }
                 nodes += model.node_count;
                 catalog_work += model.clip_count;
             }
@@ -258,6 +270,7 @@ impl Vm {
             hud: Box::default(),
             models: rom.and_then(|r| r.models.clone()),
             _skins: rom.and_then(|r| r.skins.clone()),
+            _animations: rom.and_then(|r| r.animations.clone()),
             diagnostics: diagnostics.clone(),
             #[cfg(test)]
             calls: Vec::new(),
@@ -345,7 +358,8 @@ impl Vm {
                 }
                 if let Some(model) = model.filter(|m| m.rig.is_none()) {
                     let (keys, &hierarchy) = models.next().expect("prepared hierarchy");
-                    models::push(l, model, rest, start, keys, hierarchy);
+                    let tracks = rom.and_then(|r| r.tracks(index));
+                    models::push(l, model, rest, start, keys, hierarchy, tracks);
                     start += model.node_count;
                     ffi::lua_rawseti(l, -2, 3);
                 } else if let Some(skin) = mesh.skin {
