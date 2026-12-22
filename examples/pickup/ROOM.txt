@@ -1,20 +1,27 @@
 Pickup room | Two-seat replay
 
-Use matching ax-devkit and ax-console on PATH. Run from an empty writable
-folder. No checkout, network or compiler installation is needed.
+Put matching ax-devkit and ax-console side by side in one trusted folder
+on PATH. Run from a fresh writable working folder separate from the
+installation. No checkout, network or compiler installation is needed.
 
   ax-devkit copy room source
   ax-devkit test source
 
-Already have this project? Substitute its folder for source. The seed is 2;
-paths start at 0 and 400, travel at zero. tests.json holds Move for both
+Already have this project? Substitute its folder for source. The seed is 2.
+Paths start at 0 and 400, travel at zero. tests.json holds Move for both
 seats (tie) or just seat 2 (second), pressed on tick 0. At tick 179 expect
-scores 1:0 or 0:1 respectively. Select one with --scenario tie or --scenario
-second. With Vulkan, try ax-devkit test source --scenario finish --capture.
+scores 1:0 or 0:1 respectively. Using --scenario tie or
+--scenario second produces only the selected case. With Vulkan, try the
+full ax-devkit test source --capture for the finish comparison.
 A late release on tick 179 changes the winner to P2 ECHO. Check frame-3.png
 in case-2 against straight-2. The bars, lights and winner should agree.
-Each invocation prints a fresh test folder. Move the full test folder
-outside the project, change into it and run:
+
+For both replays, use a fresh, unfiltered ax-devkit test source run or
+the full capture run above. The next run can rotate the managed output.
+While the full run is still the latest, move the entire test folder it
+prints to a new sibling folder beside source and change into it.
+The two CPU-only run commands need no Vulkan. Both check-texture commands
+require an offscreen adapter.
 
   ax-console run game.axrom --session session.json --ticks 180 --input-schema schema.json --inputs inputs-0.bin --expect expect-0.json --out tie
   ax-console run game.axrom --session session.json --ticks 180 --input-schema schema.json --inputs inputs-1.bin --expect expect-1.json --out second
@@ -28,8 +35,9 @@ and (184,124), cyan at (68,150), pink at (236,155) and (404,155), teal
 and rust walls above the globes. Use interior colors, not exact edge or
 lighting bytes. At tick 179 moving/frame-2.raw keeps the left camera fixed
 but changes the right camera. Both views show the new progress and winner.
-For live play use ax-devkit play source play1,
-release controls, focus the window, then use Space and right mouse.
+Use cd .. to return to the project parent. For live play (Windows only),
+run ax-devkit play source play1, release controls, focus the window,
+then use Space and right mouse.
 
 Framing a view
 

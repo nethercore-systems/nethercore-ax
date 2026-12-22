@@ -31,38 +31,17 @@ For [testing multiple windows on one PC](docs/peer-input.md#host-and-join-on-win
 
 **My games** remembers local games by path. Invited guests can keep a copy or play once. Use **Manage** to remove a game. Forgetting a local game leaves the original in place. See [the library](docs/console.md#my-games-on-windows) for storage details. Reset reopens the selected cartridge and checks its contents. If you replaced or moved the file, open it again from the menu. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/console.md#wait-for-console-on-windows). Contributors can [verify the two applications](docs/console.md#check-the-distribution) separately.
 
-For a single-file build with the MSVC runtime linked statically, run from the repository root in Git Bash on Windows:
+## Change a material in Workshop on Windows
 
-```sh
-CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS='-Ctarget-feature=+crt-static' cargo build --locked --release --bin ax-console --target x86_64-pc-windows-msvc
-cargo test --locked --release --bin ax-console desktop::idle_surface -- --ignored --exact --nocapture --test-threads=1
-```
+If you have DevKit, keep matching copies of `ax-devkit.exe` and `ax-console.exe` together in a private folder you can write to. The public player download includes only Console.
 
-This standalone build produces `target/x86_64-pc-windows-msvc/release/ax-console.exe`. Don't mix it with DevKit from another build. The opt-in surface test requires a desktop and GPU. Before consolidation, on Windows 11 x64 (build 26200) it refused a frame before acquisition under memory pressure, then presented at 800×450 and released the window and all 1,444,864 charged graphics bytes on close. Isolated process launches from an empty working directory showed the message before and after resize/minimize/restore, exited 0 on close and reopened. An oversized window request produced a readable Windows error, then exit 1 on dismissal. These checks didn't exercise File Explorer, real focus switching or a disconnected machine; repeat the steps above offline for interactive acceptance.
+1. Open `ax-devkit.exe` and choose **Examples**, then **Materials**. Bundled examples are read-only. You can run **Check** on Materials.
+2. To [copy the example from the command line](docs/console.md#play-and-copy-staged-examples) instead of using **Duplicate**, run `ax-devkit copy materials palette`, open `palette` in [Workshop](docs/console.md#export-from-workshop-on-windows) and skip to step 4.
+3. Choose **Duplicate**, enter `palette` for a new folder and press **Enter**.
+4. Open **Scene**, select `west` and set `material` to `red`.
+5. Choose **Save** and reopen `palette`. `west` is red and `east` stays blue.
 
-## Run the material inspector
-
-From this checkout on Windows, run `cargo run --locked -p material-inspector`. No texture or shader source is needed. The two spheres start with the same material: **A** (left) is the reference; **B** (right) is yours to edit.
-
-1. **Change one property.** Roughness starts selected at `0.25`. Press Right nine times to reach `0.70` on B. Its highlight spreads out; A keeps the original finish. [Compare the two finishes.](fixtures/material-inspector/captures/roughness.png)
-2. **Try a flat color.** Press U for unlit. Tab to Red, Green or Blue and use Left/Right or drag a slider. RGB values are linear, from `0` to `1`, not 8-bit display colors. Right-drag the scene (or use IJKL) to move the light: the unlit colors stay put. U switches both spheres back to lit.
-3. **Try a metal.** Select Metallic and move it toward `1`; the base color now tints the reflection rather than the diffuse surface. Drag the scene (or use WASD) to orbit. R restores both samples to the [starting state](fixtures/material-inspector/captures/reference.png). Esc closes the lab. Edits are not saved.
-
-### Controls reference
-
-| Input | Control |
-| --- | --- |
-| Left-drag scene / WASD | Orbit the view |
-| Right-drag scene / IJKL | Move the light |
-| Tab / Down Arrow | Select the next material field |
-| Up Arrow | Select the previous material field |
-| Left / Right Arrow | Decrease / increase the selected value by `0.05` |
-| Left-drag slider | Select a field and set its value |
-| U | Toggle lit / unlit shading |
-| R | Reset materials, view and light |
-| Esc | Close the inspector |
-
-Both draws use the same [baked sphere](authoring/primitives/sphere.luau); editing B neither changes A’s material nor rebuilds the mesh. The five sliders belong to this trusted fixture, not a public cartridge API. Texture maps, saved shader parameters, canvas palette swaps and screen color grading are not available here. The [rendering contract](docs/adr/0003-rendering-and-shader-contract.md#permanent-shader-domains) describes the planned hooks; raw GPU bindings are not part of that contract.
+From the parent folder of `palette`, run `ax-devkit check palette colors` with `colors` as a fresh output folder. The scores in `colors/receipt/report.json` are packed RGB values. `16711680` is red and `255` is blue.
 
 ## License
 
