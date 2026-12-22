@@ -222,10 +222,10 @@ Keep the original module, including embedded samples. AX checks the layout, play
 | --- | --- |
 | MOD | `M.K.`, numeric `xCHN` and `xxCH` tags for 1–32 channels, 8-bit PCM. |
 | S3M | Signed or unsigned 8/16-bit mono or stereo PCM, optional channel panning. Pattern lengths include the length word. |
-| XM 1.04 | Empty instrument slots, volume and pan envelopes, 8/16-bit mono or stereo delta samples. |
+| XM 1.04 | Short or padded order tables, empty instrument slots, volume and pan envelopes, 8/16-bit mono or stereo delta samples. The core player ignores OpenMPT properties (`XTPM`) after the samples. |
 | IT 2.x through 2.15 | Sample or instrument mode, envelopes, sustain loops, 8/16-bit mono or stereo PCM and native compressed samples. Edit history, highlights and song messages are allowed. |
 
-Sample headers, patterns and sample data in S3M and IT may be stored out of order. Sections must be complete, disjoint and separated only by zero padding. A zero pattern pointer denotes an empty pattern. Use a single order list without skip markers. External samples, MIDI instruments, ADPCM and arbitrary tracker extensions are outside this subset. An extension or file suffix alone does not establish compatibility.
+Sample headers, patterns and sample data in S3M and IT may be stored out of order. Sections must be complete, disjoint and separated only by zero padding. A zero pattern pointer denotes an empty pattern. Use a single order list without gaps or skip markers. Trailing unused pattern numbers are outside the playable range and cannot be used for seeking. External samples, MIDI instruments, ADPCM and arbitrary tracker extensions are outside this subset. An extension or file suffix alone does not establish compatibility.
 
 The pinned IT loader can replace a failed decode with silence. Validate compressed blocks with its own decoder during admission. Limit decoded samples to the resident allowance and discard each block before reading the next. The native pass reserves section metadata, channel history and 96 KiB for the largest compressed block and its output. The mixer independently accounts for each prepared player.
 

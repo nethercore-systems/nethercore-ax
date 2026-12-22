@@ -93,15 +93,15 @@ pub(super) fn entries(mut data: &[u8]) -> impl ExactSizeIterator<Item = Entry<'_
     })
 }
 
-// Only admitted orders can reach Game. A terminal marker is not a position.
+// Use the same playable range for admission and Game seeks.
 pub(super) fn orders_len(kind: &str, data: &[u8]) -> u32 {
     match kind {
         "MOD" => u32::from(data[950]),
         "XM" => word(data, 64) as u32,
         "IT" | "S3M" => {
-            let start = if kind == "IT" { 192 } else { 96 };
-            let orders = &data[start..start + word(data, 32)];
-            orders.strip_suffix(&[255]).unwrap_or(orders).len() as u32
+            let (start, count) = if kind == "IT" { (192, 38) } else { (96, 36) };
+            orders(&data[start..start + word(data, 32)], word(data, count))
+                .expect("validated tracker orders")
         }
         _ => unreachable!("validated tracker type"),
     }
@@ -251,12 +251,22 @@ fn protracker(mut data: &[u8], channels: usize) -> Check {
     end(data)
 }
 
-fn orders(list: &[u8], patterns: usize) -> Check {
+fn orders(list: &[u8], patterns: usize) -> Check<u32> {
     let list = list.strip_suffix(&[255]).unwrap_or(list);
-    if list.is_empty() || list.iter().any(|&n| n >= 254 || n as usize >= patterns) {
+    // libxmp skips missing patterns. A trailing unused slot (as in its own
+    // test.it) is harmless, but a gap would make Game seek across a hole.
+    let len = list
+        .iter()
+        .take_while(|&&n| n < 254 && usize::from(n) < patterns)
+        .count();
+    if len == 0
+        || list[len..]
+            .iter()
+            .any(|&n| n >= 254 || usize::from(n) < patterns)
+    {
         return Err("invalid tracker order reference");
     }
-    Ok(())
+    Ok(len as u32)
 }
 
 // Pointers are in playback order, which can differ from file order. Bound
@@ -424,12 +434,13 @@ fn s3m(mut data: &[u8]) -> Check {
 }
 
 fn xm(mut data: &[u8]) -> Check {
-    let h = take(&mut data, 336)?;
+    let h = take(&mut data, 80)?;
+    let size = long(h, 60);
     let (n, c, p, i) = (word(h, 64), word(h, 68), word(h, 70), word(h, 72));
     if h[37] != 26
         || word(h, 58) != 0x104
-        || long(h, 60) != 276
         || !(1..=256).contains(&n)
+        || !(20 + n..=276).contains(&size)
         || word(h, 66) >= n
         || !(2..=32).contains(&c)
         || c % 2 != 0
@@ -438,9 +449,12 @@ fn xm(mut data: &[u8]) -> Check {
         || word(h, 74) > 1
         || !(1..=31).contains(&word(h, 76))
         || !(32..=255).contains(&word(h, 78))
-        || h[80..80 + n].iter().any(|&v| v as usize >= p)
     {
-        return Err("invalid XM 1.04 header or orders");
+        return Err("invalid XM 1.04 header");
+    }
+    let list = take(&mut data, size - 20)?;
+    if list[..n].iter().any(|&v| v as usize >= p) {
+        return Err("invalid XM order reference");
     }
     for _ in 0..p {
         let a = take(&mut data, 9)?;
@@ -527,6 +541,11 @@ fn xm(mut data: &[u8]) -> Check {
     if !sampled {
         return Err("XM needs embedded samples");
     }
+    // The core player stops at the last sample. Keep OpenMPT's optional
+    // properties in the source bytes without interpreting them.
+    if data.starts_with(b"XTPM") {
+        return Ok(());
+    }
     end(data)
 }
 
@@ -563,7 +582,7 @@ fn it(mut data: &[u8]) -> Check {
         || !(1..=255).contains(&s)
         || !(1..=255).contains(&p)
         || !(0x200..=0x215).contains(&word(h, 42))
-        || word(h, 44) & !0x3d != 0
+        || word(h, 44) & !0x7d != 0 // MIDI wheel flag is inert in the core player.
         || special & !7 != 0
         || h[48] > 128
         || h[49] > 128

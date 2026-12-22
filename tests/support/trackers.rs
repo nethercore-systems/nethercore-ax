@@ -245,6 +245,9 @@ fn play_the_score_and_jump_to_its_second_order() {
                         if source == "signal.s3m" {
                             song[112 + 31] |= 4; // 16-bit, lengths in frames.
                         } else {
+                            // OpenMPT can write just the two orders it uses.
+                            song[60..64].copy_from_slice(&22u32.to_le_bytes());
+                            song.drain(82..336);
                             let header = song.len() - 32 - 40;
                             song[header + 14] |= 16;
                             song[header] = 64; // Length and loop in bytes.
@@ -252,6 +255,9 @@ fn play_the_score_and_jump_to_its_second_order() {
                         }
                         let pcm = song.split_off(song.len() - 32);
                         song.extend(pcm.into_iter().flat_map(|sample| [0, sample]));
+                        if source == "riverside.xm" {
+                            song.extend_from_slice(b"XTPMSTPM");
+                        }
                     }
                     "all-clear.it" => {
                         // The same 32 samples as one IT 2.14 compressed block.
@@ -604,10 +610,22 @@ fn malformed_and_retry() {
             .contains("resident")
     );
     drop(one);
-    fs::write(&path, original).unwrap();
+    fs::write(&path, &original).unwrap();
     assert_eq!(build(dir).unwrap().bytes(), bytes);
     slot.read_rom(bytes, None).unwrap();
     drop((exact, pressure));
+
+    // A spare pattern number at the end must not become a seek target.
+    let mut padded = original;
+    padded[44] |= 0x40;
+    padded[193] = 1;
+    fs::write(&path, padded).unwrap();
+    let padded = build(dir).unwrap();
+    slot.read_rom(padded.bytes(), None).unwrap();
+    assert!(matches!(
+        slot.installed().unwrap().audio().music().next(),
+        Some(("theme", ax_core::cartridge::Track::Module { orders: 1, .. }))
+    ));
     slot.unload();
     for pool in [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics] {
         assert_eq!(b.usage(pool).live, 0);
