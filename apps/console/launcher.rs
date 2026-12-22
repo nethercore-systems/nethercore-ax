@@ -155,7 +155,7 @@ pub struct Launcher<'a> {
     #[cfg(windows)]
     pub(crate) video: crate::video::Menu,
     #[cfg(windows)]
-    save_failed: bool,
+    library_warning: Option<&'static str>,
     first: usize,
     selected: Option<Cartridge>,
     digest: [u8; 32],
@@ -201,7 +201,7 @@ impl<'a> Launcher<'a> {
             #[cfg(windows)]
             video: Default::default(),
             #[cfg(windows)]
-            save_failed: false,
+            library_warning: None,
             first: 0,
             selected: None,
             digest: [0; 32],
@@ -251,16 +251,18 @@ impl<'a> Launcher<'a> {
     pub fn select(&mut self, path: PathBuf) -> Result<()> {
         self.back("");
         let path = std::path::absolute(&path).map_err(|_| "Cannot open this file.")?;
-        self.digest = self.load(&path)?;
+        let loaded = self.load(&path);
         let remembered = self.recent.iter().find(|item| item.path == path);
         #[cfg(windows)]
         if let Some(item) = remembered
             && item.downloaded
-            && item.digest != self.digest
+            && loaded.as_ref().ok() != Some(&item.digest)
         {
             self.slot.unload();
-            return Err("Saved copy changed. Join again to replace it.");
+            self.library_warning = Some("Open a good copy to repair it, or rejoin.");
+            return Err(loaded.err().unwrap_or("Saved copy changed."));
         }
+        self.digest = loaded?;
         let label = label(
             &path,
             self.slot.installed().and_then(Rom::title).or_else(|| {
@@ -391,7 +393,7 @@ impl<'a> Launcher<'a> {
                     self.bindings.view(lua, &lobby)?;
                     self.video.view(&lobby)?;
                     lobby.set("save", self.library.is_some())?;
-                    lobby.set("saveFailed", self.save_failed)?;
+                    lobby.set("libraryWarning", self.library_warning)?;
                     lobby.set(
                         "owned",
                         page.clone().map(|c| c.downloaded).collect::<Vec<_>>(),
@@ -448,7 +450,7 @@ impl<'a> Launcher<'a> {
         let (request, _) = self.dispatch(event, point)?;
         #[cfg(windows)]
         if !request.is_nil() {
-            self.save_failed = false;
+            self.library_warning = None;
         }
         let selection = match request {
             Value::Nil => return Ok(false),
@@ -871,9 +873,16 @@ impl<'a> Launcher<'a> {
         if let Some(selected) = self.selected.clone() {
             #[cfg(windows)]
             let selected = if let Some(lib) = &self.library {
-                let saved = lib.saved_copy(&selected, _offered);
+                let Ok(saved) = lib.saved_copy(&selected, _offered, &self.recent) else {
+                    self.library_warning =
+                        Some("Cannot repair saved copy. Check access and retry.");
+                    return;
+                };
                 let item = saved.as_ref().unwrap_or(&selected);
-                self.save_failed = lib.remember(item, &selected.path, &self.recent).is_err();
+                self.library_warning = lib
+                    .remember(item, &selected.path, &self.recent)
+                    .is_err()
+                    .then_some(library::NOT_SAVED);
                 if saved.is_some() {
                     self.recent.retain(|p| p.path != selected.path);
                 }

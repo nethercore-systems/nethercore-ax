@@ -82,7 +82,9 @@ The Console shows the title on selection and in **My games**, even after you ope
 
 Start a local game or reach confirmed play as host to remember its file. Console stores the title, full cartridge digest and local path under `%LOCALAPPDATA%\Nethercore\AX\Library`. It leaves that file in place. Use **Manage** and select the game to forget it. Reopening a local export after a rebuild uses the new version.
 
-An invited player can choose **Play once** or **Save to library and play**. Saved games live in the same folder. When two entries have the same name, the list and deletion prompt show the first 12 digits of each build's SHA-256. **Manage** asks before deleting a saved game. If a saved game is missing or changed, you can play another exact copy to repair it or receive it again from the host. It checks the full digest before reusing a file, even when the title matches. If the library is unavailable, you can still play. Invites, player names, session settings and saves stay out of the library.
+An invited player can choose **Play once** or **Save to library and play**. Saved games live in the same folder. When two entries have the same name, the list and deletion prompt show the first 12 digits of each build's SHA-256. **Manage** asks before deleting a saved game. Console checks the full digest before reusing a file, even when the title matches. Invites, player names, session settings and saves stay out of the library.
+
+To repair a missing or damaged download, play another exact copy or rejoin the host and save it again. If another app has locked the download, the good copy still plays. Console warns you and keeps the original library entry. Close the app holding the file and play the good copy again. If the library is unavailable, you can still play without saving.
 
 ### Starting from one cartridge
 

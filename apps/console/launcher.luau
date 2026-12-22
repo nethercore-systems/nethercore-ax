@@ -386,8 +386,8 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         end
     end
     if message ~= '' then line(nil, message, 225) end
-    if room.saveFailed then
-        line(nil, 'Library unavailable. Game was not saved.', 246)
+    if room.libraryWarning then
+        line(nil, room.libraryWarning, 246)
     elseif windows then
         line(nil, if waiting and not room.mode then 'Enter / Esc Cancel' else 'Up / Down   Enter Select   Esc Back', 246)
     end

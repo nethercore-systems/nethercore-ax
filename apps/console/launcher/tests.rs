@@ -353,6 +353,7 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
 #[test]
 fn same_named_downloads_are_distinct_across_pages() {
     use sha2::Digest;
+    use std::os::windows::fs::OpenOptionsExt;
     crate::ax_compile_worker();
     let dir = tempfile::tempdir().unwrap();
     let budget = Budgets::new(32 << 20);
@@ -387,6 +388,16 @@ fn same_named_downloads_are_distinct_across_pages() {
     }
     let first = menu.recent[0].clone();
     let last = menu.recent[6].clone();
+    let busy = File::options()
+        .read(true)
+        .share_mode(0)
+        .open(last.path.with_extension("game"))
+        .unwrap();
+    menu.open_library(dir.path());
+    assert!(menu.shows("could not be read") && menu.recent.len() == 6);
+    drop(busy);
+    menu.open_library(dir.path());
+    assert!(!menu.shows("could not be read") && menu.recent.len() == 7);
     for game in [&first, &last] {
         if game.digest == last.digest {
             menu.click("next_games", None);
@@ -419,12 +430,15 @@ fn disconnect_keeps_a_failed_library_write_visible() {
     let budget = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budget).unwrap();
     let profile = dir.path().join("profile");
+    menu.open_library(&rom); // A file cannot serve as the profile folder.
+    assert!(menu.shows("Library unavailable") && menu.library.is_none());
     fs::create_dir(&profile).unwrap();
     menu.open_library(&profile);
+    assert!(!menu.shows("Library unavailable") && menu.recent.is_empty());
     menu.select(rom).unwrap();
     fs::rename(&profile, dir.path().join("unavailable")).unwrap();
     menu.start().unwrap();
-    assert!(menu.save_failed);
+    assert!(menu.library_warning.is_some());
     menu.back("Disconnected. Resume or rejoin the playtest.");
     assert!(menu.shows("Disconnected") && menu.shows("not saved"));
     menu.click("1", None);

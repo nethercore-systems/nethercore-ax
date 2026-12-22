@@ -11,6 +11,7 @@ use std::{
 // The existing library record safeguard fits a full Windows path and
 // every bindable control in a cartridge's local preferences.
 const RECORD_BYTES: usize = 128 << 10;
+pub(super) const NOT_SAVED: &str = "Library unavailable. Game was not saved.";
 
 #[derive(Clone)]
 pub(super) struct Library(PathBuf);
@@ -79,13 +80,11 @@ impl Library {
         publish(path, |f| f.write_all(&bytes))
     }
 
-    fn entries(&self) -> Vec<Cartridge> {
-        let Ok(dir) = fs::read_dir(&self.0) else {
-            return vec![];
-        };
-        let mut games: Vec<_> = dir
+    fn entries(&self) -> io::Result<(Vec<Cartridge>, bool)> {
+        let mut incomplete = false;
+        let mut games: Vec<_> = fs::read_dir(&self.0)?
             .filter_map(|entry| {
-                let entry = entry.ok()?;
+                let entry = entry.inspect_err(|_| incomplete = true).ok()?;
                 let path = entry.path();
                 if path.extension()? != "game" {
                     return None;
@@ -101,12 +100,22 @@ impl Library {
                 if path != self.path(&id, "game") {
                     return None;
                 }
-                let game = self.find(id)?;
-                Some((entry.metadata().ok()?.modified().ok()?, game))
+                let Some(game) = self.find(id) else {
+                    incomplete = true;
+                    return None;
+                };
+                let time = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((time, game))
             })
             .collect();
         games.sort_unstable_by_key(|(time, game)| std::cmp::Reverse((*time, game.digest)));
-        games.into_iter().map(|(_, game)| game).collect()
+        Ok((
+            games.into_iter().map(|(_, game)| game).collect(),
+            incomplete,
+        ))
     }
 
     // A record is a label and an optional absolute local path, one per line.
@@ -158,14 +167,29 @@ impl Library {
         &self,
         played: &Cartridge,
         offered: Option<&[u8]>,
-    ) -> Option<Cartridge> {
+        entries: &[Cartridge],
+    ) -> io::Result<Option<Cartridge>> {
         use ax_core::cartridge::MAX_PACKAGED_BYTES;
         use sha2::{Digest, Sha256};
 
         if played.downloaded {
-            return None;
+            return Ok(None);
         }
-        let saved = self.find(played.digest).filter(|c| c.downloaded)?;
+        let Some(saved) = self.find(played.digest) else {
+            // Losing access to a record or its whole folder must not turn a
+            // download into an external shortcut, even in the current menu.
+            if self.path(&played.digest, "game").try_exists()?
+                || entries
+                    .iter()
+                    .any(|g| g.downloaded && g.digest == played.digest)
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            return Ok(None);
+        };
+        if !saved.downloaded {
+            return Ok(None);
+        }
         let unchanged = file(&saved.path, "axrom").is_ok_and(|f| {
             launch::file_hash(f.take(MAX_PACKAGED_BYTES as u64 + 1))
                 .is_ok_and(|hash| hash[..] == played.digest)
@@ -186,10 +210,9 @@ impl Library {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
                 Ok(())
-            })
-            .ok()?;
+            })?;
         }
-        Some(saved)
+        Ok(Some(saved))
     }
 
     pub(super) fn remember(
@@ -266,23 +289,32 @@ fn remove(path: &Path) -> io::Result<()> {
 }
 
 impl Launcher<'_> {
+    // Desktop opens one profile at startup, before the first player action.
     pub(crate) fn open_library(&mut self, base: &Path) {
-        if let Some(lib) = Library::open(base) {
-            self.video.settings = lib.read(&lib.0.join("console.display")).unwrap_or_default();
-            self.recent = lib.entries();
-            self.library = Some(lib);
-        }
+        self.library_warning = Some("Library unavailable. Check folder access.");
+        let Some(lib) = Library::open(base) else {
+            return;
+        };
+        self.video.settings = lib.read(&lib.0.join("console.display")).unwrap_or_default();
+        let Ok((games, incomplete)) = lib.entries() else {
+            return;
+        };
+        self.library_warning = incomplete.then_some("Some library entries could not be read.");
+        self.recent = games;
+        self.library = Some(lib);
     }
 
     pub(super) fn remove_game(&mut self, index: usize) -> Result<()> {
         let item = self.recent.get(index).ok_or("Select a game.")?;
         if let Some(lib) = &self.library {
-            if item.downloaded {
-                remove(&lib.path(&item.digest, "axrom"))
-                    .map_err(|_| "Cannot remove the saved game.")?;
-            }
+            // A locked record must never leave a shortcut to a deleted ROM.
             remove(&lib.path(&item.digest, "game"))
                 .map_err(|_| "Cannot remove this library entry.")?;
+            if item.downloaded && remove(&lib.path(&item.digest, "axrom")).is_err() {
+                lib.record(item)
+                    .map_err(|_| "Saved file remains. Retry removal before closing.")?;
+                return Err("Cannot remove the saved game. Check access.");
+            }
         }
         self.recent.remove(index);
         if self.first >= self.recent.len() {
