@@ -88,7 +88,7 @@ fn game_diagnostic(
         return None;
     }
     let phase = report["phase"].as_str()?;
-    let at = match phase {
+    let mut at = match phase {
         "load" | "init" => phase.to_owned(),
         "draw" if report["failed_tick"].is_null() || report["failed_tick"] == -1 => {
             "draw initial".into()
@@ -96,6 +96,12 @@ fn game_diagnostic(
         "update" | "draw" => format!("{phase} tick {}", report["failed_tick"].as_i64()?),
         _ => return None,
     };
+    if phase == "draw"
+        && let Some(views) = report["limits"]["draw_breakdown"].as_array()
+        && views.last().is_some_and(|v| v["complete"] == false)
+    {
+        at.push_str(&format!(", view {}", views.len()));
+    }
     if phase == "load" && report["game_line"].is_null() && report["reason"] != "guest_error" {
         return Some(cause.to_owned());
     }
@@ -244,18 +250,20 @@ impl<'a> Job<'a> {
                 } else {
                     ("run", 14, "--neutral")
                 };
-                let mut child = console(
-                    dir,
-                    &[
-                        mode,
-                        "game.axrom",
-                        "--session",
-                        "session.json",
-                        "--ticks",
-                        &ticks.to_string(),
-                        input,
-                    ],
-                )?;
+                let ticks = ticks.to_string();
+                let mut args = vec![
+                    mode,
+                    "game.axrom",
+                    "--session",
+                    "session.json",
+                    "--ticks",
+                    &ticks,
+                    input,
+                ];
+                if !window {
+                    args.push("--check-draw");
+                }
+                let mut child = console(dir, &args)?;
                 child.source = Some((
                     hash(self.candidate.bytes()),
                     self.candidate.source_map().clone(),

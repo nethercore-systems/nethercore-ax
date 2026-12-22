@@ -63,6 +63,7 @@ fn timed_run_timeout(ticks: u16) -> Duration {
 
 type Result<T> = std::result::Result<T, Failure>;
 enum Render<'a, 'b> {
+    Smoke(&'a [Option<u8>], &'a Budgets),
     Probe(&'a mut dyn FnMut(&mut Game) -> Result<()>),
     Playback(&'a mut presentation::Desktop<'b>, &'a [Option<u8>]),
 }
@@ -290,6 +291,10 @@ impl<'a> Run<'a> {
         } else {
             None
         };
+        let check_draw = run && options.flag("--check-draw")?;
+        if check_draw && frames_file.is_some() {
+            return Err(usage("Choose either --check-draw or --frames."));
+        }
         let listen = run && options.flag("--listen")?;
         let mute = (run || window) && options.flag("--mute")?;
         let route = match (listen, mute, audio_arg) {
@@ -567,10 +572,12 @@ impl<'a> Run<'a> {
         // Confirmed pictures borrow rollback history. Only the current VM
         // image needs separate restore space, outside the audio and GPU pools.
         let memory = Budgets::new(Game::HEAP_BYTES);
-        let restore = if let Some(file) = frames_file {
+        if let Some(file) = frames_file {
             self.pictures = Some(presentation::Capture::read(
                 file, ticks, slots, rom, budgets, self,
             )?);
+        }
+        let restore = if check_draw || self.pictures.is_some() {
             Some(
                 memory
                     .reserve(Pool::Temporary, Game::HEAP_BYTES)
@@ -654,7 +661,11 @@ impl<'a> Run<'a> {
                     slots,
                     paced: paced && !offline,
                 },
-                check.then_some(Render::Probe(&mut record)),
+                if check_draw {
+                    Some(Render::Smoke(&seats, budgets))
+                } else {
+                    check.then_some(Render::Probe(&mut record))
+                },
                 sound.as_mut(),
             )?;
             if let Some(output) = sound {
@@ -865,7 +876,6 @@ impl<'a> Run<'a> {
         let limit_per_run = work_limit(ticks);
         let mut timeout = TIMEOUT;
         let playback = matches!(render, Some(Render::Playback(..)));
-        let keep_history = playback || self.pictures.is_some();
         let mut saved = replay::Boundaries::default();
         if playback || matches!(feed, Feed::Script { paced: true, .. }) {
             timeout = timed_run_timeout(ticks);
@@ -903,11 +913,13 @@ impl<'a> Run<'a> {
             let first = self.last_confirmed.map_or(0, |tick| tick + 1);
             let before = self.work.stalls;
             let mut limit = None;
-            // Split only the last two updates for the bounded graphics regression.
+            // Stop at the first confirmation before its history can be recycled.
+            let smoke = matches!(render, Some(Render::Smoke(..)));
+            let keep_history = smoke || playback || self.pictures.is_some();
             let left = ticks - self.forward as u16;
             let dispatch = game.dispatch_audio(
                 due,
-                if self.boundaries.is_some() || self.pictures.is_some() {
+                if smoke || self.boundaries.is_some() || self.pictures.is_some() {
                     1
                 } else if render.is_some() && left > 1 {
                     left - 1
@@ -992,6 +1004,15 @@ impl<'a> Run<'a> {
             }
             // Read only fully corrected images, including a confirmation-only
             // step. A subsequent dispatch can recycle these GGRS cells.
+            if let Some(Render::Smoke(slots, budgets)) = &render
+                && self.last_confirmed.is_some()
+            {
+                saved
+                    .record(game, 0, slots, Screen::HEADLESS, budgets)
+                    .map_err(|e| e.at(0))?;
+                self.limits["draw_tick"] = json!(0);
+                render = None;
+            }
             if let Some(Render::Playback(desktop, slots)) = &mut render {
                 for tick in first..=self.last_confirmed.unwrap_or(-1) {
                     let last = tick + 1 == i32::from(ticks);
@@ -1154,7 +1175,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
             } else {
                 usize::from(args.contains(&"--listen") || args.contains(&"--mute"))
             };
-            input + audio
+            input + audio + usize::from(args.contains(&"--check-draw"))
         }
         ["draw" | "check-texture", ..] => 16,
         ["peer", ..] => {
@@ -1271,10 +1292,10 @@ const USAGE: launch::Usage = launch::Usage {
   --version                     Show runtime and executable SHA-256",
     commands: &[
         ("run", &[
-            " ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] [--frames FILE] [AUDIO] --out NEW_DIR",
-            " ROM --replay FILE.axr [--inspect AT --watch NAME] [--frames FILE] [AUDIO] --out NEW_DIR",
+            " ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] [--check-draw | --frames FILE] [AUDIO] --out NEW_DIR",
+            " ROM --replay FILE.axr [--inspect AT --watch NAME] [--check-draw | --frames FILE] [AUDIO] --out NEW_DIR",
         ], "INPUT is --neutral or --input-schema FILE --inputs FILE. Recording needs scripted inputs.
-Use --frames FILE for offscreen Vulkan pictures from inputs or a replay.
+Use --check-draw to check the first confirmed screen without a GPU, or --frames FILE for Vulkan pictures.
 AT is initial or confirmed:T.
 AUDIO is --audio START..END, --audio PLAN.toml, --mute or --listen with paced playback."),
         ("draw", &[VIEW_ARGS], VIEW_HELP),
@@ -1326,7 +1347,7 @@ Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
 --watch uses a recorded name (e.g. score.2). An unknown name lists the choices.
 To add one, update replay.watches and checks in tests.json and record again.
 Use the original Console executable and ROM for --replay.
---frames selects offscreen Vulkan frames using a JSON request.
+--check-draw checks the first confirmed screen without a GPU. --frames selects offscreen Vulkan frames.
 draw and check-texture --local-slots 1,3 preview this screen. Supply every player's inputs.
 peer --local-slots 1,3 sends only seats 1 and 3. Supply those two inputs per tick, in order.
 draw uses a 1920x1080 target by default without a GPU. Use --size WxH for a different size.

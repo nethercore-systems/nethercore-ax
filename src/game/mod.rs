@@ -804,11 +804,6 @@ impl Authority {
                     }
                     let next = self.frame.checked_add(1).ok_or("tick overflow")?;
                     let samples = inputs.into_iter().map(|(s, _)| s).collect::<Vec<_>>();
-                    if let Some(inputs) = &mut self.inputs {
-                        for sample in &samples {
-                            inputs.update(sample.to_le_bytes());
-                        }
-                    }
                     let sounds = self.sounds.begin(self.frame, self.confirmed)?;
                     if let Some(outcome) = vm.update(&samples, sounds)?
                         && self.candidate.is_none()
@@ -823,6 +818,12 @@ impl Authority {
                             return Err("watch history full".into());
                         }
                         self.rows.push(vm.observe(&self.watches)?);
+                    }
+                    // Commit input history only with a completed tick.
+                    if let Some(inputs) = &mut self.inputs {
+                        for sample in &samples {
+                            inputs.update(sample.to_le_bytes());
+                        }
                     }
                     self.work.resimulated += u64::from(self.frame < forward);
                     self.frame = next;

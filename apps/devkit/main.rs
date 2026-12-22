@@ -71,7 +71,7 @@ Rename the test folder to keep it across runs.",
         (
             "check",
             &[" PROJECT_DIR NEW_DIR"],
-            "Run 14 neutral ticks without a window.",
+            "Run 14 neutral ticks and check the first screen without a window or GPU.",
         ),
     ],
     guide: "Use a new folder name in the current directory for NEW_DIR.

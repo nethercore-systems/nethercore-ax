@@ -20,7 +20,9 @@ ax-console run pickup.axrom --session duel.json --ticks 4 --input-schema wait.sc
 ax-console run pickup.axrom --replay late/run.axr --inspect confirmed:1 --watch x1 --out check
 ```
 
-In a fresh process use [bounded ROM admission](0004-cartridge-budget-and-export.md), validate the session and inputs, then start [Game](0008-luau-first-applications.md) with host-selected grants and limits. Resolve `init/update/draw`, call `init` once and drive fixed updates through host rollback. No fixture globals, editor, extensions, display, GPU, audio device, controller, live service, sleeps or draws. Wall time, diagnostics and artifact I/O never feed simulation.
+In a fresh process use [bounded ROM admission](0004-cartridge-budget-and-export.md), validate the session and inputs, then start [Game](0008-luau-first-applications.md) with host-selected grants and limits. Resolve `init/update/draw`, call `init` once and drive fixed updates through host rollback. The default CPU run needs no fixture globals, editor, extensions, display, GPU, audio device, controller, live service, sleeps or draws. Wall time, diagnostics and artifact I/O never feed simulation.
+
+For [project tests](../console.md), `--check-draw` records the first confirmed screen once on the CPU using the ordinary Game view path. It restores the running state after each view and writes no images. Rollback stays update-only.
 
 `duel.json` at the working 120 Hz:
 
