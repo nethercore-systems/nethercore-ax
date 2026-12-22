@@ -597,6 +597,12 @@ fn staged_examples_use_portable_projects_and_fresh_outputs() {
         assert_eq!(out.status.success(), success, "{args}: {out:?}");
         String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
     };
+    let guidance = [
+        "beside the tools",
+        "whole folder",
+        "work/ax.toml",
+        "ax-devkit check work out",
+    ];
     let list = cli("examples", true);
     assert!(list.contains("export PROJECT_DIR OUTPUT.axrom"));
     for label in [
@@ -606,15 +612,19 @@ fn staged_examples_use_portable_projects_and_fresh_outputs() {
         "queries: Nonvisual",
         "tide",
         "fleet",
-        "ax.toml",
-        "ax-devkit check",
-    ] {
-        assert!(list.contains(label));
+    ]
+    .into_iter()
+    .chain(guidance)
+    {
+        assert!(list.contains(label), "missing {label}: {list}");
     }
     assert!(!list.contains("F8"));
     for args in ["copy tide work", "try fleet work"] {
         let hint = cli(args, false);
-        for label in ["unknown example", "ax-devkit examples", "ax-devkit check"] {
+        for label in ["unknown example", "ax-devkit examples"]
+            .into_iter()
+            .chain(guidance)
+        {
             assert!(hint.contains(label), "{args}: {hint}");
         }
         assert!(!c.root.join("work").exists());

@@ -19,10 +19,11 @@ use std::{
     process::ExitCode,
 };
 
-const SEPARATE_PROJECTS: &str =
-    "If your kit includes separate projects like tide or fleet, copy the
-whole folder containing ax.toml to a new writable folder named work.
-From its parent, run ax-devkit check work out with a fresh output name.";
+const SEPARATE_PROJECTS: &str = "Look for an optional tide or fleet folder beside the tools.
+Copy the whole folder to a fresh writable folder named work.
+Check that work/ax.toml exists.
+From the parent of work, run ax-devkit check work out.
+Use a fresh output name if out already exists.";
 
 const USAGE: launch::Usage = launch::Usage {
     header: "usage: ax-devkit [COMMAND]
@@ -71,8 +72,9 @@ const USAGE: launch::Usage = launch::Usage {
             &[" PROJECT_DIR [--scenario NAME] [--capture]"],
             "Run the saved suite or choose one scenario. Add --capture to check all declared frames.
 Try ax-devkit test study --capture after ax-devkit copy room study.
-For the same project, a verified pass or completed mismatch replaces
-the last complete set, even for one scenario. A game fault leaves it intact.
+For runs of the same project in the current directory,
+a verified pass or completed mismatch replaces the last complete set,
+even for one scenario. A game fault leaves it intact.
 The latest partial attempt can remain until the next run reaches staging.
 Rename the test folder to keep it across runs.",
         ),
@@ -83,8 +85,9 @@ Rename the test folder to keep it across runs.",
         ),
     ],
     guide: "Use a new folder name in the current directory for NEW_DIR.
-Test keeps the last complete run per project and may keep one
-incomplete attempt. Rename a test folder to keep it.
+For runs of the same project in the current directory,
+test keeps the last complete run and may keep one incomplete attempt.
+Rename a test folder to keep it.
 See ax-devkit test --help.
 To check capture, run ax-devkit test p --scenario late --capture
 on the Pickup copy below. Its request is in p/frames.json.
