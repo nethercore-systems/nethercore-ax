@@ -225,6 +225,7 @@ fn play_the_score_and_jump_to_its_second_order() {
         if source == "lantern.mod" {
             cases.push(("padding", repeat, playing));
         }
+        cases.push(("variant", repeat, playing));
         for (name, command, expected) in cases {
             if name == "padding" {
                 // Same loop, with a full pattern's worth of sample bytes.
@@ -235,6 +236,43 @@ fn play_the_score_and_jump_to_its_second_order() {
                 song[954] = 2;
                 song.extend_from_slice(&song[song.len() - 32..].repeat(31));
                 fs::write(path, song).unwrap();
+            } else if name == "variant" {
+                // Same scores and waveforms in alternate native encodings.
+                let mut song = fs::read(Path::new("tests/fixtures/trackers").join(source)).unwrap();
+                match source {
+                    "lantern.mod" => song[1080..1084].copy_from_slice(b"4CHN"),
+                    "signal.s3m" | "riverside.xm" => {
+                        if source == "signal.s3m" {
+                            song[112 + 31] |= 4; // 16-bit, lengths in frames.
+                        } else {
+                            // OpenMPT can write just the two orders it uses.
+                            song[60..64].copy_from_slice(&22u32.to_le_bytes());
+                            song.drain(82..336);
+                            let header = song.len() - 32 - 40;
+                            song[header + 14] |= 16 | 32; // Stereo 16-bit.
+                            song[header] = 128; // Length and loop in bytes.
+                            song[header + 8] = 128;
+                        }
+                        let pcm = song.split_off(song.len() - 32);
+                        song.extend(pcm.into_iter().flat_map(|sample| [0, sample]));
+                        if source == "riverside.xm" {
+                            song.extend_from_within(song.len() - 64..);
+                            song.extend_from_slice(b"XTPMSTPM");
+                        }
+                    }
+                    "all-clear.it" => {
+                        // The same 32 samples as one IT 2.14 compressed block.
+                        song[208 + 18] |= 8;
+                        song.truncate(728);
+                        song.extend([
+                            36, 0, 0, 40, 36, 240, 167, 47, 64, 131, 7, 8, 240, 197, 155, 247, 207,
+                            128, 128, 123, 236, 216, 221, 19, 96, 224, 223, 188, 120, 248, 16, 60,
+                            104, 16, 64, 159, 191, 4,
+                        ]);
+                    }
+                    _ => unreachable!(),
+                }
+                fs::write(dir.join(source), song).unwrap();
             }
             let entry = ENTRY.replace(
                 "update = function()",
@@ -530,11 +568,65 @@ fn malformed_and_retry() {
         }
         refuse(&replace_block(bytes, &data[..data.len() - 1], |_| {}));
     }
+    // All 255 pattern slots can exist even though order values 254 and 255
+    // are reserved. The player counts the terminator toward its order limit.
+    let mut s3m = fixtures()[1].1.clone();
+    s3m[36] = 255;
+    s3m[96..102].fill(0);
+    s3m.splice(96..96, [0; 768]); // Move the body by 48 paragraphs.
+    s3m[126 + 768] += 48;
+    for n in [255u16, 256] {
+        s3m[32..34].copy_from_slice(&n.to_le_bytes());
+        let end = 96 + usize::from(n) - 1;
+        s3m[end - 1..end + 5].copy_from_slice(&[0, 255, 7 + 48, 0, 12 + 48, 0]);
+        fs::write(&path, &s3m).unwrap();
+        let player = ax_tracker::Player::open(&s3m, "S3M", 256 << 20);
+        if n == 255 {
+            player.unwrap().0.seek(253).unwrap();
+            build(dir).unwrap();
+        } else {
+            assert!(matches!(player, Err(ax_tracker::Error::Decode)));
+            assert!(build(dir).err().unwrap().contains("255 orders"));
+            refuse(&replace_block(bytes, &s3m, |_| {}));
+        }
+    }
+    let mut xm = fixtures()[2].1.clone();
+    xm.extend(b"XTPM\x01");
+    fs::write(&path, &xm).unwrap();
+    assert_eq!(
+        build(dir).unwrap().bytes(),
+        replace_block(bytes, &xm, |_| {})
+    );
+    xm.truncate(xm.len() - 2);
+    refuse(&replace_block(bytes, &xm, |_| {}));
     let mut external = original.clone();
     external[248] = 0x80;
     fs::write(&path, &external).unwrap();
     assert!(build(dir).err().unwrap().contains("embedded"));
     refuse(&replace_block(bytes, &external, |_| {}));
+    // The module loader tolerates a short compressed block as silence. Its
+    // decoder rejects it, even when the declared byte count fits exactly.
+    // Fail the first block, the partial block after 32K frames, then the
+    // right channel after a valid 16-bit left channel. Zero deltas are valid.
+    for (flags, frames, prefix) in [(8, 32u32, 0u16), (8, 32768 + 32, 36864), (14, 32, 68)] {
+        let mut short = original[..358].to_vec();
+        short[220] |= flags;
+        short[250..254].copy_from_slice(&frames.to_le_bytes());
+        if prefix != 0 {
+            short.extend(prefix.to_le_bytes());
+            short.resize(short.len() + usize::from(prefix), 0);
+        }
+        short.extend([1, 0, 1]);
+        fs::write(&path, &short).unwrap();
+        assert!(build(dir).err().unwrap().contains("compressed sample"));
+        refuse(&replace_block(bytes, &short, |_| {}));
+    }
+    let mut short = original.clone();
+    short[220] |= 14; // 16-bit stereo expands beyond the resident pool.
+    short[250..254].copy_from_slice(&(1u32 << 27).to_le_bytes());
+    fs::write(&path, &short).unwrap();
+    assert!(build(dir).err().unwrap().contains("resident"));
+    refuse(&replace_block(bytes, &short, |_| {}));
     refuse(&replace_block(bytes, &original, |v| v[7] = 1));
     refuse(&replace_block(bytes, &original, |v| v[8..12].fill(255)));
     refuse(&replace_block(bytes, &original, |v| v[8] -= 1));
@@ -560,10 +652,22 @@ fn malformed_and_retry() {
             .contains("resident")
     );
     drop(one);
-    fs::write(&path, original).unwrap();
+    fs::write(&path, &original).unwrap();
     assert_eq!(build(dir).unwrap().bytes(), bytes);
     slot.read_rom(bytes, None).unwrap();
     drop((exact, pressure));
+
+    // A spare pattern number at the end must not become a seek target.
+    let mut padded = original;
+    padded[44] |= 0x40;
+    padded[193] = 1;
+    fs::write(&path, padded).unwrap();
+    let padded = build(dir).unwrap();
+    slot.read_rom(padded.bytes(), None).unwrap();
+    assert!(matches!(
+        slot.installed().unwrap().audio().music().next(),
+        Some(("theme", ax_core::cartridge::Track::Module { orders: 1, .. }))
+    ));
     slot.unload();
     for pool in [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics] {
         assert_eq!(b.usage(pool).live, 0);

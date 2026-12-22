@@ -4,6 +4,38 @@
 #undef calloc
 #undef realloc
 #undef free
+#include "common.h"
+#include "hio.h"
+#include "loaders/it.h"
+
+// it_load.c tolerates a failed decompress and substitutes silence. For admission
+// use the same decoder, retaining one block and checking the return value.
+long ax_xmp_it_size(const unsigned char *bytes, long size, int frames,
+                    int flags, int convert) {
+    MFILE mem = {bytes, 0, size, NULL};
+    HIO_HANDLE reader = {0};
+    uint8 scratch[65536];
+    int16 pcm[16384];
+    int channels = (flags & IT_SMP_STEREO) ? 2 : 1;
+    int wide = flags & IT_SMP_16BIT;
+    int block = wide ? 16384 : 32768;
+    int delta = convert & IT_CVT_DIFF;
+    reader.type = HIO_HANDLE_TYPE_MEMORY;
+    reader.size = size;
+    reader.handle.mem = &mem;
+    while (channels--) {
+        int left = frames;
+        while (left > 0) {
+            int n = left < block ? left : block;
+            int status = wide
+                ? itsex_decompress16(&reader, pcm, n, scratch, sizeof(scratch), delta)
+                : itsex_decompress8(&reader, (uint8 *)pcm, n, scratch, sizeof(scratch), delta);
+            if (status || hio_error(&reader)) return -1;
+            left -= n;
+        }
+    }
+    return hio_tell(&reader);
+}
 
 // libxmp-lite loads synchronously. Charge every allocation through player
 // start, including freed scratch and the full new size of each realloc.

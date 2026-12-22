@@ -216,7 +216,18 @@ Run `cargo test --locked --release -p ax-core --lib --test console compressed --
 
 Add `[trackers]` with entries such as `theme = "audio/intro.xm"` and `encore = "audio/intro.xm"`. Use distinct asset IDs and the same project-relative path rules as recordings. A regular file must have a lowercase `.mod`, `.s3m`, `.xm` or `.it` suffix. The suffix restricts project access and the [structural reader](../../src/cartridge/tracker.rs) identifies the data. The document catalog uses the same checks; a scene edit cannot change the mapping. Omit the table for unchanged older envelopes.
 
-This development subset requires embedded mono 8-bit samples, bounded active loops, complete patterns and exact consumption. It accepts four-channel M.K. MOD; S3M unsigned PCM with default panning and pattern lengths including the length word; XM 1.04 with 263-byte sampled instruments, no envelopes or MIDI and delta samples; IT 2.x sample mode with signed uncompressed PCM, no sustain loops or extensions. S3M and IT require sample headers, patterns and sample data in that order, each in table order with at most 15 zero alignment bytes between sections. No external lookup. The packer validates the structure. [libxmp-lite](0005-audio-architecture.md#playback-and-rollback) interprets notes, effects and tempo at playback. These input restrictions are provisional.
+Keep the original module, including embedded samples. AX checks the layout, playable orders and active loop ranges on import and ROM admission. [libxmp-lite](0005-audio-architecture.md#playback-and-rollback) owns sequencing, envelopes, effects and playback.
+
+| Source | Supported self-contained forms |
+| --- | --- |
+| MOD | `M.K.`, numeric `xCHN` and `xxCH` tags for 1–32 channels, 8-bit PCM. |
+| S3M | Signed or unsigned 8/16-bit mono or stereo PCM, optional channel panning. Pattern lengths include the length word. The player accepts up to 255 patterns and 255 declared orders including any end marker. Order values 254 and 255 remain reserved. |
+| XM 1.04 | Short or padded order tables, 1–64 channels, up to 255 instruments with 0–32 samples each, volume and pan envelopes, 8/16-bit mono or stereo delta samples. Lengths and loop offsets count bytes across both channels. After the complete sample data AX preserves an optional opaque suffix starting with `XTPM`. The core player ignores the entire suffix. |
+| IT 2.x through 2.15 | Sample or instrument mode, envelopes, sustain loops, 8/16-bit mono or stereo PCM and native compressed samples. Edit history, highlights and song messages are allowed. |
+
+Sample headers, patterns and sample data in S3M and IT may be stored out of order. Sections must be complete, disjoint and separated only by zero padding. A zero pattern pointer denotes an empty pattern. Use a single order list without gaps or skip markers. Trailing unused pattern numbers are outside the playable range and cannot be used for seeking. External samples, MIDI instruments, ADPCM and arbitrary tracker extensions are outside this subset. An extension or file suffix alone does not establish compatibility.
+
+The pinned IT loader can replace a failed decode with silence. Validate compressed blocks with its own decoder during admission. Limit decoded samples to the resident allowance and discard each block before reading the next. The ROM reader releases each Zstd context before checking the song. Its 128 KiB reservation covers either decoder, including the IT section table, channel history and 96 KiB block workspace. Source checks use the same bounded stack space on the authoring host. The mixer independently accounts for each prepared player.
 
 Keep envelope 2 through the script stream. Append a positive little-endian `u32` tracker block length, that block, then the envelope 4 scene length (zero if absent), scene and optional mesh. The block contains:
 

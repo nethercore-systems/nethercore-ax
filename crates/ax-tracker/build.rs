@@ -32,6 +32,7 @@ fn main() {
     let mut c = cc::Build::new();
     c.include(".")
         .include(root.join("include/libxmp-lite"))
+        .include(root.join("src"))
         .define("LIBXMP_STATIC", None)
         .define("LIBXMP_CORE_PLAYER", None)
         .warnings(false);

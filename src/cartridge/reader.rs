@@ -804,7 +804,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             } else {
                 0
             };
-            let _decoder = if expanded.is_some() {
+            let _decoder = if expanded.is_some() || tracker_len != 0 {
                 Some(
                     budgets
                         .reserve(Pool::Temporary, codec::SCRATCH)
