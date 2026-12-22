@@ -489,7 +489,7 @@ fn run(path: Option<PathBuf>) -> Result<()> {
                     menu.slots(),
                     crate::video::Player::new(menu.local_controls(), &menu.video),
                 )
-                .map_err(|_| "Game stopped. Check cartridge and display settings.")
+                .map_err(|e| crate::launcher::play_message(&e))
             }
             #[cfg(not(windows))]
             {
