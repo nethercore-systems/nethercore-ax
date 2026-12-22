@@ -126,25 +126,32 @@ pub(super) fn open(
     if count > 1 && usize::from(tickets[0][0]) != joins {
         return Err(Failure::input("invalid_ticket", "peer"));
     }
-    connect(routes, tickets, started)
+    connect(routes, tickets, started, || false)
 }
 
 pub(super) fn connect(
     routes: Vec<Route>,
     tickets: Vec<[u8; 44]>,
     started: Instant,
+    cancelled: impl Fn() -> bool,
 ) -> Result<Wire> {
     let mut routes = routes.into_iter();
     let deadline = Instant::now() + WAIT;
+    let remaining = || {
+        if cancelled() {
+            return Err(timeout());
+        }
+        super::time_left(deadline)
+    };
     Wire::connect(tickets, started, |target| {
         // All listeners are bound before any tickets. Pair in ascending owner
         // order with a single connection deadline for the entire group.
-        routes.next().unwrap().connect(target, deadline)
+        routes.next().unwrap().connect(target, remaining)
     })
 }
 
 impl Route {
-    fn connect(self, target: u16, deadline: Instant) -> Result<Socket> {
+    fn connect(self, target: u16, remaining: impl Fn() -> Result<Duration>) -> Result<Socket> {
         let stream = match self {
             Self::Host(listener, guest) => {
                 if target != listener.local_addr().map_err(lost)?.port() {
@@ -152,9 +159,7 @@ impl Route {
                 }
                 listener.set_nonblocking(true).map_err(lost)?;
                 loop {
-                    if Instant::now() >= deadline {
-                        return Err(timeout());
-                    }
+                    remaining()?;
                     match listener.accept() {
                         Ok((stream, addr)) if addr.ip() == guest => break stream,
                         Ok(_) => return Err(Failure::input("unexpected_guest", "peer")),
@@ -165,13 +170,8 @@ impl Route {
                     }
                 }
             }
-            Self::Join(host) => {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(timeout());
-                }
-                TcpStream::connect_timeout(&(host, target).into(), left).map_err(io_error)?
-            }
+            Self::Join(host) => TcpStream::connect_timeout(&(host, target).into(), remaining()?)
+                .map_err(io_error)?,
         };
         stream.set_nonblocking(false).map_err(lost)?;
         stream.set_nodelay(true).map_err(lost)?;

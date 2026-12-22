@@ -23,7 +23,6 @@ const LAN: &str = "ax2-";
 const SINGLE_PORT: &str = "ax2s-";
 pub(crate) const CODE_LIMIT: usize = 2048;
 pub(crate) const LIFETIME: Duration = Duration::from_secs(15 * 60);
-const SLICE: Duration = Duration::from_millis(200);
 
 #[derive(Clone)]
 pub(crate) struct Invite {
@@ -251,7 +250,7 @@ impl Stop {
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
-    fn cancelled(&self) -> bool {
+    pub(super) fn cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
 }
@@ -263,10 +262,10 @@ pub(super) struct Socket {
 }
 impl Socket {
     fn new(tcp: TcpStream, stop: &Stop) -> Result<Self> {
-        tcp.set_nonblocking(false).map_err(lost)?;
+        // A timed-out blocking send can leave a Winsock stream indeterminate.
+        // Only retry WouldBlock, before the OS has accepted any more bytes.
+        tcp.set_nonblocking(true).map_err(lost)?;
         tcp.set_nodelay(true).map_err(lost)?;
-        tcp.set_read_timeout(Some(SLICE)).map_err(lost)?;
-        tcp.set_write_timeout(Some(SLICE)).map_err(lost)?;
         Ok(Self {
             tcp,
             stop: stop.clone(),
@@ -285,10 +284,7 @@ impl Socket {
         if self.stop.cancelled() || Instant::now() >= self.until {
             return Err(timeout());
         }
-        self.tcp.set_nonblocking(true).map_err(lost)?;
-        let pending = lan::pending(&self.tcp);
-        self.tcp.set_nonblocking(false).map_err(lost)?;
-        pending
+        lan::pending(&self.tcp)
     }
 
     pub fn wait(&mut self) {
@@ -300,13 +296,8 @@ impl Socket {
     ) -> io::Result<usize> {
         while !self.stop.cancelled() && Instant::now() < self.until {
             match f(&mut self.tcp) {
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    continue;
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(2));
                 }
                 result => return result,
             }

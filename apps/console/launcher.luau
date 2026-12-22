@@ -253,7 +253,9 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         line('lan_accept', if room.cached then 'Join with my copy' elseif room.save then 'Save to library and play' else 'Play once', 198)
     elseif room.mode then
         line(nil, 'Host    '..room.address, 48)
-        line(nil, if room.mode == 'connecting' then 'Connecting and waiting for all players...' else 'Waiting for the host and checking the game...', 76)
+        line(nil, if room.mode == 'connecting' then 'Connecting and waiting for all players...'
+            elseif room.mode == 'admitted' then 'Game checked. Waiting for the group...'
+            else 'Waiting for the host and checking the game...', 76)
         line('lan_stop', 'Cancel', 120)
     elseif waiting then
         if invited then
