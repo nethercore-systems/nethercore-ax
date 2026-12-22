@@ -45,7 +45,7 @@ Win again: the winner now gets two. Try `local reward = )` and repeat with `play
 
 Try [`ax-devkit validate moved`](luau-reference.md#game-editor-setup) before launching. It can diagnose independent broken assets and Luau mistakes together, even in a branch that the opening ticks never reach. Supply `--luau-lsp` with a trusted executable path to include static type checking.
 
-`play` builds `game.axrom` and stages the project's session in the new directory, then runs the sibling Console there. The standalone equivalent is `ax-console.exe window game.axrom --session session.json --ticks 3600 --split-kbm --out receipt`. `check` instead runs `run` with `--ticks 14 --neutral` (a smoke check without GPU or input devices, not exhaustive validation). Neither activates project tools. Check `receipt/report.json` for the Console and ROM SHA-256. For export alone use `ax-devkit export moved my.axrom` (replaces that ROM on success). In cmd.exe use `start "" /b /wait ".\ax-devkit.exe" export moved my.axrom > build.txt 2> build.err` and check `echo %ERRORLEVEL%` on the next line.
+`play` builds `game.axrom` and stages the project's session in the new directory, then runs the sibling Console there. The standalone equivalent is `ax-console.exe window game.axrom --session session.json --ticks 3600 --split-kbm --out receipt`. `check` uses `run` with `--ticks 14 --neutral --check-draw` to exercise the first screen without a GPU or input devices. Neither activates project tools. Check `receipt/report.json` for the Console and ROM SHA-256. For export alone use `ax-devkit export moved my.axrom` (replaces that ROM on success). In cmd.exe use `start "" /b /wait ".\ax-devkit.exe" export moved my.axrom > build.txt 2> build.err` and check `echo %ERRORLEVEL%` on the next line.
 
 DevKit launches carry a private build tag checked before Game admission. This catches mixed installations, not tampering. If Console rejects the launch without a receipt, replace both applications from one trusted build and retry in a fresh folder. Independently rebuilt copies can differ even at the same revision.
 
@@ -248,6 +248,10 @@ Each view gets 40,000 work units (`limits.work_per_view`) for Luau and recording
 ### Load cost
 
 Use `ax-devkit check PROJECT OUTPUT` to export and start the cartridge with the project's session. Check `OUTPUT/receipt/report.json` before sharing. A plain export skips Game execution.
+
+**First screen.** DevKit requests `ax-console run --check-draw` for `check` and each ordinary test scenario. Console waits for tick 0 to be confirmed, then records the Game's draw commands at 1920×1080 and discards them. All seats are local for this check. A shared screen draws once. A split screen draws once per view. See `limits.draw_tick` and `limits.draw_breakdown` in the report. A failed view is numbered from 1.
+
+The rollback comparison and detached replay skip this extra draw. Only updates run during resimulation. To check pixels or later screens, request [frame capture](#capture-confirmed-frames-without-a-window). Scenarios with requested pictures use their own tick and view selections.
 
 In `report.json`, `limits.load.model_nodes` counts prepared model nodes and skin joints, including invisible parts and sockets. `module_work` includes module execution and setup for the session, scene and assets. Count three units per mesh or model declaration, one per clip, one per sample or sky and four per music stream. AX builds [read-only hierarchies](core-vm.md) in separately metered batches before the module runs. Model nodes and skin joints consume Game heap without spending module work a second time. Selecting a new model during a correction never constructs those tables.
 

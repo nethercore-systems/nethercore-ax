@@ -195,6 +195,32 @@ fn contest(delivery: Delivery, late: Frame, window: usize, depth: Frame, slot: O
 }
 
 #[test]
+fn failed_update_keeps_the_last_confirmed_input_hash() {
+    let mut game = start(
+        "local n = 0; local function noop() end; return {init=noop,draw=noop,
+         update=function() assert(n == 0); n += 1 end}",
+        Delivery::OfflineReplay,
+    );
+    game.trace_inputs().unwrap();
+    let schema = schema();
+    let mut history =
+        InputSession::new(&[Local; 2], 3, schema.clone(), Port(0, Default::default())).unwrap();
+    let mut step = |game: &mut Game| {
+        game.dispatch_checked(
+            Duration::MAX,
+            1,
+            |f| history.step(f, &schema, &wait(f)),
+            |_| panic!("offline publication"),
+        )
+    };
+    assert_eq!(step(&mut game).unwrap(), 1);
+    let first = game.confirmed_inputs_sha256().unwrap();
+    assert!(matches!(step(&mut game), Err(Fault::Guest("update", None))));
+    assert_eq!((game.frame(), game.last_confirmed()), (1, Some(0)));
+    assert_eq!(game.confirmed_inputs_sha256(), Some(first));
+}
+
+#[test]
 fn offline_outcomes_are_local_and_invalid_teams_fail_the_tick() {
     use OutcomeKind::{Draw, Ranks, Scores};
     let schema = schema();

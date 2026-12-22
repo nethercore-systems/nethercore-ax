@@ -67,28 +67,27 @@ fn game_diagnostic(
     if report["version"] != 1 || report["exit"] != exit || report["identity"]["rom_sha256"] != rom {
         return None;
     }
-    let cause = report["detail"].as_str()?;
-    if cause.is_empty() || cause.len() > 252 || cause.chars().any(char::is_control) {
-        return None;
-    }
-    if exit == 5
+    let detail = report["detail"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 252 && !s.chars().any(char::is_control));
+    let watchdog = exit == 5
         && report["status"] == "host_fault"
         && report["reason"] == "watchdog"
-        && report["field"] == "game"
-    {
-        return Some(cause.to_owned());
-    }
-    if exit != 4
-        || report["status"] != "guest_fault"
-        || !matches!(
+        && report["field"] == "game";
+    let guest = exit == 4
+        && report["status"] == "guest_fault"
+        && matches!(
             report["reason"].as_str(),
             Some("guest_error" | "work_budget" | "memory_budget")
-        )
-    {
+        );
+    if !watchdog && !guest {
         return None;
     }
+    if watchdog && report["phase"] != "draw" {
+        return detail.map(str::to_owned);
+    }
     let phase = report["phase"].as_str()?;
-    let at = match phase {
+    let mut at = match phase {
         "load" | "init" => phase.to_owned(),
         "draw" if report["failed_tick"].is_null() || report["failed_tick"] == -1 => {
             "draw initial".into()
@@ -96,6 +95,18 @@ fn game_diagnostic(
         "update" | "draw" => format!("{phase} tick {}", report["failed_tick"].as_i64()?),
         _ => return None,
     };
+    if phase == "draw"
+        && let Some(views) = report["limits"]["draw_breakdown"].as_array()
+        && views.last().is_some_and(|v| v["complete"] == false)
+    {
+        at.push_str(&format!(", view {}", views.len()));
+        // A disagreement between two layouts has no single source line.
+        if report["game_line"].is_null() || detail.is_none() {
+            let cause = detail.unwrap_or(report["reason"].as_str()?);
+            return Some(format!("{at}: {cause}"));
+        }
+    }
+    let cause = detail?;
     if phase == "load" && report["game_line"].is_null() && report["reason"] != "guest_error" {
         return Some(cause.to_owned());
     }
@@ -244,18 +255,20 @@ impl<'a> Job<'a> {
                 } else {
                     ("run", 14, "--neutral")
                 };
-                let mut child = console(
-                    dir,
-                    &[
-                        mode,
-                        "game.axrom",
-                        "--session",
-                        "session.json",
-                        "--ticks",
-                        &ticks.to_string(),
-                        input,
-                    ],
-                )?;
+                let ticks = ticks.to_string();
+                let mut args = vec![
+                    mode,
+                    "game.axrom",
+                    "--session",
+                    "session.json",
+                    "--ticks",
+                    &ticks,
+                    input,
+                ];
+                if !window {
+                    args.push("--check-draw");
+                }
+                let mut child = console(dir, &args)?;
                 child.source = Some((
                     hash(self.candidate.bytes()),
                     self.candidate.source_map().clone(),

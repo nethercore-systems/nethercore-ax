@@ -151,7 +151,7 @@ def check_help(exe, root, env, syntax, error):
             assert private not in p.stdout, p
         assert set(root.iterdir()) == before
     topics = (('test', (b'--scenario', b'--capture')), ) if exe.stem == 'ax-devkit' else (
-        ('run', (b'--frames', b'--replay', b'--out')),
+        ('run', (b'--check-draw', b'--frames', b'--replay', b'--out')),
         ('check-texture', (b'--fit', b'--local-slots', b'--size')))
     for command, options in topics:
         help_text = cli(exe, root, env, command + ' --help').stdout
@@ -407,6 +407,8 @@ def check_distribution(bin_dir, root, env):
         assert report['identity']['player_sha256'] == hashes[console.name]
         assert report['identity']['rom_sha256'] == rom and 'graphics' not in report
         assert report['identity']['effective'] == ['cpu_game']
+        assert report['limits']['draw_tick'] == 0
+        assert report['limits']['draw_breakdown'] and all(v['complete'] for v in report['limits']['draw_breakdown'])
         print(name, 'Console', report['exit'], rom, report['result'])
         return report
 
@@ -660,6 +662,8 @@ def check_distribution(bin_dir, root, env):
         local, corrected = [json.loads((staged / f'{tag}-{i}/report.json').read_bytes())
                             for tag in ('case', 'corrected')]
         assert local['restores'] == 0 and corrected['restores'] == 1
+        assert local['limits']['draw_tick'] == 0 and len(local['limits']['draw_breakdown']) == 2
+        assert 'draw_breakdown' not in corrected['limits']
         assert corrected['resimulated'] == corrected['max_depth'] == 2
         assert local['result'] == corrected['result']
         inputs = digest((staged / f'inputs-{i}.bin').read_bytes())
@@ -830,7 +834,24 @@ def check_distribution(bin_dir, root, env):
     source = entry.read_bytes()
     entry.write_bytes(source.replace(b'local function update()', b'local function update() assert(false)'))
     assert b'late failed: tick 0: guest_error' in run('test edited --scenario late', 1).stdout
+    # Fail only the second view of the corrected first tick. Neither
+    # prediction nor the later live state has this remote press count.
+    delayed = json.loads(saved)
+    delayed['scenarios'][0]['replay'] = {
+        'remote': 1, 'from': 0, 'depth': 2, 'stalls': 1, 'watches': [['ticks', 1]], 'checks': [[0, [1]]],
+    }
+    spec.write_text(json.dumps(delayed))
+    entry.write_bytes(source.replace(b'local s = view.sample',
+                                     b'local s = view.sample\n    assert(view.slot ~= 2 or s.ticks[1] ~= 1)'))
+    failure = run('test edited --scenario tie', 1).stdout
+    assert b'main.luau:' in failure and b'draw tick 0, view 2' in failure, failure
+    entry.write_bytes(source.replace(b'local view = ax.view()',
+                                     b'local view = ax.view(if ax.view().slot == 2 then "grid" else "split")'))
+    failure = run('test edited --scenario tie', 1).stdout
+    assert b'draw tick 0, view 2: Use the same ax.view layout' in failure, failure
     entry.write_bytes(source)
+    assert passed(run('test edited --scenario tie').stdout, b'tie')
+    spec.write_bytes(saved)
     mesh = root / 'edited/mesh.json'
     original_mesh = mesh.read_bytes()
     decimal = json.loads(original_mesh)

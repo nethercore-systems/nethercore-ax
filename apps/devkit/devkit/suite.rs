@@ -999,6 +999,7 @@ pub fn execute(
         } else {
             [Some(Pass::Case), declared.map(|_| Pass::Replay), comparison]
         };
+        let mut checked_views = None;
         for pass in passes.into_iter().flatten() {
             let receipt = format!("{}-{index}", pass.name());
             let plan_file = format!("{receipt}.json");
@@ -1041,8 +1042,11 @@ pub fn execute(
             // here needs no third set of images.
             let media = pictures.as_ref().filter(|_| pass != Pass::Replay);
             let media_start = args.len();
+            let check_draw = pass == Pass::Case && media.is_none();
             if media.is_some() {
                 args.extend(["--frames", &frames]);
+            } else if check_draw {
+                args.push("--check-draw");
             }
             if mix.is_some() {
                 args.extend(["--audio", &audio]);
@@ -1138,6 +1142,14 @@ pub fn execute(
                     })
                 && id["required"] == json!(["cpu_game"])
                 && id["effective"] == id["required"];
+            if check_draw && completed {
+                let limits = &report["limits"];
+                let views = limits["draw_breakdown"].as_array().ok_or_else(invalid)?;
+                complete &= limits["draw_tick"] == 0
+                    && (views.len() == 1 || views.len() == case.held.len())
+                    && views.iter().all(|v| v["complete"] == true);
+                checked_views = Some(views.len());
+            }
             let passed = status.success()
                 && report["exit"] == 0
                 && report["status"] == "ok"
@@ -1330,21 +1342,26 @@ pub fn execute(
         writeln!(out, "{}: {rollback}", case.name).map_err(output)?;
         run.summary
             .push_str(&format!("{} passed\n{rollback}\n", case.name));
-        if let Some(pictures) = &pictures
+        let summary = if let Some(count) = checked_views {
+            let unit = if count == 1 { "view" } else { "views" };
+            format!("Checked draw tick 0 after confirmation for {count} {unit}.")
+        } else if let Some(pictures) = &pictures
             && !matches!(passes[0], Some(Pass::Replay))
         {
             let frames = &pictures.request.frames;
             let checked = frames.iter().filter(|p| !p.0.pixels.is_empty()).count();
             let count = frames.len();
             let unit = if count == 1 { "frame" } else { "frames" };
-            let summary = format!(
+            format!(
                 "Captured {count} {unit} for {} ({checked} with reference pixels).",
                 case.name
-            );
-            writeln!(out, "{summary}").map_err(output)?;
-            run.summary.push_str(&summary);
-            run.summary.push('\n');
-        }
+            )
+        } else {
+            continue;
+        };
+        writeln!(out, "{summary}").map_err(output)?;
+        run.summary.push_str(&summary);
+        run.summary.push('\n');
     }
     Ok(())
 }

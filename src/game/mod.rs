@@ -653,18 +653,13 @@ impl Game {
             if let Some(past) = confirmed {
                 vm.restore(past).map_err(Fault::Host)?;
             }
-            let result = vm.draw(slot, locals, screen, i);
+            let result = vm.draw(slot, locals, screen, &views);
             vm.restore(&image).map_err(Fault::Host)?;
             if let Err(error @ Fault::Guest(_, Some(Stop::HostTimeout))) = result {
                 self.vm = None;
                 return Err(error);
             }
             let view = result?;
-            // Each draw starts from the same image. A seat-dependent choice
-            // would give different cameras ownership of the same pixels.
-            if views.first().is_some_and(|first| first.grid != view.grid) {
-                return Err(Fault::Guest("draw", None));
-            }
             if let Some((_, charge)) = &mut recording {
                 retained += view.payload_bytes();
                 charge.shrink_to(retained);
@@ -804,11 +799,6 @@ impl Authority {
                     }
                     let next = self.frame.checked_add(1).ok_or("tick overflow")?;
                     let samples = inputs.into_iter().map(|(s, _)| s).collect::<Vec<_>>();
-                    if let Some(inputs) = &mut self.inputs {
-                        for sample in &samples {
-                            inputs.update(sample.to_le_bytes());
-                        }
-                    }
                     let sounds = self.sounds.begin(self.frame, self.confirmed)?;
                     if let Some(outcome) = vm.update(&samples, sounds)?
                         && self.candidate.is_none()
@@ -823,6 +813,12 @@ impl Authority {
                             return Err("watch history full".into());
                         }
                         self.rows.push(vm.observe(&self.watches)?);
+                    }
+                    // Commit input history only with a completed tick.
+                    if let Some(inputs) = &mut self.inputs {
+                        for sample in &samples {
+                            inputs.update(sample.to_le_bytes());
+                        }
                     }
                     self.work.resimulated += u64::from(self.frame < forward);
                     self.frame = next;

@@ -88,17 +88,19 @@ impl Run {
 
 fn retire(dir: &Path, marker: &str, cancel: &AtomicBool) -> io::Result<()> {
     let path = dir.join(marker);
-    if dir.canonicalize().ok().as_deref() != Some(dir)
-        || !path
-            .symlink_metadata()
-            .is_ok_and(|m| launch::regular(&m) && m.len() == 64)
-    {
+    if !dir.symlink_metadata()?.is_dir() || dir.canonicalize()? != dir {
+        return Ok(());
+    }
+    let meta = path.symlink_metadata()?;
+    if !launch::regular(&meta) || meta.len() != 64 {
         return Ok(());
     }
     let mut lease = fs::File::open(&path)?;
     // A concurrent launch or a pending replay owns this exact result.
-    if lease.try_lock().is_err() {
-        return Ok(());
+    match lease.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(fs::TryLockError::Error(e)) => return Err(e),
     }
     let mut expected = [0; 64];
     lease.read_exact(&mut expected)?;
