@@ -799,6 +799,7 @@ impl<'a> Launcher<'a> {
         let (round, _charge) = self.pending.take().unwrap();
         let mut retry = false;
         let private = wire.transport().is_some();
+        let peer = wire.local.peer;
         let player = crate::video::Player::new(self.peer_controls(&round), &self.video);
         let (confirmed, result) = super::direct::window(events, self.budgets, wire, round, player);
         let result = result.map_err(|e| {
@@ -808,7 +809,7 @@ impl<'a> Launcher<'a> {
                     "window_closed" | "peer_io" | "peer_timeout" | "peer_disconnected"
                 )
             {
-                return "Disconnected. Resume or rejoin the playtest.";
+                return playtest_disconnect(peer, confirmed);
             }
             retry = !private && matches!(e.reason, "incompatible_setup" | "incompatible_context");
             peer_message(&e)
@@ -915,6 +916,17 @@ pub(super) fn play_message(e: &super::Failure) -> &'static str {
         "frame_memory" => "Scene exceeds the game's graphics memory limit.",
         "bitmap_staging" | "target_memory" => "Not enough display memory. Try a smaller window.",
         _ => "Game stopped. Check cartridge and display settings.",
+    }
+}
+
+#[cfg(windows)]
+fn playtest_disconnect(peer: u8, confirmed: Option<super::Frame>) -> &'static str {
+    // The invited host is peer zero even after a seat swap.
+    // Without confirmation, the previous build remains resumable.
+    match (peer, confirmed) {
+        (0, None) => "Disconnected. Open the cartridge to retry.",
+        (0, Some(_)) => "Disconnected. Choose Resume your room.",
+        _ => "Disconnected. Rejoin when the host is ready.",
     }
 }
 
