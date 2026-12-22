@@ -19,13 +19,19 @@ use std::{
     process::ExitCode,
 };
 
+const SEPARATE_PROJECTS: &str = "Look for an optional tide or fleet folder beside the tools.
+Copy the whole folder to a fresh writable folder named work.
+Check that work/ax.toml exists.
+From the parent of work, run ax-devkit check work out.
+Use a fresh output name if out already exists.";
+
 const USAGE: launch::Usage = launch::Usage {
     header: "usage: ax-devkit [COMMAND]
   No arguments                  Open the editor
   -h, --help                    Show this help or use COMMAND --help
   --version                     Show runtime and executable SHA-256",
     commands: &[
-        ("examples", &[""], "List projects and controls."),
+        ("examples", &[""], "List built-in projects and controls."),
         (
             "types",
             &[""],
@@ -39,7 +45,7 @@ const USAGE: launch::Usage = launch::Usage {
         (
             "copy",
             &[" NAME NEW_DIR"],
-            "Copy editable sources to a new folder in the current directory.",
+            "Copy editable sources to a new folder in the current directory. Use a built-in name from ax-devkit examples.",
         ),
         (
             "try",
@@ -66,6 +72,10 @@ const USAGE: launch::Usage = launch::Usage {
             &[" PROJECT_DIR [--scenario NAME] [--capture]"],
             "Run the saved suite or choose one scenario. Add --capture to check all declared frames.
 Try ax-devkit test study --capture after ax-devkit copy room study.
+For runs of the same project in the current directory,
+a verified pass or completed mismatch replaces the last complete set,
+even for one scenario. A game fault leaves it intact.
+The latest partial attempt can remain until the next run reaches staging.
 Rename the test folder to keep it across runs.",
         ),
         (
@@ -75,7 +85,10 @@ Rename the test folder to keep it across runs.",
         ),
     ],
     guide: "Use a new folder name in the current directory for NEW_DIR.
-Test keeps the latest run per project here. Rename a test folder to keep it.
+For runs of the same project in the current directory,
+test keeps the last complete run and may keep one incomplete attempt.
+Rename a test folder to keep it.
+See ax-devkit test --help.
 To check capture, run ax-devkit test p --scenario late --capture
 on the Pickup copy below. Its request is in p/frames.json.
 Scene record and mode IDs in ax.toml use 1-32 ASCII bytes. Start with
@@ -262,7 +275,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             for example in EXAMPLES {
                 writeln!(out, "{}: {}", example.name, example.description)?;
             }
-            return Ok(writeln!(out, "{USAGE}")?);
+            return Ok(writeln!(out, "\n{SEPARATE_PROJECTS}\n\n{USAGE}")?);
         }
         [cmd, kind, path] if cmd == "inspect" && kind == "rom" => {
             let (view, _) = devkit::inspect(Path::new(path), |_| {})?;
@@ -273,10 +286,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         [cmd, arg, dest] if cmd == "copy" || cmd == "try" => {
             let dir = examples::leaf(dest.to_str().ok_or(USAGE)?)?;
-            let example = EXAMPLES
-                .iter()
-                .find(|e| arg == e.name)
-                .ok_or("unknown example; run ax-devkit examples")?;
+            let example = EXAMPLES.iter().find(|e| arg == e.name).ok_or_else(|| {
+                format!("unknown example. Run ax-devkit examples.\n{SEPARATE_PROJECTS}")
+            })?;
             if cmd == "copy" {
                 return Ok(example.copy(dir)?);
             }
