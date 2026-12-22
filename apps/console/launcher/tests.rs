@@ -384,8 +384,21 @@ fn same_named_downloads_are_distinct_across_pages() {
             .unwrap()
             .save(id, "Arcade".into(), game.bytes())
             .unwrap();
+        // Several saves can share the same timestamp on Windows.
+        File::options()
+            .write(true)
+            .open(entry.path.with_extension("game"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
         menu.remember(entry);
+        assert_eq!(menu.recent[0].digest, id);
     }
+    // Reopening breaks timestamp ties by digest. Compare the saved order
+    // before and after the access failure.
+    menu = Launcher::new(&budget).unwrap();
+    menu.open_library(dir.path());
+    assert_eq!(menu.recent.len(), 7);
     let first = menu.recent[0].clone();
     let last = menu.recent[6].clone();
     let busy = File::options()
@@ -395,6 +408,7 @@ fn same_named_downloads_are_distinct_across_pages() {
         .unwrap();
     menu.open_library(dir.path());
     assert!(menu.shows("could not be read") && menu.recent.len() == 6);
+    assert!(!menu.recent.iter().any(|game| game.digest == last.digest));
     drop(busy);
     menu.open_library(dir.path());
     assert!(!menu.shows("could not be read") && menu.recent.len() == 7);
@@ -405,7 +419,8 @@ fn same_named_downloads_are_distinct_across_pages() {
         let row = menu.button("1").unwrap().get::<String>(5).unwrap();
         assert!(
             row.contains("Arcade") && row.contains(&crate::files::hex(&game.digest[..6])),
-            "{row}"
+            "expected {}, got {row}",
+            crate::files::hex(&game.digest[..6])
         );
     }
     menu.click("manage", None);
