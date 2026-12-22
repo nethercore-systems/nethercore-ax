@@ -394,6 +394,7 @@ fn same_named_downloads_are_distinct_across_pages() {
         menu.remember(entry);
         assert_eq!(menu.recent[0].digest, id);
     }
+    assert_eq!(menu.recent.len(), 7);
     // Reopening breaks timestamp ties by digest. Compare the saved order
     // before and after the access failure.
     menu = Launcher::new(&budget).unwrap();
