@@ -225,6 +225,7 @@ fn play_the_score_and_jump_to_its_second_order() {
         if source == "lantern.mod" {
             cases.push(("padding", repeat, playing));
         }
+        cases.push(("variant", repeat, playing));
         for (name, command, expected) in cases {
             if name == "padding" {
                 // Same loop, with a full pattern's worth of sample bytes.
@@ -235,6 +236,36 @@ fn play_the_score_and_jump_to_its_second_order() {
                 song[954] = 2;
                 song.extend_from_slice(&song[song.len() - 32..].repeat(31));
                 fs::write(path, song).unwrap();
+            } else if name == "variant" {
+                // Same scores and waveforms in alternate native encodings.
+                let mut song = fs::read(Path::new("tests/fixtures/trackers").join(source)).unwrap();
+                match source {
+                    "lantern.mod" => song[1080..1084].copy_from_slice(b"4CHN"),
+                    "signal.s3m" | "riverside.xm" => {
+                        if source == "signal.s3m" {
+                            song[112 + 31] |= 4; // 16-bit, lengths in frames.
+                        } else {
+                            let header = song.len() - 32 - 40;
+                            song[header + 14] |= 16;
+                            song[header] = 64; // Length and loop in bytes.
+                            song[header + 8] = 64;
+                        }
+                        let pcm = song.split_off(song.len() - 32);
+                        song.extend(pcm.into_iter().flat_map(|sample| [0, sample]));
+                    }
+                    "all-clear.it" => {
+                        // The same 32 samples as one IT 2.14 compressed block.
+                        song[208 + 18] |= 8;
+                        song.truncate(728);
+                        song.extend([
+                            36, 0, 0, 40, 36, 240, 167, 47, 64, 131, 7, 8, 240, 197, 155, 247, 207,
+                            128, 128, 123, 236, 216, 221, 19, 96, 224, 223, 188, 120, 248, 16, 60,
+                            104, 16, 64, 159, 191, 4,
+                        ]);
+                    }
+                    _ => unreachable!(),
+                }
+                fs::write(dir.join(source), song).unwrap();
             }
             let entry = ENTRY.replace(
                 "update = function()",
@@ -535,6 +566,19 @@ fn malformed_and_retry() {
     fs::write(&path, &external).unwrap();
     assert!(build(dir).err().unwrap().contains("embedded"));
     refuse(&replace_block(bytes, &external, |_| {}));
+    // The module loader tolerates a short compressed block as silence. Its
+    // decoder rejects it, even when the declared byte count fits exactly.
+    let mut short = original[..358].to_vec();
+    short[202 + 18] |= 8;
+    short.extend([1, 0, 1]);
+    fs::write(&path, &short).unwrap();
+    assert!(build(dir).err().unwrap().contains("compressed sample"));
+    refuse(&replace_block(bytes, &short, |_| {}));
+    short[202 + 18] |= 6; // 16-bit stereo expands beyond the resident pool.
+    short[250..254].copy_from_slice(&(1u32 << 27).to_le_bytes());
+    fs::write(&path, &short).unwrap();
+    assert!(build(dir).err().unwrap().contains("resident"));
+    refuse(&replace_block(bytes, &short, |_| {}));
     refuse(&replace_block(bytes, &original, |v| v[7] = 1));
     refuse(&replace_block(bytes, &original, |v| v[8..12].fill(255)));
     refuse(&replace_block(bytes, &original, |v| v[8] -= 1));

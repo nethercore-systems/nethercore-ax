@@ -1086,7 +1086,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let mut modules = Vec::new();
             if tracker_len != 0 {
                 let _work = budgets
-                    .reserve(Pool::Temporary, tracker::SCRATCH)
+                    .reserve(Pool::Temporary, tracker::NATIVE_SCRATCH)
                     .map_err(temporary)?;
                 modules
                     .try_reserve_exact(tracker_len)

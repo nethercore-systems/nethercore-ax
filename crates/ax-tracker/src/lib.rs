@@ -6,6 +6,13 @@ use std::{
 };
 
 unsafe extern "C" {
+    fn ax_xmp_it_size(
+        bytes: *const u8,
+        size: c_long,
+        frames: c_int,
+        flags: c_int,
+        convert: c_int,
+    ) -> c_long;
     fn ax_xmp_open(
         bytes: *const u8,
         length: c_long,
@@ -16,6 +23,25 @@ unsafe extern "C" {
     fn ax_xmp_seek(ctx: NonNull<c_void>, order: c_int) -> c_int;
     fn ax_xmp_frame(ctx: NonNull<c_void>, pcm: &mut *const i16, loops: &mut c_int) -> c_int;
     fn xmp_free_context(ctx: NonNull<c_void>);
+}
+
+/// Input and PCM blocks used during the compressed IT sample check.
+pub const IT_SCRATCH: usize = (64 + 32) << 10;
+
+/// Length actually consumed by libxmp, including each channel's block headers.
+pub fn it_sample_size(data: &[u8], frames: usize, flags: u8, convert: u8) -> Option<usize> {
+    // SAFETY: the decoder reads this borrowed slice synchronously. Scratch and
+    // output are local to the adapter, sized for the largest IT block.
+    let size = unsafe {
+        ax_xmp_it_size(
+            data.as_ptr(),
+            data.len().try_into().ok()?,
+            frames.try_into().ok()?,
+            flags.into(),
+            convert.into(),
+        )
+    };
+    size.try_into().ok()
 }
 
 #[derive(Debug, PartialEq)]

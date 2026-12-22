@@ -231,12 +231,8 @@ fn audio_ledger() -> Result<()> {
         .collect();
     let wave = wav_io::write_to_bytes(&format, &pcm).unwrap();
     fs::write(&audio, &wave)?;
-    let mut song = [0; 2140];
-    song[43] = 16;
-    song[45] = 64;
-    song[49] = 16;
-    song[950] = 1;
-    song[1080..1084].copy_from_slice(b"M.K.");
+    let mut song = *include_bytes!("../../../tests/fixtures/trackers/lantern.mod");
+    song[1080..1084].copy_from_slice(b"4CHN");
     fs::write(root.join("song.mod"), song)?;
     fs::write(
         &config,
@@ -303,9 +299,10 @@ repeat_song='song.mod'",
         app.click_at("trackers", size)?;
         let text = app.labels(size)?.replace('\n', "");
         assert!(
-            text.contains(
-                "source_bytes=2140 compiled_bytes=2140 original=0 compiled=0 stored=0 alias=intro"
-            ),
+            text.contains(&format!(
+                "source_bytes={0} compiled_bytes={0} original=0 compiled=0 stored=0 alias=intro",
+                song.len()
+            )),
             "{text}"
         );
         app.dispatch("Escape", "", [0.; 2], size)?;
@@ -348,8 +345,23 @@ repeat_song='song.mod'",
     let saved = fs::read_to_string(&config)?;
     let mut many = saved.clone();
     for i in 0..40 {
-        fs::write(root.join(format!("song{i}.mod")), song)?;
-        many.push_str(&format!("\nsong{i}='song{i}.mod'"));
+        let (ext, bytes): (_, &[u8]) = match i % 4 {
+            0 => (
+                "xm",
+                include_bytes!("../../../tests/fixtures/trackers/riverside.xm"),
+            ),
+            1 => (
+                "it",
+                include_bytes!("../../../tests/fixtures/trackers/all-clear.it"),
+            ),
+            2 => (
+                "s3m",
+                include_bytes!("../../../tests/fixtures/trackers/signal.s3m"),
+            ),
+            _ => ("mod", &song),
+        };
+        fs::write(root.join(format!("song{i}.{ext}")), bytes)?;
+        many.push_str(&format!("\nsong{i}='song{i}.{ext}'"));
     }
     fs::write(&config, many)?;
     app.click("refresh")?;

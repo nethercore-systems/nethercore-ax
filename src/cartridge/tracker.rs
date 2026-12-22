@@ -107,10 +107,12 @@ pub(super) fn orders_len(kind: &str, data: &[u8]) -> u32 {
     }
 }
 
-// Digest and block, plus IT's per-channel mask and field history. The reader
-// already charges the shared Zstd decoder separately.
+// The second pass also checks native sections, IT channel history and the
+// largest compressed sample block. The reader charges Zstd separately.
 type Payloads<'a> = [&'a [u8]; u8::MAX as usize];
-pub(super) const SCRATCH: usize = size_of::<Sha256>() + 64 + 64 * 2 + size_of::<Payloads>();
+pub(super) const SCRATCH: usize = size_of::<Sha256>() + 64 + size_of::<Payloads>();
+pub(super) const NATIVE_SCRATCH: usize =
+    SCRATCH + size_of::<Sections>() + 2 * 64 + ax_tracker::IT_SCRATCH;
 
 /// First pass checks all framing without expansion. Second pass writes directly
 /// into the reserved installation and checks each native slice independently.
@@ -168,12 +170,14 @@ pub(super) fn scan(block: &[u8], mesh: &[&str], mut output: Option<&mut [u8]>) -
     Ok(total)
 }
 
-type Format = (&'static str, usize, &'static [u8], fn(&[u8]) -> Check);
+type Format = (&'static str, fn(&[u8]) -> Option<Check>);
 const FORMATS: [Format; 4] = [
-    ("IT", 0, b"IMPM", it),
-    ("XM", 0, b"Extended Module: ", xm),
-    ("S3M", 44, b"SCRM", s3m),
-    ("MOD", 1080, b"M.K.", protracker),
+    ("IT", |b| b.starts_with(b"IMPM").then(|| it(b))),
+    ("XM", |b| b.starts_with(b"Extended Module: ").then(|| xm(b))),
+    ("S3M", |b| (b.get(44..48) == Some(b"SCRM")).then(|| s3m(b))),
+    ("MOD", |b| {
+        mod_channels(b).map(|channels| protracker(b, channels))
+    }),
 ];
 
 pub(super) fn validate(data: &[u8]) -> Check<&'static str> {
@@ -183,9 +187,9 @@ pub(super) fn validate(data: &[u8]) -> Check<&'static str> {
 fn identify(data: &[u8]) -> Check<usize> {
     // Signatures can fall in another format's title or sample bytes.
     let mut error = None;
-    for (i, &(_, at, magic, check)) in FORMATS.iter().enumerate() {
-        if data.get(at..at + magic.len()) == Some(magic) {
-            match check(data) {
+    for (i, &(_, check)) in FORMATS.iter().enumerate() {
+        if let Some(result) = check(data) {
+            match result {
                 Ok(()) => return Ok(i),
                 Err(reason) => {
                     error.get_or_insert(reason);
@@ -193,10 +197,21 @@ fn identify(data: &[u8]) -> Check<usize> {
             }
         }
     }
-    Err(error.unwrap_or("expected self-contained M.K. MOD, S3M, XM 1.04 or IT sample module"))
+    Err(error.unwrap_or("expected self-contained MOD, S3M, XM 1.04 or IT module"))
 }
 
-fn protracker(mut data: &[u8]) -> Check {
+// Match the pinned core player's numeric tags, not the full build's format list.
+fn mod_channels(data: &[u8]) -> Option<usize> {
+    let count = match data.get(1080..1084)? {
+        b"M.K." => 4,
+        [n @ b'1'..=b'9', b'C', b'H', b'N'] => n - b'0',
+        [a @ b'0'..=b'9', b @ b'0'..=b'9', b'C', b'H'] => 10 * (a - b'0') + (b - b'0'),
+        _ => return None,
+    };
+    (1..=32).contains(&count).then_some(count.into())
+}
+
+fn protracker(mut data: &[u8], channels: usize) -> Check {
     let h = take(&mut data, 1084)?;
     let orders = h[950] as usize;
     if !(1..=128).contains(&orders) || (h[951] != 127 && h[951] as usize >= orders) {
@@ -222,7 +237,7 @@ fn protracker(mut data: &[u8]) -> Check {
     if samples == 0 {
         return Err("MOD needs embedded samples");
     }
-    for cell in take(&mut data, (1 + usize::from(last)) * 1024)?.chunks_exact(4) {
+    for cell in take(&mut data, (1 + usize::from(last)) * 64 * channels * 4)?.chunks_exact(4) {
         if cell[0] & 0xf0 > 0x10 {
             return Err("invalid MOD sample index");
         }
@@ -244,17 +259,77 @@ fn orders(list: &[u8], patterns: usize) -> Check {
     Ok(())
 }
 
-// Pointer formats: require disjoint, forward sections in table order. Skip
-// only alignment zeros; a pointer cannot redirect parsing into earlier data.
-fn seek(data: &mut &[u8], size: usize, offset: usize) -> Check {
-    let gap = offset
-        .checked_sub(size - data.len())
-        .ok_or("overlapping tracker sections")?;
-    if gap > 15 || take(data, gap)?.iter().any(|&v| v != 0) {
-        return Err("unsupported tracker padding or pointer");
-    }
-    Ok(())
+// Pointers are in playback order, which can differ from file order. Bound
+// the total payload while parsing, then check overlaps and gaps in one pass.
+// IT can have a message and 255 each of instruments, sample headers, sample
+// payloads and patterns. S3M uses fewer ranges.
+const SECTIONS: usize = 1 + 4 * 255;
+
+struct Sections<'a> {
+    file: &'a [u8],
+    ranges: [(u32, u32); SECTIONS],
+    count: usize,
+    start: usize,
+    remaining: usize,
 }
+
+impl<'a> Sections<'a> {
+    fn new(file: &'a [u8], body: &[u8]) -> Self {
+        Self {
+            file,
+            ranges: [(0, 0); SECTIONS],
+            count: 0,
+            start: file.len() - body.len(),
+            remaining: body.len(),
+        }
+    }
+
+    fn part(&mut self, at: usize, len: usize) -> Check<&'a [u8]> {
+        let bytes = self
+            .file
+            .get(at..)
+            .and_then(|tail| tail.get(..len))
+            .ok_or("truncated tracker section")?;
+        self.remaining = self
+            .remaining
+            .checked_sub(len)
+            .ok_or("overlapping tracker sections")?;
+        self.ranges[self.count] = (
+            at as u32,
+            (at + len).try_into().map_err(|_| "tracker size overflow")?,
+        );
+        self.count += 1;
+        Ok(bytes)
+    }
+
+    fn finish(&mut self) -> Check {
+        let mut last = self.start;
+        let ranges = &mut self.ranges[..self.count];
+        ranges.sort_unstable();
+        for &(start, stop) in ranges.iter() {
+            let pad = self
+                .file
+                .get(last..start as usize)
+                .ok_or("overlapping tracker sections")?;
+            if pad.iter().any(|&b| b != 0) {
+                return Err("unsupported tracker padding");
+            }
+            last = stop as usize;
+        }
+        end(&self.file[last..])
+    }
+}
+
+fn valid_range(start: u8, end: u8, points: u8) -> bool {
+    start <= end && end < points
+}
+
+fn sample_width(flags: u8, wide: u8, stereo: u8) -> usize {
+    let bytes = if flags & wide != 0 { 2 } else { 1 };
+    let channels = if flags & stereo != 0 { 2 } else { 1 };
+    bytes * channels
+}
+
 fn sample(len: usize, start: usize, stop: usize, looping: bool) -> Check {
     if len == 0 || (looping && !(start < stop && stop <= len)) {
         return Err("invalid embedded sample length or loop");
@@ -267,44 +342,57 @@ fn s3m(mut data: &[u8]) -> Check {
     let h = take(&mut data, 96)?;
     let (n, s, p) = (word(h, 32), word(h, 34), word(h, 36));
     if h[28..30] != [26, 16]
-        || word(h, 42) != 2
-        || n > 256
-        || !(1..=99).contains(&s)
+        || !matches!(word(h, 42), 1 | 2)
+        || n > 255
+        || !(1..=255).contains(&s)
         || !(1..=254).contains(&p)
         || h[48] > 64
         || h[49] == 0
         || h[50] < 32
-        || h[53] == 252
         || word(h, 62) != 0
         || h[64..].iter().any(|&v| v > 15 && v != 255)
     {
-        return Err("expected S3M PCM channels, unsigned samples and default panning");
+        return Err("invalid S3M PCM header or channels");
     }
     orders(take(&mut data, n)?, p)?;
     let instruments = take(&mut data, 2 * s)?;
     let patterns = take(&mut data, 2 * p)?;
-    let headers = || instruments.chunks_exact(2).map(|b| word(b, 0) * 16);
-    for at in headers() {
-        seek(&mut data, file.len(), at)?;
-        let a = take(&mut data, 80)?;
+    if h[53] == 0xfc {
+        take(&mut data, 32)?; // Optional default channel panning.
+    }
+    let mut layout = Sections::new(file, data);
+    for b in instruments.chunks_exact(2) {
+        let a = layout.part(word(b, 0) * 16, 80)?;
         if a[0] != 1
             || &a[76..] != b"SCRS"
             || a[28] > 64
             || a[30] != 0
-            || a[31] > 1
+            || a[31] & !7 != 0
             || long(a, 32) == 0
         {
-            return Err("expected embedded S3M mono 8-bit PCM");
+            return Err("expected embedded S3M PCM");
         }
-        sample(long(a, 16), long(a, 20), long(a, 24), a[31] == 1)?;
+        let frames = long(a, 16);
+        sample(frames, long(a, 20), long(a, 24), a[31] & 1 != 0)?;
+        let offset = (word(a, 14) + (usize::from(a[13]) << 16)) * 16;
+        let stride = sample_width(a[31], 4, 2);
+        layout.part(
+            offset,
+            frames
+                .checked_mul(stride)
+                .ok_or("S3M sample size overflow")?,
+        )?;
     }
     for b in patterns.chunks_exact(2) {
-        seek(&mut data, file.len(), word(b, 0) * 16)?;
-        let len = word(take(&mut data, 2)?, 0);
-        let mut pat = take(
-            &mut data,
-            len.checked_sub(2).ok_or("invalid S3M pattern size")?,
-        )?;
+        let at = word(b, 0) * 16;
+        if at == 0 {
+            continue; // Empty pattern.
+        }
+        let size = word(file.get(at..at + 2).ok_or("truncated S3M pattern")?, 0);
+        let mut pat = layout
+            .part(at, size)?
+            .get(2..)
+            .ok_or("invalid S3M pattern size")?;
         for _ in 0..64 {
             loop {
                 let token = byte(&mut pat)?;
@@ -332,16 +420,7 @@ fn s3m(mut data: &[u8]) -> Check {
         }
         end(pat)?;
     }
-    for at in headers() {
-        let a = &file[at..at + 80];
-        seek(
-            &mut data,
-            file.len(),
-            (word(a, 14) + (usize::from(a[13]) << 16)) * 16,
-        )?;
-        take(&mut data, long(a, 16))?;
-    }
-    end(data)
+    layout.finish()
 }
 
 fn xm(mut data: &[u8]) -> Check {
@@ -395,81 +474,177 @@ fn xm(mut data: &[u8]) -> Check {
         }
         end(pat)?;
     }
+    let mut sampled = false;
     for _ in 0..i {
-        let a = take(&mut data, 263)?;
+        let size = long(data.get(..4).ok_or("truncated XM instrument")?, 0);
+        let a = take(&mut data, size)?;
+        if size < 29 || a.get(241).is_some_and(|&midi| midi != 0) {
+            return Err("expected XM instrument without MIDI");
+        }
         let count = word(a, 27);
-        if long(a, 0) != 263
-            || !(1..=16).contains(&count)
+        if count == 0 {
+            continue;
+        }
+        sampled = true;
+        if size < 241
+            || count > 32
             || long(a, 29) != 40
             || a[33..129].iter().any(|&v| v as usize >= count)
-            || a[225..235].iter().any(|&v| v != 0)
-            || a[241..].iter().any(|&v| v != 0)
         {
-            return Err("expected sampled XM instrument without envelopes or MIDI");
+            return Err("invalid XM sample map");
+        }
+        for j in 0..2 {
+            let points = a[225 + j];
+            let flags = a[233 + j];
+            let start = 227 + j * 3;
+            if points > 12
+                || (flags & 2 != 0 && a[start] >= points)
+                || (flags & 4 != 0 && !valid_range(a[start + 1], a[start + 2], points))
+            {
+                return Err("invalid XM envelope");
+            }
         }
         for s in take(&mut data, count * 40)?.chunks_exact(40) {
             let len = long(s, 0);
             let start = long(s, 4);
             let stop = start.checked_add(long(s, 8)).ok_or("XM loop overflow")?;
-            if s[12] > 64 || s[14] > 2 || s[17] != 0 {
-                return Err("expected XM mono 8-bit delta samples");
+            let kind = s[14];
+            let looping = kind & 3 != 0;
+            let stride = sample_width(kind, 16, 32);
+            if s[12] > 64
+                || kind & !0x33 != 0
+                || kind & 3 == 3
+                || s[17] != 0
+                || !len.is_multiple_of(stride)
+                || (looping && (!start.is_multiple_of(stride) || !stop.is_multiple_of(stride)))
+            {
+                return Err("invalid XM delta sample");
             }
-            sample(len, start, stop, s[14] != 0)?;
+            sample(len, start, stop, looping)?;
             take(&mut data, len)?;
         }
     }
+    if !sampled {
+        return Err("XM needs embedded samples");
+    }
     end(data)
+}
+
+fn it_instrument(a: &[u8], samples: usize) -> Check {
+    if &a[..4] != b"IMPI"
+        || a[60] != 0 // MIDI output channel
+        || a[64..304]
+            .chunks_exact(2)
+            .any(|key| key[1] as usize > samples)
+    {
+        return Err("invalid IT instrument or sample map");
+    }
+    for env in a[304..550].chunks_exact(82) {
+        if env[1] > 25
+            || (env[0] & 2 != 0 && !valid_range(env[2], env[3], env[1]))
+            || (env[0] & 4 != 0 && !valid_range(env[4], env[5], env[1]))
+        {
+            return Err("invalid IT envelope");
+        }
+    }
+    Ok(())
 }
 
 fn it(mut data: &[u8]) -> Check {
     let file = data;
     let h = take(&mut data, 192)?;
-    let (n, s, p) = (word(h, 32), word(h, 36), word(h, 38));
+    let (n, i, s, p) = (word(h, 32), word(h, 34), word(h, 36), word(h, 38));
+    let instruments = word(h, 44) & 4 != 0;
+    let special = word(h, 46);
+    let message = word(h, 54);
     if n > 256
-        || word(h, 34) != 0
-        || !(1..=99).contains(&s)
-        || !(1..=200).contains(&p)
-        || !(0x200..=0x214).contains(&word(h, 42))
-        || word(h, 44) & !0x39 != 0
-        || word(h, 46) != 0
+        || i > 255
+        || (instruments && i == 0)
+        || !(1..=255).contains(&s)
+        || !(1..=255).contains(&p)
+        || !(0x200..=0x215).contains(&word(h, 42))
+        || word(h, 44) & !0x3d != 0
+        || special & !7 != 0
         || h[48] > 128
         || h[49] > 128
         || h[50] == 0
         || h[51] < 32
-        || word(h, 54) != 0
-        || long(h, 56) != 0
+        || (special & 1 == 0 && message != 0)
         || h[64..128].iter().any(|&v| !matches!(v & 127, 0..=64 | 100))
         || h[128..].iter().any(|&v| v > 64)
     {
-        return Err("expected IT 2.x sample mode without extensions");
+        return Err("invalid IT 2.x header or unsupported extensions");
     }
     orders(take(&mut data, n)?, p)?;
+    let pointers = take(&mut data, 4 * i)?;
     let samples = take(&mut data, 4 * s)?;
     let patterns = take(&mut data, 4 * p)?;
-    let headers = || samples.chunks_exact(4).map(|b| long(b, 0));
-    for at in headers() {
-        seek(&mut data, file.len(), at)?;
-        let a = take(&mut data, 80)?;
+    if special & 2 != 0 {
+        let edits = word(take(&mut data, 2)?, 0);
+        take(&mut data, edits * 8)?;
+    }
+    let mut layout = Sections::new(file, data);
+    if message != 0 {
+        layout.part(long(h, 56), message)?;
+    }
+    for b in pointers.chunks_exact(4) {
+        it_instrument(layout.part(long(b, 0), 554)?, s)?;
+    }
+    // Limit total expansion before asking the pinned decoder to walk any
+    // compressed blocks. The player also charges patterns and voices at load.
+    let mut remaining = super::budget::RESIDENT_BYTES;
+    for b in samples.chunks_exact(4) {
+        let a = layout.part(long(b, 0), 80)?;
+        let flags = a[18];
+        let compressed = flags & 8 != 0;
+        // Signed PCM and IT 2.15's extra delta pass. Never follow external samples.
+        let allowed = if compressed { 0x05 } else { 0x01 };
         if &a[..4] != b"IMPS"
             || a[17] > 64
-            || !matches!(a[18], 1 | 17)
+            || flags & 1 == 0
             || a[19] > 64
-            || a[46] != 1
+            || a[46] & !allowed != 0
             || a[47] & 127 > 64
             || long(a, 60) == 0
         {
-            return Err("expected embedded IT signed mono 8-bit PCM");
+            return Err("expected embedded IT PCM or IT compressed samples");
         }
-        sample(long(a, 48), long(a, 52), long(a, 56), a[18] == 17)?;
+        let frames = long(a, 48);
+        sample(frames, long(a, 52), long(a, 56), flags & 16 != 0)?;
+        sample(frames, long(a, 64), long(a, 68), flags & 32 != 0)?;
+        let at = long(a, 72);
+        let decoded = frames
+            .checked_mul(sample_width(flags, 2, 4))
+            .ok_or("IT sample size overflow")?;
+        remaining = remaining
+            .checked_sub(decoded)
+            .ok_or("IT samples exceed resident memory")?;
+        let size = if compressed {
+            let tail = file.get(at..).ok_or("invalid IT sample pointer")?;
+            ax_tracker::it_sample_size(tail, frames, flags, a[46])
+                .ok_or("invalid IT compressed sample")?
+        } else {
+            decoded
+        };
+        layout.part(at, size)?;
     }
+    let instruments_or_samples = if instruments { i } else { s };
     for b in patterns.chunks_exact(4) {
-        seek(&mut data, file.len(), long(b, 0))?;
-        let a = take(&mut data, 8)?;
+        let at = long(b, 0);
+        if at == 0 {
+            continue;
+        }
+        let size = word(
+            file.get(at..)
+                .filter(|s| s.len() >= 2)
+                .ok_or("truncated IT pattern")?,
+            0,
+        );
+        let (a, mut pat) = layout.part(at, 8 + size)?.split_at(8);
         let rows = word(a, 2);
-        if !(32..=200).contains(&rows) || long(a, 4) != 0 {
+        if !(1..=1024).contains(&rows) || long(a, 4) != 0 {
             return Err("invalid IT pattern header");
         }
-        let mut pat = take(&mut data, word(a, 0))?;
         let mut masks = [0u8; 64];
         let mut seen = [0u8; 64];
         for _ in 0..rows {
@@ -494,8 +669,8 @@ fn it(mut data: &[u8]) -> Check {
                 if m & 1 != 0 && !matches!(byte(&mut pat)?, 0..=119 | 253..=255) {
                     return Err("invalid IT note");
                 }
-                if m & 2 != 0 && byte(&mut pat)? as usize > s {
-                    return Err("invalid IT sample index");
+                if m & 2 != 0 && byte(&mut pat)? as usize > instruments_or_samples {
+                    return Err("invalid IT instrument or sample index");
                 }
                 if m & 4 != 0 {
                     byte(&mut pat)?;
@@ -507,10 +682,5 @@ fn it(mut data: &[u8]) -> Check {
         }
         end(pat)?;
     }
-    for at in headers() {
-        let a = &file[at..at + 80];
-        seek(&mut data, file.len(), long(a, 72))?;
-        take(&mut data, long(a, 48))?;
-    }
-    end(data)
+    layout.finish()
 }
