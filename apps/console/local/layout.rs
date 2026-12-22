@@ -169,7 +169,7 @@ impl Layout {
 
     pub fn desktop(&self, seat: usize) -> bool {
         !self.triggers
-            && (seat == 0 || (self.vectors == 0 && !self.deltas && !self.sets[seat].is_empty()))
+            && (seat == 0 || (self.vectors == 0 && !self.sets[seat].is_empty()))
             && self.sets[seat]
                 .iter()
                 .all(|cs| cs.is_empty() || cs.iter().any(|c| !matches!(c, Control::Pad(_))))
@@ -179,6 +179,10 @@ impl Layout {
         [false, true].into_iter().flat_map(move |desktop| {
             (0..self.sets.len()).filter(move |&seat| self.desktop(seat) == desktop)
         })
+    }
+
+    pub fn keyboard_enabled(&self) -> bool {
+        !self.keys.is_empty()
     }
 
     pub fn mouse_enabled(&self) -> bool {

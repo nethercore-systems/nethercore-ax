@@ -535,12 +535,14 @@ impl<Id: Copy + Eq> Seats<Id> {
         self.poll_pads(0)?;
         // Loaded is a commitment. A later hotplug can be repaired with F8
         // without trying to withdraw the signal from other Consoles.
-        self.ready |= self.desktop_ready() && !self.needs_pad();
+        // Enter or F8 must still claim the keyboard even without gameplay keys.
+        self.ready |= self.enabled[0] && self.desktop_ready() && !self.needs_pad();
         Ok(self.ready)
     }
 
     fn desktop_ready(&self) -> bool {
-        self.enabled[0] && (!self.layout.mouse_enabled() || self.enabled[1])
+        (!self.layout.keyboard_enabled() || self.enabled[0])
+            && (!self.layout.mouse_enabled() || self.enabled[1])
     }
 
     fn needs_pad(&self) -> bool {
