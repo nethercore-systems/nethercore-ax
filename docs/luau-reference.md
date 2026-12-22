@@ -70,7 +70,7 @@ Use `bit32` for 32-bit masks, shifts, rotations, field operations, bit counts an
 
 For a solo game put `entry = "main.luau"` in `ax.toml` and return the three functions below from `main.luau`. Add `actions = [["jump", "button"]]` for a jump button. Read it with `ax.pressed(1, 1)` in `update()`. Neither a session file nor a result call is required.
 
-To play the same game with friends, add `contract = 1` above a `[modes]` table and put `race = [[1], [2], [3], [4]]` in it. Choose the number of seats in Console. Use ordinary input for car selection, track votes and sitting out a race. Those decisions belong in game code.
+To play with friends, put `contract = 1` and your `actions` list above `[modes]`. Keep the jump button if you added it. For a game without controls, write `actions = []` explicitly. Omitting `actions` with explicit modes produces a ROM that passes inspection but fails to start with `missing_schema`. Under `[modes]`, put `race = [[1], [2], [3], [4]]`. Choose the number of seats in Console. Use ordinary input for car selection, track votes and sitting out a race. Those decisions belong in game code.
 
 **[Run the pickup duel in the Console](console.md#try-the-pickup-duel).** The [project](../examples/pickup/ax.toml) declares `actions = [["move", "button"]]` and `default_params = { spawn_distance = 60 }` before `[modes]` (manifest schema 6). Its [playable entry](../examples/pickup/round.luau), copied to `main.luau` by `ax-devkit copy pickup race`, returns a table with three required functions. None takes a frame delta or returns a score to the host.
 
@@ -78,7 +78,9 @@ To play the same game with friends, add `contract = 1` above a `[modes]` table a
 | --- | --- | --- |
 | `init()` | Once for a fresh session, after context is available | Set up game-owned data. Restoring the initial checkpoint does not call it again. |
 | `update()` | Once per simulation tick, including ticks replayed after a correction | Read the tick’s ordered input and update game state. Do not read wall time or tell an external service about a predicted outcome. |
-| `draw()` | At presentation cadence; zero calls are valid | Present the read-only `ax.view().sample` without changing authoritative state. `ax-console run` skips drawing; [draw](console.md#check-the-final-draw-without-a-display) records the final views. |
+| `draw()` | At presentation cadence; zero calls are valid | Present the read-only `ax.view().sample` without changing authoritative state. Plain `ax-console run` skips drawing. `--check-draw` checks confirmed tick 0. [The draw command](console.md#check-the-final-draw-without-a-display) records the final views. |
+
+To share state with `draw()`, return `{sample = state, init = init, update = update, draw = draw}` from the entry. Update `state` during simulation and read it through `ax.view().sample` when drawing. The optional `sample` table and all tables reachable from it are read-only during `draw()`, even through another reference.
 
 Read the agreed, immutable context with `ax.session()`. Game seeds one random stream from the session before loading the entry. `ax.random_u16()` returns an integer from 0 through 65535. Pickup calls it once in `init()` to choose the pickup position. Keep simulation calls in the same order to reproduce a run. Random calls during `draw()` do not advance the simulation stream.
 
@@ -106,6 +108,8 @@ Lay out against `w` and `h` in logical units. The fitted rectangle begins at `c.
 By default each view fits separately. With `ax.canvas(w, h, "uniform")`, use the same logical size in each view to get the same scale across this screen. AX fits to the smallest local cell and centers the result in each actual view. For example, four 240×240 canvases in a 1920×1439 grid all use 2× instead of the bottom pair jumping to 3×. At 1920×1440 all four use 3×. Fractional fit also uses the common size. Camera aspect, local seats and remote screens stay independent.
 
 Use `ax.sprite(id, sx, sy, sw, sh, x, y, w, h, rgba[, clip])` and `ax.text(font, string, x, y, rgba[, clip])` with a packed `0xRRGGBBAA` tint. Red, green and blue are **linear** multipliers on the decoded sprite or glyph. Alpha is straight opacity. Each byte runs from 0 to 255. Use `0xffffffff` to keep the source colors and opacity. On opaque white, `0xff766aff` gives about [255, 181, 173, 255] in an sRGB capture. See [check a HUD color](console.md#check-a-hud-color). The CPU rectangle recorder `ax.rect` takes opaque RGB24.
+
+Round projected positions after converting to canvas coordinates. Sprite and text positions and clip edges must be signed 32-bit integers. Sprite source coordinates must be nonnegative integers. Source and destination widths and heights must be positive integers.
 
 ### Follow a world point with a label
 
@@ -178,7 +182,7 @@ ax.mesh("bell", world, paint)
 
 **Scope and errors.** Game definitions describe AX calls. They exclude [Editor](#editor-and-authoring), [System](#system) and fixture globals. Upstream suggestions can include unavailable builtins. Check [profile availability](luau-profiles.md) and run your game. A source import alias, sample contents, asset IDs, compact positional rows, array lengths and numeric ranges depend on the project. Static types cannot enforce frozen values, callback timing, device grants or budgets.
 
-Unless a return is shown, a command returns no values. Using the wrong callback or an invalid argument normally stops that callback with a Game error. `ax.view()` returns nil outside draw. A missing `ax.record("west")` returns nil. `ax.query` and `ax.query_group` report ordinary refusals with nil and a [reason](collision-queries.md#results-and-validation). In a group a miss is false. Get the first failure and its tick from the Console report.
+Unless a return is shown, a command returns no values. Using the wrong callback or an invalid argument normally stops that callback with a Game error. `ax.view()` returns nil outside draw. A missing `ax.record("west")` returns nil. `ax.query` and `ax.query_group` report ordinary refusals with nil and a [reason](collision-queries.md#results-and-validation). For a successful `ax.query_group` call, a missed row is `false`. In a compact `ax.query` batch a missed row is an empty list. Empty lists are truthy in Luau, so check `hits[i][1] == nil`. Get the first failure and its tick from the Console report.
 
 ### Game source
 
@@ -646,7 +650,7 @@ Older Game entries can still read `s.held`, `s.pressed` and `s.released` (low ei
 
 **Try it:** `cargo test --locked -p ax-core --lib host::tests::editor_grants_events_and_teardown -- --exact` checks press, focus loss, redraw and cancellation. Compare the [Luau handler](../fixtures/editor-clock.luau), [Rust dispatch and grant tests](../src/host.rs), and [lifecycle contract](adr/0010-application-lifecycle.md). The grant test also checks that Game and System cannot request this Editor clock.
 
-The [material inspector](../README.md#run-the-material-inspector) is a separate trusted authoring example. Its local `input`, `state` and `paint` functions are not shared Editor callbacks. The accepted [UI model](adr/0012-shared-luau-ui.md) and [document transactions](adr/0011-document-transactions.md) do not make a public widget, file or undo API available. For shaders, start with the [domain contract, #60](https://github.com/nethercore-systems/nethercore-ax/issues/60) and [implemented authoring examples tracked in #73](https://github.com/nethercore-systems/nethercore-ax/issues/73); the material sliders are not a shader compiler.
+To change one placement’s color, [duplicate Materials in Workshop](../README.md#change-a-material-in-workshop-on-windows). For imported meshes, see [how AX reads a material](#use-a-blender-material). The internal rendering fixture keeps its own `input`, `state` and `paint` functions private. The accepted [UI model](adr/0012-shared-luau-ui.md) and [document transactions](adr/0011-document-transactions.md) do not make a public widget, file or undo API available. For shaders, start with the [domain contract, #60](https://github.com/nethercore-systems/nethercore-ax/issues/60) and [implemented authoring examples tracked in #73](https://github.com/nethercore-systems/nethercore-ax/issues/73).
 
 ## System
 

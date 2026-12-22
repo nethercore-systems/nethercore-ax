@@ -2,7 +2,9 @@
 
 Console preserves draw order for overlapping objects, including a mesh that crosses the eye plane. It uses conservative screen bounds to batch separated rigid instances. Transparent depth follows the posed joint bounds. These ordering tests do not choose a display resolution.
 
-Use the [material inspector](../fixtures/material-inspector), Light Room (#53), arena (#33) and Budget Bay (#59). These are test workloads, not new cartridge APIs or machine limits. Freeze the workload and the oracle before taking numbers. A camera, asset, shader, sample count or oracle change gets a new scenario version; don't compare it as the old workload.
+For a material change in a game, start with [the exported pickup material check](#check-the-console). It compares Console output with expected HDR and display colors. For editing, [change one material in Workshop](../README.md#change-a-material-in-workshop-on-windows).
+
+The matrix below separates the internal [sphere calibration fixture](../fixtures/material-inspector) from planned Light Room (#53), arena (#33) and Budget Bay (#59) comparisons. Only Console and DevKit ship. Freeze the input and expected result before measuring. Give a changed camera, asset, shader, sample count or reference a new scenario version.
 
 | Scenario | Fixed input and matched control | Expected result |
 | --- | --- | --- |
@@ -14,7 +16,7 @@ Use the [material inspector](../fixtures/material-inspector), Light Room (#53), 
 | Arena / sprites and cart-driven particles | Scripted tick and spawn count, a clipped quad crossing a marked viewport, one untouched HUD swatch. | Coverage stays inside clip; known interior colors match the blend oracle. Replay restores count and positions, no double spawn; HUD unaffected by scene exposure. |
 | Budget Bay / shader limits | Same scene and host-declared test allowance; use valid at-limit and one-over variants, then load the known good variant again. | At-limit admitted, one-over rejected for the named limit, last good scene remains usable; record memory before load, peak and after teardown. No guest-defined ceiling. |
 
-Other rows beyond `sphere-v1` are **NOT RUN** until their feature and fixture exist. For future image comparisons, pin resolution, mask, numeric tolerance and a discriminating negative control with the fixture *before* collecting results; don't fit pixels or tolerances to a driver capture. Record a human visual verdict separately.
+Only `sphere-v1` has results in this matrix. The other rows are proposed tests. See the individual Console checks below for implemented features. Pin the resolution, mask, numeric tolerance and a negative control that can fail before collecting a new capture. Record the human visual verdict separately.
 
 ## Frame costs and reuse (#759)
 
@@ -499,7 +501,7 @@ Compare every top-down BGRA8 sRGB pixel in `frame-1.raw` (640×480, 2× with 60-
 
 ## Reproduce and compare
 
-From the repository root on a graphics host:
+For the internal `sphere-v1` calibration only, run these commands from the repository root on a graphics host. The ignored test needs a GPU.
 
 ```sh
 git rev-parse HEAD
@@ -518,6 +520,6 @@ CPU submission and GPU duration p50/p95/p99 (units; raw sample attachment)
 live/peak/transient bytes (accounting source), pipeline cold/warm and cache state
 ```
 
-For the existing inspector's two-draw override and reset controls, see the [matched captures and reproduction in PR #122](https://github.com/nethercore-systems/nethercore-ax/pull/122). Those captures do not establish numerical BRDF accuracy, speed or visual sign-off. Attach later results to their fixture owners' issues; the matrix itself isn't a renderer release gate.
+The [historical captures in PR #122](https://github.com/nethercore-systems/nethercore-ax/pull/122) show a two-draw override and reset in the internal inspector. They establish no numerical BRDF accuracy, speed or visual sign-off for the current Console. Report new measurements on the issue for each workload.
 
 Use #3 for host calibration and the named #40 profiles for published hardware performance comparisons. Repeat on available integrated, discrete and handheld-class hardware. Absent profiles, live/peak/transient accounting, cold-cache control or device timestamps are gaps, not passing results. An optimization needs a matched image and before/after distributions on the same profile. No budget or optimization is proposed by this fixture.

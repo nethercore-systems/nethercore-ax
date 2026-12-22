@@ -15,7 +15,8 @@ const READ: &str = "read-only Game API and context";
 const UPDATE: &str = "update only";
 const DRAW: &str = "draw only";
 const VIEW: &str = "nil outside draw";
-const RANDOM: &str = "host-seeded integer draw only";
+const RANDOM: &str =
+    "host-seeded integer RNG in any Game phase. Advances during draw are discarded";
 
 pub(super) const GAME: &[Call] = &[
     Call {

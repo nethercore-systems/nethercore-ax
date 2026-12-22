@@ -320,7 +320,7 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 13. No: other role's service (ADR 0008)
 14. Yes: draw only (src/game/authority.luau)
 15. Yes: update only (src/game/authority.luau)
-16. Mod: host-seeded integer draw only (src/game/authority.luau)
+16. Mod: host-seeded integer RNG in any Game phase. Advances during draw are discarded (src/game/authority.luau)
 17. Yes: nil outside draw (src/game/authority.luau)
 18. Mod: checked numeric operands before native integer conversion (docs/core-vm.md #345)
 19. No: collection belongs to the host (#350)
