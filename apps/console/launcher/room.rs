@@ -578,7 +578,7 @@ impl<'a> Launcher<'a> {
                 self.lobby.page = Page::Review(preview);
             }
             Notice::Saved(Some(game)) => self.remember(game),
-            Notice::Saved(None) => self.save_failed = true,
+            Notice::Saved(None) => self.library_warning = Some(super::library::NOT_SAVED),
             Notice::Admit(preview, rom) => {
                 match preview.admit(self.budgets, &rom).and_then(|installation| {
                     direct::prepare(
@@ -697,6 +697,7 @@ fn invite_again_after_decline_and_file_replacement() {
     use crate::Budgets;
     use ax_core::cartridge::export::build;
     use std::{
+        os::windows::fs::OpenOptionsExt,
         path::Path,
         time::{Duration, Instant},
     };
@@ -952,20 +953,59 @@ fn invite_again_after_decline_and_file_replacement() {
         .unwrap()
         .publish(&good)
         .unwrap();
+    // Allow reads but keep Windows from replacing or deleting the file.
+    let lock = |p: &Path| {
+        std::fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(p)
+            .unwrap()
+    };
+    let record = cached.with_extension("game");
+    let owned = std::fs::read(&record).unwrap();
+    let held = lock(&cached);
     guest.select(good.clone()).unwrap();
     guest.start().unwrap();
     guest.back("");
+    assert!(guest.shows("repair") && guest.recent[0].path == cached);
+    assert_eq!(std::fs::read(&record).unwrap(), owned);
+    drop(held);
+    let moved = dir.path().join("moved.axrom");
+    std::fs::rename(good, &moved).unwrap();
+    guest = Launcher::new(&guest_budget).unwrap();
+    guest.open_library(dir.path());
+    guest.click("1", None);
+    assert!(guest.selected.is_none() && guest.shows("rejoin"));
+    guest.select(moved.clone()).unwrap();
+    guest.start().unwrap();
+    guest.back("");
+    assert!(!guest.shows("repair"));
     guest = Launcher::new(&guest_budget).unwrap();
     guest.open_library(dir.path());
     guest.click("1", None);
     assert_eq!(guest.digest, first.unwrap());
     guest.start().unwrap();
     guest.back("");
-    assert!(good.is_file());
+    assert!(moved.is_file());
+    for target in [&cached, &record] {
+        let held = lock(target);
+        guest.click("manage", None);
+        guest.click("1", None);
+        guest.click("remove_game", None);
+        assert!(guest.shows("Cannot remove") && guest.recent.len() == 1);
+        drop(held);
+        guest = Launcher::new(&guest_budget).unwrap();
+        guest.open_library(dir.path());
+        guest.click("1", None);
+        assert_eq!(guest.digest, first.unwrap());
+        guest.start().unwrap();
+        guest.back("");
+    }
     guest.click("manage", None);
     guest.click("1", None);
     guest.click("remove_game", None);
-    assert!(!cached.exists() && guest.recent.is_empty() && path.is_file());
+    assert!(!cached.exists() && !record.exists() && guest.recent.is_empty());
+    assert!(path.is_file() && moved.is_file());
     assert_eq!(host.recent.len(), 1);
     host.open_library(host_home.path());
     assert_eq!(host.recent.len(), 1);
