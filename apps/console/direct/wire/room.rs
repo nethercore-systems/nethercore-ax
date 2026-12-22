@@ -18,7 +18,7 @@ use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, TcpListener},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 #[cfg(windows)]
 pub(crate) use tls::public;
@@ -271,19 +271,39 @@ fn plan(peers: &[Ipv4Addr], owner: usize) -> Result<Option<(Vec<lan::Route>, Vec
     }))
 }
 
-fn probe(routes: Vec<lan::Route>, tickets: Vec<[u8; 44]>) -> Result<Option<Wire>> {
-    reachable(
-        lan::connect(routes, tickets, Instant::now()).and_then(|mut wire| {
-            wire.exchange(super::Phase::Probe, &[])?;
-            Ok(wire)
-        }),
-    )
+fn probe(routes: Vec<lan::Route>, tickets: Vec<[u8; 44]>, stop: &Stop) -> Result<Option<Wire>> {
+    let candidate = lan::connect(routes, tickets, Instant::now(), || stop.cancelled());
+    let result = candidate.and_then(|mut wire| {
+        // Send once. Polling the normal record reader preserves a partial
+        // tag and lets Cancel interrupt a silent peer without replaying it.
+        let deadline = Instant::now() + WAIT;
+        wire.nonblocking(true)?;
+        wire.send(super::Phase::Probe, &[], None)?;
+        for (i, _) in wire.remotes().enumerate() {
+            loop {
+                let record = wire.receive(i, super::Phase::Probe, 0, None)?;
+                if stop.cancelled() || Instant::now() >= deadline {
+                    return Err(timeout());
+                }
+                if record.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        wire.nonblocking(false)?;
+        Ok(wire)
+    });
+    if stop.cancelled() {
+        return Err(timeout());
+    }
+    reachable(result)
 }
 
 // All guests first acknowledge ordinary ROM admission on their original
 // stream. Keep those streams until each mesh link has carried a verified
 // record and everyone has the same route decision. Never change mid-game.
-fn pair(mut guests: Vec<tls::Guest>, offer: &Offer) -> Result<Wire> {
+fn pair(mut guests: Vec<tls::Guest>, offer: &Offer, stop: &Stop) -> Result<Wire> {
     let mut mesh = plan(&offer.peers, 0)?;
     let mut ports = Vec::with_capacity(guests.len() + 1);
     for (_, _, stream) in &mut guests {
@@ -305,7 +325,7 @@ fn pair(mut guests: Vec<tls::Guest>, offer: &Offer) -> Result<Wire> {
             send(stream, &[1])?;
             send(stream, row.as_flattened())?;
         }
-        let direct = probe(routes, tickets.swap_remove(0))?;
+        let direct = probe(routes, tickets.swap_remove(0), stop)?;
         let mut use_mesh = direct.is_some();
         for (_, _, stream) in &mut guests {
             use_mesh &= agree(stream)?;
@@ -327,7 +347,7 @@ fn pair(mut guests: Vec<tls::Guest>, offer: &Offer) -> Result<Wire> {
     let mut channels = Vec::with_capacity(guests.len());
     for (_, _, mut stream) in guests {
         send(&mut stream, &session)?;
-        channels.push(play(stream));
+        channels.push(play(stream)?);
     }
     Ok(Wire::hosted(
         &offer.owners,
@@ -339,15 +359,16 @@ fn pair(mut guests: Vec<tls::Guest>, offer: &Offer) -> Result<Wire> {
 
 // Carry the established TLS state, including any buffered bytes, across
 // admission. Gameplay uses the normal peer deadlines and nonblocking poll.
-fn play<C>(stream: rustls::StreamOwned<C, tls::Socket>) -> Box<dyn super::hosted::Channel>
+fn play<C>(stream: rustls::StreamOwned<C, tls::Socket>) -> Result<Box<dyn super::hosted::Channel>>
 where
     C: 'static,
     rustls::StreamOwned<C, std::net::TcpStream>: super::hosted::Channel,
 {
-    Box::new(rustls::StreamOwned {
+    stream.sock.tcp.set_nonblocking(false).map_err(lost)?;
+    Ok(Box::new(rustls::StreamOwned {
         conn: stream.conn,
         sock: stream.sock.tcp,
-    })
+    }))
 }
 
 impl Host {
@@ -450,14 +471,17 @@ impl Host {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let players = roster(&seats)?;
-        for (request, (_, _, stream)) in requests.into_iter().zip(&mut guests) {
+        // A guest with a verified copy can admit it while others download.
+        for (_, _, stream) in &mut guests {
             send(stream, seats.as_flattened())?;
+        }
+        for (request, (_, _, stream)) in requests.into_iter().zip(&mut guests) {
             if request == 1 {
                 send(stream, &game.rom)?;
             }
         }
 
-        let mut wire = pair(guests, &offer)?;
+        let mut wire = pair(guests, &offer, stop)?;
         wire.roster = players;
         Ok(wire)
     }
@@ -587,7 +611,7 @@ impl Invite {
             if tickets[0][0] != owner {
                 return Err(invalid());
             }
-            let direct = probe(routes, tickets)?;
+            let direct = probe(routes, tickets, stop)?;
             send(&mut link, &[u8::from(direct.is_some())])?;
             if agree(&mut link)? {
                 let mut wire = direct.ok_or_else(invalid)?;
@@ -601,11 +625,34 @@ impl Invite {
             &owners,
             owner,
             u64::from_le_bytes(session),
-            vec![play(link)],
+            vec![play(link)?],
         );
         wire.roster = players;
         Ok((wire, accepted))
     }
+}
+
+#[test]
+fn slow_reader_can_finish_a_full_size_transfer() {
+    let (host, listener) = Host::open(Ipv4Addr::LOCALHOST).unwrap();
+    let stop = Stop::default();
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let (_, mut link) = host.accept(&listener, &stop, || Ok(())).unwrap();
+            send(&mut link, &[1]).unwrap();
+            send(&mut link, &vec![42; MAX_PACKAGED_BYTES]).unwrap();
+            assert!(agree(&mut link).unwrap());
+        });
+        let mut guest = host.invite.join(&stop).unwrap();
+        assert!(agree(&mut guest).unwrap());
+        // Hold the receive window shut past the former 200 ms write timeout.
+        std::thread::sleep(Duration::from_millis(400));
+        let mut bytes = vec![0; MAX_PACKAGED_BYTES];
+        read(&mut guest, &mut bytes).unwrap();
+        assert!(bytes.iter().all(|&b| b == 42));
+        send(&mut guest, &[1]).unwrap();
+        server.join().unwrap();
+    });
 }
 
 #[test]

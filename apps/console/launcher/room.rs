@@ -272,6 +272,7 @@ impl Lobby {
                 )?;
                 "review"
             }
+            Page::Receiving if menu.pending.is_some() => "admitted",
             Page::Receiving => "receiving",
         };
         data.set("mode", mode)?;
@@ -712,16 +713,21 @@ fn invite_again_after_decline_and_file_replacement() {
             );
         }
     }
-    fn poll(host: &mut Launcher<'_>, guest: &mut Launcher<'_>, review: bool) {
+    fn poll(host: &mut Launcher<'_>, guest: &mut Launcher<'_>, review: bool) -> bool {
         let start = Instant::now();
+        let mut checked = false;
         while start.elapsed() < Duration::from_secs(15) {
             host.poll();
             guest.poll();
-            if matches!(guest.lobby.page, Page::Review(_)) && review {
-                return;
+            if guest.waiting && guest.pending.is_some() && !checked {
+                assert!(guest.shows("Game checked") && guest.shows("Cancel"));
+                assert!(guest.connection.is_none());
+                checked = true;
             }
-            if !host.waiting && !guest.waiting && !review {
-                return;
+            if matches!(guest.lobby.page, Page::Review(_)) && review
+                || !host.waiting && !guest.waiting && !review
+            {
+                return checked;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -814,7 +820,7 @@ fn invite_again_after_decline_and_file_replacement() {
         }
         assert!(guest.shows("Connect on this PC"));
         click(&mut guest, 32., 94.);
-        poll(&mut host, &mut guest, true);
+        assert!(!poll(&mut host, &mut guest, true));
         let Page::Review(p) = &guest.lobby.page else {
             unreachable!()
         };
@@ -872,7 +878,7 @@ fn invite_again_after_decline_and_file_replacement() {
         } else {
             click(&mut guest, 32., if yes { 208. } else { 186. });
         }
-        poll(&mut host, &mut guest, false);
+        assert_eq!(poll(&mut host, &mut guest, false), yes);
         if yes {
             let changed = |m: &Launcher<'_>| {
                 m.peer_controls(&m.pending.as_ref().unwrap().0)
