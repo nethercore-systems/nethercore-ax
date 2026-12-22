@@ -5,7 +5,7 @@ use super::{
     budget::{Budgets, Pool, RESIDENT_BYTES},
     check_id, check_packaged_size, codec, mesh, model,
     reader::check_text,
-    scene, valid_counts, valid_id, valid_sizes,
+    scene, skin, valid_counts, valid_id, valid_sizes,
 };
 use crate::{
     game::Context,
@@ -190,6 +190,7 @@ pub struct MeshReport {
     pub packed: usize,
     pub stored: usize,
     pub resident: usize,
+    pub animation_index_bytes: usize,
     pub planned_graphics: usize,
     packed_geometry: usize,
     animation: usize,
@@ -240,7 +241,11 @@ impl Report {
             + self.trackers.resident
             + self.streams.resident
             + self.samples.resident
-            + self.meshes.iter().map(|m| m.resident).sum::<usize>()
+            + self
+                .meshes
+                .iter()
+                .map(|m| m.resident + m.animation_index_bytes)
+                .sum::<usize>()
             + self.model_bytes
             + self.prepared_bytes
             + mesh::directory_bytes(self.primitive_count)
@@ -342,6 +347,9 @@ impl Report {
                 "mesh {} id={} encoding={} original={} compiled={payload} stored={} resident={payload} planned_gpu={} packed={}",
                 m.source, m.id, m.encoding, m.original, m.stored, m.planned_graphics, m.packed
             )?;
+            if m.animation_index_bytes != 0 {
+                writeln!(f, "  animation index resident={}", m.animation_index_bytes)?;
+            }
             // Keep simple, untextured props to one ledger line. Show the
             // complete breakdown on refusal, even for pure geometry.
             if self.final_bytes > MAX_PACKAGED_BYTES || m.images.bytes != 0 || m.animation != 0 {
@@ -1060,6 +1068,29 @@ struct Imported {
     warnings: Vec<String>,
 }
 
+impl Imported {
+    // One index per logical asset, including rigs shared by many primitives.
+    fn animation_index_bytes(&self) -> usize {
+        use super::Tracks;
+        let rig = match &self.model {
+            Some(model) => match &model.rig {
+                Some(rig) => rig,
+                None => {
+                    let channels = model.nodes.iter().map(|n| n.channels.len()).sum();
+                    return Tracks::storage(0, model.clips.len(), channels);
+                }
+            },
+            None => match self.parts.first().and_then(|m| m.skin.as_ref()) {
+                Some(skin::Binding::Inline(rig)) => rig,
+                _ => return 0,
+            },
+        };
+        let channels = rig.joints.iter().map(|j| j.channels.len()).sum();
+        let clips = rig.names.as_ref().map_or(1, Vec::len);
+        Tracks::storage(rig.joints.len(), clips, channels)
+    }
+}
+
 #[derive(PartialEq)]
 struct MeshInput {
     retain: bool,
@@ -1160,6 +1191,7 @@ impl MeshInput {
         let (input, original) = self.load(root, limit)?;
         let error = |why| format!("{}: {why}", self.name());
         let grouped = input.model.is_some();
+        let animation_index_bytes = input.animation_index_bytes();
         if let Some(model) = input.model {
             model
                 .encode(sections.len(), input.parts.len(), directory)
@@ -1174,6 +1206,7 @@ impl MeshInput {
             packed: 0,
             stored: 0,
             resident: 0,
+            animation_index_bytes,
             planned_graphics: 0,
             packed_geometry: 0,
             animation: 0,

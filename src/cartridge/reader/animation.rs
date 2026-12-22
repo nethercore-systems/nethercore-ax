@@ -25,6 +25,13 @@ pub(crate) struct Channel {
 }
 
 impl Tracks {
+    pub(in crate::cartridge) fn storage(joints: usize, clips: usize, channels: usize) -> usize {
+        if clips == 0 {
+            return 0;
+        }
+        size_of::<Self>() + (joints + clips) * size_of::<u32>() + channels * size_of::<Channel>()
+    }
+
     pub fn clip(&self, index: usize) -> &[Channel] {
         let start = if index == 0 { 0 } else { self.ends[index - 1] };
         &self.channels[start as usize..self.ends[index] as usize]
@@ -56,16 +63,10 @@ fn array<T: Default + Copy>(n: usize) -> Result<Vec<T>, RomError> {
 
 impl Animations {
     pub(super) fn bytes(&self) -> usize {
-        size_of_val(self.assets.as_slice())
-            + self
-                .assets
-                .iter()
-                .map(|asset| {
-                    size_of_val(asset.joints.as_slice())
-                        + size_of_val(asset.ends.as_slice())
-                        + size_of_val(asset.channels.as_slice())
-                })
-                .sum::<usize>()
+        self.assets
+            .iter()
+            .map(|a| Tracks::storage(a.joints.len(), a.ends.len(), a.channels.len()))
+            .sum()
     }
 
     pub(super) fn prepare(art: &Artwork, budgets: &Budgets) -> Result<Option<Rc<Self>>, RomError> {
