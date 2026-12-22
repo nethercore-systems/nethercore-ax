@@ -33,15 +33,35 @@ For [testing multiple windows on one PC](docs/peer-input.md#host-and-join-on-win
 
 ## Change a material in Workshop on Windows
 
-If you have DevKit, keep matching copies of `ax-devkit.exe` and `ax-console.exe` together in a private folder you can write to. The public player download includes only Console.
+The public player download includes only Console. Keep matching copies of `ax-devkit.exe` and `ax-console.exe` together in a separate trusted folder.
 
-1. Open `ax-devkit.exe` and choose **Examples**, then **Materials**. Bundled examples are read-only. You can run **Check** on Materials.
-2. To [copy the example from the command line](docs/console.md#play-and-copy-staged-examples) instead of using **Duplicate**, run `ax-devkit copy materials palette`, open `palette` in [Workshop](docs/console.md#export-from-workshop-on-windows) and skip to step 4.
-3. Choose **Duplicate**, enter `palette` for a new folder and press **Enter**.
-4. Open **Scene**, select `west` and set `material` to `red`.
-5. Choose **Save** and reopen `palette`. `west` is red and `east` stays blue.
+Open PowerShell in a fresh, writable project parent folder. Set `$devkit` to the full path of `ax-devkit.exe` and open [Workshop](docs/console.md#export-from-workshop-on-windows).
 
-From the parent folder of `palette`, run `ax-devkit check palette colors` with `colors` as a fresh output folder. The scores in `colors/receipt/report.json` are packed RGB values. `16711680` is red and `255` is blue.
+```powershell
+$devkit = 'C:\AX\ax-devkit.exe'
+Start-Process $devkit -WorkingDirectory $PWD.Path
+```
+
+1. Choose **Examples**, then **Materials**. The example is read-only. Run **Check**.
+2. Choose **Duplicate**, enter `palette` for a new folder and press **Enter**.
+3. Open **Scene**, select `west` and set `material` to `red`.
+4. Choose **Save** and reopen `palette`. `west` is red and `east` stays blue.
+
+Before using **Duplicate**, you can [copy from PowerShell](docs/console.md#play-and-copy-staged-examples) instead. Confirm `ExitCode` is `0`, open `palette` in Workshop and continue at step 3.
+
+```powershell
+$copy = Start-Process $devkit -WorkingDirectory $PWD.Path -ArgumentList 'copy materials palette' -Wait -PassThru
+$copy.ExitCode
+```
+
+After saving either copy, check it from the same PowerShell session with `colors` as a fresh output folder.
+
+```powershell
+$check = Start-Process $devkit -WorkingDirectory $PWD.Path -ArgumentList 'check palette colors' -Wait -PassThru
+$check.ExitCode
+```
+
+Confirm `ExitCode` is `0` and `colors/receipt/report.json` contains both RGB24 scores, `16711680` for red and `255` for blue.
 
 ## License
 
