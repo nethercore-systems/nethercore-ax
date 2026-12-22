@@ -17,6 +17,27 @@ pub(crate) struct Trs {
 }
 
 impl Trs {
+    pub(crate) fn animate(
+        &mut self,
+        mut data: &[u8],
+        seconds: f64,
+        active: &mut u32,
+    ) -> Result<()> {
+        let track = Track::read(&mut data)?;
+        let bit = 1 << track.path;
+        if *active & bit != 0 {
+            return Err("two clips target the same node channel");
+        }
+        *active |= bit;
+        let v = track.sample(seconds);
+        match track.path {
+            0 => self.translation = v.truncate().as_vec3().to_array(),
+            1 => self.rotation = v.normalize().as_vec4().to_array(),
+            _ => self.scale = v.truncate().as_vec3().to_array(),
+        }
+        Ok(())
+    }
+
     pub(crate) fn matrix(self) -> Result<Affine3A> {
         let rotation = Quat::from_array(self.rotation);
         if (rotation.length() - 1.).abs() > 1e-5 || self.scale.iter().any(|&x| x <= 0.) {
@@ -406,31 +427,19 @@ impl<'a> Node<'a> {
         })
     }
 
-    pub fn sample(
-        self,
-        mut clock: impl FnMut(usize) -> Result<Option<f64>>,
-    ) -> Result<Option<Trs>> {
-        let mut local = self.local;
-        let mut active = 0;
+    // The directory is already validated. Share the encoded channel order
+    // between motion bindings, inspection and the playback index.
+    pub(super) fn channels(self) -> impl Iterator<Item = (usize, &'a [u8], Track<'a>)> {
         let mut data = self.tracks;
-        while !data.is_empty() {
-            let id = number(&mut data)?;
-            let track = Track::read(&mut data)?;
-            if let Some(t) = clock(id)? {
-                let bit = 1 << track.path;
-                if active & bit != 0 {
-                    return Err("two clips target the same node channel");
-                }
-                active |= bit;
-                let v = track.sample(t);
-                match track.path {
-                    0 => local.translation = v.truncate().as_vec3().to_array(),
-                    1 => local.rotation = v.normalize().as_vec4().to_array(),
-                    _ => local.scale = v.truncate().as_vec3().to_array(),
-                }
+        std::iter::from_fn(move || {
+            if data.is_empty() {
+                return None;
             }
-        }
-        Ok((active != 0).then_some(local))
+            let id = number(&mut data).expect("validated clip");
+            let start = data;
+            let track = Track::read(&mut data).expect("validated track");
+            Some((id, &start[..start.len() - data.len()], track))
+        })
     }
 }
 
@@ -508,6 +517,15 @@ impl<'a> Model<'a> {
 
     pub fn nodes(self) -> impl ExactSizeIterator<Item = Node<'a>> {
         Node::iter(self.node_bytes, self.node_count)
+    }
+
+    pub(super) fn visit_tracks(self, mut channel: impl FnMut(usize, u32, u32)) {
+        for (i, node) in self.nodes().enumerate() {
+            for (slot, bytes, _) in node.channels() {
+                let offset = bytes.as_ptr().addr() - self.node_bytes.as_ptr().addr();
+                channel(slot, i as u32, offset as u32);
+            }
+        }
     }
 
     pub fn clips(self) -> impl ExactSizeIterator<Item = (&'a str, f32)> {
@@ -647,17 +665,13 @@ impl<'a> Model<'a> {
             animated.sort_unstable_by_key(|n| n.name);
             for node in animated {
                 let target = Sha256::digest(node.name.as_bytes());
-                let mut data = node.tracks;
-                while !data.is_empty() {
-                    let id = number(&mut data).expect("validated clip");
-                    let start = data;
-                    let track = Track::read(&mut data).expect("validated track");
+                for (id, bytes, track) in node.channels() {
                     let (hash, named) = &mut hashes[id];
                     hash.update(target);
                     if *named {
                         hash.update([track.path]);
                     } else {
-                        hash.update(&start[..start.len() - data.len()]);
+                        hash.update(bytes);
                     }
                 }
             }

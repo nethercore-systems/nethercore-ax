@@ -3,7 +3,7 @@
 use super::super::MeshDraw;
 use super::{Fault, Game, Meter, State, View, Vm, charge_draw, ffi};
 use crate::cartridge::{
-    Skin,
+    Skin, Tracks,
     model::{Bindings, Materials, Model, Rest, Trs},
     scene, skin,
 };
@@ -256,6 +256,26 @@ unsafe fn push_catalog(
     }
 }
 
+// Both private closures keep this pointer in upvalue 5. Vm::_animations
+// pins the immutable directory across guest collection and rollback.
+unsafe fn push_tracks(l: State, tracks: Option<&Tracks>) {
+    unsafe {
+        if let Some(index) = tracks {
+            ffi::lua_pushlightuserdata(l, std::ptr::from_ref(index).cast_mut().cast());
+        } else {
+            ffi::lua_pushnil(l);
+        }
+    }
+}
+
+unsafe fn tracks<'a>(l: State) -> Option<&'a Tracks> {
+    unsafe {
+        ffi::lua_tolightuserdata(l, ffi::lua_upvalueindex(5))
+            .cast::<Tracks>()
+            .as_ref()
+    }
+}
+
 pub(super) unsafe fn push_skin(
     l: State,
     s: Skin<'_>,
@@ -265,10 +285,11 @@ pub(super) unsafe fn push_skin(
 ) {
     unsafe {
         push_catalog(l, s.names, bindings, ids, hierarchy);
-        push_bytes(l, s.rows().data);
+        push_bytes(l, s.joints);
         ffi::lua_pushinteger(l, s.joint_count() as _);
         ffi::lua_pushinteger(l, s.clip_count() as _);
-        ffi::lua_pushcclosure(l, pose, 4);
+        push_tracks(l, s.tracks);
+        ffi::lua_pushcclosure(l, pose, 5);
         ffi::lua_rawsetfield(l, -2, c"pose".as_ptr());
     }
 }
@@ -280,6 +301,7 @@ pub(super) unsafe fn push(
     start: usize,
     bindings: &Bindings<'_>,
     hierarchy: i32,
+    tracks: Option<&Tracks>,
 ) {
     unsafe {
         push_catalog(l, m.clip_bytes, bindings, &[], hierarchy);
@@ -308,9 +330,8 @@ pub(super) unsafe fn push(
 
         push_bytes(l, m.node_bytes);
         ffi::lua_pushlightuserdata(l, rest.as_ptr().cast_mut().cast());
-        for n in [rest.len(), m.clip_count] {
-            ffi::lua_pushinteger(l, n as _);
-        }
+        ffi::lua_pushinteger(l, rest.len() as _);
+        push_tracks(l, tracks);
         ffi::lua_pushinteger(l, names.into());
         ffi::lua_pushcclosure(l, submit, 6);
         ffi::lua_rawsetfield(l, -2, c"submit".as_ptr());
@@ -332,26 +353,54 @@ pub(super) unsafe fn read_transform<const N: usize>(l: State, index: i32) -> [f3
     }
 }
 
-// Read the clock for each clip once. A single NLA track can drive hundreds
-// of channels. Slot 3 roots this scratch in the Game heap until submit
-// returns. Only finite times pass the wrapper, so NaN means inactive.
-unsafe fn clip_times(l: State, count: usize) -> Option<*const f64> {
+// A placement is first a pending local edit, then a world matrix. The
+// parent-first pass reads each edit exactly once before replacing that row.
+// Both layouts contain only integers and floats and use unaligned access.
+#[derive(Clone, Copy)]
+struct Edit {
+    paths: u32,
+    local: Trs,
+}
+
+unsafe fn animate(
+    l: State,
+    row: usize,
+    source: &[u8],
+    rest: &[Rest],
+    parts: *mut Instance,
+) -> Result<(), &'static str> {
+    const { assert!(size_of::<Edit>() <= size_of::<Instance>()) };
     unsafe {
-        if count == 0 {
-            return None;
-        }
-        let times = ffi::lua_newbuffer(l, count * size_of::<f64>()).cast::<f64>();
-        for i in 0..count {
-            let time = if ffi::lua_rawgeti(l, 3, (i + 1) as _) == ffi::LUA_TNIL {
-                f64::NAN
-            } else {
-                ffi::lua_tonumber(l, -1)
-            };
+        let Some(tracks) = tracks(l) else {
+            return Ok(());
+        };
+        // Only the trusted wrapper supplies this table. It has one numeric
+        // entry per enabled clip. The clock and its channels are paid once.
+        ffi::lua_pushnil(l);
+        while ffi::lua_next(l, 3) != 0 {
+            let index = ffi::lua_tointeger(l, -2) as usize - 1;
+            let seconds = ffi::lua_tonumber(l, -1);
             ffi::lua_pop(l, 1);
-            times.add(i).write_unaligned(time);
+            let channels = tracks.clip(index);
+            charge(
+                l,
+                "model",
+                row,
+                1 + channels.len() as u32 * View::MODEL_CHANNEL,
+            );
+            for channel in channels {
+                let i = channel.target as usize;
+                let at = parts.add(i).cast::<Edit>();
+                let mut edit = at.read_unaligned();
+                if edit.paths == 0 {
+                    edit.local = rest[i].node(source).local;
+                }
+                edit.local
+                    .animate(&source[channel.offset as usize..], seconds, &mut edit.paths)?;
+                at.write_unaligned(edit);
+            }
         }
-        ffi::lua_replace(l, 3);
-        Some(times)
+        Ok(())
     }
 }
 
@@ -402,23 +451,20 @@ unsafe fn component<const N: usize>(l: State, key: &std::ffi::CStr) -> [f32; N] 
 unsafe fn build_pose(l: State) -> Result<i32, &'static str> {
     unsafe {
         let count = ffi::lua_tointeger(l, ffi::lua_upvalueindex(3)) as usize;
-        let mut rows = skin::JointRows {
-            data: model_bytes(l),
-            clips: ffi::lua_tointeger(l, ffi::lua_upvalueindex(4)) as usize,
-        };
+        let clips = ffi::lua_tointeger(l, ffi::lua_upvalueindex(4)) as usize;
         let row = ffi::lua_tointeger(l, 6) as usize;
         let custom = ffi::lua_isnil(l, 5) == 0;
         let sample = ffi::lua_isnil(l, 2) != 0;
         let call = if sample { "sample_pose" } else { "model" };
         let selected = (ffi::lua_tointeger(l, 3) as usize).saturating_sub(1);
         let seconds = (ffi::lua_isnil(l, 4) == 0).then(|| ffi::lua_tonumber(l, 4) as f32);
-        // Custom poses read only the prepared parent links. Sampling scans
-        // the per-joint clip directory and visits each encoded channel once.
+        let clock = seconds.filter(|_| !custom).map(|t| (selected, t));
+        let mut rows = skin::JointRows::new(model_bytes(l), clips, tracks(l), clock);
         charge(
             l,
             call,
             row,
-            View::model_work(count, if custom { 0 } else { count * rows.clips }),
+            View::pose_work(count, clock.is_some(), rows.channels()),
         );
         let root = if sample {
             None
@@ -451,11 +497,7 @@ unsafe fn build_pose(l: State) -> Result<i32, &'static str> {
                 }
                 (parent, local)
             } else {
-                let channels = rows.channels();
-                if channels != 0 {
-                    charge(l, call, row, channels * View::MODEL_CHANNEL);
-                }
-                rows.read(i, selected, seconds, None)?
+                rows.read(i, None)?
             };
             if let Some((root, matrices)) = root.zip(matrices) {
                 // The parent comes only from the admitted hierarchy. Every
@@ -617,8 +659,7 @@ unsafe fn expand(l: State) -> Result<(), &'static str> {
         // The validated slice and its charge are pinned by Vm::models
         // across every arena restore, just like the original node bytes.
         let rest = ffi::lua_tolightuserdata(l, ffi::lua_upvalueindex(3)).cast::<Rest>();
-        let [node_count, clip_count] =
-            [4, 5].map(|i| ffi::lua_tointeger(l, ffi::lua_upvalueindex(i)) as usize);
+        let node_count = ffi::lua_tointeger(l, ffi::lua_upvalueindex(4)) as usize;
         let rest = std::slice::from_raw_parts(rest, node_count);
         let world = read_transform(l, 2);
         if !scene::valid_world(&world) {
@@ -629,11 +670,7 @@ unsafe fn expand(l: State) -> Result<(), &'static str> {
         let before = ffi::lua_tointeger(l, -1) as usize;
         ffi::lua_pop(l, 1);
         let mut row = before;
-        let clocks = if ffi::lua_isnil(l, 3) == 0 {
-            clip_count
-        } else {
-            0
-        };
+        let clocks = ffi::lua_isnil(l, 3) == 0;
         let controls = ffi::lua_isnil(l, 4) == 0;
         let root_no_cast = ffi::lua_toboolean(l, 6) != 0;
         let root_hidden = ffi::lua_toboolean(l, 7) != 0;
@@ -641,19 +678,16 @@ unsafe fn expand(l: State) -> Result<(), &'static str> {
         // Cover every parent composition and returned matrix up front.
         // The number of visible primitives depends on inherited visibility.
         let base = View::rest_work(node_count, 0, true);
-        charge(
-            l,
-            "model",
-            row + 1,
-            (base + clocks as u64).min(u32::MAX as u64) as u32,
-        );
-        let times = clip_times(l, clocks);
-        // Slot 6 is rooted until the batch is installed. Luau does not
-        // move buffers and admission requires each parent to precede its child.
+        charge(l, "model", row + 1, base.min(u32::MAX as u64) as u32);
+        // Slot 6 stays rooted through sampling and publication.
         let parts = ffi::lua_newbuffer(l, node_count * size_of::<Instance>()).cast::<Instance>();
+        let source = model_bytes(l);
+        if clocks {
+            parts.write_bytes(0, node_count);
+            animate(l, row + 1, source, rest, parts)?;
+        }
         let names = ffi::lua_tointeger(l, ffi::lua_upvalueindex(6));
         ffi::lua_createtable(l, node_count as _, names as _); // 7: poses
-        let source = model_bytes(l);
         for (index, node) in rest.iter().enumerate() {
             let (parent, mut hidden, mut no_cast) = if let Some(i) = node.parent() {
                 let parent = parts.add(i).read_unaligned();
@@ -671,13 +705,9 @@ unsafe fn expand(l: State) -> Result<(), &'static str> {
             let name = node.name(source);
             let mut edit = None;
             if !name.is_empty() {
-                if let Some(times) = times {
-                    edit = node.node(source).sample(|i| {
-                        charge(l, "model", row + 1, View::MODEL_CHANNEL);
-                        // Model admission checks every channel's clip index.
-                        let t = times.add(i).read_unaligned();
-                        Ok(t.is_finite().then_some(t))
-                    })?;
+                if clocks {
+                    let active = parts.add(index).cast::<Edit>().read_unaligned();
+                    edit = (active.paths != 0).then_some(active.local);
                 }
                 if controls {
                     if ffi::lua_rawgeti(l, 4, (index + 1) as _) != ffi::LUA_TNIL {

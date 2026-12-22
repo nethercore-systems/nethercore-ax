@@ -267,6 +267,7 @@ fn skinned_variable_clip_directory() {
         assert!(skin.sample(Some(0.), &mut [[0.; 16]; 5]).is_err());
         c.run("rest", "1", "--neutral", 0);
 
+        let mut sample_work = None;
         for count in [1, 2, 3, 256] {
             // Reuse a single sampler for the identical intervening holds.
             let mut animations = vec![
@@ -295,7 +296,13 @@ fn skinned_variable_clip_directory() {
             source(&dir, name, doc.clone(), &data);
             fs::write(
                 dir.join("main.luau"),
-                GAME.replace("clip-1", &format!("clip-{}", count - 1)),
+                GAME.replace(
+                    "n = 99",
+                    r#"ax.sample_pose("pickup")
+            ax.sample_pose("pickup", "clip-1", 0.5)
+            n = 99"#,
+                )
+                .replace("clip-1", &format!("clip-{}", count - 1)),
             )
             .unwrap();
             export(&dir, &cart);
@@ -322,7 +329,15 @@ fn skinned_variable_clip_directory() {
                     }
                 }
             }
-            c.run(&format!("clips-{count}"), "2", "--neutral", 0);
+            let run = c.run(&format!("clips-{count}"), "2", "--neutral", 0);
+            if count > 1 {
+                // The same Slide is last, regardless of the intervening holds.
+                let work = run["limits"]["draw_breakdown"][0]["model"]
+                    .as_u64()
+                    .unwrap();
+                assert!(work > 0);
+                assert_eq!(*sample_work.get_or_insert(work), work);
+            }
         }
         let good = hash(&cart);
         doc["animations"].as_array_mut().unwrap().push(turn);
@@ -435,7 +450,8 @@ fn skinned_gltf_moved() {
         let names = 4 + labels.iter().map(|n| 4 + n.len()).sum::<usize>();
         let decoded =
             43 + 400 + (6 + 11 + 6 + 5) + 4 + names + 5 * (64 + 46) + (46 + 54 + 38 + 126 + 38);
-        assert_eq!(b.usage(Resident).live, 35 + GAME.len() + decoded);
+        let index = view["animation_index_bytes"].as_u64().unwrap() as usize;
+        assert_eq!(b.usage(Resident).live, 35 + GAME.len() + decoded + index);
         assert!(report.contains(&format!("resident={decoded} planned_gpu=400")));
         assert_eq!(b.usage(Temporary).live, 0);
         let mut worst = 0f64;
@@ -678,13 +694,15 @@ return {init=function() end, update=function() end, draw=draw}
     assert!(retained > 0);
     assert_eq!(b.usage(PlannedGraphics).live, 0);
     assert_eq!(game.draw(&[Some(1)]).unwrap()[0].joints, before);
+    let report = c.inspect();
+    let index = report["animation_index_bytes"].as_u64().unwrap() as usize;
     if parts == 1 {
         // Clip bindings must not pin the original vertex and index buffers.
-        assert!(retained <= without_geometry);
+        assert!(retained <= without_geometry + index);
     } else {
-        let models = &c.inspect()["models"];
+        let models = &report["models"];
         assert_eq!(
-            retained as u64,
+            (retained - index) as u64,
             models["decoded"].as_u64().unwrap() + models["prepared"].as_u64().unwrap()
         );
     }

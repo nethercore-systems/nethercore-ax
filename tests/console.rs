@@ -310,7 +310,8 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     assert_eq!(budgets.usage(Pool::PlannedGraphics).live, 0);
     assert_eq!(
         report["models"]["decoded"].as_u64().unwrap()
-            + report["models"]["prepared"].as_u64().unwrap(),
+            + report["models"]["prepared"].as_u64().unwrap()
+            + report["animation_index_bytes"].as_u64().unwrap(),
         budgets.usage(Pool::Resident).live as u64
     );
     assert_eq!(game.draw(&[Some(1), Some(2)]).unwrap(), view);

@@ -420,7 +420,8 @@ pub struct Skin<'a> {
     labels: &'a [u8],
     clips: usize,
     binds: &'a [u8],
-    joints: &'a [u8],
+    pub(crate) joints: &'a [u8],
+    pub(crate) tracks: Option<&'a super::Tracks>,
 }
 
 impl<'a> Skin<'a> {
@@ -484,6 +485,7 @@ impl<'a> Skin<'a> {
             clips,
             binds: take(&mut data, 64 * count)?,
             joints: data,
+            tracks: None,
         })
     }
 
@@ -551,14 +553,14 @@ impl<'a> Skin<'a> {
                 return Err("expected finite nonsingular affine inverse bind");
             }
         }
-        let mut rows = self.rows();
+        let mut rows = JointRows::new(self.joints, self.clips, None, None);
         let mut names = self.labels;
         let mut durations = [-1f32; CLIP_SLOTS];
         for i in 0..self.joint_count() {
             if !self.labels.is_empty() {
                 model::name(&mut names)?;
             }
-            rows.read(i, 0, None, Some(&mut durations))?;
+            rows.read(i, Some(&mut durations))?;
         }
         if !names.is_empty() || !rows.data.is_empty() || durations[..self.clips].contains(&-1.) {
             return Err("empty clip or trailing skin bytes");
@@ -650,23 +652,34 @@ impl<'a> Skin<'a> {
 
     pub(crate) fn nodes(self) -> impl ExactSizeIterator<Item = (&'a str, Option<usize>, Trs)> {
         let mut names = self.labels;
-        let mut rows = self.rows();
+        let mut rows = self.rows(None);
         (0..self.joint_count()).map(move |i| {
             let name = if self.labels.is_empty() {
                 ""
             } else {
                 model::name(&mut names).expect("validated joint label")
             };
-            let (parent, local) = rows.read(i, 0, None, None).expect("validated rest pose");
+            let (parent, local) = rows.read(i, None).expect("validated rest pose");
             (name, parent, local)
         })
     }
 
-    pub(crate) fn rows(self) -> JointRows<'a> {
-        JointRows {
-            data: self.joints,
-            clips: self.clips,
+    pub(super) fn visit_tracks(self, joints: &mut [u32], mut channel: impl FnMut(usize, u32, u32)) {
+        let mut data = self.joints;
+        for (i, offset) in joints.iter_mut().enumerate() {
+            *offset = (self.joints.len() - data.len()) as u32;
+            let row = take(&mut data, 44 + self.clips).expect("validated joint");
+            for (slot, &count) in row[44..].iter().enumerate() {
+                for _ in 0..count {
+                    channel(slot, i as u32, (self.joints.len() - data.len()) as u32);
+                    Track::read(&mut data).expect("validated channel");
+                }
+            }
         }
+    }
+
+    fn rows(self, clock: Option<(usize, f32)>) -> JointRows<'a> {
+        JointRows::new(self.joints, self.clips, self.tracks, clock)
     }
 
     /// Model-space palette for a single instance. None selects the unanimated TRS.
@@ -686,9 +699,9 @@ impl<'a> Skin<'a> {
         if seconds.is_some_and(|t| !t.is_finite()) || palette.len() != self.joint_count() {
             return Err("invalid pose time or palette size");
         }
-        let mut rows = self.rows();
+        let mut rows = self.rows(seconds.map(|t| (index, t)));
         for i in 0..palette.len() {
-            let (parent, local) = rows.read(i, index, seconds, None)?;
+            let (parent, local) = rows.read(i, None)?;
             palette[i] = compose(parent.map(|p| palette[p]), local)?;
         }
         self.apply_binds(palette)
@@ -727,49 +740,78 @@ pub(crate) fn compose(parent: Option<[f32; 16]>, local: Trs) -> Result<[f32; 16]
 // One forward cursor over immutable parent-first joints. Admission, ordinary
 // rendering and opt-in Luau poses read exactly the same sparse channels.
 pub(crate) struct JointRows<'a> {
-    pub data: &'a [u8],
-    pub clips: usize,
+    data: &'a [u8],
+    clips: usize,
+    clock: Option<(usize, f32)>,
+    offsets: &'a [u32],
+    active: &'a [super::reader::MotionChannel],
 }
 
-impl JointRows<'_> {
-    pub(crate) fn channels(&self) -> u32 {
-        self.data[44..44 + self.clips]
-            .iter()
-            .map(|&n| u32::from(n))
-            .sum()
+impl<'a> JointRows<'a> {
+    pub(crate) fn new(
+        data: &'a [u8],
+        clips: usize,
+        tracks: Option<&'a super::Tracks>,
+        clock: Option<(usize, f32)>,
+    ) -> Self {
+        Self {
+            data,
+            clips,
+            clock,
+            offsets: tracks.map_or(&[], |index| &index.joints),
+            active: tracks
+                .zip(clock)
+                .map_or(&[], |(index, (clip, _))| index.clip(clip)),
+        }
+    }
+
+    pub(crate) fn channels(&self) -> usize {
+        self.active.len()
     }
 
     pub(crate) fn read(
         &mut self,
         i: usize,
-        selected: usize,
-        seconds: Option<f32>,
         mut validate: Option<&mut [f32]>,
     ) -> Result<(Option<usize>, Trs)> {
-        let j = take(&mut self.data, 44 + self.clips)?;
+        let j = if self.offsets.is_empty() {
+            take(&mut self.data, 44 + self.clips)?
+        } else {
+            &self.data[self.offsets[i] as usize..]
+        };
         let parent = word(j);
         if (i == 0 && parent != ROOT) || (i != 0 && parent as usize >= i) {
             return Err("expected one root and parent before child");
         }
         let mut trs = [vector(&j[4..], 0), vector(&j[16..], 1), vector(&j[32..], 2)];
-        for (k, &count) in j[44..].iter().enumerate() {
-            let mut seen = [false; 3];
-            for _ in 0..count {
-                let track = Track::read(&mut self.data)?;
-                let path = track.path as usize;
-                if seen[path] {
-                    return Err("duplicate joint channel");
+        if self.offsets.is_empty() {
+            // Admission and direct inspection of an uninstalled mesh.
+            for (k, &count) in j[44..].iter().enumerate() {
+                let mut seen = [false; 3];
+                for _ in 0..count {
+                    let track = Track::read(&mut self.data)?;
+                    let path = track.path as usize;
+                    if seen[path] {
+                        return Err("duplicate joint channel");
+                    }
+                    seen[path] = true;
+                    if let Some(durations) = validate.as_deref_mut() {
+                        track.validate()?;
+                        durations[k] = durations[k].max(track.duration());
+                    }
+                    if let Some((_, t)) = self.clock.filter(|&(clip, _)| clip == k) {
+                        trs[path] = track.sample(t.into());
+                    }
                 }
-                seen[path] = true;
-                if let Some(durations) = validate.as_deref_mut() {
-                    track.validate()?;
-                    durations[k] = durations[k].max(track.duration());
+            }
+        } else if let Some((_, t)) = self.clock {
+            while let Some((channel, rest)) = self.active.split_first() {
+                if channel.target as usize != i {
+                    break;
                 }
-                if k == selected
-                    && let Some(t) = seconds
-                {
-                    trs[path] = track.sample(t.into());
-                }
+                let track = Track::read(&mut &self.data[channel.offset as usize..])?;
+                trs[track.path as usize] = track.sample(t.into());
+                self.active = rest;
             }
         }
         if validate.is_some() {

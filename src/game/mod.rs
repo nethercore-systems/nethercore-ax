@@ -335,8 +335,8 @@ impl View {
     pub(crate) const MODEL_CHANNEL: u32 = 1;
     pub(crate) const MODEL_EDIT: u32 = 1;
     pub(crate) const MODEL_PART: u32 = 4;
-    pub(crate) fn model_work(nodes: usize, clocks: usize) -> u32 {
-        (1 + nodes * 6 + clocks) as u32
+    pub(crate) fn pose_work(joints: usize, sample_clip: bool, channels: usize) -> u32 {
+        1 + joints as u32 * (6 + u32::from(sample_clip)) + channels as u32 * Self::MODEL_CHANNEL
     }
 
     /// Payload owned by the recording, in addition to the View itself.

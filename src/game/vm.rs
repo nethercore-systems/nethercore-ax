@@ -33,6 +33,7 @@ pub(super) struct Vm {
     hud: Box<hud::List>,
     models: Option<Rc<crate::cartridge::ModelData>>,
     _skins: Option<Rc<crate::cartridge::AssetBytes>>,
+    _animations: Option<Rc<crate::cartridge::Animations>>,
     diagnostics: Option<Diagnostics>,
     #[cfg(test)]
     pub(super) calls: Vec<&'static str>,
@@ -258,6 +259,7 @@ impl Vm {
             hud: Box::default(),
             models: rom.and_then(|r| r.models.clone()),
             _skins: rom.and_then(|r| r.skins.clone()),
+            _animations: rom.and_then(|r| r.animations.clone()),
             diagnostics: diagnostics.clone(),
             #[cfg(test)]
             calls: Vec::new(),
@@ -345,7 +347,8 @@ impl Vm {
                 }
                 if let Some(model) = model.filter(|m| m.rig.is_none()) {
                     let (keys, &hierarchy) = models.next().expect("prepared hierarchy");
-                    models::push(l, model, rest, start, keys, hierarchy);
+                    let tracks = rom.and_then(|r| r.tracks(index));
+                    models::push(l, model, rest, start, keys, hierarchy, tracks);
                     start += model.node_count;
                     ffi::lua_rawseti(l, -2, 3);
                 } else if let Some(skin) = mesh.skin {
