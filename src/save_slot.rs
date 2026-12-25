@@ -86,7 +86,7 @@ impl<'a> LocalSaveBindings<'a> {
             if store >= store_count {
                 return Err(BindingError::UnknownStore);
             }
-            // ponytail: at most 16 slots; index by store only if the bound grows.
+            // At most 16 slots, so a scan avoids a separate store index.
             if slots[..i].contains(&entry) {
                 return Err(BindingError::DuplicateStore);
             }

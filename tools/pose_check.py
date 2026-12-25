@@ -1,13 +1,12 @@
 """pickup-pose-v2. Precompute independent marker silhouettes before opening a GPU."""
 import json
 import math
-import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 
-from pickup_support import digest, release_pair, write_pickup_inputs
+from pickup_support import digest, pickup_source, pickup_trace, release_pair, run_pickup, write_pickup_inputs
 from render_support import SIZES, VIEW_BYTES, display
 
 
@@ -100,6 +99,7 @@ def main(root):
         raise RuntimeError('enable Python assertions')
     root.mkdir()
     console, exporter = release_pair()
+    binary = digest(console.read_bytes())
     workloads = []
     for four in (False, True):
         play = root / ('four' if four else 'two')
@@ -115,7 +115,7 @@ def main(root):
             skin['influences'][6:] = [[[1,.1],[2,.2],[3,.3],[4,.4]]] * 3
         (source / 'mesh.json').write_text(json.dumps(mesh))
         entry = source / 'main.luau'
-        entry.write_text(entry.read_text().split('    draw = function()')[0] + (source / 'pose.luau').read_text())
+        entry.write_text(pickup_source(entry, (source / 'pose.luau').read_text()))
         subprocess.run([exporter, 'export', 'source', 'build.axrom'], cwd=root, timeout=30, check=True)
         (root / 'build.axrom').rename(play / 'game.axrom')
         shutil.rmtree(source)
@@ -138,25 +138,17 @@ def main(root):
                     edge_pixels=len(oracle[1]))))
         workloads.append((play, four, cases))
     for play, four, cases in workloads:
+        rom = digest((play / 'game.axrom').read_bytes())
+        baseline = None
         for name in ('run', 'draw', 'Vulkan', 'Dx12'):
             mode = name if name in ('run', 'draw') else 'check-texture'
-            subprocess.run([console, mode, 'game.axrom', '--session', 'session.json', '--ticks', '2',
-                            '--input-schema', 'move.json', '--inputs', 'both.bin', '--out', name],
-                           cwd=play, timeout=45, check=True, env=dict(os.environ, WGPU_BACKEND=name.lower()))
-            report = json.loads((play / name / 'report.json').read_bytes())
-            assert report['exit'] == 0 and not report['partial'] and report['last_confirmed'] == 1
-            identity = report['identity']
-            assert identity['rom_sha256'] == digest((play / 'game.axrom').read_bytes())
-            assert identity['player_sha256'] == digest(console.read_bytes())
-            assert identity['mesh']['vertices'] == 9 and report['result']['outcome']['values'] == {'1':1,'2':0}
-            trace = (report['result'], *(identity[k] for k in ('inputs_sha256','context_sha256','rules_sha256')))
-            if name == 'run':
-                baseline = trace
-            assert trace == baseline
+            report = run_pickup(console, play, mode=mode, out=name, backend=name if mode == 'check-texture' else '')
+            baseline = pickup_trace(report, binary, rom, mode=mode, baseline=baseline)
+            assert report['identity']['mesh']['vertices'] == 9
             if mode != 'check-texture':
                 continue
             g = report['graphics']
-            print(play.name, identity['rom_sha256'], {k:g[k] for k in ('backend','adapter','driver','driver_info','setup_us','unloaded')})
+            print(play.name, rom, {k:g[k] for k in ('backend','adapter','driver','driver_info','setup_us','unloaded')})
             assert g['backend'] == name and g['format'] == 'Bgra8UnormSrgb'
             assert g['mesh_uploads'] == 1 and g['mesh_bytes'] == 9*44 + 9*4
             assert all(p['live'] == 0 for p in g['unloaded'].values())

@@ -198,7 +198,7 @@ fn reset_and_switch() {
     let b = root.join("B sprint.axrom");
     for (source, path) in [
         (pickup.join("round.luau"), &a),
-        ("apps/console/launcher/sprint.luau".into(), &b),
+        ("tests/fixtures/sprint.luau".into(), &b),
     ] {
         fs::copy(source, project.join("main.luau")).unwrap();
         if path == &b {

@@ -105,7 +105,8 @@ Blender materials
   after the material or nil. Use a unique Blender name to follow key edits.
   See clips.named and clips.bindings in inspect rom. clip-0 depends on order.
   For attachments use ax.model(id, world, {clips = {Run = seconds}}).
-  For blending use ax.sample_pose(id, 'Run', seconds) in draw. See Game.md.
+  For blending use ax.sample_pose(id, 'Run', seconds) in draw.
+  See docs/luau-reference.md in the AX repository.
   ax-devkit copy flight race
   ax-devkit test race --scenario tie --capture
 

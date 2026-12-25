@@ -136,7 +136,7 @@ Workshop reads up to 256 KiB for the manifest and the read-only `main.luau` view
 
 Workshop validates artwork when opening a project. Edits check for changed files. **Save** verifies the artwork in the background before replacing `ax.toml`. During the check, choose **Cancel** or press **Esc** to keep editing. Wait for **Saved.** before reopening the project. If you re-export a mesh or replace a sidecar, choose **Assets → Refresh** before editing again. This keeps your unsaved scene changes. Restore missing files first. A failed import keeps the previous preview and export.
 
-Flight pins motions on two different rigs. Use a unique name like `Rise` to follow Blender key edits. For joint attachments and crossfades, see [Game.md's pose examples](luau-reference.md#attach-a-mesh-to-a-joint). Run `ax-devkit test race --scenario tie --capture` on the Flight copy to check all four poses with Vulkan. Swap the first two animations in `kite/mesh.gltf` and repeat. The cyan kite still rises. Now pass `dive` instead of `rise` on the first mesh call. The score still matches and the pose check fails. See [binding a motion](luau-reference.md#bind-a-motion). From a release checkout, `python tools/round_check.py fresh-directory` checks moved ROMs in shared and split layouts.
+Flight pins motions on two different rigs. Use a unique name like `Rise` to follow Blender key edits. For joint attachments and crossfades, see [the Luau pose examples](luau-reference.md#attach-a-mesh-to-a-joint). Run `ax-devkit test race --scenario tie --capture` on the Flight copy to check all four poses with Vulkan. Swap the first two animations in `kite/mesh.gltf` and repeat. The cyan kite still rises. Now pass `dive` instead of `rise` on the first mesh call. The score still matches and the pose check fails. See [binding a motion](luau-reference.md#bind-a-motion). From a release checkout, `python tools/round_check.py fresh-directory` checks moved ROMs in shared and split layouts.
 
 In PowerShell, put `ax-devkit.exe` and the regular file `game.axrom` in a stable local folder. No project, session or Console is needed:
 
@@ -563,14 +563,15 @@ For [native tracker music](luau-reference.md#start-a-soundtrack-in-update), Cons
 
 Before playback the host queues enough ticks to fill one device request plus one scheduling tick. Scheduled remote playback adds the selected prediction window. Live private peers keep three extra ticks of audio even though the simulation can predict up to eighteen. A longer wait may leave an audible gap. With a 10 ms device request that means three blocks for local play or six at the normal three-tick remote setting. See `initial_lead_ticks` for queued ticks beyond the first at startup, `callback_us` for the latest request duration and `first_underrun_after_ticks` for the first gap, if any. An overfull device queue drops the incoming block. These provisional playback budgets need hardware qualification.
 
-## Planned DevKit workflow
+## DevKit workflow
 
-The exporter already accepts [specific mesh and audio inputs](adr/0004-cartridge-budget-and-export.md#export-a-script-project). Game playback works for samples and recorded streams. Workshop audition is separate. The [integrated workflow](https://github.com/nethercore-systems/nethercore-ax/issues/261) is still ahead:
+On Windows, [open the project in Workshop](#export-from-workshop-on-windows) and edit Luau in an [external editor with Game completions](luau-reference.md#game-editor-setup). The same project files work with the command-line tools.
 
-1. Open the same project in the AX DevKit editor beside your external Luau editor. Keep changing rules and rerunning as above; [autocomplete](https://github.com/nethercore-systems/nethercore-ax/issues/247) is separate.
-2. Import art and sound, inspect the mesh, [scrub a clip](https://github.com/nethercore-systems/nethercore-ax/issues/164) and [audition a cue](https://github.com/nethercore-systems/nethercore-ax/issues/165). Place two player spawns and [two instances of one pickup mesh](https://github.com/nethercore-systems/nethercore-ax/issues/256). Set their numeric `amount` fields to 25 and 10, then save.
-3. Use stable IDs in Luau, not source paths. In the [working records example](#read-two-placements-of-one-pickup), `west.mesh` identifies `pickup` and `west.properties.amount` sets the reward. [Completing references and keeping them through reimport](https://github.com/nethercore-systems/nethercore-ax/issues/248) is planned.
-4. [Run and stop](https://github.com/nethercore-systems/nethercore-ax/issues/222) an isolated Game in a separate Console process with ordinary grants. [Export the saved scene](https://github.com/nethercore-systems/nethercore-ax/issues/259) through the same compiler as the CLI and hand off the ROM, matching Console and controls.
+1. Declare [meshes and audio](adr/0004-cartridge-budget-and-export.md#export-a-script-project) in `ax.toml`. In **Assets**, refresh the import and check sizes or import errors.
+2. [Place and edit two instances](#edit-a-scene-in-devkit) of the same mesh, then save. The [Luau example](#read-two-placements-of-one-pickup) reads `west.mesh` and `west.properties.amount` by ID.
+3. [Run project tests](#run-project-tests) or choose **Run saved** to play in a separate Console. Stop play before exporting. [Export the saved project](#export-from-workshop-on-windows) and open the ROM in the matching Console.
+
+[Clip scrubbing](https://github.com/nethercore-systems/nethercore-ax/issues/164), [cue audition](https://github.com/nethercore-systems/nethercore-ax/issues/165) and [mesh reference completion through reimport](https://github.com/nethercore-systems/nethercore-ax/issues/248) remain open. [The integrated arena check](https://github.com/nethercore-systems/nethercore-ax/issues/261) tracks verification through offline and peer play.
 
 ## Record one player on Windows
 

@@ -1,5 +1,6 @@
-//! Original AX fixtures (MIT OR Apache-2.0). One note, one forward looping
-//! 32-frame square wave, no borrowed recordings, tools or tracker engines.
+//! Tracker import, playback and seeking with generated modules and AX scores.
+//! The original AX fixtures (MIT OR Apache-2.0) use one note and a looping
+//! 32-frame square wave.
 use super::*;
 use ax_core::cartridge::{
     MAX_PACKAGED_BYTES,
@@ -95,7 +96,7 @@ pub(super) fn export(dir: &Path, ok: bool) -> String {
 
 #[test]
 fn native_trackers() {
-    // Source SHA-256 checked separately with sha256sum; fixed full ROMs on both hosts.
+    // Check both the original module and the complete exported ROM on each host.
     let expected = [
         (
             "083ab83f00a81c326b5679c43c090e779516361f794aad846f135268ef5a9fac",
@@ -325,7 +326,7 @@ fn replace_block(rom: &[u8], data: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Ve
 }
 
 #[test]
-fn review_catalog_work() {
+fn catalog_work_counts_shared_tracker_sources_once() {
     let c = Case::empty("catalog-work");
     let it = &fixtures()[3].1;
     let mut config = format!("{CONFIG}[trackers]\n");
@@ -373,7 +374,7 @@ fn review_catalog_work() {
 }
 
 #[test]
-fn review_title_signatures() {
+fn mod_titles_can_start_with_xm_or_it_signatures() {
     let c = Case::with_project("tracker-title", CONFIG, ENTRY);
     let base = fs::read(c.cwd.join("game.axrom")).unwrap();
     let dir = c.root.join("source");
@@ -430,7 +431,7 @@ fn review_title_signatures() {
 }
 
 #[test]
-fn review_canonical_payloads() {
+fn different_encodings_cannot_hide_duplicate_tracker_payloads() {
     let c = Case::with_project("canonical-tracker", CONFIG, ENTRY);
     let base = fs::read(c.cwd.join("game.axrom")).unwrap();
     let it = &fixtures()[3].1;

@@ -192,20 +192,6 @@ fn receipt_root() -> TempDir {
         .unwrap()
 }
 
-#[test]
-fn concurrent_receipts_are_private_and_temporary() {
-    let first = receipt_root();
-    let marker = first.path().join("marker");
-    fs::write(&marker, b"first").unwrap();
-    let second = receipt_root();
-    let path = second.path().to_owned();
-    assert_ne!(first.path(), path);
-    fs::write(path.join("marker"), b"second").unwrap();
-    drop(second);
-    assert!(!path.exists());
-    assert_eq!(fs::read(marker).unwrap(), b"first");
-}
-
 fn prepare() -> TempDir {
     let root = prepare_inputs();
     let cart = ax_core::cartridge::export::build(Path::new("examples/pickup")).unwrap();

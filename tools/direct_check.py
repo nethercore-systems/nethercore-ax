@@ -1,4 +1,4 @@
-"""pickup-direct-v1: freeze all CPU images and mutation checks before opening a device."""
+"""Check direct lighting against CPU images or use --frames for Console captures."""
 import json
 import math
 from pathlib import Path
@@ -7,7 +7,7 @@ import struct
 import subprocess
 import sys
 
-from pickup_support import digest, pickup_trace, release_pair, run_pickup, write_pickup_inputs
+from pickup_support import digest, pickup_source, pickup_trace, release_pair, run_pickup, write_pickup_inputs
 from render_support import SIZES, VIEW_BYTES, brdf, close, compare, display_frame
 
 
@@ -168,21 +168,7 @@ def main(root):
     shutil.copytree('examples/pickup',source)
     (source/'mesh.json').write_text(json.dumps(mesh))
     path = source/'main.luau'
-    entry = path.read_text().split('    draw = function()')[0] + (source/'direct.luau').read_text()
-    # Check both post-update rows inside the ordinary Game even when draw is disabled.
-    entry = 'local function pickup()\n' + entry + '''
-end
-local cart = pickup()
-local update, n = cart.update, 0
-cart.update = function()
-    update()
-    n += 1
-    local s = cart.sample
-    assert(s.pickup == 0 and s.x[1] == n - 2 and s.x[2] == 2 - n)
-    assert(s.score[1] == n - 1 and s.score[2] == 0)
-end
-return cart
-'''
+    entry = pickup_source(path, (source/'direct.luau').read_text(), check_steps=True)
     for name, script in [('invalid',entry.replace('specular = view.slot - 1','specular = 0/0')), ('game',entry)]:
         path.write_text(script)
         subprocess.run([exporter,'export','source','build.axrom'],cwd=root,timeout=30,check=True)
@@ -197,13 +183,11 @@ return cart
     binary, rom = digest(console.read_bytes()), digest((play/'game.axrom').read_bytes())
     print('Console',binary,'ROM',rom)
     pixels = frames = 0
+    baseline = None
     for name, mode, backend in [('run','run',''),('draw','draw','')] + [
             (b+'-'+m,m,b) for b in ('Vulkan','Dx12') for m in ('check-texture','check-window')]:
         report = run_pickup(console, play, mode=mode, out=name, backend=backend)
-        trace = pickup_trace(report, binary, rom, mode=mode)
-        if mode == 'run':
-            baseline = trace
-        assert trace == baseline, name
+        baseline = pickup_trace(report, binary, rom, mode=mode, baseline=baseline)
         if backend:
             assert 'standard_mesh' in report['identity']['effective']
             check(play/name, report, cases, backend, mode=='check-window', 24*len(mesh['positions'])+12*len(mesh['triangles']))

@@ -293,10 +293,7 @@ impl Inputs {
             }
             let file = root.join(relative);
             let parent = file.parent().ok_or("Invalid source folder")?;
-            let name = relative
-                .to_str()
-                .ok_or("Invalid source name")?
-                .replace(std::path::MAIN_SEPARATOR, "/");
+            let name = source_name(relative)?;
             if super::source_folder(root, relative.parent().ok_or("Invalid source folder")?)
                 .is_err()
                 || parent.canonicalize().ok().as_deref() != Some(parent)

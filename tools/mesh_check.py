@@ -1,4 +1,4 @@
-"""Opt-in pickup-unlit-v1. Run from the checkout with a fresh evidence directory."""
+"""Check unlit Pickup, glTF textures, Room and optional allocation reports."""
 import json
 import shutil
 import struct
