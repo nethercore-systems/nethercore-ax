@@ -1,6 +1,6 @@
 //! One pointer per live Windows play window. No grab in a recording or replay.
 use ax_core::game::MouseMode;
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use windows_sys::Win32::{
     Foundation::RECT,
     UI::WindowsAndMessaging::{ClipCursor, GetClipCursor},
@@ -14,6 +14,7 @@ use winit::{
 pub(super) struct Pointer {
     requested: MouseMode,
     held: Option<Grab>,
+    first_grab: Option<Instant>,
     suspended: bool,
     resume_click: bool,
     unavailable: bool,
@@ -28,21 +29,27 @@ impl Pointer {
         }
     }
 
+    pub fn wants_grab(&self) -> bool {
+        self.requested != MouseMode::Free
+    }
+
     pub fn present(&mut self, window: &Arc<Window>) -> Option<&'static str> {
-        if self.requested == MouseMode::Free || !window.has_focus() {
+        if !self.wants_grab() || !window.has_focus() {
             return None;
         }
         if self.suspended {
-            return Some("Click to resume mouse control");
+            return Some("Mouse free   Click or F8 to resume");
         }
-        if self.held.is_some() {
-            return None;
-        }
-        if !self.unavailable && window.is_minimized() != Some(true) {
+        if self.held.is_none() && !self.unavailable && window.is_minimized() != Some(true) {
             self.unavailable = !self.grab(window);
         }
-        self.unavailable
-            .then_some("Mouse grab unavailable   F8 to retry")
+        if self.unavailable {
+            return Some("Mouse grab unavailable   F8 to retry");
+        }
+        // One hint per game, even if a menu releases and reclaims the mouse.
+        self.held.as_ref()?;
+        let first = self.first_grab.get_or_insert_with(Instant::now);
+        (first.elapsed().as_secs() < 4).then_some("Ctrl+F8 to release the mouse")
     }
 
     fn grab(&mut self, window: &Arc<Window>) -> bool {
@@ -107,7 +114,7 @@ impl Pointer {
     }
 
     pub fn accepts(&self, inside: bool) -> bool {
-        self.held.is_some() || (inside && (!self.suspended || self.requested == MouseMode::Free))
+        self.held.is_some() || (inside && (!self.suspended || !self.wants_grab()))
     }
 }
 
