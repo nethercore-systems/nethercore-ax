@@ -331,6 +331,13 @@ impl<Id: Copy + Eq> Seats<Id> {
                         code
                     };
                     if self.focused && code == KeyCode::F8 {
+                        if !lobby
+                            && self.enabled[1]
+                            && self.pointer.wants_grab()
+                            && (down(VK_LCONTROL) || down(VK_RCONTROL))
+                        {
+                            return self.suspend_mouse(ns, snapshot);
+                        }
                         if !self.enabled[0] {
                             self.modifiers = SHORTCUTS.map(|(_, vk)| down(vk));
                         }
@@ -449,6 +456,14 @@ impl<Id: Copy + Eq> Seats<Id> {
 
     pub fn release_pointer(&mut self) {
         self.pointer.suspend();
+    }
+
+    fn suspend_mouse(&mut self, ns: u64, state: impl FnOnce(&Layout) -> Snapshot) -> Result<()> {
+        self.release_pointer();
+        // Clear this mouse's held actions and pending motion at the next input
+        // boundary. Re-arm only neutral buttons without disturbing other devices.
+        self.push(ns, Event::DeviceLost(1))?;
+        self.acquire(ns, state(&self.layout), [false, true])
     }
 
     pub fn assign(&mut self, slots: &[u8], order: &[u8]) {

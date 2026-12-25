@@ -1019,6 +1019,31 @@ fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
     assert!(s.pointer.accepts(true));
     assert!(!s.pointer.accepts(false));
     assert_eq!(s.row(2).unwrap()[0].buttons.released, 1);
+
+    // Voluntary release keeps focus. A game can keep requesting either grab.
+    s.device(at(3), 2, button(Pressed)).unwrap();
+    assert_eq!(s.row(3).unwrap()[0].buttons.pressed, 1);
+    s.relative(at(4), 2, [40, 90], [0; 2]).unwrap();
+    s.suspend_mouse(at(4), |layout| {
+        layout.snapshot(false, |vk| vk == VK_LBUTTON)
+    })
+    .unwrap();
+    for mode in [MouseMode::Confined, MouseMode::Captured] {
+        s.pointer.request(mode);
+        assert!(!s.pointer.accepts(true));
+        s.relative(at(4), 2, [12, 20], [0; 2]).unwrap();
+    }
+    let row = &s.row(4).unwrap()[0];
+    assert_eq!(row.buttons.released, 1);
+    assert_eq!(row.deltas[0], [0, 0]);
+    s.device(at(5), 2, button(Released)).unwrap();
+    s.window(at(5), &click(Pressed), false).unwrap();
+    s.device(at(5), 2, button(Pressed)).unwrap();
+    s.device(at(5), 2, button(Released)).unwrap();
+    s.window(at(5), &click(Released), false).unwrap();
+    assert_eq!(s.row(5).unwrap(), &[Sample::default()]);
+    s.device(at(6), 2, button(Pressed)).unwrap();
+    assert_eq!(s.row(6).unwrap()[0].buttons.pressed, 1);
 }
 
 #[test]
