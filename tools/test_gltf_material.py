@@ -1194,10 +1194,10 @@ def capture(root, animated=False):
             play.mkdir()
             out.rename(play/'game.axrom')
             write_pickup_inputs(play)
-            baseline = None
+            trace = None
             for mode in ('run','draw','check-texture'):
                 result = run_pickup(console,play,mode=mode,out=mode,backend='Vulkan')
-                baseline = pickup_trace(result, binary, rom, mode=mode, baseline=baseline)
+                trace = pickup_trace(result, binary, rom, mode=mode, baseline=trace)
             frames = verify(play/mode,result,cases[edited],'Vulkan',False,True,imported=True,animated=animated)
             if not edited and not packed:
                 # Swap the occlusion columns and shift that map back by
