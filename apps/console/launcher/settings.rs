@@ -5,7 +5,8 @@ use mlua::{Lua, Table};
 
 pub(super) struct Preset {
     pub index: usize,
-    pub multiplayer: Option<usize>,
+    // [players, first layout index] for each supported group size, smallest first.
+    counts: Vec<[usize; 2]>,
     pub return_to: Option<usize>,
     modes: Vec<String>,
     starts: Vec<usize>,
@@ -27,7 +28,7 @@ impl Preset {
     pub fn read(rom: &Rom<'_>, index: Option<usize>, seed: u16) -> Result<(Self, Context)> {
         let mut choices = Self {
             index: 0,
-            multiplayer: None,
+            counts: vec![],
             return_to: None,
             modes: vec![],
             starts: vec![],
@@ -36,14 +37,14 @@ impl Preset {
         };
         let mut count = 0;
         let mut chosen = None;
-        let mut multiplayer = None;
         let mut players = u8::MAX;
         rom.visit_modes(|mode| {
             choices.starts.push(count);
             choices.modes.push(mode.id.to_owned());
             for layout in mode.layouts {
-                if layout.players > 1 && multiplayer.is_none_or(|(p, _)| layout.players < p) {
-                    multiplayer = Some((layout.players, count));
+                let n = usize::from(layout.players);
+                if let Err(pos) = choices.counts.binary_search_by_key(&n, |pair| pair[0]) {
+                    choices.counts.insert(pos, [n, count]);
                 }
                 if index == Some(count)
                     || (index.is_none() && layout.players < players)
@@ -78,11 +79,14 @@ impl Preset {
             }
         })
         .map_err(|_| "Cannot read game modes.")?;
-        choices.multiplayer = multiplayer.map(|(_, i)| i);
         Ok((
             choices,
             chosen.ok_or("This cartridge does not have that game mode.")?,
         ))
+    }
+
+    pub fn multiplayer(&self) -> Option<usize> {
+        self.counts.iter().find(|[n, _]| *n > 1).map(|pair| pair[1])
     }
 
     pub fn show(&self, info: &Table) -> mlua::Result<()> {
@@ -91,7 +95,8 @@ impl Preset {
         info.set("mode", self.current + 1)?;
         info.set("layouts", self.layouts.as_slice())?;
         info.set("layout", self.index - self.starts[self.current] + 1)?;
-        info.set("multiplayer", self.multiplayer.is_some())
+        info.set("counts", self.counts.as_slice())?;
+        info.set("multiplayer", self.multiplayer().is_some())
     }
 }
 

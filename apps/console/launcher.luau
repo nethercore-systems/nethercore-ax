@@ -73,6 +73,10 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     end
     if state.settings then
         local request = settings(state.settings, game, if room.mode then nil else setup, line, rows, event, x, y)
+        if request and state.settings.list == 'counts' then
+            state = {focus='play'}
+            return if request == 'done' then nil else request
+        end
         if request == 'done' then
             state.settings = nil
             if slots < 2 then state.friends = nil end
@@ -288,12 +292,21 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     elseif selected then
         line(nil, selected, 4)
         local players = if slots == 1 then '1 player' else slots..' players'
-        local style = if game.teams and slots > 1 then '  '..game.teams elseif slots > 1 then '  Free for all' else ''
+        local match = (if setup.custom then 'Match details    ' else 'Match settings    ')..game.name
         if state.advanced then
-            line(nil, game.name..'    Seed '..game.seed, 28)
-            line('session', 'Load custom session...', 54)
-            if setup.custom then line('mode', 'Use game defaults', 77) end
+            line('settings', match, 28)
+            if setup.custom then
+                widgets.row(rows, 'session', 'Load custom session...', 12, 53, 224, 20, 468, 270)
+                widgets.row(rows, 'mode', 'Use game defaults', 240, 53, 228, 20, 468, 270)
+            else
+                line('session', 'Load custom session...', 53)
+            end
             if slots >= 2 then
+                if slots > 2 then
+                    line('party', 'Network seats    '..consoles..' consoles    Here: '..localSeats, 77)
+                elseif not invited then
+                    line('seat', 'Online player    P'..localSeats..'    Swap', 77)
+                end
                 if invited then
                     line('join', 'Join as Console '..(owner+1)..' of '..consoles, 102)
                 else
@@ -320,7 +333,11 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             widgets.row(rows, 'controls', 'Controls...', 240, 180, 228, 20, 468, 270)
             line('return', 'Back', 201)
         else
-            line(nil, players..style..'  Seed '..game.seed, 27)
+            if invited then
+                line(nil, players..'    Seed '..game.seed, 27)
+            else
+                line(nil, players..' on this PC'..(if setup.custom then '    Custom session' else ''), 27)
+            end
             if invited and slots >= 2 then
                 if setup.inviteSlots > 0 and setup.inviteSlots ~= slots then
                     line(nil, 'Choose a mode for '..setup.inviteSlots..' players to join.', 53)
@@ -332,20 +349,15 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
                 line('play', 'Play locally', 53)
                 if not invited and (slots >= 2 or setup.multiplayer) then line('friends', 'Play with friends...', 78) end
             end
-            line('settings', (if setup.custom then 'Match details    ' else 'Match settings    ')..game.name, 103)
-            if slots > 2 then
-                line('party', 'Network seats    '..consoles..' consoles    Here: '..localSeats, 128)
-            elseif slots == 2 and not invited then
-                line('seat', 'Online player    P'..localSeats..'    Swap', 128)
+            if invited then
+                line('settings', match, 103)
+                if slots > 2 then line('party', 'Network seats    '..consoles..' consoles    Here: '..localSeats, 128) end
+            elseif not setup.custom and #setup.counts > 1 then
+                line('counts', 'Change players on this PC...', 103)
             end
             widgets.row(rows, 'controls', 'Controls...', 12, 160, 148, 20, 468, 270)
             if windows then widgets.row(rows, 'graphics', 'Graphics...', 164, 160, 148, 20, 468, 270) end
             widgets.row(rows, 'advanced', 'Advanced...', 316, 160, 152, 20, 468, 270)
-            if #game.params > 0 then
-                local p = game.params[1]
-                local more = if #game.params > 1 then '   +'..(#game.params-1) else ''
-                line(nil, p[1]..'    '..p[2]..more, 181)
-            end
             line('back', 'Back to games', 201)
         end
     elseif state.remove then
@@ -418,7 +430,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         if state.build then state.build = false return nil end
         if room.mode then return if waiting then 'lan_stop' else 'lan_leave' end
         if waiting then return if invited then 'close' else 'cancel' end
-        if state.party then state = {focus='party', friends=state.friends} return nil end
+        if state.party then state = {focus='party', friends=state.friends, advanced=state.advanced} return nil end
         if state.advanced then state = {focus='advanced'} return nil end
         if state.friends then return 'lan_leave' end
         if selected or #report > 0 then return 'back' end
@@ -470,11 +482,11 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         end
         return nil
     end
-    if action == 'party' then state = {party=owners, count=consoles, friends=state.friends} return nil end
+    if action == 'party' then state = {party=owners, count=consoles, friends=state.friends, advanced=state.advanced} return nil end
     if state.party and action then
         if action == 'apply' then
             local seats = state.party
-            state = {focus='party', friends=state.friends}
+            state = {focus='party', friends=state.friends, advanced=state.advanced}
             return seats
         elseif action == 'count' then
             state.count = if state.count == slots then 2 else state.count+1
@@ -490,6 +502,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         return nil
     end
     if action == 'advanced' then state = {advanced=true} return nil end
+    if action == 'counts' then state.settings = {list='counts'} return nil end
     if action == 'settings' or action == 'previousMatch' then
         state.settings = {previous=action == 'previousMatch'}
         return nil
