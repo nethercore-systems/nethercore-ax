@@ -675,7 +675,7 @@ fn staged_examples_use_portable_projects_and_fresh_outputs() {
             && hint.contains("x * x")
             && hint.contains("math.pow(x, n)")
             && hint.contains("bit32.lshift")
-            && hint.contains("Game.md")
+            && hint.contains("docs/luau-reference.md")
     );
     assert!(!c.root.join("two").exists());
     c.put("main.luau", round.replace("reward = 1", "reward = 2"));

@@ -11,7 +11,7 @@ import tempfile
 import unittest
 import zlib
 
-from pickup_support import digest, pack_pickup, pickup_trace, release_pair, run_pickup, write_pickup_inputs
+from pickup_support import digest, pack_pickup, pickup_source, pickup_trace, release_pair, run_pickup, write_pickup_inputs
 from render_support import BASE, CLEAR, NORMAL, SIZES, brdf, chunk, close, display_frame, linear, mesh, png, verify
 
 PICKUP = Path('examples/pickup')
@@ -71,7 +71,7 @@ def project(source, packed, edited=False, *, green=None, animated=False, extra_c
     manifest = Path('tests/support/pickup.toml').read_text()
     (source/'ax.toml').write_text(f'mesh_source="{name}"\n'+manifest, newline='\n')
     draw = ANIMATED_DRAW if animated else DRAW
-    (source/'main.luau').write_text((PICKUP/'main.luau').read_text().split('    draw = function()')[0]+draw, newline='\n')
+    (source/'main.luau').write_text(pickup_source(PICKUP/'main.luau', draw), newline='\n')
     data, views, accessors, images = bytearray(), [], [], []
 
     def view(blob):
@@ -607,12 +607,10 @@ class MaterialImport(unittest.TestCase):
                 for field in ['ax.mesh', 'pickup', expected, '1 to 4']:
                     self.assertIn(field, bad['detail'])
                 self.assertNotIn('hidden.png', bad['detail'])
-            for mode in ('run','draw'):
-                result = run_pickup(console,play,mode=mode,out=mode)
-                trace = pickup_trace(result,binary,digest(rom),mode=mode)
-                if mode == 'run':
-                    baseline = trace
-                self.assertEqual(trace,baseline)
+            run = run_pickup(console, play, mode='run', out='run')
+            draw = run_pickup(console, play, mode='draw', out='draw')
+            self.assertEqual(pickup_trace(run, binary, digest(rom), mode='run'),
+                             pickup_trace(draw, binary, digest(rom), mode='draw'))
 
     def skin_refusals(self, exe, source, out, rom, doc):
         asset = source/'mesh.gltf'
@@ -1196,12 +1194,10 @@ def capture(root, animated=False):
             play.mkdir()
             out.rename(play/'game.axrom')
             write_pickup_inputs(play)
+            trace = None
             for mode in ('run','draw','check-texture'):
                 result = run_pickup(console,play,mode=mode,out=mode,backend='Vulkan')
-                trace = pickup_trace(result,binary,rom,mode=mode)
-                if mode == 'run':
-                    baseline = trace
-                assert trace == baseline
+                trace = pickup_trace(result, binary, rom, mode=mode, baseline=trace)
             frames = verify(play/mode,result,cases[edited],'Vulkan',False,True,imported=True,animated=animated)
             if not edited and not packed:
                 # Swap the occlusion columns and shift that map back by

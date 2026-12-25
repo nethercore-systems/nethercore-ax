@@ -23,6 +23,30 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def pickup_source(main, draw, *, check_steps=False):
+    """Keep Pickup's rules and replace just the draw portion of the Game table."""
+    rules, marker, _ = main.read_text().partition('    draw = function()')
+    if not marker:
+        raise ValueError(f'{main}: missing Pickup draw function')
+    entry = rules + draw
+    if not check_steps:
+        return entry
+    # Verify both moves in Game, even in CPU runs with no draw.
+    return 'local function pickup()\n' + entry + '''
+end
+local cart = pickup()
+local update, n = cart.update, 0
+cart.update = function()
+    update()
+    n += 1
+    local s = cart.sample
+    assert(s.pickup == 0 and s.x[1] == n - 2 and s.x[2] == 2 - n)
+    assert(s.score[1] == n - 1 and s.score[2] == 0)
+end
+return cart
+'''
+
+
 def write_pickup_inputs(play):
     (play / 'session.json').write_text(json.dumps(SESSION))
     (play / 'move.json').write_text(MOVE_SCHEMA)
@@ -38,7 +62,7 @@ def run_pickup(console, play, *, mode, out, backend='', cart='game', code=0):
     return report
 
 
-def pickup_trace(report, binary, rom, *, mode):
+def pickup_trace(report, binary, rom, *, mode, baseline=None):
     assert report['exit'] == 0 and not report['partial'] and report['last_confirmed'] == 1 and report['forward'] == 2
     identity = report['identity']
     if mode in ('run', 'draw'):
@@ -58,7 +82,10 @@ def pickup_trace(report, binary, rom, *, mode):
     assert identity['inputs_sha256'] == digest(BOTH), 'inputs_sha256'
     result = report['result']
     assert result['tick'] == 1 and result['outcome']['values'] == {'1': 1, '2': 0}
-    return result, identity['context_sha256'], identity['rules_sha256'], identity['mesh']
+    trace = result, identity['context_sha256'], identity['rules_sha256'], identity['mesh']
+    if baseline is not None:
+        assert trace == baseline, (mode, 'Pickup trace differs from CPU run')
+    return trace
 
 
 def pack_pickup(source, expected_size=84):

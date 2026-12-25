@@ -7,7 +7,7 @@ import struct
 import subprocess
 import sys
 
-from pickup_support import digest, pickup_trace, release_pair, run_pickup, write_pickup_inputs
+from pickup_support import digest, pickup_source, pickup_trace, release_pair, run_pickup, write_pickup_inputs
 from render_support import BASE, CLEAR, EMISSIVE, NORMAL, ORM, SIZES, TINT, WHITE, brdf, close, display_frame, linear, mesh, verify
 
 
@@ -141,20 +141,7 @@ def main(root):
         if not mapped:
             del geometry['surface']['images'], geometry['surface']['colors']
             draw = draw.replace('local mapped = true','local mapped = false')
-        entry = (pickup/'main.luau').read_text().split('    draw = function()')[0]+draw
-        entry = 'local function pickup()\n'+entry+'''
-end
-local cart = pickup()
-local update,n = cart.update,0
-cart.update = function()
-    update()
-    n += 1
-    local s = cart.sample
-    assert(s.pickup == 0 and s.x[1] == n-2 and s.x[2] == 2-n)
-    assert(s.score[1] == n-1 and s.score[2] == 0)
-end
-return cart
-'''
+        entry = pickup_source(pickup/'main.luau', draw, check_steps=True)
         def export(label, text, asset):
             (source/'main.luau').write_text(text, newline='\n')
             (source/'mesh.json').write_text(json.dumps(asset))
@@ -184,13 +171,11 @@ return cart
             assert len(r['artifacts']) == len(cases[name])
             for i, frame in enumerate(r['artifacts']):
                 assert frame['complete'] and frame['frame']['mesh_upload'] == (i == 0)
+        baseline = None
         for mode,backend in [('run',''),('draw','')] + [(m,b) for b in ('Vulkan','Dx12') for m in ('check-texture','check-window')]:
             out = backend+mode
             r = run_pickup(console, play, mode=mode, out=out, backend=backend)
-            trace = pickup_trace(r, binary, rom, mode=mode)
-            if mode == 'run':
-                baseline = trace
-            assert trace == baseline, out
+            baseline = pickup_trace(r, binary, rom, mode=mode, baseline=baseline)
             if backend:
                 verify(play/out,r,cases[name],backend,mode=='check-window',mapped)
     print('pickup-material-v1 PASS')
