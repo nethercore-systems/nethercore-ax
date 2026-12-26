@@ -1259,6 +1259,29 @@ fn moved_mesh_changes_geometry_not_the_rules() {
 }
 
 #[test]
+fn texture_draw_fault_identifies_the_confirmed_picture() {
+    let entry = ENTRY.replace(
+        "local s = view.sample",
+        "local s = view.sample; assert(s.x[1] ~= s.pickup)",
+    );
+    let mut c = Case::with_project("texture-fault", PROJECT, &entry);
+    c.command = "check-texture";
+    // Contact occurs only on tick 1. Check it as both the final and
+    // penultimate picture, including on hosts without a graphics adapter.
+    for ticks in [2, 3] {
+        let name = ticks.to_string();
+        c.put("both.bin", &script(b"PPHHRRPP")[..88 * ticks]);
+        c.invoke(&name, &name, BOTH, 4);
+        let r: Value =
+            serde_json::from_slice(&fs::read(c.cwd.join(name).join("report.json")).unwrap())
+                .unwrap();
+        assert_eq!(r["phase"], "draw");
+        assert_eq!(r["failed_tick"], 1);
+        assert_eq!(r["last_confirmed"], ticks - 1);
+    }
+}
+
+#[test]
 fn mesh_draw_without_an_asset_is_rejected_before_opening_devices() {
     let mut c = Case::new("mesh-required");
     c.export(&PROJECT.replace("mesh = \"pickup\"\n", ""), ENTRY);

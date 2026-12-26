@@ -594,6 +594,7 @@ fn compact_mesh_retained_draw() {
             assert_eq!(frames.len(), 4);
             for (i, a) in frames.iter().enumerate() {
                 let f = &a["frame"];
+                assert_eq!(f["tick"], i % 2);
                 assert_eq!(f["indexed_draws"], 2);
                 let pixels = fs::read(out.join(a["path"].as_str().unwrap())).unwrap();
                 assert_eq!(a["sha256"], format!("{:x}", Sha256::digest(&pixels)));
@@ -616,6 +617,25 @@ fn compact_mesh_retained_draw() {
             }
             if skin {
                 assert_ne!(frames[0]["sha256"], frames[1]["sha256"]);
+                if !float {
+                    // At both sizes, inspecting the following pose must not
+                    // change the first picture or keep a second recording live.
+                    c.put("both.bin", &script(b"PPHHRRPP")[..88]);
+                    c.invoke("single", "1", BOTH, 0);
+                    let single: Value = serde_json::from_slice(
+                        &fs::read(c.cwd.join("single/report.json")).unwrap(),
+                    )
+                    .unwrap();
+                    let first = single["artifacts"].as_array().unwrap();
+                    assert_eq!(first.len(), 2);
+                    for (a, b) in first.iter().zip(frames.iter().step_by(2)) {
+                        assert_eq!(a["sha256"], b["sha256"]);
+                        assert_eq!(
+                            a["frame"]["charges"]["temporary"]["live"],
+                            b["frame"]["charges"]["temporary"]["live"]
+                        );
+                    }
+                }
             }
         }
     }

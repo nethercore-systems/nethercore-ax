@@ -58,6 +58,7 @@ type Result<T> = std::result::Result<T, Failure>;
 enum Render<'a, 'b> {
     Smoke(&'a [Option<u8>], &'a Budgets),
     Probe(&'a mut dyn FnMut(&mut Game) -> Result<()>),
+    Texture(&'a mut replay::Boundaries),
     Playback(&'a mut presentation::Desktop<'b>, &'a [Option<u8>]),
 }
 
@@ -577,7 +578,8 @@ impl<'a> Run<'a> {
                 file, ticks, slots, rom, budgets, self,
             )?);
         }
-        let restore = if check_draw || self.pictures.is_some() {
+        let texture = *mode == "check-texture";
+        let restore = if check_draw || self.pictures.is_some() || texture {
             Some(
                 memory
                     .reserve(Pool::Temporary, Game::HEAP_BYTES)
@@ -602,20 +604,24 @@ impl<'a> Run<'a> {
         if let Some(capture) = &mut self.pictures {
             capture.start(&mut game)?;
         }
-        let check = matches!(*mode, "check-window" | "check-texture");
-        // Draw both retained ticks at each actual probe size. A cart can use the
-        // drawable dimensions to frame its camera and anchor its HUD.
+        let check_window = *mode == "check-window";
+        let mut saved = replay::Boundaries::default();
         let mut screen = Screen::new(size.unwrap_or(Screen::HEADLESS.size));
         if fit {
             screen.scale = ax_graphics::canvas::Scale::Fit;
         }
         let probes = presentation::CHECK_SIZES.map(|size| Screen { size, ..screen });
-        let screens = if check && size.is_none() {
+        let screens = if (check_window || texture) && size.is_none() {
             probes.as_slice()
         } else {
             std::slice::from_ref(&screen)
         };
-        let capacity = screens.len() * (usize::from(graphics) + usize::from(check && ticks > 1));
+        // Only the native check replays the original recordings on the same device.
+        let capacity = if check_window {
+            screens.len() * usize::from(ticks.min(2))
+        } else {
+            usize::from(graphics)
+        };
         let generation = graphics.then(presentation::Generation::default);
         let mut frames = Vec::with_capacity(capacity);
         let mut record = |game: &mut Game| {
@@ -663,8 +669,10 @@ impl<'a> Run<'a> {
                 },
                 if check_draw {
                     Some(Render::Smoke(&seats, budgets))
+                } else if texture {
+                    Some(Render::Texture(&mut saved))
                 } else {
-                    check.then_some(Render::Probe(&mut record))
+                    check_window.then_some(Render::Probe(&mut record))
                 },
                 sound.as_mut(),
             )?;
@@ -673,7 +681,7 @@ impl<'a> Run<'a> {
                 output.finish(dir, self)?;
             }
         }
-        if check {
+        if check_window {
             record(&mut game)?;
         }
         if let Some(capture) = self.pictures.take() {
@@ -683,12 +691,12 @@ impl<'a> Run<'a> {
         } else if *mode == "draw" {
             self.draw_receipt(budgets, &mut game, &seats, screen)?;
         } else if let Some(generation) = generation {
-            if check {
+            if check_window {
                 // Both ticks at the first size precede the second size.
                 frames.sort_unstable_by_key(|frame| frame.order());
                 presentation::check_mesh(rom, &frames)?;
             } else {
-                // Wait for the window's actual drawable size.
+                // Reuse one recording at the actual drawable size.
                 frames.push(generation.pending());
             }
             let (_bank, mut art) = slot.take_media().unwrap();
@@ -778,7 +786,10 @@ impl<'a> Run<'a> {
                 use presentation::Output;
                 let output = match *mode {
                     "check-texture" => Output::Texture {
-                        explicit: size.is_some(),
+                        game: &mut game,
+                        saved: &saved,
+                        seats: &seats,
+                        screens,
                     },
                     "check-window" => Output::CheckWindow,
                     "window" => Output::Window(&mut game, &seats),
@@ -969,6 +980,10 @@ impl<'a> Run<'a> {
                     };
                     if keep_history {
                         saved.remember(first, &batch.0);
+                    } else if let Some(Render::Texture(probe)) = &mut render {
+                        // The last advance saves the penultimate image even
+                        // when that tick was confirmed in an earlier dispatch.
+                        probe.remember((i32::from(ticks) - 2).max(0), &batch.0);
                     }
                     updates += batch
                         .0
