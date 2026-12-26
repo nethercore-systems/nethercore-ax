@@ -1181,7 +1181,12 @@ def check(bin_dir, root):
         assert b'usage' in invoke([exe, *invalid], 2)
     worker = [exe, '--ax-compile-worker']
     assert b'usage' in invoke(worker, 2)
-    for source, code in [(b'return {}', 0), (b'return )', 73)]:
+    for source, code, reads in [
+        (b'return {}', 0, b'\0'),
+        (b'return ax.nodes("dock")', 0, b'\0dock\0'),
+        (b'local a = ax\nreturn a.nodes("dock")', 0, None),
+        (b'return )', 73, None),
+    ]:
         p = sp.run(worker, cwd=play, env=dict(env, AX_COMPILER_CHILD='1'),
                    input=source, capture_output=True, timeout=15)
         assert p.returncode == code and not p.stdout, p.returncode
@@ -1190,7 +1195,17 @@ def check(bin_dir, root):
         else:
             frame = p.stderr[:-32]
             assert digest(frame) == p.stderr[-32:].hex()
-            assert 0 < int.from_bytes(frame[:4], 'little') < len(frame) - 4
+            size = int.from_bytes(frame[:4], 'little')
+            flag = 1 << 31
+            assert bool(size & flag) == (reads is not None)
+            n = size & (flag - 1)
+            if reads is None:
+                chunks = frame[4:]
+            else:
+                assert int.from_bytes(frame[4:6], 'little') == len(reads)
+                assert frame[6:6 + len(reads)] == reads
+                chunks = frame[6 + len(reads):]
+            assert 0 < n < len(chunks)
     if WINDOWS:
         info = sp.STARTUPINFO()
         info.dwFlags |= sp.STARTF_USESHOWWINDOW
