@@ -5,6 +5,7 @@ pub mod frames;
 pub mod mix;
 #[path = "session.rs"]
 mod session;
+pub use ax_core::INPUT_DELAY;
 use ax_core::scheduler::{RUN_TIMEOUT, TICK_HZ};
 use serde::Deserialize;
 pub use session::Session;
@@ -66,7 +67,6 @@ pub const WINDOW: usize = 3;
 // The scheduled input producer must advance before its peer supplies this
 // tick. With a window of one, GGRS stalls even on consecutive on-time rows.
 pub const REPLAY_WINDOWS: std::ops::RangeInclusive<usize> = 2..=ax_core::MAX_PREDICTION;
-pub const INPUT_DELAY: usize = 0;
 
 /// Allow the same match length at any playback speed. Short runs retain
 /// the original watchdog. Longer runs also get the extra ticks at 120 Hz.
