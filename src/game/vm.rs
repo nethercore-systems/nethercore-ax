@@ -88,7 +88,16 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
             b"material" => diagnostic::model_fault(l, "material"),
             b"visible" => diagnostic::model_fault(l, "visible"),
             b"skinned_nodes" => diagnostic::model_fault(l, "skinned_nodes"),
-            b"modulate" => (DrawCall::Model, 2),
+            b"modulate" => {
+                let caller = if ffi::lua_tointeger(l, 3) == 1 {
+                    DrawCall::Mesh
+                } else {
+                    DrawCall::Model
+                };
+                // A slot, tint and emission scale. No transform or additional mesh row.
+                charge_draw(l, meter, caller, ffi::lua_tointeger(l, 2), 3);
+                return 0;
+            }
             b"rect" => (DrawCall::Rect, View::RECT_FIELDS),
             b"mesh" => {
                 // Independent optional lanes for emission and the source rectangle.

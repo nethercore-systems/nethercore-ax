@@ -20,6 +20,9 @@ local _inside: AXSweepHit = {id=7, fraction=0}
 local rays: {AXRay} = {{origin={0,0}, direction={1,0}, distance=6,
     mask=1, exclude={}, limit=1, normal=true}}
 local world = {1,0,0,0,1,0,0,0,1,0,0,0}
+local options: AXMeshOptions = {materials={Panel={emission_scale=0}, [2]={tint=0xffffff}}}
+ax.mesh("rack", world, nil, options)
+ax.mesh("kite", world, nil, "Rise", seconds, options)
 local pose = ax.sample_pose("pilot")
 local lamp: AXPoint = {position={0,3,0}, range=8}
 local boxes: {{any}} = {{"box",1,1,{0,0},{1,1}}}
@@ -51,6 +54,7 @@ local casts: {AXRay | AXSweep} = {{origin={0,0,0}, direction={1,0,0}, distance=6
             "local _seed: string = ax.session().seed",
             "ax.rect(0, 0, 1, 1)",
             'ax.sample_pose("pilot", "Run")',
+            'local _bad: AXMeshOptions = {materials={[1]={emission_scale="off"}}}',
             "local function point(h: AXSweepHit): {number} return h.source_point end",
             "local function target(h: AXSweepHit): {number} return h.target_point end",
             "local function normal(h: AXSweepHit): {number} return h.normal end",

@@ -344,7 +344,7 @@ ax.mesh("mine", world, {glow = if armed then 0.36 else 0})
 
 Use `{glow = strength}` inside `draw` to brighten one instance while keeping its imported paint, maps, authored emission, opacity and face settings. AX adds the painted color times this nonnegative, finite strength. Zero looks like omitting the argument. This affects the surface itself and casts no light on its neighbors. For a skinned mesh, put the clip and time after the glow table.
 
-Use `glow` alone to keep the imported finish. An RGB24 number or a regular material table replaces it. The single-mesh form also accepts `ax.mesh(x, y, z)`. Without an imported material the default is white with roughness 0.8 and metallic 0.
+Use `glow` alone in the material argument to keep the imported finish. To [dim or tint individual finishes](#switch-a-display-or-tint-a-uniform), pass `materials` in the options. An RGB24 number or a regular material table replaces the imported finish. The single-mesh form also accepts `ax.mesh(x, y, z)`. Without an imported material the default is white with roughness 0.8 and metallic 0.
 
 Keep **Normals** enabled. Export the UV set your material uses. For normal maps, include **Tangents** to keep an authored frame. If the file omits them, DevKit derives them from the triangles, normals and UVs. If a face has no usable UV direction, check its UV area or supply tangents. DevKit normalizes rotations and directions and aligns tangents to the surface. If it names a vertex or node, check for a zero direction, a tangent parallel to the normal, a sign other than ±1 or an invalid rotation. Use one UV set and Repeat sampler per material. Each image keeps its own size. A 2048×1024 color map can use a 512×512 normal map. When sizes differ, `ax-devkit inspect rom` lists `images.layer_sizes` in layer order. Set magnification and minification independently to nearest or linear. AX uses a single texture level. Enable **Backface Culling** for a front-only sheet or leave it off to light both faces.
 
@@ -565,31 +565,35 @@ local lamp = pose.Lamp
 * The returned read-only table contains world transforms by index and by node name, including hidden nodes. Use these for attachments during draw. Keep clocks and collision decisions in the simulation. `ax.mesh(id, world)` can also draw the whole model at rest. Omit the material to retain each part’s imported settings. An explicit color or material replaces them across the model. Image layer numbers are local to individual primitives.
 * Use an exact, unique track name from this model as a key in `clips`. For names with spaces, write `clips = {["Raise Arm"] = 0.5}`. Run `ax-devkit inspect rom game.axrom` and find `models.assets.crane.clips.named` for the names and durations. An unknown or ambiguous name fails in draw. Use just one key per motion.
 * To pin the motion to its targets, use the corresponding `bindings` entry as the key. A unique name plus the targeted node names and properties keeps this binding stable through reorder and resampling. Renames or retargeting can invalidate it. Blank or repeated labels require a binding based on exact motion data and may need rebinding after export. AX reserves `@` followed by 32 hexadecimal digits for bindings.
-* For scenery and repeated props, use `ax.mesh(id, world)`. AX prepares the local matrices once at load. Use `ax.model` when you need attachment transforms, local edits, animation or individual finishes.
+* For scenery and repeated props, use `ax.mesh(id, world)`. AX prepares the local matrices once at load. Use `ax.model` when you need attachment transforms, local edits or rigid animation. Both calls can [adjust individual finishes](#switch-a-display-or-tint-a-uniform).
 * Before play, check `models.assets.crane.draw_work` in the same report. `mesh` estimates one `ax.mesh` placement. `rest` and `with_clocks` estimate one fully visible `ax.model` call with no options and with all clip times, respectively. Use `with_clocks` as an upper estimate when some clips are inactive or overlap. Multiply by the number on screen. Leave room for Luau, material edits, other objects and the HUD in the [per-view budget](render-measurements.md).
 * A prepared placement costs one unit plus twice the larger of the node count and the number of visible primitive instances. `ax.model` adds three units per node to return the pose. Each node whose local transform is sampled or overridden costs one more unit, even if you change several properties on that node. Hiding a subtree or switching its shadows keeps its local transforms. Add one unit per clock you supply and one per channel in those clips. Unused clips add no sampling work. Add 27 units for the shared material row on `ax.mesh` or on `ax.model` with positive glow or material controls. An explicit RGB `emission` or `emissive_map` adds four more on `ax.mesh`. A [source rectangle](#draw-smoke-and-sparks) adds another four.
 * Run `ax-console draw game.axrom --session session.json --ticks 2 --neutral --out cost` and check `limits.draw_work` in `cost/report.json` for actual usage per view. [Read the breakdown](console.md#local-views) in `limits.draw_breakdown` to see which calls used that allowance, even when a view failed. For a large library, also check [`limits.load`](console.md#load-cost) before adding more models. With `check-texture`, compare `graphics.last_frame.draw_work`, `instances`, `indexed_draws` and, when available, `gpu_ns`. The renderer shares geometry and image uploads and groups compatible draws automatically.
 
 ### Switch a display or tint a uniform
 
-Use `materials` in `ax.model` for a rigid model or character. For a single rigid object, declare it under `[models]` to keep the material names. Each control lasts for this placement in this view. Make the gameplay decision in `update`. In `draw`, read the corresponding sample and submit the assembled model.
+Use `ax.mesh` to change individual finishes without requesting a pose. Pass `nil` or `{glow = strength}` for the material, then put `materials` in the options (after the clip and time for an animated skin). A replacement color or paint cannot be combined with these controls. Use the same `materials` table in `ax.model` when you need the pose or node controls.
+
+For a single rigid object, declare it under `[models]` to keep the material names. Each control lasts for this placement in this view. Make the gameplay decision in `update`. In `draw`, read the corresponding sample and submit the assembled model.
 
 ```luau
 local state = ax.view().sample
-ax.model("register", world, {
+local options: AXMeshOptions = {
     materials = {Display = {emission_scale = if state.power then 1 else 0}},
-})
+}
+ax.mesh("register", world, nil, options)
 ax.model("clerk", otherWorld, {
     clips = {Walk = seconds},
     materials = {TeamColor = {tint = 0x32efff}},
 })
 ```
 
+* In strict Luau, annotate the options as `AXMeshOptions` so the editor can select the correct `ax.mesh` overload.
 * `emission_scale` is a dimmer from 0 to 1. Zero removes self-light while leaving the paint visible under external light. One keeps the full imported emissive color, texture and strength. Author the brightest setting in glTF. Any additive `glow` still applies to the whole instance.
 * `tint` multiplies just the linear base RGB by the three bytes of `0xRRGGBB` divided by 255. White leaves the paint unchanged. Opacity, authored emission, roughness, metalness, normal map and face settings stay intact. Winch tints all three parts using the Ivory finish while each crane keeps its own color.
 * In `ax-devkit inspect rom game.axrom`, find `models.assets.register.materials`. The `names` list follows glTF material order. The `slots` list gives the one-based material number for each primitive, or 0 for no assigned material. Several slots can share one physical image. Give every part using the same material the same adjustment with one entry.
 * Use an exact, unique name or its one-based number, for example `materials = {[2] = {emission_scale = 0.5}}`. Use numbers for missing or repeated names. Check numbers after re-export. An animated skin with one unnamed imported finish uses slot 1 directly. Older cartridges need re-export to include names. Unknown slots, ambiguous names and setting a slot twice fail in draw.
-* Each selected material adds three native work units plus Luau work. When the placement is visible, the first material control or positive glow on a rigid model adds a single shared 27-unit mesh row. Visible skins already submit that row.
+* Each selected material adds three native work units plus Luau work. `ax.mesh` already includes the shared 27-unit mesh row and skips the three units per node for returning the pose. `ax.model` always returns the pose, even if you discard it. On a visible rigid model its first material control or positive glow adds one shared 27-unit mesh row. Visible skins already submit that row.
 
 ### Bind a motion
 

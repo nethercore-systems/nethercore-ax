@@ -423,16 +423,16 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
     end
     -- Copy the two scalar factors now. The game can reuse its options for
     -- another instance before the host reads this view's commands.
-    local function material_controls(data, id, values)
+    local function material_controls(data, id, values, caller)
         assert(type(values) == "table", "expected materials table")
         local edits = {[0] = data.slot_offset}
         for key, change in next, values do
             local slot = if type(key) == "number" then key else data.material_name and data.material_name(key)
             if not integer(slot, 1, data.material_count or 0) then
                 local ambiguous = slot == 0 and type(key) == "string"
-                record("material", id, key, if ambiguous then 0 else nil, 0)
+                record("material", id, key, if ambiguous then 0 else nil, caller)
             end
-            if edits[slot] then record("material", id, key, slot, 0) end
+            if edits[slot] then record("material", id, key, slot, caller) end
             assert(type(change) == "table", "expected material controls")
             local tint, scale = 0xffffff, 1
             for field, value in next, change do
@@ -446,7 +446,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
                     error("expected tint or emission_scale")
                 end
             end
-            record("modulate", meshes[0] + 1)
+            record("modulate", meshes[0] + 1, caller)
             edits[slot] = {tint, scale}
         end
         return if next(values) then edits else nil
@@ -649,7 +649,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
                     elseif kind == "glow" then
                         strength = glow(values)
                     elseif kind == "materials" then
-                        edits = material_controls(data, id, values)
+                        edits = material_controls(data, id, values, 0)
                     elseif kind == "clips" then
                         assert(type(values) == "table", "expected clips table")
                         clocks = {}
@@ -774,12 +774,15 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
             if type(clip) == "table" and seconds == nil and options == nil then
                 options, clip = clip, nil
             end
-            local source
+            local source, edits
             if options ~= nil then
                 assert(type(options) == "table", "expected mesh options")
                 for key, value in next, options do
                     if key == "cast_shadow" then
                         surfaceFlags += cast_flag(value)
+                    elseif key == "materials" then
+                        assert(data and rgb == nil, "materials require a model or skin with imported finishes")
+                        edits = material_controls(data, id, value, 1)
                     elseif key == "source" then
                         local mapped = (rgb == nil and asset[7]) or baseMap > 0 or orm > 0
                             or normal > 0 or (material and material.emissive_map)
@@ -801,7 +804,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
                         end
                         source = value
                     else
-                        error("expected source or cast_shadow in mesh options")
+                        error("expected source, materials or cast_shadow in mesh options")
                     end
                 end
             end
@@ -818,6 +821,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
                 opacity, ao, emission, surfaceFlags, baseMap, orm, normal, index, asset[1],
                 1,0,0,0,1,0,0,0,1}
             if world then table.move(world, 1, 9, 18, entry) end
+            if edits then entry[-1] = edits end
             -- Slot 27 holds an optional joint buffer on model submissions.
             if source then table.move(source, 1, 4, 28, entry) end
             meshes[#meshes + 1] = entry
