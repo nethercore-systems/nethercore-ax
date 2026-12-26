@@ -18,9 +18,13 @@ The five-second host deadline is checked at non-GC interrupts and after the prot
 
 - **Editor:** `Editor::start` loads trusted text, not Game compiler input. `HostVm::run` protects load and each handler separately and rejects nested host entry. mlua counts initialized VM allocations and stack growth. Its 2 MiB threshold checks ordinary allocator growth, not the peak during protected setup or compiler, Rust, C stack, file or process memory. Callback handles root Lua objects. Work, allocator failure and timeout latch across calls; an ordinary document script error is not itself a latched budget stop. `Editor::dispatch` cancels on any error, clearing held input and dropping handler and clock ownership. No guest teardown callback.
 
-## Game byte lengths and shallow copies
+## Game strings and shallow copies
 
 Game exposes Luau 748's native `string.len`, `table.pack` and `table.clone` (#344, #343). String methods share the same filtered, frozen table as global calls. The inventory checks the native entries, both lookup paths and excluded siblings. The interpreter reads a string's stored byte count, including NUL and malformed UTF-8. Its normal numeric coercion also accepts numbers, with bounded conversion before counting. No object formatting, guest patterns or callbacks are available.
+
+Game calls Luau’s [`str_byte` and `str_sub`](https://github.com/luau-lang/luau/blob/0.748/VM/src/lstrlib.cpp) after checking both index conversions. Luau 748 casts to signed `int` before clipping. On Windows x64 the unmodified interpreter returned `"abc"` for `string.sub("abc", 2147483648)`. Remove the guard when upstream defines out-of-range conversions on all targets and the linked-interpreter and fault checks agree.
+
+`byte` checks stack space before pushing one result per byte. `sub` interns at most the source length. Stack growth and new strings use the Game heap. Neither operation calls guest code or interrupts per byte. The restore test slices a 512 KiB string. The fault test exhausts the Game heap with a request for 524,288 results and starts a fresh game after rejection.
 
 Game uses native Luau `tostring` and `string.format` behind argument checks. Direct registration also exposes object identity. The linked-interpreter test compares two live tables and shows that `%*` produces the same identity text as `tostring`. A frozen library alone cannot constrain dynamic arguments. Game allows nil, booleans, strings and numbers for both conversions. [Luau interpolation](https://github.com/luau-lang/luau/blob/0.748/Compiler/src/Compiler.cpp#L2785-L2872) escapes percent signs and calls the same string method with `%*`. Conversion runs only when the expression executes. A type annotation alone never runs it.
 

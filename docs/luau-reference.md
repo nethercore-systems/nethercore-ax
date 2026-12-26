@@ -21,6 +21,10 @@ Use `%d` or `%i` for signed integers, `%u`, `%o`, `%x` or `%X` for unsigned inte
 
 Use `string.len(prompt)` or `prompt:len()` for a byte count. The built-in ASCII font advances eight pixels per character. On a 320-wide canvas, [Winch](../examples/winch/main.luau) centers a changing label with `ax.text(2, label, 160 - 4 * label:len(), 8, 0xffffffff)`. A byte count includes embedded zero bytes. It does not measure Unicode display width. For an ordered array, use [an `ipairs` loop](#game-source).
 
+For an ASCII glyph atlas, read each code with `label:byte(i)`. Use `label:sub(i, j)` to keep a run of bytes as text. For example, `("HP 42"):sub(-2)` returns `"42"`. Both calls also work as `string.byte` and `string.sub`.
+
+Positions start at 1 and the end is inclusive. Negative positions count back from the end. Numeric positions must fit a signed 32-bit integer after truncation. An empty range gives no results for `byte` and `""` for `sub`. Use a loop for long labels because `byte(i, j)` returns one value per byte. These operations can split a UTF-8 character.
+
 For a fixed list of moves, `table.pack` records how many arguments you supplied. Add a move in one place and the menu wraps at the new count.
 
 ```luau

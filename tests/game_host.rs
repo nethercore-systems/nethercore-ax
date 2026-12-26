@@ -437,6 +437,13 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
         "bit32.extract(1,2147483647,2)",
         "bit32.replace(1,2,0,0)",
         "rawset(string,'format',error)",
+        "string.byte('abc',0/0)",
+        "('abc'):byte(1,'2147483648')",
+        "string.sub('abc',2147483648)",
+        "('abc'):sub(1,-2147483649)",
+        "string.sub('abc',nil)",
+        "string.byte('abc',false)",
+        "local x='x'; for i=1,19 do x=x..x end; string.byte(x,1,-1)",
         "tostring({})",
         "local label = `{ax.session()}`",
         "local label=tostring; label(ax.input)",
@@ -481,7 +488,7 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
             },
             |_| panic!("published a failed tick"),
         );
-        let message = err.unwrap_err();
+        let message = err.expect_err(body);
         if body.starts_with("while") {
             assert!(message.contains("work budget"), "{message}");
         }
