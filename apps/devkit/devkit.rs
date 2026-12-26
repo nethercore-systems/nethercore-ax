@@ -168,18 +168,55 @@ pub fn preview_mesh(
 }
 
 pub fn open_inspected(dir: &Path, path: &Path, digest: &[u8; 32]) -> Result<Console, Error> {
-    let mut input = open_rom(path)?;
-    let mut copy = fs::File::create_new(dir.join("game.axrom")).map_err(Error::Open)?;
+    let input = open_rom(path)?;
+    let copy = fs::File::create_new(dir.join("game.axrom")).map_err(copy_error)?;
+    copy_inspected(input, copy, digest)?;
+    console(dir, &["open", "game.axrom"])
+}
+
+fn copy_error(error: io::Error) -> Error {
+    Error::Stage(format!("cannot copy ROM to temporary file: {error}"))
+}
+
+fn copy_inspected(
+    mut input: Hashed<fs::File>,
+    mut copy: fs::File,
+    digest: &[u8; 32],
+) -> Result<(), Error> {
     let size = io::copy(
         &mut (&mut input).take(cartridge::MAX_PACKAGED_BYTES as u64 + 1),
         &mut copy,
     )
-    .map_err(Error::Open)?;
-    drop(copy);
+    .map_err(copy_error)?;
     if size > cartridge::MAX_PACKAGED_BYTES as u64 || input.1.finalize()[..] != digest[..] {
         return Err(changed_rom());
     }
-    console(dir, &["open", "game.axrom"])
+    Ok(())
+}
+
+#[test]
+fn moved_rom_write_failure() -> Result<(), Box<dyn std::error::Error>> {
+    let source = Scratch::new()?;
+    let path = source.0.join("source.axrom");
+    fs::write(&path, b"original")?;
+    let digest = Sha256::digest(b"original").into();
+    let failed = Scratch::new()?;
+    let dest = failed.0.join("game.axrom");
+    fs::write(&dest, b"")?;
+    let error = copy_inspected(open_rom(&path)?, fs::File::open(&dest)?, &digest)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with("cannot copy ROM to temporary file:") && error.contains("os error"),
+        "{error}"
+    );
+    drop(failed);
+    assert!(!dest.try_exists()?);
+    let retry = Scratch::new()?;
+    let dest = retry.0.join("game.axrom");
+    copy_inspected(open_rom(&path)?, fs::File::create_new(&dest)?, &digest)?;
+    assert_eq!(fs::read(dest)?, b"original");
+    Ok(())
 }
 
 pub struct Job<'a> {
