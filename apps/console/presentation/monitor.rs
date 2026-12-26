@@ -164,7 +164,7 @@ impl Monitor {
         let message = if clipboard_win::set_clipboard_string(&summary).is_ok() {
             "Stats copied"
         } else {
-            "Clipboard busy. Press F4 to retry."
+            "Clipboard busy. Press Ctrl+F4 to retry."
         };
         self.message = Some((message, Instant::now() + Duration::from_secs(2)));
         self.refresh = None;
@@ -405,9 +405,9 @@ impl Monitor {
             if self.fallback {
                 lines.push("GPU preference unavailable. Automatic selected.".into());
             }
-            lines.push("F3 Hide    F4 Copy stats".into());
+            lines.push("F3 Hide   F4 Copy stats   Hold Ctrl if bound in game".into());
         } else {
-            lines.push("F3 Details".into());
+            lines.push("F3 Details   Hold Ctrl if the game uses F3".into());
         }
         lines
     }
@@ -461,7 +461,15 @@ fn peer_monitor_distinguishes_prediction_correction_and_wait() {
         },
     });
     assert!(stats.wait_changed(true));
+    let compact = stats.lines(false);
+    assert!(
+        compact
+            .iter()
+            .any(|line| line.contains("F3 Details   Hold Ctrl"))
+    );
+    assert!(compact.iter().all(|line| line.len() <= 53));
     let copy = stats.summary().unwrap();
+    assert!(copy.contains("F3 Hide   F4 Copy stats   Hold Ctrl"));
     assert!(copy.ends_with("Connected   138 ticks confirmed\nLatency unavailable   Packet loss unavailable\nAdded input delay 0 ticks\nPredicted ticks now 0   Peak 17\nMatch stalls 1   Rollbacks 1\nDeepest rollback 6   Repeated ticks 6"));
     assert!(copy.lines().all(|l| l.len() <= 53));
     stats.cycle();
