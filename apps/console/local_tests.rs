@@ -1047,6 +1047,23 @@ fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
 }
 
 #[test]
+fn a_two_player_mouse_binding_must_still_have_a_route_at_five() {
+    let layout = focused().layout;
+    let defaults = Profile::default();
+    let p2 = Target { seat: 1, action: 0 };
+    assert_eq!(
+        layout.controls(p2).unwrap(),
+        [Control::Mouse(1), Control::Pad(0)]
+    );
+    let (mouse_only, _) = defaults.edit(&layout, p2, 1, None).unwrap();
+    let two = Layout::for_play(&layout.schema, 2, &mouse_only).unwrap();
+    assert_eq!(two.controls(p2).unwrap(), [Control::Mouse(1)]);
+    assert!(matches!(Layout::for_play(&layout.schema, 5, &mouse_only),
+        Err(e) if e.reason == "local_controls"));
+    Layout::for_play(&ActionSchema::new(&[]).unwrap(), 5, &defaults).unwrap();
+}
+
+#[test]
 fn fifth_player_shares_a_console_with_four_pads() {
     use ax_core::input::Action;
     use windows::Gaming::Input::{GamepadButtons, GamepadReading};

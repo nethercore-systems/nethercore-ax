@@ -76,8 +76,15 @@ impl Layout {
             return Err(crate::input::local_capacity());
         }
         let layout = Self::with_profile(schema, slots, profile);
-        if slots > crate::input::GAMEPADS && !(0..slots).any(|seat| layout.desktop(seat)) {
-            return Err(crate::Failure::input("local_controls", "seats"));
+        if slots > crate::input::GAMEPADS && !schema.declarations().is_empty() {
+            // The split mouse no longer belongs to P2. Check the actual
+            // routes, since a smaller group's profile can now leave a seat
+            // empty even though it doesn't require a pad.
+            if !(0..slots).any(|seat| layout.desktop(seat))
+                || (0..slots).any(|seat| layout.bindings(seat, false).is_empty())
+            {
+                return Err(crate::Failure::input("local_controls", "seats"));
+            }
         }
         Ok(layout)
     }

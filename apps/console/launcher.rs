@@ -1045,7 +1045,7 @@ impl<'a> Launcher<'a> {
 #[cfg(windows)]
 pub(super) fn play_message(e: &super::Failure) -> &'static str {
     match e.reason {
-        "local_controls" => "One seat needs keys. Reset player 1 in Controls.",
+        "local_controls" => "Check Controls. Reset missing keys or pad bindings.",
         "local_capacity" => "Too many players here. Try more Consoles.",
         "frame_memory" => "Scene exceeds the game's graphics memory limit.",
         "bitmap_staging" | "target_memory" => "Not enough display memory. Try a smaller window.",
