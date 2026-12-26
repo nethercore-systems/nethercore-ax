@@ -447,7 +447,9 @@ impl Game {
     pub const HEAP_BYTES: usize = 8 << 20;
     /// One initial observation, then one row per update in the offline recording.
     pub const MAX_WATCH_TICKS: u16 = u16::MAX;
-    /// Base allowance for load, init and diagnostic observation.
+    /// Independent allowances for native setup, the linked module and init.
+    pub const STARTUP_WORK: u32 = 32_000;
+    /// Diagnostic observation and the size of each model preparation batch.
     pub const BASE_WORK: u32 = 10_000;
     pub const UPDATE_WORK: u32 = 25_000;
     pub const DRAW_WORK: u32 = 40_000;

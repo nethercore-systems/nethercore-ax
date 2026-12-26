@@ -50,7 +50,7 @@ impl Drop for Image {
 #[derive(Clone, Copy, Default, serde::Serialize)]
 pub(super) struct LoadHeap {
     #[serde(skip)]
-    live: usize,
+    pub(super) live: usize,
     pub heap_peak_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Allocation>,

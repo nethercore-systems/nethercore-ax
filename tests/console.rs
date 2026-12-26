@@ -278,7 +278,7 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     )
     .unwrap();
     fs::copy(c.cwd.join("dock/session.json"), c.cwd.join("session.json")).unwrap();
-    let original_module = &c.run("original", "1", "--neutral", 0)["limits"]["load"]["module_work"];
+    let original_load = &c.run("original", "1", "--neutral", 0)["limits"]["load"];
     let view = game.draw(&[Some(1), Some(2)]).unwrap();
     assert_eq!(view.len(), 1);
     assert_eq!(view[0].meshes.len(), 34);
@@ -352,15 +352,19 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
         text.replace("[meshes]", &format!("{declarations}\n[meshes]")),
     )
     .unwrap();
-    // The same module installs each new declaration and its four clip
-    // slots. Its 18 hierarchy rows are metered separately before it runs.
+    // AX installs each declaration and its four clip slots. Its 18
+    // hierarchy rows are metered separately before the module runs.
     fs::remove_file(c.cwd.join("game.axrom")).unwrap();
     devkit(["export", "dock", "game.axrom"]);
     let catalog = &c.run("catalog", "1", "--neutral", 0)["limits"]["load"];
     assert_eq!(
-        catalog["module_work"],
-        original_module.as_u64().unwrap() + 39 * (3 + 4)
+        catalog["setup_work"],
+        original_load["setup_work"].as_u64().unwrap() + 39 * (3 + 4)
     );
+    for key in ["module_work", "init_work"] {
+        assert!(original_load[key].as_u64().unwrap() > 0);
+        assert_eq!(catalog[key], original_load[key]);
+    }
 
     let entry = dock.join("main.luau");
     let source = fs::read_to_string(&entry).unwrap();
@@ -1247,14 +1251,17 @@ fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
         255
     );
     let scene_work = inspected["scene"]["load_work"].as_u64().unwrap();
-    let module_work = |r: &Value| r["limits"]["load"]["module_work"].as_u64().unwrap();
+    let setup_work = |r: &Value| r["limits"]["load"]["setup_work"].as_u64().unwrap();
     assert!(scene_work > first_scene_work);
     assert_eq!(
-        module_work(&crowded) - module_work(&first),
+        setup_work(&crowded) - setup_work(&first),
         scene_work - first_scene_work
     );
+    for key in ["module_work", "init_work"] {
+        assert_eq!(crowded["limits"]["load"][key], first["limits"]["load"][key]);
+    }
 
-    // Ordinary ROM size and valid data, but copying it alone would exceed load work.
+    // Ordinary ROM size and valid data, but copying it alone would exceed setup work.
     let mut heavy = format!("{PROJECT}\n[scene.fields]\n");
     let name = "x".repeat(255);
     let mut values = String::new();
@@ -1262,9 +1269,9 @@ fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
         heavy.push_str(&format!("f{i}='string'\n"));
         values.push_str(&format!("f{i}='{name}'\n"));
     }
-    for id in ["a", "b", "c"] {
+    for id in 0..9 {
         heavy.push_str(&format!(
-            "[scene.records.{id}]\nkind='marker'\n[scene.records.{id}.properties]\n{values}"
+            "[scene.records.bay{id}]\nkind='marker'\n[scene.records.bay{id}.properties]\n{values}"
         ));
     }
     c.export(&heavy, "error('guest executed')");
@@ -1274,7 +1281,7 @@ fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
     let detail = r["detail"].as_str().unwrap();
     assert!(detail.contains("before Game code"));
     let work = &c.inspect()["scene"]["load_work"];
-    assert!(work.as_u64().unwrap() > 10_000);
+    assert!(work.as_u64().unwrap() > 32_000);
     assert!(detail.contains(&format!("{work} for scene records")));
     c.export(project, entry);
     assert_eq!(first, c.run("retry", "4", "--neutral", 0));
@@ -1809,6 +1816,10 @@ fn collected_updates_or_terminal_fault() {
     let ok = c.run("at", "6", "--neutral", 0);
     assert_eq!(ok["result"], score(2, 7));
     assert_eq!(ok["limits"]["vm_heap_bytes"], 8 << 20);
+    assert_eq!(ok["limits"]["startup_work"], 32_000);
+    let load = &ok["limits"]["load"];
+    let peak = load["init_heap_peak_bytes"].as_u64().unwrap();
+    assert!((load["luau_bytes"].as_u64().unwrap()..=8 << 20).contains(&peak));
     assert_eq!(ok["limits"]["base_work"], 10_000);
     assert_eq!(ok["limits"]["work_per_update"], 25_000);
     assert_eq!(ok["limits"]["work_per_view"], 40_000);
