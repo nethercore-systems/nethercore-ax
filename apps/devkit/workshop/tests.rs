@@ -927,6 +927,20 @@ fn moved_rom() -> Result<()> {
     fs::remove_dir(&missing)?;
     check(&mut app)?;
     println!("Moved {size} bytes SHA-256 {:x}", Sha256::digest(&good));
+    let stage = projects::Scratch::new()?;
+    let dest = stage.0.join("game.axrom");
+    fs::write(&dest, b"occupied")?;
+    let error = crate::devkit::open_inspected(&stage.0, &path, &app.rom.as_ref().unwrap().hash)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.starts_with("cannot copy ROM to temporary file:") && error.contains("os error"),
+        "{error}"
+    );
+    assert_eq!(fs::read(dest)?, b"occupied");
+    drop(stage);
+    check(&mut app)?;
     for len in [12, 16_777_215, 16_777_216, 16_777_217] {
         let p = app.point("run")?;
         app.dispatch("down", "", p, SIZE)?;
