@@ -309,6 +309,7 @@ impl Cartridge {
             Problem::Checking => return None,
             Problem::Missing => "Missing",
             Problem::Unreadable(_) => "Unreadable",
+            Problem::Unsupported => "Unsupported",
             Problem::Invalid => "Invalid ROM",
             Problem::Changed => "Changed",
         })

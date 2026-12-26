@@ -388,6 +388,13 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     fs::write(&duplicate, b.bytes()).unwrap();
     app.click("1", None);
     assert_ne!(app.digest, previous);
+    app.back("");
+    assert!(app.button("1").is_none());
+    assert!(app.library.as_ref().unwrap().find(previous).is_some());
+    app.click("manage", None);
+    app.click("1", None);
+    assert!(app.shows("Changed"));
+    app.click("retry_game", None);
     app.start().unwrap();
     drop(app);
     let mut app = open();
@@ -474,6 +481,33 @@ fn unavailable_files_are_repairable_outside_the_playable_list() {
     assert!(reopen().recent.is_empty());
     assert_eq!(fs::read(path).unwrap(), b"not an AX cartridge");
     assert_eq!(fs::read(moved).unwrap(), game.bytes());
+
+    // A readable legacy export can lack the control declaration required for play.
+    use sha2::Digest;
+    fs::write(dir.path().join("main.luau"), START_GAME).unwrap();
+    fs::write(
+        dir.path().join("ax.toml"),
+        "contract=1\nentry='main.luau'\n[modes]\nsolo=[[1]]\n",
+    )
+    .unwrap();
+    let legacy = build(dir.path()).unwrap();
+    let digest = sha2::Sha256::digest(legacy.bytes()).into();
+    app.library
+        .as_ref()
+        .unwrap()
+        .save(digest, "Legacy".into(), legacy.bytes())
+        .unwrap();
+    let mut app = reopen();
+    assert!(
+        app.button("1").is_none(),
+        "unsupported game is still playable"
+    );
+    app.click("manage", None);
+    app.click("1", None);
+    assert!(app.shows("Unsupported"));
+    app.click("retry_game", None);
+    assert!(app.button("1").is_none());
+    assert!(app.shows("Missing control layout"));
 }
 
 #[test]
@@ -560,12 +594,14 @@ fn same_named_downloads_are_distinct_across_pages() {
     inspect_library(&mut menu);
     assert!(menu.button("next_games").is_none() && menu.shows("Fix or remove (1)"));
     menu.click("manage", None);
+    assert!(menu.dispatch("Paste", [-1.; 2]).unwrap().0.is_nil());
     assert!(menu.shows("Changed"));
     menu.click("1", None);
     assert!(!key(&mut menu, "Enter")); // Cancel gets focus first.
     assert!(last.path.exists());
     menu.click("manage", None);
     menu.click("1", None);
+    assert!(menu.dispatch("Paste", [-1.; 2]).unwrap().0.is_nil());
     assert!(menu.shows(&crate::files::hex(&last.digest[..6])));
     menu.click("remove_game", None);
     assert!(!last.path.exists() && first.path.is_file());

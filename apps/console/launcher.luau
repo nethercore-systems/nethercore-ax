@@ -370,6 +370,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         if problem ~= '' then
             local hint = if problem == 'Missing' then 'Open and play a matching copy.'
                 elseif problem == 'Unreadable' then 'Check access and retry.'
+                elseif problem == 'Unsupported' then 'Re-export with a control layout.'
                 elseif problem == 'Invalid ROM' then 'Open a working export.'
                 elseif owned then 'Rejoin to download this build.'
                 else 'Retry to open the new build.'
@@ -483,7 +484,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         state.focus = 'lan_connect'
         return 'lan_paste'
     end
-    if event == 'Paste' and not room.mode and not selected and not invited and not waiting and #report == 0 then
+    if event == 'Paste' and not room.mode and not room.managing and not selected and not invited and not waiting and #report == 0 then
         return 'lan_invite'
     end
     if event == 'Paste' and room.mode == 'host' and room.forward then return 'lan_external' end

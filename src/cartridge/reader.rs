@@ -611,9 +611,14 @@ impl Rom<'_> {
         }
     }
 
+    /// A declared empty layout is playable. An absent layout is not.
+    pub fn has_actions(&self) -> bool {
+        self.modes_end != self.declarations_end
+    }
+
     /// The returned schema belongs to the input session, not the installation.
     pub fn actions(&self) -> Result<Option<ActionSchema>, RomError> {
-        if self.modes_end == self.declarations_end {
+        if !self.has_actions() {
             return Ok(None);
         }
         let _scratch = self

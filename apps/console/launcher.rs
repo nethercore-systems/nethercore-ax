@@ -101,6 +101,7 @@ fn local_path(path: &Path) -> Result<PathBuf> {
 enum Problem {
     Missing,
     Unreadable(&'static str),
+    Unsupported,
     Invalid,
     #[cfg(windows)]
     Changed,
@@ -113,6 +114,7 @@ impl Problem {
         match self {
             Self::Missing => "File missing. Open another copy.",
             Self::Unreadable(reason) => reason,
+            Self::Unsupported => "Missing control layout.",
             Self::Invalid => "Invalid or unsupported ROM. Choose another cartridge.",
             #[cfg(windows)]
             Self::Changed => "Saved copy changed.",
@@ -175,6 +177,10 @@ impl Cartridge {
                 Problem::Invalid
             }
         })?;
+        if !slot.installed().unwrap().has_actions() {
+            slot.unload();
+            return Err(Problem::Unsupported);
+        }
         Ok(stream.1.finalize().into())
     }
 
@@ -355,11 +361,9 @@ impl<'a> Launcher<'a> {
         let result = Cartridge::inspect(&mut self.slot, path);
         #[cfg(windows)]
         if let Some(item) = self.recent.iter_mut().find(|c| c.path == path) {
-            // A working external export can be replaced mid-session. Only
-            // committing play changes its saved identity, never a declined offer.
-            if item.downloaded || result.is_err() || result == Ok(item.digest) {
-                item.problem = item.check(result);
-            }
+            // Hide a superseded export immediately. Only playing the new
+            // build replaces the saved entry, never a declined offer.
+            item.problem = item.check(result);
         }
         result.map_err(Problem::message)
     }
@@ -957,7 +961,7 @@ impl<'a> Launcher<'a> {
             .ok_or("Choose a cartridge.")?
             .actions()
             .map_err(|_| "Cannot load controls.")?
-            .ok_or("Missing control layout.")
+            .ok_or(Problem::Unsupported.message())
     }
     fn start(&mut self) -> Result<(Game, super::ActionSchema)> {
         let schema = self.schema()?;

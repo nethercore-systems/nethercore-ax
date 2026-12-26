@@ -775,7 +775,15 @@ fn invite_again_after_decline_and_file_replacement() {
             assert!(earlier.local_controls().profile.changed(0));
         } else {
             assert_eq!(host.recent.len(), 1);
-            click(&mut host, 32., 72.); // Reopen the host's replaced export.
+            if host.button("1").is_some() {
+                host.click("1", None);
+            } else {
+                // Declining the new export leaves the old identity on file.
+                host.click("manage", None);
+                host.click("1", None);
+                assert!(host.shows("Changed"));
+                host.click("retry_game", None);
+            }
             assert_eq!(host.selected.as_ref().unwrap().path, path);
         }
         host.click("friends", None);
