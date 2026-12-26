@@ -14,6 +14,7 @@ use std::{cell::RefCell, rc::Rc, time::Instant};
 mod correction;
 #[path = "../../tests/support/link.rs"]
 mod link;
+mod progress;
 use link::{Link, Port};
 
 const PICKUP: &str = include_str!("../../examples/pickup/main.luau");
@@ -455,6 +456,9 @@ fn draw_effects_are_discarded_even_on_error() {
         "v.sample.a={}",
         "v.slot=1",
         "ax.session().teams[1]=2",
+        "ax.session().starting_saves[1]='x'",
+        "ax.save(1,'x')",
+        "ax.clear_save(1)",
         "ax.input(1)",
         "ax.held(1,1)",
         "ax.pressed(1,1)",
@@ -848,6 +852,7 @@ fn pickup_round_retracts_a_predicted_tie() {
         assert!(Instant::now() < deadline);
     }
     let mut published = vec![];
+    let mut saved = vec![];
     // Two pixels at three ticks each. Slot one releases just before contact.
     // Overlap both presses to reset, hold the chord, release, then race again.
     let one = b"PHHHHRIPHHRPHHHHH";
@@ -870,16 +875,19 @@ fn pickup_round_retracts_a_predicted_tie() {
                 |_| unreachable!(),
             )
             .unwrap();
-        game.dispatch(
+        game.dispatch_effects(
             Duration::MAX,
             1,
             |f| receiver.step(f, &schema, &inputs[1..]),
             |r| published.push(r.clone()),
+            |_| {},
+            |request| saved.push(request),
         )
         .unwrap();
         let views = game.draw(BOTH).unwrap();
         let clean = straight.draw(BOTH).unwrap();
         if tick == 5 {
+            assert!(saved.is_empty());
             assert!(published.is_empty() && game.confirmed_result().is_none());
             assert_eq!(game.state.candidate.as_ref().unwrap().outcome.values[&1], 1);
             assert_ne!(views, clean);
@@ -900,6 +908,26 @@ fn pickup_round_retracts_a_predicted_tie() {
         }
     }
     assert_eq!(game.last_confirmed(), Some(16));
+    assert_eq!(
+        saved,
+        [
+            ConfirmedSave {
+                tick: 5,
+                slot: 2,
+                bytes: Some(b"11".to_vec())
+            },
+            ConfirmedSave {
+                tick: 16,
+                slot: 1,
+                bytes: Some(b"11".to_vec())
+            },
+            ConfirmedSave {
+                tick: 16,
+                slot: 2,
+                bytes: None
+            },
+        ]
+    );
     let work = game.work();
     assert_eq!((work.restores, work.max_depth, work.resimulated), (1, 1, 1));
     assert_eq!(

@@ -247,6 +247,13 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
     -- before update returns. The host chooses a listener only after confirmation.
     local has_audio = next(bank) ~= nil or next(tracks) ~= nil
     local sounds, emitted
+    -- Private per-update requests. False means clear, nil means no request.
+    local saves
+    local function stage(slot, bytes)
+        assert(inputs and integer(slot, 1, players), "save requires update and a valid player slot")
+        if not saves then saves = {} end
+        saves[slot] = bytes
+    end
     local function emit(kind, id, row)
         if not sounds then sounds, emitted = {}, {} end
         if not emitted[kind] then emitted[kind] = {} end
@@ -466,6 +473,16 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
             emit(0, slot or 0, {0, slot or 0, x,y,z, rx/scale,ry/scale,rz/scale})
         end,
         session = function() return ctx end,
+        save = function(...)
+            local slot, bytes = ...
+            assert(select("#", ...) == 2 and type(bytes) == "string" and #bytes <= 65536,
+                "save requires a slot and a string of at most 65536 bytes")
+            stage(slot, bytes)
+        end,
+        clear_save = function(...)
+            assert(select("#", ...) == 1, "clear_save requires one slot")
+            stage((...), false)
+        end,
         query = function(...)
             local hits, reason = query(inputs ~= nil, ...)
             return hits, reason
@@ -879,9 +896,9 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
         inputs = samples
         update()
         inputs = nil
-        local result, audio = first, if has_audio then sounds else nil
-        first, sounds, emitted = nil, nil, nil
-        return result, audio
+        local result, audio, requests = first, if has_audio then sounds else nil, saves
+        first, sounds, emitted, saves = nil, nil, nil, nil
+        return result, audio, requests
     end
     -- The host rolls back this whole call, including the freeze and closure cells.
     local function paint(slot, locals, capacity, charge, width, height, fullWidth, tileW, tileH, fit)

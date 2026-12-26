@@ -20,20 +20,20 @@ pub(super) const NOT_SAVED: &str = "Library unavailable. Game was not saved.";
 pub(super) struct Library(PathBuf);
 
 impl Library {
-    fn open(base: &Path) -> Option<Self> {
+    pub(super) fn folder(base: &Path, folder: &str) -> Option<PathBuf> {
         if !base.is_absolute() {
             return None;
         }
         let mut dir = base.to_owned();
-        for name in ["Nethercore", "AX", "Library"] {
+        for name in ["Nethercore", "AX", folder] {
             dir.push(name);
             local_path(&dir).ok()?;
-            if !dir.exists() {
-                fs::create_dir(&dir).ok()?;
+            if !dir.is_dir() && fs::create_dir(&dir).is_err() && !dir.is_dir() {
+                return None;
             }
         }
         local_path(&dir.join("index")).ok()?;
-        Some(Self(dir))
+        Some(dir)
     }
 
     fn path(&self, id: &[u8; 32], ext: &str) -> PathBuf {
@@ -256,7 +256,7 @@ impl Library {
     }
 }
 
-fn target(path: &Path) -> io::Result<()> {
+pub(super) fn target(path: &Path) -> io::Result<()> {
     local_path(path).map_err(|_| io::ErrorKind::InvalidInput)?;
     match fs::symlink_metadata(path) {
         Ok(m) if launch::regular(&m) => Ok(()),
@@ -267,8 +267,11 @@ fn target(path: &Path) -> io::Result<()> {
 }
 
 // Keep the last complete record if a write fails. Concurrent Consoles use
-// separate staging files. Only replace files in the private library.
-fn publish(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+// separate staging files. Only replace files in private AX storage.
+pub(super) fn publish(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
     target(path)?;
     let mut random = [0; 8];
     getrandom::getrandom(&mut random).map_err(|_| io::ErrorKind::Other)?;
@@ -320,7 +323,7 @@ impl Launcher<'_> {
     // Desktop opens one profile at startup, before the first player action.
     pub(crate) fn open_library(&mut self, base: &Path) {
         self.library_warning = Some("Library unavailable. Check folder access.");
-        let Some(lib) = Library::open(base) else {
+        let Some(lib) = Library::folder(base, "Library").map(Library) else {
             return;
         };
         self.video.settings = lib.read(&lib.0.join("console.display")).unwrap_or_default();

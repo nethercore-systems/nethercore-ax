@@ -226,6 +226,16 @@ The [playable round](../examples/pickup/round.luau) uses `ax.held(slot, 1)` for 
 
 For vectors, scalars and deltas, `i` is 1 or 2. With look and wheel declared as deltas in that order, read `s.deltas[1]` for look and `s.deltas[2]` for wheel. To report a score, pickup calls `ax.finish_match({scores = score})` in `update()`. Only a [confirmed result](adr/0006-gameplay-lifecycle-and-multiplayer.md#when-an-outcome-may-leave-the-simulation) leaves Game.
 
+### Save progress in update
+
+Read `ax.session().starting_saves[slot]` in `init()`. Each one-based slot has a binary string or `nil` for no save. The empty string is a saved value. Loop from 1 to `ax.session().player_count` because there may be gaps. These initial values stay frozen. Keep current progress in your own game state.
+
+[Pickup](../examples/pickup/round.luau) stores a format digit and the winner’s streak, capped at five. It validates both on load. At the finish it calls `ax.save(slot, "1" .. tostring(duel.streak[slot]))` and uses `ax.clear_save(loser)` when a streak ends. Run `ax-devkit copy pickup race` and `ax-devkit test race --scenario late` to see how the winning slot changes after correction.
+
+- Call either function only in `update()` for a valid player. The last request for that slot on that tick wins. AX discards wrong predictions and publishes only confirmed changes. Leaving a game never creates a request.
+- Version and validate your own bytes. Allow up to 65,536 bytes per slot, including your version. Binary zero is fine. Encode at milestones instead of on every tick. For frequent byte conversion you can prepare a table of `string.format("%c", i)` for 0 through 255 at module load.
+- Every player’s starting bytes are visible to the game. Keep personal data out. [Standalone local play on Windows](console.md#local-progress-on-windows) loads and stores progress. Tests, replays, previews and online play currently start empty and never update a profile.
+
 ### Suggest controls and show live prompts
 
 Declare actions in `ax.toml` before any tables. Add optional entries under `[controls]` by exact action name. Players can change button bindings in [Console Controls](console.md#local-controls-on-windows).

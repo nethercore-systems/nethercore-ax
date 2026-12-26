@@ -98,8 +98,8 @@ fn play(
         }
         assert_eq!(peer["confirmed"], json!([[], [], [], [], [], [], [], []]));
         assert_eq!(peer["hud_trace"]["rows"], ticks);
-        // Spectator: 18 quads before contact, 27 on each of three win frames.
-        assert_eq!(peer["hud_trace"]["quads"], contact * 18 + 3 * 27);
+        // Spectator: 18 quads before contact, then 28 including the streak mark.
+        assert_eq!(peer["hud_trace"]["quads"], contact * 18 + 3 * 28);
         assert_eq!(peer["hud_trace"]["sha256"].as_str().unwrap().len(), 64);
         assert_eq!(
             peer["trace_sha256"],

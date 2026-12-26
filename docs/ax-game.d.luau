@@ -3,6 +3,7 @@
 export type AXSession = {
     version: number, mode: string, seed: number, player_count: number,
     slots: {number}, teams: {number?}, params: {[string]: number},
+    starting_saves: {string?},
 }
 export type AXInput = {
     buttons: {held: {number}, pressed: {number}, released: {number}},
@@ -76,8 +77,12 @@ export type AXSweepHit = {
 export type AXHit = AXRayHit | AXSweepHit
 
 declare ax: {
-    --- Any phase. Read the frozen match settings. `local count = ax.session().player_count`
+    --- Any phase. Read frozen match settings and initial bytes by player slot. Missing saves are nil. `local raw = ax.session().starting_saves[1]`
     session: () -> AXSession,
+    --- Update only. Request up to 65536 binary bytes for a player. An empty string is present. The last save or clear per slot this tick stands after confirmation. `ax.save(1, "v1:3")`
+    save: (slot: number, bytes: string) -> (),
+    --- Update only. Request removal of a player's save after confirmation. Starting values stay frozen. `ax.clear_save(1)`
+    clear_save: (slot: number) -> (),
     --- Any phase. Draw 0 through 65535 from the seeded stream. Draw callbacks discard advances. `local coin = ax.random_u16() % 2`
     random_u16: () -> number,
     --- Any phase. Look up a placed record. Missing IDs return nil. `local door = ax.record("west")`

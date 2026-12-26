@@ -84,7 +84,7 @@ pub struct AudioTick<'a> {
     pub pending: usize,
 }
 
-const WINDOW: usize = crate::MAX_PREDICTION + 1;
+pub(super) const WINDOW: usize = crate::MAX_PREDICTION + 1;
 
 // A rollback batch must replay through the old forward boundary before
 // publication. Each repeated update overwrites its own row, including rests.

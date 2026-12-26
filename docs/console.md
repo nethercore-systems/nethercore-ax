@@ -92,6 +92,16 @@ Choose **Remove games** (or **Fix or remove**) and select a build. **Forget game
 
 An invited player can choose **Play once** or **Save to library and play**. To repair a download, play another exact copy or rejoin the host and save it again. If a locked download prevents repair, the good copy still plays. Console warns you and keeps the original entry.
 
+### Local progress on Windows
+
+Open the ROM in Console and choose **Play locally**. P1 starts with profile 1, P2 with profile 2, and so on. To change seats, open **Local progress**, choose a player, then **Change profile or swap players**. Console remembers the assignments for this build. Changing a controller or name leaves progress alone. **Restore default assignments** puts the profiles back in order.
+
+For a quick test, [export Pickup](first-duel.md#3-move-the-rom-and-replay-the-late-release), win a round and press F5. The score resets and the winner keeps a mark below it. Return to setup, swap profiles and play again. The mark should follow the winner. Only the game can request a save or clear during play. F5 and return finish pending writes. Online play, explicit test sessions, previews and replay leave local saves alone.
+
+Moving or renaming the same ROM keeps its saves. A different build starts fresh. To transfer progress, check that the game supports the older format. Select the destination profile, choose **Copy progress from another build**, verify the source build ID and confirm. This replaces the destination with the same profile’s data from that build. The source stays intact. **Clear progress for this build** removes just the selected profile’s progress after confirmation.
+
+Check F1 or the message on return if saving stops. Close other copies of the game, check disk space and folder access, then reopen. A damaged profile or a failed write stops saving for everyone in that local session. Console keeps each last successful write and refuses stale changes. To back up or recover, close Console first. Keep a copy of `%LOCALAPPDATA%\Nethercore\AX\Progress`. Files use the full ROM SHA-256 followed by a dot and the profile number. Number 0 stores assignments. Restore a damaged record from the matching backup or move it aside to start fresh. Leave lock files alone.
+
 ### Starting from one cartridge
 
 Choose a game in **My games** or open its `.axrom`. Console starts with the smallest group the cartridge supports. Press **Enter** on **Play locally** to start. If the group needs more than one Console, choose **Play with friends** and check **Network seats**. The game may show its own menu or begin play immediately.
@@ -472,7 +482,7 @@ From a fresh writable directory with the matching pair on PATH:
     ax-devkit check race smoke
     ax-devkit test race --scenario late
 
-To check the prompts too, use `ax-devkit test race --capture --scenario late`. Keep `software-vulkan` in [race/frames.json](../examples/pickup/frames.json) for a software adapter or change it to `vulkan` to allow hardware. Only `late` declares frames. In slot 2 at 160×128, expect the white pickup at (80,64) initially and through the last approach sample (178). At 179 it disappears: the winner border (101,7), local underline (101,31) and release arrow (54,90) are white. At 180 the plus (80,107) replaces the arrow. At 181 the pickup and arrow return without the border; at 182 only the pickup remains among those four changing cues. The checks use exact white and flat background pixels away from blended edges.
+To check the prompts too, use `ax-devkit test race --capture --scenario late`. Keep `software-vulkan` in [race/frames.json](../examples/pickup/frames.json) for a software adapter or change it to `vulkan` to allow hardware. Only `late` declares frames. In slot 2 at 160×128, expect the white pickup at (80,64) initially and through the last approach sample (178). At 179 it disappears: the winner border (101,7), local underline (101,31) and release arrow (54,90) are white. At 180 the plus (80,107) replaces the arrow. At 181 the pickup and arrow return without the border; at 182 only the pickup remains among those four changing cues. The streak below P2 at (107,37) changes from background at 178 to gold at 179 and remains gold at 181. P1 has no mark. The checks allow one code of rounding for gold and require exact white and background away from edges.
 
 In `race/main.luau` change `box(75, 106, 10, 2, white)` to use `black`. The CPU test still passes; capture should fail at 180. Restore the bar and repeat.
 
@@ -490,7 +500,7 @@ Inside the printed test folder, use fresh output names:
 
 **Sending a replay.** Keep the original ROM and exact Console executable. Before init, a mismatch reports the conflicting fields. Compare `player_sha256` with `ax-console --version`. Windows and Linux have different executables even from the same revision. To compare those builds, run the same project test on both and compare confirmed traces. Changes to Luau source bytes, including line endings, can change both `rules_sha256` and `rom_sha256`.
 
-Seed 2, 120 Hz, two seats, no saves. Both hold through tick 178 (x = 79,81). Withhold seat one's release at 179: held prediction would award it the tie. Stall at next tick 181; deliver 179–181 before attempt 182 (zero based). Restore before 179 and repeat two updates. Seat two wins 0:1 at 179. Release seat two at 180 so both buttons are up, press together at 181 to reset positions to 20,140 and scores to 0:0, then release. The confirmed finish remains. Expect 183 forward, 184 attempts, one stall, one restore, depth two. The scheduled replay and straight run must match every corrected row (`trace_sha256`); the latter has no rollback or stalls.
+Seed 2, 120 Hz, two seats, no starting progress. Both hold through tick 178 (x = 79,81). Withhold seat one's release at 179: held prediction would award it the tie. Stall at next tick 181; deliver 179–181 before attempt 182 (zero based). Restore before 179 and repeat two updates. Seat two wins 0:1 at 179. Release seat two at 180 so both buttons are up, press together at 181 to reset positions to 20,140 and scores to 0:0, then release. Seat two keeps one streak mark and the confirmed finish remains. Expect 183 forward, 184 attempts, one stall, one restore, depth two. The scheduled replay and straight run must match every corrected row (`trace_sha256`); the latter has no rollback or stalls.
 
 For a negative control change the first value in the tick 181 check to 21 in `race/tests.json`. Rerun `test race --scenario late`: expect exit 1, `x.1` expected 21, actual 20. Copy only `game.axrom` and `case-2.axr` from that new test folder to an empty directory and repeat the last Console command there. Restore 20 and rerun the test. For faults or timeouts rerun the printed original command with its inputs; no unfinished recording is published.
 

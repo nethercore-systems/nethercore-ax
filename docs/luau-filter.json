@@ -47,6 +47,7 @@
       "ax.binding",
       "ax.camera",
       "ax.canvas",
+      "ax.clear_save",
       "ax.finish_match",
       "ax.held",
       "ax.input",
@@ -68,6 +69,7 @@
       "ax.rect",
       "ax.released",
       "ax.sample_pose",
+      "ax.save",
       "ax.session",
       "ax.sound",
       "ax.sprite",
@@ -146,7 +148,7 @@
       "error"
     ]
   },
-  "membership_sha256": "1c41a5f202393adc0a2ef1625641afafff9f34c650f6b7b9c94ccea9d41b715b",
+  "membership_sha256": "805e25e0de2ecda78349e05850519f7286c5d352c3b7b7b3409e7ae529d858ec",
   "packages": {
     "libm": {
       "checksum": "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981",

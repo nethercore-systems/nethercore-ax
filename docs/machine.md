@@ -68,7 +68,7 @@ These constraints come from the product brief. [ADR 0001](adr/0001-rollback-boun
 
 Cartridges implement exactly `init()`, `update()` and `draw()`. The host schedules them and handles rollback; games own their menus, entities and rules. [ADR 0006](adr/0006-gameplay-lifecycle-and-multiplayer.md) defines the versioned manifest, immutable session context and optional match result. Results leave the host only after the originating tick is confirmed. Open-ended games and offline sessions need no platform service.
 
-[ADR 0023](adr/0023-player-save-slots.md) maps cart-scoped saves to session slots before initialization; only the local owner writes confirmed changes.
+[ADR 0023](adr/0023-player-save-slots.md) admits up to 64 KiB of game-versioned progress per player before initialization, up to 1 MiB for 16 players. [Local play on Windows](console.md#local-progress-on-windows) binds profiles to slots for the exact cartridge. Only the local owner writes confirmed requests from [update](luau-reference.md#save-progress-in-update).
 
 [ADR 0028](adr/0028-cpu-player.md) selects one CPU-only command on Nethercore AX Console and a bounded, versioned receipt for same-build reproduction. See [current commands](console.md) for the implemented subset. Recording, replay inspection and media capture are not implied.
 

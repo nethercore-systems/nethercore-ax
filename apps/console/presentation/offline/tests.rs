@@ -8,6 +8,129 @@ use ax_core::cartridge::export::build;
 use std::fs;
 
 #[test]
+fn pickup_progress_follows_profiles_and_builds() {
+    crate::ax_compile_worker();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    let a = root.join("original.axrom");
+    let moved = root.join("moved.axrom");
+    let b = root.join("next.axrom");
+    let example = Path::new("examples/pickup");
+    for name in ["ax.toml", "mesh.json"] {
+        fs::copy(example.join(name), root.join(name)).unwrap();
+    }
+    fs::copy(example.join("round.luau"), root.join("main.luau")).unwrap();
+    build(root).unwrap().publish(&a).unwrap();
+    let manifest = fs::read_to_string(root.join("ax.toml")).unwrap();
+    fs::write(
+        root.join("ax.toml"),
+        format!("title='Next build'\n{manifest}"),
+    )
+    .unwrap();
+    build(root).unwrap().publish(&b).unwrap();
+
+    let budgets = Budgets::new(32 << 20);
+    let open = |path: &Path, standalone: bool| {
+        let mut menu = Launcher::new(&budgets).unwrap();
+        menu.open_library(root);
+        if standalone {
+            menu.progress = Some(crate::launcher::progress::Progress::open(Some(root)));
+        }
+        menu.select(path.to_owned()).unwrap();
+        menu
+    };
+    // Read the actual streak marks presented to the players before any input.
+    let play = |menu: &mut Launcher<'_>, rounds: &[[usize; 2]], score: bool| {
+        let mut run = 0;
+        menu.play(|menu, game, schema| {
+            let mut seats = Seats::<u8>::new(&schema, 2, 0).unwrap();
+            let mut live = Offline::new(game, schema, 2).unwrap();
+            live.progress = menu.local_player().progress;
+            let views = live.game.draw(&[Some(1), Some(2)]).unwrap();
+            let mut marks = [0; 2];
+            for q in &views[0].hud {
+                if let [x, 36, 6, 3] = q.dst {
+                    marks[usize::from(x > 80)] += 1;
+                }
+            }
+            assert_eq!(marks, rounds[run]);
+            if score {
+                seats.hold_pickup();
+                for tick in 1..=180 {
+                    live.advance(
+                        Duration::from_nanos(crate::tick_deadline_ns(tick)),
+                        &mut seats,
+                    )
+                    .unwrap();
+                }
+                assert_eq!(live.game.confirmed_result().unwrap().tick, 179);
+            }
+            run += 1;
+            Ok(run < rounds.len()) // F5 restarts with a fresh installation.
+        })
+        .unwrap();
+        assert_eq!(run, rounds.len());
+    };
+    {
+        let mut menu = open(&a, true);
+        assert!(menu.shows("Profiles  1, 2"));
+        assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
+        play(&mut menu, &[[0, 0], [1, 0]], true);
+    }
+    fs::rename(&a, &moved).unwrap();
+    {
+        let mut menu = open(&moved, true);
+        for id in ["progress", "1", "bind", "2", "done"] {
+            menu.click(id, None);
+        }
+        assert!(menu.shows("Profiles  2, 1"));
+    }
+    let mut menu = open(&moved, true);
+    play(&mut menu, &[[0, 2]], true);
+    play(&mut menu, &[[1, 0]], false); // winner 2 saved, loser 1 explicitly cleared.
+    let mut preview = open(&moved, false);
+    assert!(preview.button("progress").is_none());
+    play(&mut preview, &[[0, 0]], true);
+    menu.click("advanced", None);
+    menu.click("session", Some(&example.join("session.json")));
+    assert!(menu.button("progress").is_none());
+    play(&mut menu, &[[0, 0]], true);
+    let mut original = open(&moved, true);
+    play(&mut original, &[[1, 0]], false);
+    for id in ["back", "manage", "1", "remove_game"] {
+        original.click(id, None);
+    }
+
+    // Copy even after forgetting the original library shortcut.
+    let mut next = open(&b, true);
+    play(&mut next, &[[0, 0]], false);
+    for id in [
+        "progress", "2", "list", "1", "cancel", "1", "confirm", "done",
+    ] {
+        next.click(id, None);
+    }
+    play(&mut open(&b, true), &[[0, 1]], false);
+    for id in ["progress", "2", "reset", "confirm", "done"] {
+        next.click(id, None);
+    }
+    play(&mut open(&b, true), &[[0, 0]], false);
+    play(&mut open(&moved, true), &[[1, 0]], false);
+    original.select(moved.clone()).unwrap();
+    for id in ["progress", "defaults", "confirm", "done"] {
+        original.click(id, None);
+    }
+    play(&mut open(&moved, true), &[[0, 1]], false);
+    let id = crate::files::hash(&fs::read(&moved).unwrap());
+    let damaged = root.join("Nethercore/AX/Progress").join(format!("{id}.2"));
+    fs::write(&damaged, b"incomplete").unwrap();
+    let mut menu = open(&moved, true);
+    play(&mut menu, &[[0, 0]], true);
+    menu.back("");
+    assert!(menu.shows("Invalid progress"));
+    assert_eq!(fs::read(damaged).unwrap(), b"incomplete");
+}
+
+#[test]
 #[ignore = "requires an offscreen GPU adapter"]
 fn room_switch() {
     use super::super::Scene;

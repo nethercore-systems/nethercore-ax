@@ -59,6 +59,16 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         return nil
     end
     local invited = owner ~= 0
+    if state.progress and room.profiles then
+        local request = progress(state.progress, room, slots, line, rows, event, x, y)
+        if event == 'paint' then
+            if message ~= '' then line(nil, message, 225) end
+            line(nil, 'Up / Down   Enter Select   Esc Back', 246)
+            return nil, rows
+        end
+        if request == 'done' then state = {focus='progress'} return nil end
+        return request
+    end
     local game = if state.settings and state.settings.previous then room.lastGame else room.game or (setup and setup.game)
     if state.players and not state.assign then
         local request = players(state.players, room, line, rows, event, x, y)
@@ -375,6 +385,11 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             elseif not setup.custom and #setup.counts > (if networkOnly then 0 else 1) then
                 line('counts', 'Change players on this PC...', 103)
             end
+            if room.profiles and not invited and not networkOnly then
+                local ids = ''
+                for i=1,slots do ids ..= (if i>1 then ', ' else '')..room.profiles[i] end
+                line('progress', if room.progressWarning then 'Local progress...    Unavailable' else 'Local progress...    Profiles  '..ids, 128)
+            end
             widgets.row(rows, 'controls', 'Controls...', 12, 160, 148, 20, 468, 270)
             if windows then widgets.row(rows, 'graphics', 'Graphics...', 164, 160, 148, 20, 468, 270) end
             widgets.row(rows, 'advanced', 'Advanced...', 316, 160, 152, 20, 468, 270)
@@ -545,6 +560,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         end
         return nil
     end
+    if action == 'progress' then state.progress = {} return {progress='show'} end
     if action == 'graphics' then
         local gpu = room.adapter or 0
         state = {graphics=true, focus=gpu, firstAdapter=if gpu == 0 then 1 else (gpu-1)//4*4+1}

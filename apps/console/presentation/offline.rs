@@ -13,6 +13,7 @@ use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 mod tests;
 
 pub(super) struct Offline<'a> {
+    progress: Option<crate::launcher::progress::Sink>,
     sound: Option<crate::audio::Output<'a>>,
     pub(super) reset: bool,
     pub(super) game: Game,
@@ -25,6 +26,7 @@ impl Offline<'_> {
     fn new(game: Game, schema: ActionSchema, slots: usize) -> Result<Self> {
         let history = local_history(&schema, slots, WINDOW)?;
         Ok(Self {
+            progress: None,
             sound: None,
             reset: false,
             game,
@@ -45,7 +47,7 @@ impl Offline<'_> {
             return Ok(wait);
         }
         seats.poll_pads(elapsed.as_nanos() as u64)?;
-        self.game.dispatch_audio(
+        self.game.dispatch_effects(
             elapsed,
             8,
             |frame| self.history.step(frame, &self.schema, seats.row(frame)?),
@@ -53,6 +55,11 @@ impl Offline<'_> {
             |tick| {
                 if let Some(output) = self.sound.as_mut() {
                     output.tick(tick)
+                }
+            },
+            |effect| {
+                if let Some(progress) = &self.progress {
+                    progress.submit(effect);
                 }
             },
         )?;
@@ -76,6 +83,7 @@ pub fn play(
     let seats = Seats::live(&schema, &players, player.controls, true)?;
     let (audio, mut art) = media;
     let mut offline = Offline::new(game, schema, slots)?;
+    offline.progress = player.progress;
     offline.game.set_binding_labels(seats.labels(&players));
     offline.sound = crate::audio::Output::new(
         &audio,

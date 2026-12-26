@@ -6,4 +6,8 @@ Use cart-versioned opaque bytes, not a host inventory schema. Before `init()`, m
 
 Every peer simulates identical staged changes. Rollback discards speculative changes; coalesce writes to one slot at one tick. Only the local owner may publish that slot after confirmation, once even if confirmation repeats. Replay never writes. Preserve the last good store on failed replacement; surface disk errors in the host, not in the simulation. Reset is user-controlled. No ambient file, cross-cart access, cloud sync or fixed four-slot limit.
 
-The linked three-seat model demonstrated wrong-prediction recovery, coalescing, owner-only confirmation and diskless replay. It did not qualify AX network admission, quota, migration, concurrent writers or disk-failure handling. Pin those before a public save API. This does not block #13 or #29, or change #51.
+[Owner decision](https://github.com/nethercore-systems/nethercore-ax/issues/225#issuecomment-8091697011) · Allow 64 KiB per player, up to 1 MiB at 16 players. An absent slot differs from a present, zero-byte string. AX versions its envelope and the game versions its contents. Save and clear requests are explicit during update. There is no automatic save at match end or exit.
+
+Standalone Windows play binds a numbered local profile to the exact ROM digest. Carrying progress to another build requires the player to select and confirm the copy. Each replacement checks the displayed or loaded revision under a lock, including clears. A failed write leaves the previous record intact. The game never observes storage status.
+
+[Local setup and recovery](../console.md#local-progress-on-windows) cover #225. [Multi-host admission and replay](https://github.com/nethercore-systems/nethercore-ax/issues/163) remain open. Current online and recorded sessions start empty and never write profiles.

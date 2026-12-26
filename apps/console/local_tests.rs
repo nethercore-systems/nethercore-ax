@@ -230,6 +230,14 @@ fn at(tick: u64) -> u64 {
 }
 
 impl Seats<u8> {
+    pub(crate) fn hold_pickup(&mut self) {
+        self.inside = true;
+        self.focus(0, true, |_| unreachable!()).unwrap();
+        self.command(0, KeyCode::F8, state(false, false)).unwrap();
+        self.device(1, 1, key(Pressed)).unwrap();
+        self.device(1, 1, mouse(Pressed)).unwrap();
+    }
+
     pub(crate) fn queue_sprint(&mut self) {
         assert!(self.pending.is_empty() && self.samples.is_empty());
         assert_eq!(self.enabled, [false; 2]);

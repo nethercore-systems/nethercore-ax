@@ -18,6 +18,7 @@ use winit::{
 };
 
 pub(crate) struct Playing {
+    warning: Option<crate::launcher::progress::Warning>,
     vm: Rc<HostVm>,
     handler: Function,
     bindings: Bindings,
@@ -33,7 +34,14 @@ pub(crate) struct Playing {
 
 impl Launcher<'_> {
     pub(crate) fn local_player(&self) -> Player<'_> {
-        self.player(self.local_controls(), Some(self.digest), false)
+        let mut player = self.player(self.local_controls(), Some(self.digest), false);
+        if self.preset.is_some()
+            && let Some(progress) = &self.progress
+        {
+            player.progress = progress.sink();
+            player.live.menu.as_mut().unwrap().warning = Some(progress.warning.clone());
+        }
+        player
     }
 
     pub(in crate::launcher) fn player<'a>(
@@ -45,6 +53,7 @@ impl Launcher<'_> {
         let mut player = Player::new(controls, &self.video);
         if let Some(digest) = digest {
             player.live.menu = Some(Box::new(Playing {
+                warning: None,
                 vm: self.vm.clone(),
                 handler: self.handler.clone(),
                 bindings: Bindings {
@@ -112,6 +121,10 @@ impl Playing {
                 self.bindings.view(lua, &p, Some(art))?;
                 p.set("players", self.players.as_slice())?;
                 p.set("message", self.message)?;
+                p.set(
+                    "warning",
+                    self.warning.as_ref().and_then(|w| w.get().copied()),
+                )?;
                 p.set("online", self.online)?;
                 p.set("sound", self.sound)?;
                 p.set("x", x)?;

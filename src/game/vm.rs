@@ -10,7 +10,10 @@ mod hud;
 mod models;
 mod scalar;
 
-use super::{Context, Fault, Game, Motion, Outcome, OutcomeKind, Screen, Sound, View, Viewports};
+use super::{
+    ConfirmedSave, Context, Fault, Game, Motion, Outcome, OutcomeKind, SaveRow, Screen, Sound,
+    View, Viewports,
+};
 use crate::{
     Sample,
     cartridge::scene::{Property, Scene},
@@ -198,6 +201,7 @@ impl Vm {
         scene: Option<&Scene<'_>>,
         rom: Option<&crate::cartridge::Rom<'_>>,
         diagnostics: Option<Diagnostics>,
+        starts: &[Option<(u32, &[u8])>],
     ) -> Result<Self, Fault> {
         let assets = || rom.into_iter().flat_map(|r| r.declarations());
         // The module installs declarations and clip keys. Hierarchy rows
@@ -317,7 +321,7 @@ impl Vm {
             scalar::install(l);
             load(l, c"authority", &wrapper, 0);
             ffi::lua_call(l, 0, 1);
-            push_context(l, context);
+            push_context(l, context, starts);
             if let Some(scene) = scene {
                 push_scene(l, scene);
             } else {
@@ -1025,8 +1029,10 @@ impl Vm {
         &mut self,
         inputs: &[Sample],
         sounds: &mut Vec<Sound>,
+        saves: &mut SaveRow,
     ) -> Result<Option<Outcome>, Fault> {
         let mut outcome = None;
+        let mut copied = Ok(());
         // Per slot: 35 sample table writes (including nested fields) and one result entry.
         self.run("update", 36 * inputs.len() as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.update".as_ptr());
@@ -1064,7 +1070,14 @@ impl Vm {
                 ffi::lua_rawsetfield(l, -2, c"motion".as_ptr());
                 ffi::lua_rawseti(l, -2, (i + 1) as _);
             }
-            guest_call(l, 1, 2);
+            guest_call(l, 1, 3);
+            if ffi::lua_type(l, -1) != ffi::LUA_TNIL {
+                copied = copy_saves(l, inputs.len(), saves);
+                if copied.is_err() {
+                    return;
+                }
+            }
+            ffi::lua_pop(l, 1);
             if ffi::lua_type(l, -1) != ffi::LUA_TNIL {
                 let count = ffi::lua_objlen(l, -1);
                 let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
@@ -1094,7 +1107,51 @@ impl Vm {
                 outcome = Some(read_outcome(l));
             }
         })?;
+        copied?;
         Ok(outcome)
+    }
+}
+
+// Only authority.luau can construct this sparse table. Walk in slot order
+// and copy the final string once, including embedded zeroes and empty strings.
+unsafe fn copy_saves(l: State, slots: usize, row: &mut SaveRow) -> Result<(), Fault> {
+    unsafe {
+        let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
+        let memory = |_| Fault::Host("save history allocation failed".into());
+        row.requests.try_reserve_exact(slots).map_err(memory)?;
+        for slot in 1..=slots {
+            ffi::lua_rawgeti(l, -1, slot as _);
+            let bytes = match ffi::lua_type(l, -1) {
+                ffi::LUA_TNIL => {
+                    ffi::lua_pop(l, 1);
+                    continue;
+                }
+                ffi::LUA_TBOOLEAN => None,
+                ffi::LUA_TSTRING => {
+                    let mut len = 0;
+                    let raw = ffi::lua_tolstring(l, -1, &mut len);
+                    if len > crate::save_slot::SLOT_BYTES {
+                        return Err("save outside slot budget".into());
+                    }
+                    if meter.charge(1 + len.div_ceil(256) as u32).is_err() {
+                        ffi::lua_pushnil(l);
+                        ffi::lua_error(l);
+                    }
+                    let mut bytes = Vec::new();
+                    bytes.try_reserve_exact(len).map_err(memory)?;
+                    bytes.extend_from_slice(std::slice::from_raw_parts(raw.cast(), len));
+                    Some(bytes)
+                }
+                _ => return Err("invalid save request".into()),
+            };
+            row.requests.push(ConfirmedSave {
+                tick: row.tick,
+                slot: slot as u8,
+                bytes,
+            });
+            ffi::lua_pop(l, 1);
+        }
+        Ok(())
     }
 }
 
@@ -1167,10 +1224,10 @@ unsafe fn push_scene(l: State, scene: &Scene<'_>) {
     }
 }
 
-unsafe fn push_context(l: State, ctx: &Context) {
+unsafe fn push_context(l: State, ctx: &Context, starts: &[Option<(u32, &[u8])>]) {
     unsafe {
         let players = ctx.teams.len() as i32;
-        ffi::lua_createtable(l, 0, 7);
+        ffi::lua_createtable(l, 0, 8);
         int_field(l, c"player_count", players);
         int_field(l, c"version", ctx.version.into());
         int_field(l, c"seed", ctx.seed.into());
@@ -1190,6 +1247,14 @@ unsafe fn push_context(l: State, ctx: &Context) {
             }
         }
         ffi::lua_rawsetfield(l, -2, c"teams".as_ptr());
+        ffi::lua_createtable(l, players, 0);
+        for (i, start) in starts.iter().enumerate() {
+            if let Some((_, bytes)) = start {
+                ffi::lua_pushlstring(l, bytes.as_ptr().cast(), bytes.len());
+                ffi::lua_rawseti(l, -2, (i + 1) as _);
+            }
+        }
+        ffi::lua_rawsetfield(l, -2, c"starting_saves".as_ptr());
         ffi::lua_createtable(l, 0, ctx.params.len() as i32);
         for (key, value) in &ctx.params {
             ffi::lua_pushlstring(l, key.as_ptr().cast(), key.len());
@@ -1263,12 +1328,16 @@ return {
     end
 }"#;
         let diagnostics = Diagnostics::default();
-        let mut local = Vm::new(source, &context, None, None, Some(diagnostics.clone()))?;
-        let mut ordinary = Vm::new(source, &context, None, None, None)?;
+        let mut local = Vm::new(source, &context, None, None, Some(diagnostics.clone()), &[])?;
+        let mut ordinary = Vm::new(source, &context, None, None, None, &[])?;
         let initial = local.save();
         for vm in [&mut local, &mut ordinary] {
             vm.draw(None, &[], Screen::HEADLESS, &[])?;
-            vm.update(&[Sample::default()], &mut Vec::new())?;
+            vm.update(
+                &[Sample::default()],
+                &mut Vec::new(),
+                &mut SaveRow::default(),
+            )?;
         }
         assert_eq!(local.requested_bytes(), ordinary.requested_bytes());
         assert!(diagnostics.take().is_none());
@@ -1281,7 +1350,11 @@ return {
             local.restore(&initial)?;
             local.draw(None, &[], Screen::HEADLESS, &[])?;
             assert!(diagnostics.take().is_none());
-            local.update(&[Sample::default()], &mut Vec::new())?;
+            local.update(
+                &[Sample::default()],
+                &mut Vec::new(),
+                &mut SaveRow::default(),
+            )?;
         }
         Ok(())
     }
@@ -1302,6 +1375,7 @@ return {
             None,
             None,
             None,
+            &[],
         )?;
         for (phase, units) in [
             ("load", 10_000),
