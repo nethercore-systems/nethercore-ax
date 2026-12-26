@@ -2052,7 +2052,7 @@ impl<'a> Scene<'a> {
                     json!({"local":view.local_lights.len(), "assignments":entries, "peak":peak})
                 })
                 .collect::<Vec<_>>();
-            metrics["clusters"] = json!({"bytes":cluster_bytes, "build_ns":plan.cluster_build.as_nanos(), "views":usage});
+            metrics["clusters"] = json!({"bytes":stats.cluster_bytes, "build_ns":plan.cluster_build.as_nanos(), "views":usage});
         }
         if quads != 0 {
             metrics["hud"] = json!({"batches":batches,"instance_bytes":hud.bytes(),"planned_bytes":hud.planned_bytes(),"texture_upload":install,
@@ -3830,12 +3830,16 @@ fn retained_installation() {
                 .to_vec();
             view.shadows[0] = Some(ax_graphics::ShadowLight::Spot(0));
             view.shadows[1] = Some(ax_graphics::ShadowLight::Spot(1));
-            lit.views[1].meshes.clear();
+            // Both cameras build the clusters. Only the first needs them on the GPU.
+            lit.views[1].meshes = vec![lit.views[0].meshes[4]];
+            lit.views[1].local_lights = lit.views[0].local_lights.clone();
             scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
             let split = proof.artifacts.pop().unwrap();
             let frame = &split["frame"];
             assert_eq!(frame["shadows"]["passes"], 2);
-            assert_eq!(frame["instances"], 5);
+            assert_eq!(frame["clusters"]["views"][1]["local"], 2);
+            assert_eq!(frame["clusters"]["bytes"], Clusters::bytes(2));
+            assert_eq!(frame["instances"], 6);
             assert_eq!(frame["uploaded_instances"], 4);
             assert_eq!(frame["shadow_draws"], 3);
             assert_eq!(frame["indexed_draws"], 4);
@@ -3850,8 +3854,14 @@ fn retained_installation() {
             assert_eq!(frame["indexed_draws"], 0);
             assert_eq!(frame["view_uploads"], 0);
             assert_eq!(frame["shadows"]["passes"], 0);
+            assert_eq!(frame["clusters"]["bytes"], 0);
+            assert_eq!(
+                frame["clusters"]["views"],
+                split["frame"]["clusters"]["views"]
+            );
             assert_eq!(frame["frame_upload_bytes"], 0);
             lit.views[0].meshes.clear();
+            lit.views[1].meshes.clear();
             scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
             let empty = proof.artifacts.pop().unwrap();
             assert_eq!(hidden["sha256"], empty["sha256"]);

@@ -1060,6 +1060,7 @@ struct Layer<'a> {
 pub struct MeshStats {
     pub uploaded_instances: usize,
     pub upload_bytes: usize,
+    pub cluster_bytes: usize,
     pub palette_bytes: usize,
     pub shadow_bytes: usize,
     pub shadow_draws: usize,
@@ -1076,6 +1077,7 @@ impl std::ops::AddAssign for MeshStats {
     fn add_assign(&mut self, pass: Self) {
         self.uploaded_instances += pass.uploaded_instances;
         self.upload_bytes += pass.upload_bytes;
+        self.cluster_bytes += pass.cluster_bytes;
         self.palette_bytes += pass.palette_bytes;
         self.shadow_bytes += pass.shadow_bytes;
         self.shadow_draws += pass.shadow_draws;
@@ -1313,6 +1315,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         };
         if !data.is_empty() {
             self.stats.upload_bytes += size_of_val(data);
+            self.stats.cluster_bytes += size_of_val(lights);
             self.clusters = Some(buffer(
                 self.device,
                 "light data",
