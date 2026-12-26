@@ -1047,6 +1047,76 @@ fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
 }
 
 #[test]
+fn a_two_player_mouse_binding_must_still_have_a_route_at_five() {
+    let layout = focused().layout;
+    let defaults = Profile::default();
+    let p2 = Target { seat: 1, action: 0 };
+    assert_eq!(
+        layout.controls(p2).unwrap(),
+        [Control::Mouse(1), Control::Pad(0)]
+    );
+    let (mouse_only, _) = defaults.edit(&layout, p2, 1, None).unwrap();
+    let two = Layout::for_play(&layout.schema, 2, &mouse_only).unwrap();
+    assert_eq!(two.controls(p2).unwrap(), [Control::Mouse(1)]);
+    assert!(matches!(Layout::for_play(&layout.schema, 5, &mouse_only),
+        Err(e) if e.reason == "local_controls"));
+    Layout::for_play(&ActionSchema::new(&[]).unwrap(), 5, &defaults).unwrap();
+}
+
+#[test]
+fn fifth_player_shares_a_console_with_four_pads() {
+    use ax_core::input::Action;
+    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+    let schema = ActionSchema::new(&["hit", "tag"].map(|name| Action {
+        name,
+        kind: ActionKind::Button,
+    }))
+    .unwrap();
+    let mut s = Seats::<u8>::new(&schema, 5, 0).unwrap();
+    assert_eq!(s.layout.pad_order().collect::<Vec<_>>(), [1, 2, 3, 4]);
+    assert_eq!(s.layout.device_label(0), "Keys+mouse");
+    assert!(
+        s.layout
+            .legend(0)
+            .all(|(_, controls, _)| !controls.contains("Pad"))
+    );
+    s.focus(0, true, |_| unreachable!()).unwrap();
+    s.command(0, KeyCode::F8, state(false, false)).unwrap();
+    s.inside = true;
+    for seat in 1..5 {
+        s.pad_report(0, seat, Some(GamepadReading::default()))
+            .unwrap();
+    }
+    for seat in 1..5 {
+        s.pad_report(
+            1,
+            seat,
+            Some(GamepadReading {
+                Buttons: GamepadButtons::A,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    }
+    s.device(2, 1, key(Pressed)).unwrap();
+    s.device(3, 2, mouse(Pressed)).unwrap();
+    let samples = s.row(0).unwrap();
+    assert_eq!(
+        samples.iter().map(|v| v.buttons.held).collect::<Vec<_>>(),
+        [3, 1, 1, 1, 1]
+    );
+    assert!(matches!(Seats::<u8>::new(&schema, 6, 0), Err(e) if e.reason == "local_capacity"));
+
+    let trigger = ActionSchema::new(&[Action {
+        name: "gas",
+        kind: ActionKind::Scalar,
+    }])
+    .unwrap();
+    Seats::<u8>::new(&trigger, 4, 0).unwrap();
+    assert!(matches!(Seats::<u8>::new(&trigger, 5, 0), Err(e) if e.reason == "local_capacity"));
+}
+
+#[test]
 fn four_players_lose_and_regain_only_their_own_controls() {
     use ActionKind::*;
     use ax_core::input::Action;

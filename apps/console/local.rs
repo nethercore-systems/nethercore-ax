@@ -178,7 +178,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         if !profile.valid(cart) {
             return Err(Failure::host("binding_failed", "inputs"));
         }
-        let layout = Layout::with_profile(cart, slots, profile);
+        let layout = Layout::for_play(cart, slots, profile)?;
         let samplers = (0..slots)
             .map(|seat| {
                 ActionSampler::new(

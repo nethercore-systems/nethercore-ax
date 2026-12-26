@@ -69,13 +69,36 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    // Controls may show an incomplete mapping so a player can repair it.
+    // Admission and device setup must agree on what can actually be played.
+    pub fn for_play(schema: &ActionSchema, slots: usize, profile: &Profile) -> crate::Result<Self> {
+        if slots > crate::input::local_limit(schema) {
+            return Err(crate::input::local_capacity());
+        }
+        let layout = Self::with_profile(schema, slots, profile);
+        if slots > crate::input::GAMEPADS && !schema.declarations().is_empty() {
+            // The split mouse no longer belongs to P2. Check the actual
+            // routes, since a smaller group's profile can now leave a seat
+            // empty even though it doesn't require a pad.
+            if !(0..slots).any(|seat| layout.desktop(seat))
+                || (0..slots).any(|seat| layout.bindings(seat, false).is_empty())
+            {
+                return Err(crate::Failure::input("local_controls", "seats"));
+            }
+        }
+        Ok(layout)
+    }
+
     pub fn with_profile(schema: &ActionSchema, slots: usize, profile: &Profile) -> Self {
         let actions = schema.declarations();
         let count = |kind| actions.iter().filter(|(_, k)| *k == kind).count();
         let buttons = count(ActionKind::Button);
         let vectors = count(ActionKind::Vector);
         let single = buttons == 1 && actions.len() == 1;
-        let split = slots >= 2 && actions.len() == buttons && (1..=MOUSE.len()).contains(&buttons);
+        // With four pads and a fifth player, leave the whole desktop together.
+        let split = (2..=crate::input::GAMEPADS).contains(&slots)
+            && actions.len() == buttons
+            && (1..=MOUSE.len()).contains(&buttons);
         let mut sets: Vec<_> = (0..slots)
             .map(|seat| {
                 (0..buttons)
@@ -128,7 +151,7 @@ impl Layout {
         if count(ActionKind::Scalar) > 0 {
             parts.push("pad triggers".into());
         }
-        Self {
+        let mut layout = Self {
             schema: schema.clone(),
             single: single && !profile.changed(0) && !profile.changed(1),
             transfer: single && split && sets[1][0].contains(&Control::Mouse(1)),
@@ -140,7 +163,17 @@ impl Layout {
             sets,
             displaced,
             summary: parts.join(" "),
+        };
+        // Only expose effective bindings. A pad alternative saved for a
+        // smaller gathering stays in the profile when all pads are taken.
+        if slots > crate::input::GAMEPADS
+            && let Some(seat) = (0..slots).rev().find(|&s| layout.desktop(s))
+        {
+            for row in &mut layout.sets[seat] {
+                row.retain(|c| !matches!(c, Control::Pad(_)));
+            }
         }
+        layout
     }
 
     pub fn controls(&self, row: Target) -> Option<&[Control]> {
@@ -176,9 +209,12 @@ impl Layout {
     }
 
     pub fn pad_order(&self) -> impl Iterator<Item = usize> + '_ {
-        [false, true].into_iter().flat_map(move |desktop| {
-            (0..self.sets.len()).filter(move |&seat| self.desktop(seat) == desktop)
-        })
+        [false, true]
+            .into_iter()
+            .flat_map(move |desktop| {
+                (0..self.sets.len()).filter(move |&seat| self.desktop(seat) == desktop)
+            })
+            .take(crate::input::GAMEPADS)
     }
 
     pub fn keyboard_enabled(&self) -> bool {
@@ -251,13 +287,17 @@ impl Layout {
         let mouse = (seat == 0 && self.deltas)
             || set.iter().flatten().any(|c| matches!(c, Control::Mouse(_)));
         let desktop = match (keys, mouse) {
-            (true, true) => "Keys+mouse / ",
-            (true, false) => "Keys / ",
-            (false, true) => "Mouse / ",
+            (true, true) => "Keys+mouse",
+            (true, false) => "Keys",
+            (false, true) => "Mouse",
             _ => "",
         };
-        let pad = self.pad_order().position(|i| i == seat).unwrap() + 1;
-        format!("{desktop}Pad {pad}")
+        match self.pad_order().position(|i| i == seat) {
+            Some(i) if desktop.is_empty() => format!("Pad {}", i + 1),
+            Some(i) => format!("{desktop} / Pad {}", i + 1),
+            None if desktop.is_empty() => "No device".into(),
+            None => desktop.into(),
+        }
     }
 
     pub fn legend(
@@ -291,6 +331,9 @@ impl Layout {
                     }
                 }
                 ActionKind::Scalar => ["Pad LT", "Pad RT"][i].into(),
+                ActionKind::Vector if seat == 0 && !self.pad_order().any(|s| s == seat) => {
+                    direction_label(i)
+                }
                 ActionKind::Vector => {
                     let stick = format!("Pad {} stick", ["L", "R"][i]);
                     if seat == 0 {

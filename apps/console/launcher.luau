@@ -97,6 +97,9 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             localCount += 1
         end
     end
+    local localLimit = setup and setup.localLimit
+    local networkOnly = localLimit and slots > localLimit
+    local minimum = if localLimit then (slots + localLimit - 1) // localLimit else 0
     local function profile(count)
         local name = room.names[1]
         if count == 1 then return if name == '' then 'Set your name...' else 'Name   '..name end
@@ -113,7 +116,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             local p = room.controls[i]
             if p <= slots and (state.guide == 'local' or owners[p] == owner) then here[#here+1] = p end
         end
-        local request = controls(state, room.bindings, here, slots>1 and localCount>0, line, rows, event, x, y)
+        local request = controls(state, room.bindings, here, slots>1 and localCount>0 and not networkOnly, line, rows, event, x, y)
         if event == 'paint' then
             if message ~= '' then line(nil, message, 225) end
             if not room.bindings.listening then line(nil, 'Up / Down   Enter Select   Esc Back', 246) end
@@ -278,16 +281,26 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         local used = {}
         for i = 1, slots do
             local id = state.party[i]
-            used[id] = true
+            used[id] = (used[id] or 0) + 1
             local side = 'Console '..(id+1)..(if id == owner then ' (here)' else '')
             widgets.row(rows, i, 'Seat '..i..'   '..side, 12+(i-1)//8*228, 26+(i-1)%8*22, 224, 20, 468, 270)
         end
-        local valid = true
-        for i = 0, state.count-1 do if not used[i] then valid = false end end
-        if valid then
-            line('apply', 'Apply seats    Esc cancels', 204)
+        local warning, needsKeyboard
+        for i = 0, state.count-1 do
+            if not used[i] then warning = 'Each Console needs at least one seat.'
+            elseif used[i] > localLimit then
+                warning = 'Console '..(i+1)..' needs fewer seats. Maximum '..localLimit..'.'
+                break
+            elseif used[i] == 5 then
+                needsKeyboard = true
+            end
+        end
+        if warning then
+            line(nil, warning, 204)
+        elseif needsKeyboard then
+            line('apply', 'Apply seats    5 players need keyboard/mouse and pads', 204)
         else
-            line(nil, 'Each Console needs at least one seat.', 204)
+            line('apply', 'Apply seats    Esc cancels', 204)
         end
     elseif selected then
         line(nil, selected, 4)
@@ -335,6 +348,10 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         else
             if invited then
                 line(nil, players..'    Seed '..game.seed, 27)
+            elseif networkOnly then
+                line(nil, players..'    Minimum '..minimum..' consoles', 27)
+            elseif slots == 5 then
+                line(nil, players..'    Requires keyboard/mouse and pads', 27)
             else
                 line(nil, players..' on this PC'..(if setup.custom then '    Custom session' else ''), 27)
             end
@@ -344,7 +361,9 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
                 else
                     line('join', 'Join as Console '..(owner+1)..' of '..consoles, 53)
                 end
-                line('play', 'Play locally', 78)
+                if not networkOnly then line('play', 'Play locally', 78) end
+            elseif networkOnly then
+                line('friends', 'Play with friends...', 53)
             else
                 line('play', 'Play locally', 53)
                 if not invited and (slots >= 2 or setup.multiplayer) then line('friends', 'Play with friends...', 78) end
@@ -352,7 +371,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             if invited then
                 line('settings', match, 103)
                 if slots > 2 then line('party', 'Network seats    '..consoles..' consoles    Here: '..localSeats, 128) end
-            elseif not setup.custom and #setup.counts > 1 then
+            elseif not setup.custom and #setup.counts > (if networkOnly then 0 else 1) then
                 line('counts', 'Change players on this PC...', 103)
             end
             widgets.row(rows, 'controls', 'Controls...', 12, 160, 148, 20, 468, 270)
@@ -518,7 +537,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             state = {focus='party', friends=state.friends, advanced=state.advanced}
             return seats
         elseif action == 'count' then
-            state.count = if state.count == slots then 2 else state.count+1
+            state.count = if state.count == slots then (if minimum > 2 then minimum else 2) else state.count+1
             for i = 1, slots do state.party[i] = (i-1)*state.count // slots end
         else
             state.party[action] = (state.party[action]+1) % state.count
@@ -540,7 +559,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         state = {friends=true}
         return if slots == 1 then 'multiplayer' else nil
     end
-    if action == 'controls' then return showControls((invited or state.friends) and localCount > 0) end
+    if action == 'controls' then return showControls((networkOnly or invited or state.friends) and localCount > 0) end
     if action == 'return' then
         if state.friends then return 'lan_leave' end
         state = {focus='advanced'}

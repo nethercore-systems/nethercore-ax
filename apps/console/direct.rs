@@ -305,6 +305,9 @@ pub(super) fn prepare<'a>(
         return Err(Failure::input("changed_rom", "rom"));
     }
 
+    if let Some((owners, _)) = seats {
+        check_seats(owners, &setup)?;
+    }
     let (ticks, samples) = if let Some((schema, bytes)) = recording {
         let source = input::schema_bytes(schema, setup.schema())?;
         let width = locals.as_ref().map_or(1, Vec::len);
@@ -579,27 +582,41 @@ impl Inputs<'_> {
 // every process the same socket order without putting addresses in the ROM.
 fn seat_owners(list: &str, count: usize) -> Result<Vec<u8>> {
     let invalid = || {
-        usage("Use one owner per slot, numbered consecutively from 0, with at least two owners.")
+        usage(
+            "Use consecutive Console numbers from 0, at least two Consoles and at most five players per Console.",
+        )
     };
     let owners: Vec<_> = list
         .split(',')
         .take(count + 1)
         .map(|v| v.parse::<u8>().map_err(|_| invalid()))
         .collect::<Result<_>>()?;
-    if !valid_owners(&owners, count) {
+    if !valid_owners(&owners, count, input::MAX_LOCAL) {
         return Err(invalid());
     }
     Ok(owners)
 }
 
-pub(super) fn valid_owners(owners: &[u8], count: usize) -> bool {
+pub(super) fn valid_owners(owners: &[u8], count: usize, limit: usize) -> bool {
     let Some(&last) = owners.iter().max() else {
         return false;
     };
     owners.len() == count
         && last > 0
         && usize::from(last) < count
-        && (0..=last).all(|peer| owners.contains(&peer))
+        && (0..=last)
+            .all(|peer| (1..=limit).contains(&owners.iter().filter(|&&id| id == peer).count()))
+}
+
+fn check_seats(owners: &[u8], installation: &Installation<'_>) -> Result<()> {
+    if !valid_owners(
+        owners,
+        installation.slot_count(),
+        input::local_limit(installation.schema()),
+    ) {
+        return Err(input::local_capacity());
+    }
+    Ok(())
 }
 
 pub(super) fn local_seats(ids: &[u8], owner: u8) -> Vec<u8> {
@@ -810,6 +827,13 @@ pub(super) fn execute<'a>(
             locals = local_list
                 .map(|list| input::local_slots(list, context.teams.len()))
                 .transpose()?;
+            if owners.is_none() {
+                // The two-peer shorthand assigns every other slot to the other Console.
+                let here = locals.as_ref().map_or(1, Vec::len);
+                if here.max(context.teams.len() - here) > input::MAX_LOCAL {
+                    return Err(input::local_capacity());
+                }
+            }
             let wire = Wire::open(dir, remotes, port, host, join)?;
             (wire, load(budgets, files::open(path, "rom")?, &context)?)
         };
@@ -874,7 +898,7 @@ pub(super) struct Round<'a> {
 }
 #[cfg(windows)]
 impl Round<'_> {
-    pub(super) fn live_layout(&self) -> Option<(&[u8; 32], &crate::ActionSchema)> {
+    pub(super) fn live_layout(&self) -> Option<(&[u8; 32], &crate::ActionSchema, usize)> {
         self.samples.is_empty().then(|| {
             (
                 self.installation
@@ -882,6 +906,7 @@ impl Round<'_> {
                     .try_into()
                     .expect("ROM digest"),
                 self.installation.schema(),
+                self.locals.as_ref().map_or(1, Vec::len),
             )
         })
     }
@@ -957,6 +982,7 @@ fn play<'a>(
             })
             .collect()
     });
+    check_seats(&owners, &installation)?;
     let seats: Vec<_> = (1..=count as u8).zip(owners).collect();
     let setup = installation
         .bind(&seats, wire.local, build.local)

@@ -89,13 +89,14 @@ impl Preset {
         self.counts.iter().find(|[n, _]| *n > 1).map(|pair| pair[1])
     }
 
-    pub fn show(&self, info: &Table) -> mlua::Result<()> {
+    pub fn show(&self, info: &Table, local_limit: usize) -> mlua::Result<()> {
         info.set("modes", self.modes.as_slice())?;
         info.set("starts", self.starts.as_slice())?;
         info.set("mode", self.current + 1)?;
         info.set("layouts", self.layouts.as_slice())?;
         info.set("layout", self.index - self.starts[self.current] + 1)?;
-        info.set("counts", self.counts.as_slice())?;
+        let end = self.counts.partition_point(|[n, _]| *n <= local_limit);
+        info.set("counts", &self.counts[..end])?;
         info.set("multiplayer", self.multiplayer().is_some())
     }
 }

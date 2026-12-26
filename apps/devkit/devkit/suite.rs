@@ -803,6 +803,33 @@ fn watch_difference(original: &[u8], other: &[u8], replay: &Replay) -> Option<St
     None
 }
 
+// Each group can independently choose shared or split. The detailed costs
+// cover the last display, so validate the complete roster before reporting it.
+fn first_screen(limits: &Value, slots: usize) -> Option<(usize, usize)> {
+    let groups = limits["draw_groups"].as_array()?;
+    let costs = limits["draw_breakdown"].as_array()?;
+    if limits["draw_tick"] != 0
+        || groups.len() != slots.div_ceil(launch::GAMEPADS)
+        || groups.last()?["views"] != costs.len()
+        || costs.iter().any(|v| v["complete"] != true)
+    {
+        return None;
+    }
+    let mut total = 0;
+    for (index, group) in groups.iter().enumerate() {
+        let start = index * launch::GAMEPADS;
+        let end = (start + launch::GAMEPADS).min(slots);
+        let views = usize::try_from(group["views"].as_u64()?).ok()?;
+        if group["slots"] != json!((start + 1..=end).collect::<Vec<_>>())
+            || (views != 1 && views != end - start)
+        {
+            return None;
+        }
+        total += views;
+    }
+    Some((total, groups.len()))
+}
+
 pub fn execute(
     run: &mut Run,
     tests: &Tests,
@@ -1143,12 +1170,8 @@ pub fn execute(
                 && id["required"] == json!(["cpu_game"])
                 && id["effective"] == id["required"];
             if check_draw && completed {
-                let limits = &report["limits"];
-                let views = limits["draw_breakdown"].as_array().ok_or_else(invalid)?;
-                complete &= limits["draw_tick"] == 0
-                    && (views.len() == 1 || views.len() == case.held.len())
-                    && views.iter().all(|v| v["complete"] == true);
-                checked_views = Some(views.len());
+                checked_views = first_screen(&report["limits"], case.held.len());
+                complete &= checked_views.is_some();
             }
             let passed = status.success()
                 && report["exit"] == 0
@@ -1342,9 +1365,14 @@ pub fn execute(
         writeln!(out, "{}: {rollback}", case.name).map_err(output)?;
         run.summary
             .push_str(&format!("{} passed\n{rollback}\n", case.name));
-        let summary = if let Some(count) = checked_views {
+        let summary = if let Some((count, groups)) = checked_views {
             let unit = if count == 1 { "view" } else { "views" };
-            format!("Checked draw tick 0 after confirmation for {count} {unit}.")
+            let across = if groups > 1 {
+                format!(" across {groups} groups")
+            } else {
+                String::new()
+            };
+            format!("Checked draw tick 0 after confirmation for {count} {unit}{across}.")
         } else if let Some(pictures) = &pictures
             && !matches!(passes[0], Some(Pass::Replay))
         {

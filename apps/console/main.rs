@@ -557,12 +557,19 @@ impl<'a> Run<'a> {
                 self.identity["local_slots"] = json!(seats);
             }
             seats.into_iter().map(Some).collect()
-        } else if recording.is_some() {
-            // A scheduled remote input changes delivery only. All players
-            // are still present on the default replay screen.
-            (1..=slots as u8).map(Some).collect()
         } else {
-            history.local_slots().map(Some).collect()
+            // A scheduled input only changes delivery. Preview one display,
+            // while device capture and the first-screen check need every seat.
+            let count = if split || check_draw {
+                slots
+            } else {
+                slots.min(input::GAMEPADS)
+            };
+            let ids = 1..=count as u8;
+            if view && count < slots {
+                self.identity["local_slots"] = json!(ids.clone().collect::<Vec<_>>());
+            }
+            ids.map(Some).collect()
         };
         let delivery = if split {
             Delivery::Live
@@ -1007,11 +1014,18 @@ impl<'a> Run<'a> {
             if let Some(Render::Smoke(slots, budgets)) = &render
                 && self.last_confirmed.is_some()
             {
-                drop(
-                    saved
-                        .record(game, 0, slots, Screen::HEADLESS, budgets)
-                        .map_err(|e| e.at(0))?,
-                );
+                // Reuse the same confirmed image for every couch. Drop each
+                // recording before drawing the next display.
+                self.limits["draw_groups"] = json!([]);
+                let groups = self.limits["draw_groups"].as_array_mut().unwrap();
+                for group in slots.chunks(input::GAMEPADS) {
+                    let draw = saved.record(game, 0, group, Screen::HEADLESS, budgets);
+                    groups.push(json!({
+                        "slots": group,
+                        "views": draw.as_ref().ok().map(|(views, _)| views.len()),
+                    }));
+                    drop(draw.map_err(|e| e.at(0))?);
+                }
                 self.limits["draw_tick"] = json!(0);
                 render = None;
             }
@@ -1282,7 +1296,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
 
 const VIEW_ARGS: &str = " ROM --session FILE --ticks N INPUT [--paced] [--spectator | --local-slots LIST] [--size WxH] [--fit] --out NEW_DIR";
 const VIEW_HELP: &str = "INPUT is --neutral or --input-schema FILE --inputs FILE.
-Use --local-slots 1,3 to preview just those seats. Supply all players' inputs.
+Preview the first four seats by default. Use --local-slots 1,3 to select seats. Supply all players' inputs.
 Try --size 1001x607. Use --fit for fractional scaling instead of the default integer fit.
 Draw edge markers before ax.canvas and fitted labels after it.
 Use ax.canvas(w,h, \"uniform\") for equal HUD scales across local views.";
@@ -1419,6 +1433,7 @@ fn main() -> ExitCode {
                         | "tracker_decode"
                         | "invalid_capture"
                         | "invalid_roster"
+                        | "local_capacity"
                         | "unsafe_path"
                 ) || launch::replay_diagnostic(e.reason)
                     || (e.reason == "watchdog" || e.reason == "memory_budget" && e.phase == "load")

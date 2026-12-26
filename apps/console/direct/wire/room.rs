@@ -126,12 +126,13 @@ impl Game {
         context: &Context,
         owners: &[u8],
     ) -> Result<(Self, Installation<'a>)> {
-        if !direct::valid_owners(owners, context.teams.len()) {
+        if !direct::valid_owners(owners, context.teams.len(), crate::input::MAX_LOCAL) {
             return Err(invalid());
         }
         let rom = package(storage, file)?;
         let installation =
             Installation::staged(budgets, &rom, context).map_err(direct::admission)?;
+        direct::check_seats(owners, &installation)?;
         let game = Self {
             title: title(&installation).unwrap_or_else(|| context.mode.clone()),
             context: installation.context().clone(),
@@ -182,6 +183,7 @@ impl Preview {
         }
         let installation =
             Installation::staged(budgets, bytes, &self.context).map_err(direct::admission)?;
+        direct::check_seats(&self.owners, &installation)?;
         // A declared title always wins. For untitled builds the host's
         // display label is advisory and never used to identify or open a file.
         if installation.rom_sha256() != self.digest
@@ -539,7 +541,7 @@ impl Invite {
                 .params
                 .keys()
                 .any(|key| !ax_core::cartridge::valid_id(key))
-            || !direct::valid_owners(&owners, context.teams.len())
+            || !direct::valid_owners(&owners, context.teams.len(), crate::input::MAX_LOCAL)
             || !owners.contains(&owner)
             || title.trim().is_empty()
             || title.chars().count() > 48

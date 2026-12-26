@@ -461,6 +461,8 @@ impl<'a> Launcher<'a> {
             Some((&game.owners, 0)),
         )
         .map_err(|e| message(&e))?;
+        let pending = self.stage_round(round, None).map_err(|e| message(&e))?;
+        let l = &mut self.lobby;
         let (host, listener) = match &l.host {
             Some(h) if !h.expired() => (
                 h.clone(),
@@ -487,7 +489,7 @@ impl<'a> Launcher<'a> {
         l.host = Some(host);
         l.offering = Some(game);
         l.page = Page::Sharing(0);
-        self.pending = Some((round, None));
+        self.pending = Some(pending);
         self.waiting = true;
         Ok(())
     }
@@ -581,18 +583,22 @@ impl<'a> Launcher<'a> {
             Notice::Saved(Some(game)) => self.remember(game),
             Notice::Saved(None) => self.library_warning = Some(super::library::NOT_SAVED),
             Notice::Admit(preview, rom) => {
-                match preview.admit(self.budgets, &rom).and_then(|installation| {
-                    direct::prepare(
-                        installation,
-                        None,
-                        None,
-                        preview.digest,
-                        Some((&preview.owners, preview.owner)),
-                    )
-                }) {
-                    Ok(round) => {
-                        self.pending = Some((round, None));
-                        let _ = task.reply.send(Reply::Ready {
+                match preview
+                    .admit(self.budgets, &rom)
+                    .and_then(|installation| {
+                        direct::prepare(
+                            installation,
+                            None,
+                            None,
+                            preview.digest,
+                            Some((&preview.owners, preview.owner)),
+                        )
+                    })
+                    .and_then(|round| self.stage_round(round, None))
+                {
+                    Ok(pending) => {
+                        self.pending = Some(pending);
+                        let _ = self.lobby.task.as_ref()?.reply.send(Reply::Ready {
                             save: self.lobby.save,
                         });
                     }
@@ -689,6 +695,59 @@ fn cancelled_worker_holds_the_candidate_until_it_exits() {
     drop(last);
     assert_eq!(storage.usage().live, 0);
     assert_eq!(storage.usage().peak, 2 * MAX);
+}
+
+#[test]
+fn a_room_needing_five_pads_stops_before_the_invite() {
+    use crate::local::{Layout, Profile, Target};
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    std::fs::write(
+        project.join("ax.toml"),
+        "entry='main.luau'\ncontract=1\nactions=[['fire','button']]\n[modes]\narena=[[6]]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("main.luau"),
+        "return {init=function() end,update=function() end,draw=function() end}",
+    )
+    .unwrap();
+    let rom = project.join("arena.axrom");
+    ax_core::cartridge::export::build(project)
+        .unwrap()
+        .publish(&rom)
+        .unwrap();
+    let budgets = crate::Budgets::new(32 << 20);
+    let mut host = Launcher::new(&budgets).unwrap();
+    host.open_library(home.path());
+    host.select(rom).unwrap();
+    host.owners = vec![0, 0, 0, 0, 0, 1];
+    host.lobby.addresses = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    let schema = host.schema().unwrap();
+    let profile = Profile::default();
+    let layout = Layout::with_profile(&schema, 5, &profile);
+    // Remove Space. The pad binding still applies when this profile is reloaded.
+    let (changed, _) = profile
+        .edit(&layout, Target { seat: 0, action: 0 }, 0, None)
+        .unwrap();
+    host.library
+        .as_ref()
+        .unwrap()
+        .save_controls(&host.digest, &changed)
+        .unwrap();
+    assert!(host.offer(false).unwrap_err().contains("Controls"));
+    assert!(host.pending.is_none() && host.lobby.host.is_none() && !host.waiting);
+
+    host.library
+        .as_ref()
+        .unwrap()
+        .save_controls(&host.digest, &profile)
+        .unwrap();
+    host.offer(false).unwrap();
+    assert!(host.pending.is_some() && host.waiting);
+    host.end_offer("");
 }
 
 // Use the actual launcher actions and sockets, substituting an in-memory
@@ -888,11 +947,7 @@ fn invite_again_after_decline_and_file_replacement() {
         }
         assert_eq!(poll(&mut host, &mut guest, false), yes);
         if yes {
-            let changed = |m: &Launcher<'_>| {
-                m.peer_controls(&m.pending.as_ref().unwrap().0)
-                    .profile
-                    .changed(0)
-            };
+            let changed = |m: &Launcher<'_>| m.pending.as_ref().unwrap().profile.changed(0);
             assert!(!changed(&host));
             assert_eq!(changed(&guest), first == Some(digest));
         }

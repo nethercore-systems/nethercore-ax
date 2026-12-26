@@ -248,10 +248,18 @@ pub struct Launcher<'a> {
     #[cfg(windows)]
     budgets: &'a Budgets,
     #[cfg(windows)]
-    pending: Option<(super::direct::Round<'a>, Option<Reservation<'a>>)>,
+    pending: Option<Pending<'a>>,
     #[cfg(windows)]
     pub connection: Option<super::direct::Wire>,
 }
+
+#[cfg(windows)]
+struct Pending<'a> {
+    round: super::direct::Round<'a>,
+    profile: crate::local::Profile,
+    _charge: Option<Reservation<'a>>,
+}
+
 impl<'a> Launcher<'a> {
     pub fn new(budgets: &'a Budgets) -> Result<Self> {
         let (vm, handler) = HostVm::system(SOURCE).map_err(|_| "system")?;
@@ -408,8 +416,7 @@ impl<'a> Launcher<'a> {
         if self.setup.is_none() {
             self.bindings.profile = self.load_profile(&self.digest, &schema);
         }
-        #[cfg(not(windows))]
-        let _ = schema;
+        let local_limit = input::local_limit(&schema);
         let ctx = self
             .slot
             .installed()
@@ -422,8 +429,9 @@ impl<'a> Launcher<'a> {
                 let info = lua.create_table()?;
                 info.set("game", settings::view(lua, &ctx)?)?;
                 info.set("custom", preset.is_none())?;
+                info.set("localLimit", local_limit)?;
                 if let Some(p) = &preset {
-                    p.show(&info)?;
+                    p.show(&info, local_limit)?;
                 }
                 #[cfg(windows)]
                 {
@@ -434,9 +442,8 @@ impl<'a> Launcher<'a> {
             .map_err(|_| "Cannot show session controls.")?;
         let slots = ctx.teams.len();
         if slots != self.slots() {
-            self.owners = (0..slots)
-                .map(|i| u8::from(i >= slots.div_ceil(2)))
-                .collect();
+            let consoles = slots.div_ceil(input::GAMEPADS).max(2);
+            self.owners = (0..slots).map(|i| (i * consoles / slots) as u8).collect();
             #[cfg(windows)]
             {
                 // Either end can retry an existing desktop invitation after a mismatch.
@@ -628,7 +635,7 @@ impl<'a> Launcher<'a> {
                     .vm
                     .run(|_| seats.sequence_values().collect::<mlua::Result<Vec<u8>>>())
                     .map_err(|_| SystemFailure)?;
-                if !super::direct::valid_owners(&owners, self.slots())
+                if !super::direct::valid_owners(&owners, self.slots(), input::MAX_LOCAL)
                     || (self.owner != 0 && owners.iter().max() != self.owners.iter().max())
                 {
                     return Err(SystemFailure);
@@ -895,7 +902,10 @@ impl<'a> Launcher<'a> {
             seats,
         )
         .map_err(|e| peer_message(&e))?;
-        self.pending = Some((round, charge));
+        self.pending = Some(
+            self.stage_round(round, charge)
+                .map_err(|e| peer_message(&e))?,
+        );
         Ok(())
     }
 
@@ -905,11 +915,19 @@ impl<'a> Launcher<'a> {
         events: &mut winit::event_loop::EventLoop<()>,
         wire: super::direct::Wire,
     ) {
-        let (round, _charge) = self.pending.take().unwrap();
+        let Pending {
+            round,
+            profile,
+            _charge,
+        } = self.pending.take().unwrap();
         let mut retry = false;
         let private = wire.transport().is_some();
         let peer = wire.local.peer;
-        let player = crate::video::Player::new(self.peer_controls(&round), &self.video);
+        let controls = crate::local::Controls {
+            order: &self.controls,
+            profile,
+        };
+        let player = crate::video::Player::new(controls, &self.video);
         let (confirmed, result) = super::direct::window(events, self.budgets, wire, round, player);
         let result = result.map_err(|e| {
             if private
@@ -970,6 +988,11 @@ impl<'a> Launcher<'a> {
     }
     fn start(&mut self) -> Result<(Game, super::ActionSchema)> {
         let schema = self.schema()?;
+        #[cfg(windows)]
+        if self.slots() > input::GAMEPADS {
+            crate::local::Layout::for_play(&schema, self.slots(), &self.bindings.profile)
+                .map_err(|e| play_message(&e))?;
+        }
         let (context, _) = self.setup.as_ref().ok_or("Choose a cartridge.")?;
         let rom = self.slot.installed().ok_or("Choose a cartridge.")?;
         let game = Game::from_rom(rom, context, Delivery::Live).map_err(|e| match e {
@@ -1022,6 +1045,8 @@ impl<'a> Launcher<'a> {
 #[cfg(windows)]
 pub(super) fn play_message(e: &super::Failure) -> &'static str {
     match e.reason {
+        "local_controls" => "Check Controls. Reset missing keys or pad bindings.",
+        "local_capacity" => "Too many players here. Try more Consoles.",
         "frame_memory" => "Scene exceeds the game's graphics memory limit.",
         "bitmap_staging" | "target_memory" => "Not enough display memory. Try a smaller window.",
         _ => "Game stopped. Check cartridge and display settings.",
