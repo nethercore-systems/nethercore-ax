@@ -398,7 +398,7 @@ fn peer_progress() {
                     frame.draw_peer(&mut live.game, &saved, &live.locals, screen, &budgets)?;
                     return Ok(None);
                 }
-                PeerFrame::Controls(_) => unreachable!(),
+                PeerFrame::Controls(_) | PeerFrame::Labels(_) => unreachable!(),
             };
             let tick = live.game.frame();
             live.game.dispatch_checked(

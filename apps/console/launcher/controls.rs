@@ -1,8 +1,16 @@
 //! The trusted launcher chooses an action. Only the host sees the device
 //! event, resolves conflicts and commits a replacement set atomically.
+use super::library::Library;
 use super::{Launcher, Result};
 use crate::local::{ButtonCapture, Control, Controls, Layout, Profile, Target};
+use ax_core::cartridge::Artwork;
 use mlua::{Lua, Table};
+use winit::{
+    event::WindowEvent,
+    keyboard::{KeyCode, PhysicalKey::Code},
+};
+#[path = "playing.rs"]
+pub(crate) mod playing;
 
 #[derive(Default)]
 pub(super) struct Bindings {
@@ -11,6 +19,11 @@ pub(super) struct Bindings {
 }
 
 struct Guide {
+    library: Option<Library>,
+    digest: [u8; 32],
+    // During play, keep actual device identities even after an edit
+    // changes the recommended order for a future match.
+    pads: Option<Vec<Option<u32>>>,
     layout: Layout,
     seat: usize,
     listening: Option<Listener>,
@@ -29,10 +42,6 @@ struct Swap {
     other: Target,
     replace: bool,
     label: String,
-}
-
-fn devices(layout: &Layout, seats: usize) -> Vec<String> {
-    (0..seats).map(|i| layout.device_label(i)).collect()
 }
 
 // 456 logical pixels, 8 per glyph and a margin on each side. Only
@@ -70,14 +79,20 @@ fn help_page(text: &str, offset: usize) -> (Vec<&str>, Option<usize>) {
 }
 
 impl Bindings {
-    pub fn view(&self, lua: &Lua, room: &Table, rom: Option<&super::Rom<'_>>) -> mlua::Result<()> {
+    pub fn view(&self, lua: &Lua, room: &Table, rom: Option<&Artwork>) -> mlua::Result<()> {
         let Some(guide) = &self.guide else {
             return Ok(());
         };
         let layout = &guide.layout;
         let data = lua.create_table()?;
         data.set("seat", guide.seat + 1)?;
-        data.set("devices", devices(layout, layout.seats()))?;
+        let devices = (0..layout.seats())
+            .map(|i| match &guide.pads {
+                Some(pads) => layout.assigned_label(i, pads[i]),
+                None => layout.device_label(i),
+            })
+            .collect::<Vec<_>>();
+        data.set("devices", devices)?;
         data.set("changed", self.profile.changed(guide.seat))?;
         data.set("reclaims", layout.reclaims(guide.seat))?;
         data.set("listening", guide.listening.is_some())?;
@@ -165,21 +180,6 @@ impl<'a> Launcher<'a> {
         }
     }
 
-    fn save_controls(&mut self, profile: Profile) -> Result<()> {
-        let guide = self.bindings.guide.as_mut().ok_or("Choose controls.")?;
-        if !profile.valid(&guide.layout.schema) {
-            return Err("Invalid controls.");
-        }
-        self.library
-            .as_ref()
-            .ok_or("Local storage unavailable. Controls unchanged.")?
-            .save_controls(&self.digest, &profile)
-            .map_err(|_| "Could not save. Your previous controls are unchanged.")?;
-        guide.layout = Layout::with_profile(&guide.layout.schema, guide.layout.seats(), &profile);
-        self.bindings.profile = profile;
-        Ok(())
-    }
-
     pub(super) fn bindings_request(&mut self, request: &Table) -> Result<()> {
         let invalid = "Choose a local button.";
         let op: String = request.get("binding").map_err(|_| invalid)?;
@@ -195,6 +195,9 @@ impl<'a> Launcher<'a> {
             }
             let schema = self.schema()?;
             self.bindings.guide = Some(Guide {
+                library: self.library.clone(),
+                digest: self.digest,
+                pads: None,
                 layout: Layout::with_profile(&schema, seats, &self.bindings.profile),
                 seat: seat - 1,
                 listening: None,
@@ -203,17 +206,116 @@ impl<'a> Launcher<'a> {
             });
             return Ok(());
         }
-        let guide = self.bindings.guide.as_mut().ok_or(invalid)?;
+        self.bindings
+            .request(&op, request, self.slot.installed().map(|r| &**r))
+    }
+    pub(crate) fn listening(&self) -> bool {
+        self.bindings.listening()
+    }
+    pub(crate) fn capture_binding(&mut self, event: &WindowEvent, focused: bool) -> bool {
+        self.bindings.capture(event, focused, &mut self.message)
+    }
+    pub(crate) fn bind_button(&mut self, new: Option<Control>) {
+        self.message = self.bindings.bind_button(new);
+    }
+    pub(crate) fn poll_binding(&mut self) -> bool {
+        let Some(g) = &mut self.bindings.guide else {
+            return false;
+        };
+        let Some(i) = g.layout.pad_order().position(|i| i == g.seat) else {
+            return false;
+        };
+        let Some(button) = g.listening.as_mut().and_then(|c| c.pad.poll(i as u32)) else {
+            return false;
+        };
+        self.bind_button(Some(button));
+        true
+    }
+}
+impl Bindings {
+    fn capture(&mut self, event: &WindowEvent, focused: bool, message: &mut &'static str) -> bool {
+        if !self.listening() {
+            return false;
+        }
+        match event {
+            WindowEvent::Focused(false) => {
+                self.cancel_binding();
+                *message = "";
+                false
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if focused && event.state.is_pressed() && !event.repeat => {
+                *message = match event.physical_key {
+                    Code(KeyCode::Escape) => {
+                        self.cancel_binding();
+                        ""
+                    }
+                    Code(KeyCode::Backspace) => self.bind_button(None),
+                    key => {
+                        if let Code(code) = key
+                            && !crate::local::shortcut_held()
+                            && let Some(c) = Control::keyboard(code)
+                        {
+                            self.bind_button(Some(c))
+                        } else {
+                            "Reserved or unsupported key. Choose another."
+                        }
+                    }
+                };
+                true
+            }
+            WindowEvent::MouseInput { button, state, .. } if focused && state.is_pressed() => {
+                if let Some(c) = crate::local::pointer_button(*button) {
+                    *message = self.bind_button(Some(c));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    fn save_controls(&mut self, profile: Profile) -> Result<()> {
+        let guide = self.guide.as_mut().ok_or("Choose controls.")?;
+        if !profile.valid(&guide.layout.schema) {
+            return Err("Invalid controls.");
+        }
+        let layout = if let Some(pads) = &guide.pads {
+            let layout = Layout::for_play(&guide.layout.schema, guide.layout.seats(), &profile)
+                .map_err(|_| "Keep controls for every player.")?;
+            if pads.len() > crate::input::GAMEPADS
+                && pads
+                    .iter()
+                    .enumerate()
+                    .any(|(i, p)| p.is_some() && !layout.pad_order().any(|j| j == i))
+            {
+                return Err("This changes controller seats. Edit before play.");
+            }
+            layout
+        } else {
+            Layout::with_profile(&guide.layout.schema, guide.layout.seats(), &profile)
+        };
+        guide
+            .library
+            .as_ref()
+            .ok_or("Local storage unavailable. Controls unchanged.")?
+            .save_controls(&guide.digest, &profile)
+            .map_err(|_| "Could not save. Your previous controls are unchanged.")?;
+        guide.layout = layout;
+        self.profile = profile;
+        Ok(())
+    }
+
+    fn request(&mut self, op: &str, request: &Table, art: Option<&Artwork>) -> Result<()> {
+        let invalid = "Choose a local button.";
+        let guide = self.guide.as_mut().ok_or(invalid)?;
         let seat = guide.seat;
-        match op.as_str() {
+        match op {
             "help" => {
                 let row = request.get("row").map_err(|_| invalid)?;
                 let offset = request.get("offset").map_err(|_| invalid)?;
-                let text = self
-                    .slot
-                    .installed()
-                    .and_then(|r| r.action_description(row))
-                    .ok_or(invalid)?;
+                let text = art.and_then(|r| r.action_description(row)).ok_or(invalid)?;
                 if !text.is_char_boundary(offset) {
                     return Err(invalid);
                 }
@@ -244,7 +346,7 @@ impl<'a> Launcher<'a> {
                 self.save_controls(swap.proposal)
             }
             "reset" => {
-                let mut profile = self.bindings.profile.clone();
+                let mut profile = self.profile.clone();
                 profile.reset(seat, &guide.layout);
                 self.save_controls(profile)
             }
@@ -253,48 +355,26 @@ impl<'a> Launcher<'a> {
     }
 
     pub(crate) fn listening(&self) -> bool {
-        self.bindings
-            .guide
-            .as_ref()
-            .is_some_and(|g| g.listening.is_some())
+        self.guide.as_ref().is_some_and(|g| g.listening.is_some())
     }
 
     pub(crate) fn cancel_binding(&mut self) {
-        if let Some(guide) = &mut self.bindings.guide {
+        if let Some(guide) = &mut self.guide {
             guide.listening = None;
         }
-        self.message = "";
     }
 
-    pub(crate) fn poll_binding(&mut self) -> bool {
-        let Some(guide) = &mut self.bindings.guide else {
-            return false;
-        };
-        let Some(capture) = &mut guide.listening else {
-            return false;
-        };
-        let Some(index) = guide.layout.pad_order().position(|i| i == guide.seat) else {
-            return false;
-        };
-        let Some(control) = capture.pad.poll(index as u32) else {
-            return false;
-        };
-        self.bind_button(Some(control));
-        true
-    }
-
-    pub(crate) fn bind_button(&mut self, new: Option<Control>) {
-        let Some(guide) = &mut self.bindings.guide else {
-            return;
+    pub(crate) fn bind_button(&mut self, new: Option<Control>) -> &'static str {
+        let Some(guide) = &mut self.guide else {
+            return "";
         };
         let Some(capture) = guide.listening.take() else {
-            return;
+            return "";
         };
         let result = self
-            .bindings
             .profile
             .edit(&guide.layout, capture.target, capture.index, new);
-        self.message = match result {
+        match result {
             Ok((proposal, Some(other))) => {
                 let name = guide
                     .layout
@@ -315,6 +395,6 @@ impl<'a> Launcher<'a> {
                 .err()
                 .unwrap_or("Controls saved."),
             Err(reason) => reason,
-        };
+        }
     }
 }

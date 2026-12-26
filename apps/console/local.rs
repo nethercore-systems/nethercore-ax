@@ -76,6 +76,8 @@ struct Caption {
 }
 
 pub struct Seats<Id = DeviceId> {
+    menu: bool,
+    profile: Profile,
     caption: Option<Caption>,
     layout: Layout,
     pads: Vec<Pad>,
@@ -191,6 +193,8 @@ impl<Id: Copy + Eq> Seats<Id> {
             })
             .collect::<Result<_>>()?;
         Ok(Self {
+            menu: false,
+            profile: profile.clone(),
             layout,
             samplers,
             players: (0..slots).collect(),
@@ -223,6 +227,78 @@ impl<Id: Copy + Eq> Seats<Id> {
             return Err(Failure::host("event_limit", "inputs").phase("update"));
         }
         Ok(())
+    }
+
+    pub fn players(&self, slots: Option<&[u8]>) -> Vec<u8> {
+        self.players
+            .iter()
+            .map(|&i| slots.map_or(i as u8 + 1, |s| s[i]))
+            .collect()
+    }
+
+    pub fn schema(&self) -> &ActionSchema {
+        &self.layout.schema
+    }
+    pub fn shared_mouse(&self) -> bool {
+        self.shared.get()
+    }
+
+    pub fn assigned_pads(&self) -> Vec<Option<u32>> {
+        self.pads
+            .iter()
+            .map(|p| p.joined().then_some(p.number))
+            .collect()
+    }
+
+    pub fn enable_menu(&mut self) {
+        self.menu = true;
+    }
+    pub fn menu_hint(&self) -> &'static str {
+        if self.layout.keyboard(KeyCode::F1).is_some() {
+            "Ctrl+F1 Help & controls"
+        } else {
+            "F1 Help & controls"
+        }
+    }
+
+    // Treat System as a focus handoff. The same acquisition snapshots as
+    // alt-tab require a release before held keys, buttons or axes rearm.
+    pub fn open_menu(&mut self, ns: u64) -> Result<()> {
+        self.focus(ns, false, snapshot)
+    }
+
+    pub fn resume(&mut self, ns: u64, profile: &Profile) -> Result<bool> {
+        self.modifiers = SHORTCUTS.map(|(_, vk)| down(vk));
+        self.resume_with(ns, profile, snapshot)
+    }
+
+    fn resume_with(
+        &mut self,
+        ns: u64,
+        profile: &Profile,
+        state: impl FnOnce(&Layout) -> Snapshot,
+    ) -> Result<bool> {
+        let changed = profile != &self.profile;
+        if changed {
+            let layout = Layout::for_play(&self.layout.schema, self.players.len(), profile)?;
+            self.shared.set(self.shared.get() && layout.transfer);
+            for (seat, sampler) in self.samplers.iter_mut().enumerate() {
+                sampler
+                    .rebind(
+                        Some(pads::device(seat)),
+                        &layout.bindings(seat, self.shared.get()),
+                    )
+                    .map_err(|_| Failure::host("binding_failed", "inputs"))?;
+            }
+            if !self.layout.mouse_enabled() && layout.mouse_enabled() {
+                self.enabled[1] = true;
+            }
+            self.layout = layout;
+            self.profile = profile.clone();
+            self.caption = None;
+        }
+        self.focus(ns, true, state)?;
+        Ok(changed)
     }
 
     // A paced peer can hold at the start while another catches up. Keep
@@ -449,7 +525,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         self.pointer
             .request(ax_core::game::MouseMode::requested(views));
         if self.focused && self.enabled[1] {
-            return self.pointer.present(window);
+            return self.pointer.present(window, self.menu);
         }
         None
     }
@@ -524,7 +600,9 @@ impl<Id: Copy + Eq> Seats<Id> {
                 self.transfers.pop_front();
                 transfer = !transfer;
             }
-            if transfer {
+            // An edit during a stalled peer tick can remove this shortcut
+            // before the queued F2 reaches its input boundary.
+            if transfer && self.layout.transfer {
                 self.shared.set(!self.shared.get());
                 for seat in 0..2 {
                     self.samplers[seat]
@@ -604,9 +682,9 @@ impl<Id: Copy + Eq> Seats<Id> {
         }
     }
 
-    // Unmodified F3/F4 still belong to the game if a player bound them.
+    // Unmodified F1/F3/F4 still belong to the game if a player bound them.
     // Modified keys already stay out of the raw action stream.
-    pub fn monitor_shortcut(&self, code: KeyCode) -> bool {
+    pub fn system_shortcut(&self, code: KeyCode) -> bool {
         self.monitor_key(code, down)
     }
 
@@ -678,6 +756,10 @@ impl<Id: Copy + Eq> Seats<Id> {
         if recorded {
             title.push_str("Recorded input");
         } else {
+            if self.menu {
+                title.push_str(self.menu_hint());
+                title.push_str(" | ");
+            }
             if !self.start_on_focus && !self.desktop_ready() {
                 title.push_str("F8: reconnect input | ");
             }
@@ -719,10 +801,12 @@ impl<Id: Copy + Eq> Seats<Id> {
         } else {
             ""
         };
-        let controls = if self.live_frame.is_some() {
-            "F5: Reset | Esc: Launcher | "
+        let controls = if self.menu {
+            format!("{} | F5: Reset | Esc: Launcher | ", self.menu_hint())
+        } else if self.live_frame.is_some() {
+            "F5: Reset | Esc: Launcher | ".to_owned()
         } else {
-            ""
+            String::new()
         };
         let keyboard = self.players[0] + 1;
         let second = self.players.get(1).map_or(2, |&i| i as u8 + 1);

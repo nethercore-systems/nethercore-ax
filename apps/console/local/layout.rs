@@ -337,6 +337,14 @@ impl Layout {
     }
 
     pub fn device_label(&self, seat: usize) -> String {
+        let pad = self
+            .pad_order()
+            .position(|i| i == seat)
+            .map(|i| i as u32 + 1);
+        self.assigned_label(seat, pad)
+    }
+
+    pub fn assigned_label(&self, seat: usize, pad: Option<u32>) -> String {
         let set = &self.sets[seat];
         let keys =
             (seat == 0 && self.vectors > 0) || set.iter().flatten().any(|c| c.code().is_some());
@@ -348,9 +356,9 @@ impl Layout {
             (false, true) => "Mouse",
             _ => "",
         };
-        match self.pad_order().position(|i| i == seat) {
-            Some(i) if desktop.is_empty() => format!("Pad {}", i + 1),
-            Some(i) => format!("{desktop} / Pad {}", i + 1),
+        match pad {
+            Some(i) if desktop.is_empty() => format!("Pad {i}"),
+            Some(i) => format!("{desktop} / Pad {i}"),
             None if desktop.is_empty() => "No device".into(),
             None => desktop.into(),
         }

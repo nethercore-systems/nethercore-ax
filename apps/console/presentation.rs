@@ -534,6 +534,7 @@ impl Prompt {
 
 #[cfg(windows)]
 enum Panel<'a> {
+    Controls(&'a [canvas::Quad]),
     Message(&'a Prompt),
     Monitor(&'a [canvas::Quad]),
 }
@@ -565,6 +566,7 @@ impl<'a> Overlay<'a> {
         let viewport = [0, 0, display[0], display[1]];
         let mut message;
         let (grid, quads) = match panel {
+            Panel::Controls(rows) => (crate::desktop::canvas(display), rows),
             Panel::Message(p) => {
                 message = p.players.clone();
                 crate::rows::line(&mut message, p.text, p.footer, 0x10263bff);
@@ -623,6 +625,14 @@ struct Submitted<'a> {
 
 pub(super) struct Scene<'a> {
     #[cfg(windows)]
+    art: &'a Artwork,
+    #[cfg(windows)]
+    menu: Option<Box<crate::launcher::Playing>>,
+    #[cfg(windows)]
+    menu_rows: Option<(Vec<canvas::Quad>, Reservation<'a>)>,
+    #[cfg(windows)]
+    hint: Option<Instant>,
+    #[cfg(windows)]
     submitted: Option<Submitted<'a>>,
     #[cfg(windows)]
     recording_room: Option<usize>,
@@ -669,7 +679,15 @@ impl<'a> Scene<'a> {
         views: &[View],
     ) {
         // Keep the notice visible even in fullscreen, separate from ready-up.
-        if let Some(text) = seats.present_pointer(window, views) {
+        let pointer = seats.present_pointer(window, views);
+        let hint = self.menu.is_some()
+            && self.menu_rows.is_none()
+            && self.hint.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(4);
+        let text = pointer.or_else(|| {
+            (hint && self.monitor.as_ref().is_none_or(|m| m.quads.is_empty()))
+                .then(|| seats.menu_hint())
+        });
+        if let Some(text) = text {
             self.mouse_notice
                 .get_or_insert_with(|| Prompt {
                     text,
@@ -798,6 +816,11 @@ impl<'a> Scene<'a> {
         let monitor = match &target {
             Target::Live(live) => Some(monitor::Monitor::new(live, &info, &device, &queue)),
             _ => None,
+        };
+        #[cfg(windows)]
+        let (menu, target) = match target {
+            Target::Live(live) => (live.menu, Target::Standard),
+            other => (None, other),
         };
         let capture = match target {
             Target::Capture(request) => Some(request),
@@ -930,6 +953,14 @@ impl<'a> Scene<'a> {
             retained.skin = skin;
         }
         let scene = Self {
+            #[cfg(windows)]
+            art: rom,
+            #[cfg(windows)]
+            menu,
+            #[cfg(windows)]
+            menu_rows: None,
+            #[cfg(windows)]
+            hint: None,
             #[cfg(windows)]
             submitted: None,
             #[cfg(windows)]
@@ -1781,8 +1812,9 @@ impl<'a> Scene<'a> {
         let _prompt = if let (Some(panel), Some((_, frame))) = (
             self.prompt
                 .as_ref()
-                .or(self.mouse_notice.as_ref())
                 .map(Panel::Message)
+                .or_else(|| self.menu_rows.as_ref().map(|(q, _)| Panel::Controls(q)))
+                .or_else(|| self.mouse_notice.as_ref().map(Panel::Message))
                 .or_else(|| {
                     self.monitor
                         .as_ref()
@@ -2604,6 +2636,70 @@ impl<'a> Host<'a> {
         let Some((window, native, scene)) = &mut self.active else {
             return Ok(());
         };
+        #[cfg(windows)]
+        if scene.prompt.is_none()
+            && let Some(menu) = &mut scene.menu
+            && let Some((origin, seats)) = &mut self.local
+        {
+            let active = menu.active();
+            use winit::keyboard::KeyCode;
+            let open = match &event {
+                WindowEvent::KeyboardInput {
+                    event,
+                    is_synthetic: false,
+                    ..
+                } if !active && window.has_focus() => {
+                    event.physical_key == KeyCode::F1
+                        && event.state.is_pressed()
+                        && !event.repeat
+                        && seats.system_shortcut(KeyCode::F1)
+                }
+                _ => false,
+            };
+            if active || open {
+                let now = origin.elapsed().as_nanos() as u64;
+                if open {
+                    seats.open_menu(now)?;
+                    menu.open(
+                        seats,
+                        self.peer.as_ref().map(|p| p.slots),
+                        self.mute.is_some(),
+                        scene.art,
+                    )?;
+                }
+                if open
+                    || menu.event(
+                        &event,
+                        window.has_focus(),
+                        window.inner_size().into(),
+                        scene.art,
+                    )?
+                {
+                    scene.menu_rows = None;
+                    if menu.active() {
+                        scene.menu_rows = Some(menu.paint(self.budgets, scene.art)?);
+                    } else if seats.resume(now, menu.profile())? {
+                        if let Some(peer) = &mut self.peer {
+                            (peer.step)(super::direct::PeerFrame::Labels(
+                                seats.labels(peer.slots),
+                            ))?;
+                        } else if let Some(offline) = &mut self.offline {
+                            let slots: Vec<_> = offline.locals.iter().flatten().copied().collect();
+                            offline.game.set_binding_labels(seats.labels(&slots));
+                        }
+                    }
+                    window.request_redraw();
+                }
+                if matches!(
+                    event,
+                    WindowEvent::KeyboardInput { .. }
+                        | WindowEvent::MouseInput { .. }
+                        | WindowEvent::Focused(_)
+                ) {
+                    return Ok(());
+                }
+            }
+        }
         if !self.proof.check
             && let WindowEvent::KeyboardInput {
                 event,
@@ -2624,7 +2720,7 @@ impl<'a> Host<'a> {
                 && let winit::keyboard::PhysicalKey::Code(code @ (KeyCode::F3 | KeyCode::F4)) =
                     event.physical_key
                 && let Some((_, seats)) = &self.local
-                && seats.monitor_shortcut(code)
+                && seats.system_shortcut(code)
             {
                 if code == KeyCode::F3 {
                     monitor.cycle();
@@ -2830,6 +2926,26 @@ impl ApplicationHandler for Host<'_> {
         }
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        #[cfg(windows)]
+        if !events.exiting()
+            && let Some((window, _, scene)) = &mut self.active
+            && let Some(menu) = &mut scene.menu
+            && menu.active()
+            && window.has_focus()
+            && let Some((_, seats)) = &self.local
+            && menu.poll(seats)
+        {
+            scene.menu_rows = None;
+            match menu.paint(self.budgets, scene.art) {
+                Ok(rows) => scene.menu_rows = Some(rows),
+                Err(e) => {
+                    self.failure = Some(e);
+                    events.exit();
+                    return;
+                }
+            }
+            window.request_redraw();
+        }
         #[cfg(windows)]
         if !events.exiting() && self.peer.is_some() {
             if let Err(e) = self.peer_tick(events) {

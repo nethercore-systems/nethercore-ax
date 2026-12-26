@@ -1,6 +1,7 @@
 -- Bundled System application. Only the host resolves file and transport requests.
 local state = {}
 return function(event, x, y, names, selected, setup, slots, message, windows, owner, waiting, owners, input, late, report, room)
+    if event == 'playing' then return playing(x, y) end
     local rows = {n=0}
     local function line(id, text, top)
         widgets.row(rows, id, text, 12, top, 456, 20, 468, 270)

@@ -319,6 +319,51 @@ fn device_order_is_local_and_a_retry_keeps_the_sealed_row() {
 }
 
 #[test]
+fn controls_leave_a_sealed_row_alone_and_wait_for_neutral_on_resume() {
+    let mut s = armed(false);
+    s.assign(&[2, 4], &[4, 2]);
+    s.device(1, 1, key(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['I', 'P']);
+    s.open_menu(at(1)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['I', 'P']);
+    assert_eq!(pair(&mut s, 1), ['I', 'R']);
+    for event in [
+        key(Released),
+        key(Pressed),
+        mouse(Pressed),
+        physical(KeyCode::F1, Pressed),
+    ] {
+        s.device(at(2), 1, event).unwrap();
+    }
+    assert_eq!(pair(&mut s, 2), ['I', 'I']);
+    let (profile, conflict) = s
+        .profile
+        .edit(
+            &s.layout,
+            Target { seat: 0, action: 0 },
+            0,
+            Control::keyboard(KeyCode::F1),
+        )
+        .unwrap();
+    assert!(conflict.is_none());
+    assert!(
+        s.resume_with(at(3), &profile, |l| l.snapshot(false, |_| true))
+            .unwrap()
+    );
+    assert!(s.menu_hint().starts_with("Ctrl+F1"));
+    assert_eq!(s.labels(&[2, 4]).label(4, "move", 0), Some("F1"));
+    for (n, state) in [Pressed, Released, Pressed].into_iter().enumerate() {
+        let ns = at(3 + n as u64);
+        s.device(ns, 1, key(state)).unwrap();
+        s.device(ns, 1, physical(KeyCode::F1, state)).unwrap();
+        s.device(ns, 2, mouse(state)).unwrap();
+    }
+    assert_eq!(pair(&mut s, 3), ['I', 'I']);
+    assert_eq!(pair(&mut s, 4), ['I', 'I']);
+    assert_eq!(pair(&mut s, 5), ['P', 'P']);
+}
+
+#[test]
 fn monitor_shortcuts_leave_saved_game_buttons_alone() {
     let mut seats = focused();
     let schema = &seats.layout.schema;

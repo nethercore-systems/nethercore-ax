@@ -937,7 +937,9 @@ impl Launcher<'_> {
     }
 
     pub(crate) fn system_handler(&mut self, body: &str) {
-        (self.vm, self.handler) = HostVm::system(&format!("return function() {body} end")).unwrap();
+        let (vm, self_handler) = HostVm::system(&format!("return function() {body} end")).unwrap();
+        self.vm = std::rc::Rc::new(vm);
+        self.handler = self_handler;
     }
 }
 
