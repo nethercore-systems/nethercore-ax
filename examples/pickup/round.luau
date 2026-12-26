@@ -7,6 +7,16 @@ local duel = {}
 
 local function reset()
     if not duel.pickup then
+        -- Each profile stores the format version and one digit. A new round keeps the streak.
+        local saves = ax.session().starting_saves
+        duel.streak = {0, 0}
+        for slot = 1, 2 do
+            local raw = saves[slot]
+            if raw and string.len(raw) == 2 and string.sub(raw, 1, 1) == "1" then
+                local wins = string.byte(raw, 2) - string.byte("0")
+                if wins >= 1 and wins <= 5 then duel.streak[slot] = wins end
+            end
+        end
         -- Shift toward the narrower token so the gold wing still fits at distance 69.
         duel.pickup = if ax.random_u16() < 32768 then 80 else 79
     end
@@ -46,6 +56,13 @@ local function update()
             duel.winner = slot
             duel.score[slot] = reward
             duel.release = true
+            duel.streak[slot] = math.min(5, duel.streak[slot] + 1)
+            ax.save(slot, "1" .. tostring(duel.streak[slot]))
+            local loser = 3 - slot
+            if duel.streak[loser] > 0 then
+                duel.streak[loser] = 0
+                ax.clear_save(loser)
+            end
             if not duel.reported then
                 ax.finish_match({scores = duel.score})
                 duel.reported = true
@@ -81,6 +98,9 @@ local function draw()
         token(slot, left+9, 17)
         ax.text(1, digits[s.score[slot]+1], left+32, 12, if won then black else white)
         if slot == view.slot then box(left-4, 31, 52, 2, white) end
+        for i = 1, s.streak[slot] do
+            box(left+1 + (i-1)*9, 36, 6, 3, colors[slot])
+        end
         box(if slot == 1 then s.pickup-distance else s.pickup, y-1, distance, 2, 808993791)
         token(slot, s.x[slot], y)
     end

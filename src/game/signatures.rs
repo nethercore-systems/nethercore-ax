@@ -23,7 +23,19 @@ pub(super) const GAME: &[Call] = &[
         path: "ax.session",
         phase: READ,
         forms: &["() -> AXSession"],
-        help: "Read the frozen match settings. `local count = ax.session().player_count`",
+        help: "Read frozen match settings and initial bytes by player slot. Missing saves are nil. `local raw = ax.session().starting_saves[1]`",
+    },
+    Call {
+        path: "ax.save",
+        phase: UPDATE,
+        forms: &["(slot: number, bytes: string) -> ()"],
+        help: "Request up to 65536 binary bytes for a player. An empty string is present. The last save or clear per slot this tick stands after confirmation. `ax.save(1, \"v1:3\")`",
+    },
+    Call {
+        path: "ax.clear_save",
+        phase: UPDATE,
+        forms: &["(slot: number) -> ()"],
+        help: "Request removal of a player's save after confirmation. Starting values stay frozen. `ax.clear_save(1)`",
     },
     Call {
         path: "ax.random_u16",
@@ -239,8 +251,8 @@ pub(super) fn find(path: &str) -> Option<&'static Call> {
 
 impl Call {
     pub(super) fn signature(&self) -> Value {
-        // query deliberately forwards all arguments for native validation.
-        if self.path == "ax.query" {
+        // Query forwards all arguments. Save operations check exact arity.
+        if matches!(self.path, "ax.query" | "ax.save" | "ax.clear_save") {
             return json!({"parameters":0,"variadic":true});
         }
         let parameters = self

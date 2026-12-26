@@ -1,5 +1,10 @@
 //! Host-side admission of starting save bytes, before copying into a session.
 
+/// AX envelope version. The game owns the format of its opaque payload.
+pub const VERSION: u32 = 1;
+pub const SLOT_BYTES: usize = 64 << 10;
+pub const SESSION_BYTES: usize = crate::input::MAX_SLOTS * SLOT_BYTES;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionError {
     SlotCount,

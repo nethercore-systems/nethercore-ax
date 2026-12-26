@@ -25,6 +25,8 @@ pub(crate) use controls::playing::Playing;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
+pub(crate) mod progress;
+#[cfg(windows)]
 mod room;
 mod settings;
 use settings::Preset;
@@ -39,6 +41,9 @@ const SOURCE: &str = concat!(
     "\nend)()\n",
     "local players = (function()\n",
     include_str!("launcher/players.luau"),
+    "\nend)()\n",
+    "local progress = (function()\n",
+    include_str!("launcher/progress.luau"),
     "\nend)()\n",
     "local controls = (function()\n",
     include_str!("launcher/controls.luau"),
@@ -224,6 +229,8 @@ pub struct Launcher<'a> {
     #[cfg(windows)]
     library: Option<library::Library>,
     #[cfg(windows)]
+    pub(crate) progress: Option<progress::Progress>,
+    #[cfg(windows)]
     bindings: controls::Bindings,
     #[cfg(windows)]
     pub(crate) video: crate::video::Menu,
@@ -280,6 +287,8 @@ impl<'a> Launcher<'a> {
             checks: None,
             #[cfg(windows)]
             library: None,
+            #[cfg(windows)]
+            progress: None,
             #[cfg(windows)]
             bindings: Default::default(),
             #[cfg(windows)]
@@ -349,6 +358,12 @@ impl<'a> Launcher<'a> {
             return Err(loaded.err().unwrap_or(Problem::Changed.message()));
         }
         self.digest = loaded?;
+        #[cfg(windows)]
+        if self.owner == 0
+            && let Some(progress) = &mut self.progress
+        {
+            progress.select(&self.digest);
+        }
         let label = label(
             &path,
             self.slot.installed().and_then(Rom::title).or_else(|| {
@@ -495,6 +510,12 @@ impl<'a> Launcher<'a> {
                     self.bindings
                         .view(lua, &lobby, self.slot.installed().map(|r| &**r))?;
                     self.video.view(&lobby)?;
+                    if self.owner == 0
+                        && self.preset.is_some()
+                        && let Some(progress) = &self.progress
+                    {
+                        progress.view(&lobby)?;
+                    }
                     lobby.set("save", self.library.is_some())?;
                     lobby.set("libraryWarning", self.library_warning)?;
                     lobby.set("managing", self.managing)?;
@@ -563,6 +584,21 @@ impl<'a> Launcher<'a> {
         }
         let selection = match request {
             Value::Nil => return Ok(false),
+            #[cfg(windows)]
+            Value::Table(request)
+                if self.owner == 0
+                    && self.preset.is_some()
+                    && request
+                        .contains_key("progress")
+                        .map_err(|_| SystemFailure)? =>
+            {
+                let slots = self.slots();
+                let progress = self.progress.as_mut().ok_or(SystemFailure)?;
+                self.message = progress
+                    .request(&request, slots, &self.recent)
+                    .unwrap_or_else(|reason| reason);
+                return Ok(false);
+            }
             #[cfg(windows)]
             Value::Table(request)
                 if request.contains_key("player").map_err(|_| SystemFailure)? =>
@@ -962,9 +998,21 @@ impl<'a> Launcher<'a> {
         &mut self,
         mut run: impl FnMut(&mut Self, Game, super::ActionSchema) -> Result<bool>,
     ) -> Result<()> {
+        #[cfg(windows)]
+        let mut save_warning = None;
         loop {
-            let (game, schema) = self.start()?;
-            if !run(self, game, schema)? {
+            let result = self
+                .start()
+                .and_then(|(game, schema)| run(self, game, schema));
+            #[cfg(windows)]
+            if self.preset.is_some()
+                && let Some(progress) = &mut self.progress
+            {
+                // Reopening on F5 must not hide a failed flush from the last window.
+                save_warning = progress.finish().or(save_warning);
+                self.library_warning = save_warning.or(self.library_warning);
+            }
+            if !result? {
                 return Ok(());
             }
             // F5 starts a fresh installation. Pick up edits made during play.
@@ -1006,7 +1054,24 @@ impl<'a> Launcher<'a> {
         }
         let (context, _) = self.setup.as_ref().ok_or("Choose a cartridge.")?;
         let rom = self.slot.installed().ok_or("Choose a cartridge.")?;
-        let game = Game::from_rom(rom, context, Delivery::Live).map_err(|e| match e {
+        let launch = || Game::from_rom(rom, context, Delivery::Live);
+        #[cfg(windows)]
+        let game = if self.owner == 0
+            && self.preset.is_some()
+            && let Some(progress) = &mut self.progress
+        {
+            let values = progress.launch(context.teams.len());
+            let starts = values
+                .iter()
+                .map(|v| v.as_deref().map(|b| (ax_core::save_slot::VERSION, b)))
+                .collect::<Vec<_>>();
+            Game::from_rom_with_saves(rom, context, Delivery::Live, &starts)
+        } else {
+            launch()
+        };
+        #[cfg(not(windows))]
+        let game = launch();
+        let game = game.map_err(|e| match e {
             ax_core::game::Fault::Invalid(_) => "Check the session, mode and cartridge source.",
             _ => "Game failed to start. Check cartridge and session.",
         })?;

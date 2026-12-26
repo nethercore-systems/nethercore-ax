@@ -1244,7 +1244,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
     let mut result = if *_output == launch::DEVKIT_OUT && args == ["open", "game.axrom"] {
         // Only System selects a session and starts Game. Closing it is not a game result.
         run.identity = json!({"application":"Console"});
-        if desktop::open(Some("game.axrom".into())) == ExitCode::SUCCESS {
+        if desktop::open(Some("game.axrom".into()), false) == ExitCode::SUCCESS {
             Ok(())
         } else {
             Err(Failure::host("desktop_failed", "Console"))
@@ -1404,7 +1404,7 @@ fn main() -> ExitCode {
     // Keep one argument past the longest command so trailing input fails.
     let args: Vec<_> = env::args_os().skip(1).take(23).collect();
     if let Some(path) = launcher::route(&args) {
-        return desktop::open(path);
+        return desktop::open(path, true);
     }
     let result = if let Some(info) = launch::cli_info(&args, USAGE) {
         info.map_err(|_| {

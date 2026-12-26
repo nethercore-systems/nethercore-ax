@@ -19,6 +19,7 @@ use crate::{
         scene::Scene,
     },
     host::Stop,
+    save_slot,
     scheduler::FixedClock,
 };
 pub use audio::{AudioTick, Sound};
@@ -382,8 +383,26 @@ pub enum Delivery {
     OfflineReplay,
 }
 
+/// One confirmed request. Slots are one-based. Only a host with an explicit
+/// local profile binding may persist it. None clears, Some(vec![]) saves zero bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConfirmedSave {
+    pub tick: Frame,
+    pub slot: u8,
+    pub bytes: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct SaveRow {
+    tick: Frame,
+    requests: Vec<ConfirmedSave>,
+}
+
 struct Authority {
     sounds: audio::Pending,
+    // At most one payload per slot per unconfirmed tick. Like audio, a
+    // correction rewrites every row through the prior forward boundary.
+    saves: [SaveRow; audio::WINDOW],
     watches: Vec<(String, Option<u8>)>,
     rows: Vec<Vec<Result<i32, WatchError>>>,
     slots: usize,
@@ -445,7 +464,7 @@ impl Game {
     ) -> Result<Self, String> {
         contract::validate(manifest, &context)?;
 
-        Self::launch(&context, entry, delivery, None, None, None).map_err(Into::into)
+        Self::launch(&context, entry, delivery, None, None, None, &[]).map_err(Into::into)
     }
 
     /// Borrow the reader's validated mode views without rebuilding an owned manifest.
@@ -466,6 +485,35 @@ impl Game {
         delivery: Delivery,
         diagnostics: Option<Diagnostics>,
     ) -> Result<Self, Fault> {
+        Self::open(rom, context, delivery, diagnostics, &[])
+    }
+
+    /// Admit one borrowed starting value per player before allocating the VM.
+    /// This is simulation data only, including on diskless replay.
+    pub fn from_rom_with_saves(
+        rom: &crate::cartridge::Rom<'_>,
+        context: &Context,
+        delivery: Delivery,
+        starts: &[Option<(u32, &[u8])>],
+    ) -> Result<Self, Fault> {
+        save_slot::check_starting_saves(
+            context.teams.len(),
+            starts,
+            save_slot::VERSION,
+            save_slot::SLOT_BYTES,
+            save_slot::SESSION_BYTES,
+        )
+        .map_err(|e| Fault::Invalid(format!("invalid starting saves: {e:?}")))?;
+        Self::open(rom, context, delivery, None, starts)
+    }
+
+    fn open(
+        rom: &crate::cartridge::Rom<'_>,
+        context: &Context,
+        delivery: Delivery,
+        diagnostics: Option<Diagnostics>,
+        starts: &[Option<(u32, &[u8])>],
+    ) -> Result<Self, Fault> {
         let context = rom.resolve_params(context);
         let mut selected = context.check_mode(rom.contract_version(), None);
         rom.visit_modes(|mode| {
@@ -484,6 +532,7 @@ impl Game {
             scene.as_ref(),
             Some(rom),
             diagnostics,
+            starts,
         )
     }
 
@@ -494,11 +543,13 @@ impl Game {
         scene: Option<&Scene<'_>>,
         rom: Option<&crate::cartridge::Rom<'_>>,
         diagnostics: Option<Diagnostics>,
+        starts: &[Option<(u32, &[u8])>],
     ) -> Result<Self, Fault> {
         Ok(Self {
             clock: FixedClock::default(),
             state: Authority {
                 sounds: audio::Pending::new(rom)?,
+                saves: Default::default(),
                 watches: Vec::new(),
                 rows: Vec::new(),
                 slots: context.teams.len(),
@@ -510,7 +561,7 @@ impl Game {
                 final_result: None,
             },
             delivery,
-            vm: Some(Vm::new(entry, context, scene, rom, diagnostics)?),
+            vm: Some(Vm::new(entry, context, scene, rom, diagnostics, starts)?),
         })
     }
 
@@ -714,9 +765,24 @@ impl Game {
         &mut self,
         elapsed: Duration,
         budget: u16,
+        supply: impl FnMut(Frame) -> Result<Step<Checkpoint>, GgrsError>,
+        publish: impl FnMut(&MatchResult),
+        present: impl FnMut(AudioTick<'_>),
+    ) -> Result<u16, Fault> {
+        self.dispatch_effects(elapsed, budget, supply, publish, present, |_| {})
+    }
+
+    /// Collect confirmed save requests outside the VM. The receiver
+    /// checks ownership and handles storage errors without feeding them back
+    /// into gameplay. Replay never calls either publication callback.
+    pub fn dispatch_effects(
+        &mut self,
+        elapsed: Duration,
+        budget: u16,
         mut supply: impl FnMut(Frame) -> Result<Step<Checkpoint>, GgrsError>,
         mut publish: impl FnMut(&MatchResult),
         mut present: impl FnMut(AudioTick<'_>),
+        mut save: impl FnMut(ConfirmedSave),
     ) -> Result<u16, Fault> {
         let vm = self.vm.as_mut().ok_or("Game instance stopped")?;
         let result = self.clock.try_run_due(elapsed, budget, |tick| {
@@ -738,6 +804,16 @@ impl Game {
                 publish(result);
             }
             for tick in confirmed + 1..=self.state.confirmed {
+                let row = &mut self.state.saves[tick as usize % audio::WINDOW];
+                // Even a supplied frontier older than the input window
+                // cannot release an unconfirmed request in the same cell.
+                if row.tick == tick {
+                    for request in row.requests.drain(..) {
+                        if self.delivery == Delivery::Live {
+                            save(request);
+                        }
+                    }
+                }
                 self.state
                     .sounds
                     .confirm(tick, self.state.frame, &mut present);
@@ -812,7 +888,13 @@ impl Authority {
                     let next = self.frame.checked_add(1).ok_or("tick overflow")?;
                     let samples = inputs.into_iter().map(|(s, _)| s).collect::<Vec<_>>();
                     let sounds = self.sounds.begin(self.frame, self.confirmed)?;
-                    if let Some(outcome) = vm.update(&samples, sounds)?
+                    let saves = &mut self.saves[self.frame as usize % audio::WINDOW];
+                    if !saves.requests.is_empty() && saves.tick != self.frame {
+                        return Err("unconfirmed save outside the input window".into());
+                    }
+                    saves.tick = self.frame;
+                    saves.requests.clear();
+                    if let Some(outcome) = vm.update(&samples, sounds, saves)?
                         && self.candidate.is_none()
                     {
                         self.candidate = Some(MatchResult {

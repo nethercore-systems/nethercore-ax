@@ -44,7 +44,7 @@ return function(event, p)
     if g.transfer then extra ..= 'F2 Pass right mouse (now P'..g.mouse..')' end
     if extra ~= '' then line(nil, extra, 160) end
     line('resume', 'Resume play', 195)
-    line(nil, 'Up / Down   Enter Select   Esc Resume', 231)
+    line(nil, p.warning or 'Up / Down   Enter Select   Esc Resume', 231)
     if event == 'paint' then
         rows[widgets.resolve(rows, s)][6] = 0x154283ff
         return nil, rows

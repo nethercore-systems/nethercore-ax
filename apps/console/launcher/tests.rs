@@ -905,7 +905,7 @@ fn round_trip() {
 }
 
 impl Launcher<'_> {
-    pub(super) fn shows(&self, text: &str) -> bool {
+    pub(crate) fn shows(&self, text: &str) -> bool {
         let rows = self.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
         rows.sequence_values::<Table>()
             .any(|row| row.unwrap().get::<String>(5).unwrap().contains(text))

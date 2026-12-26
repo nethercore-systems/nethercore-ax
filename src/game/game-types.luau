@@ -1,6 +1,7 @@
 export type AXSession = {
     version: number, mode: string, seed: number, player_count: number,
     slots: {number}, teams: {number?}, params: {[string]: number},
+    starting_saves: {string?},
 }
 export type AXInput = {
     buttons: {held: {number}, pressed: {number}, released: {number}},

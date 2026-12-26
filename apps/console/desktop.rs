@@ -429,7 +429,7 @@ fn pick(_: &Window, _: Choice) -> Result<Option<PathBuf>> {
     Err("Offline play requires Windows.")
 }
 
-fn run(path: Option<PathBuf>) -> Result<()> {
+fn run(path: Option<PathBuf>, _standalone: bool) -> Result<()> {
     #[cfg(test)]
     crate::compile_tests::device_boundary();
     let mut events = EventLoop::new().map_err(|_| "event_loop")?;
@@ -449,6 +449,11 @@ fn run(path: Option<PathBuf>) -> Result<()> {
         desktop.menu.check_library(move || {
             let _ = proxy.send_event(());
         });
+    }
+    #[cfg(windows)]
+    if _standalone && desktop.menu.owner == 0 {
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        desktop.menu.progress = Some(crate::launcher::progress::Progress::open(base.as_deref()));
     }
     if let Some(path) = path
         && let Err(message) = desktop.menu.select(path)
@@ -541,9 +546,9 @@ fn report(text: &str) {
     }
 }
 
-pub(super) fn open(path: Option<PathBuf>) -> ExitCode {
+pub(super) fn open(path: Option<PathBuf>, standalone: bool) -> ExitCode {
     // A backend panic also has no console on Windows. Never resume a failed session.
-    match std::panic::catch_unwind(|| run(path)).unwrap_or(Err("presentation")) {
+    match std::panic::catch_unwind(|| run(path, standalone)).unwrap_or(Err("presentation")) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             #[cfg(windows)]

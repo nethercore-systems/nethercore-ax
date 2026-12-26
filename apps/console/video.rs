@@ -314,6 +314,7 @@ pub struct Live {
 #[derive(Default)]
 pub struct Player<'a> {
     pub controls: crate::local::Controls<'a>,
+    pub progress: Option<crate::launcher::progress::Sink>,
     pub live: Live,
 }
 
@@ -321,6 +322,7 @@ impl<'a> Player<'a> {
     pub fn new(controls: crate::local::Controls<'a>, menu: &Menu) -> Self {
         Self {
             controls,
+            progress: None,
             live: Live {
                 settings: menu.settings.clone(),
                 display: menu.display.clone(),
