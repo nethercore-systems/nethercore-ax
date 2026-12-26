@@ -491,8 +491,9 @@ pub fn open(
     project: &Path,
     selected: Option<&str>,
     capture: bool,
-    limit: Option<SourceLimits>,
+    editor: Option<(SourceLimits, Arc<AtomicBool>)>,
 ) -> Result<Tests, Error> {
+    let (limit, cancel) = editor.unzip();
     // Workshop supplies its canonical grant; CLI also accepts relative folders.
     let root = if limit.is_some() {
         project.to_owned()
@@ -504,7 +505,8 @@ pub fn open(
     let project = root.as_path();
     let limits = limit.unwrap_or_else(|| usize::MAX.into());
     let Specification { suite, spec, plans } = specification(project, selected, capture, limit)?;
-    let (build, sources) = Inputs::compile(project, limits).map_err(Error::Build)?;
+    let (build, sources) =
+        Inputs::compile_with_cancel(project, limits, cancel).map_err(Error::Build)?;
     let schema = schema(&suite, build.actions())?;
     Ok(Tests {
         suite,
@@ -563,9 +565,24 @@ impl Tests {
         self.suite.scenarios.iter().map(|Object(c)| c.name.as_str())
     }
 
-    fn verify(&self) -> Result<(), Error> {
+    pub fn verify_reload(&self, cancel: &AtomicBool) -> Result<(), Error> {
+        self.verify(cancel)?;
+        // Reload pins every case, even pictures which are optional for CPU-only runs.
+        // Missing picture plans stay deferred errors until capture.
+        for (file, expected) in &self.plans {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Stage("Cancelled".into()));
+            }
+            if expected.is_ok() {
+                self.plan(file)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify(&self, cancel: &AtomicBool) -> Result<(), Error> {
         self.sources
-            .verify(&self.root, self.limit)
+            .verify_with_cancel(&self.root, self.limit, Some(cancel))
             .map_err(|e| Error::Stage(format!("{e}. Reload tests.")))?;
         let (size, actual) =
             cartridge::export::hash_input(&self.root.join("tests.json"), "tests.json", self.spec.0)
@@ -627,13 +644,14 @@ pub fn run(
 
 impl Run {
     pub fn verify_inputs(&self, tests: &Tests) -> Result<(), Error> {
-        tests.verify()?;
+        tests.verify(&self.cancel)?;
         let mut seen = BTreeSet::new();
         for Object(case) in &tests.suite.scenarios {
             if self.selection.as_ref().is_some_and(|n| *n != case.name) {
                 continue;
             }
             for file in case.plans(self.capture) {
+                self.check_cancel()?;
                 if seen.insert(file) {
                     tests.plan(file)?;
                 }

@@ -1093,6 +1093,7 @@ fn test_selection() -> Result<()> {
     app.click("test")?;
     for control in ["missing", "tests.json:"] {
         app.serve(root)?;
+        wait_for_console(&mut app, 5)?;
         assert!(app.labels(SIZE)?.contains(control));
         assert!(app.point("suite").is_err());
         fs::write(&path, b"{}")?;
@@ -1119,6 +1120,31 @@ fn test_selection() -> Result<()> {
         run.verify_inputs(&saved)?;
     }
     app.serve(root)?;
+    assert!(app.busy());
+    assert!(app.labels(SIZE)?.contains("Preparing tests"));
+    assert!(app.point("suite").is_err());
+    app.dispatch("resize", "", [0.; 2], SIZE)?;
+    app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    app.serve(root)?;
+    assert!(app.labels(SIZE)?.contains("Cancelling"));
+    wait_for_console(&mut app, 5)?;
+    assert!(app.labels(SIZE)?.contains("Cancelled"));
+    assert!(app.point("suite").is_err());
+    app.highlighted("reload", SIZE)?;
+
+    // An edit before collection invalidates even a successfully built snapshot.
+    let manifest = dir.join("ax.toml");
+    let original = fs::read_to_string(&manifest)?;
+    app.click("reload")?;
+    app.serve(root)?;
+    fs::write(&manifest, format!("{original}\n"))?;
+    wait_for_console(&mut app, 5)?;
+    assert!(app.labels(SIZE)?.contains("ax.toml changed"));
+    assert!(app.point("suite").is_err());
+    fs::write(&manifest, original)?;
+    app.click("reload")?;
+    app.serve(root)?;
+    wait_for_console(&mut app, 5)?;
     assert!(app.labels(SIZE)?.contains("lanes"));
     app.click("frames")?;
     assert!(app.labels(SIZE)?.contains("Frames: on"));
@@ -1129,6 +1155,52 @@ fn test_selection() -> Result<()> {
     assert_eq!(fs::read_dir(root)?.count(), 1);
     app.click("back")?;
     app.highlighted("test", SIZE)?;
+    app.click("test")?;
+    app.serve(root)?;
+    app.click("stop")?;
+    app.serve(root)?;
+    wait_for_console(&mut app, 5)?;
+    assert!(app.labels(SIZE)?.contains("Cancelled"));
+    app.click("reload")?;
+    app.serve(root)?;
+    app.restart()?;
+    assert!(!app.busy() && !app.poll()?);
+    assert!(app.point("suite").is_err());
+    app.click("test")?;
+    app.serve(root)?;
+    // Screen::load swaps the entire App. No pending worker belongs to its successor.
+    let other = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/queries");
+    app = App::start(Some(&other))?;
+    assert!(app.project.as_ref().unwrap().saved_current());
+    assert!(!app.busy() && !app.poll()?);
+    assert!(!app.state.get::<bool>("cases")?);
+    app.click("test")?;
+    app.serve(root)?;
+    app.dispatch("close", "", [0.; 2], SIZE)?;
+    assert!(app.state.get::<bool>("close")?);
+    drop(app);
+    assert_eq!(fs::read_dir(root)?.count(), 1);
+
+    let mut spec: serde_json::Value = serde_json::from_slice(&data)?;
+    spec["scenarios"][0]["frames"] = "picture.json".into();
+    fs::write(&path, serde_json::to_vec(&spec)?)?;
+    let dir = dir.canonicalize()?;
+    let cancel = Arc::default();
+    let open =
+        || crate::devkit::suite::open(&dir, None, false, Some((SOURCES, Arc::clone(&cancel))));
+    open()?.verify_reload(&cancel)?;
+    let image = dir.join("picture.json");
+    fs::write(&image, b"{}")?;
+    let pinned = open()?;
+    fs::write(image, b"[]")?;
+    assert!(
+        pinned
+            .verify_reload(&cancel)
+            .unwrap_err()
+            .to_string()
+            .contains("picture.json changed")
+    );
+    run.verify_inputs(&pinned)?;
     Ok(())
 }
 
@@ -2050,6 +2122,9 @@ fn paired_frames() -> Result<()> {
     let command = |a: &mut App, id: &str| -> Result<()> {
         a.click(id)?;
         a.serve(root)?;
+        if matches!(id, "test" | "reload") {
+            wait_for_console(a, 90)?;
+        }
         Ok(())
     };
     let report = |a: &mut App| -> Result<String> {
@@ -2534,6 +2609,7 @@ fn paired_preview() -> Result<()> {
         let mut a = App::start(Some(dir))?;
         a.click("test")?;
         a.serve(root)?;
+        finish(&mut a)?;
         assert!(a.labels(SIZE)?.contains(case));
         a.highlighted("suite", SIZE)?;
         Ok(a)
@@ -2541,6 +2617,9 @@ fn paired_preview() -> Result<()> {
     let command = |a: &mut App, id: &str| -> Result<()> {
         a.click(id)?;
         a.serve(root)?;
+        if id == "reload" {
+            finish(a)?;
+        }
         Ok(())
     };
     let report = |a: &mut App| -> Result<String> {

@@ -41,7 +41,9 @@ return function(ui,s,examples,refreshAssets)
         elseif testing then
             if s.running then
                 row('stop','Cancel',8,8,80,32)
-                row(false,s.replaying and 'Replaying failure in Console...' or 'Testing saved project...',96,8,width-104,32)
+                local status = s.stopping and 'Cancelling...' or s.preparing and 'Preparing tests...' or
+                    s.replaying and 'Replaying failure in Console...' or 'Testing saved project...'
+                row(false,status,96,8,width-104,32)
             else
                 row('back','Scene',8,8,76,32)
                 row('reload','Reload',88,8,76,32)
