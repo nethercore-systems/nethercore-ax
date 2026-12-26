@@ -757,7 +757,7 @@ fn disconnect_keeps_a_failed_library_write_visible() {
         .map(|r| r.unwrap())
         .find(|r| r.get::<String>(5).unwrap() == menu.message)
         .unwrap();
-    assert!(menu.message.len() * 8 <= line.get::<usize>(3).unwrap());
+    assert!(8 + menu.message.len() * 8 <= line.get::<usize>(3).unwrap());
     menu.click("1", None);
     assert!(!menu.shows("not saved"));
 }

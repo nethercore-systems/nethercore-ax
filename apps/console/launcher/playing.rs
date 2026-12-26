@@ -303,7 +303,7 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
             .any(|r| r.unwrap().get::<String>(5).unwrap().contains(text))
     };
     assert!(shows(&panel, "Esc Disconnect") && !shows(&panel, "F5") && !shows(&panel, "F9"));
-    assert!(shows(&panel, "F3 Monitor details show connection"));
+    assert!(shows(&panel, "F3 Connection details"));
     let press = |p: &mut Playing, event| p.action(event, [-1.; 2], &art).unwrap();
     press(&mut panel, "Enter");
     assert!(shows(&panel, "Online controls    P4") && shows(&panel, "Jump the gap"));
@@ -321,6 +321,26 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
         press(&mut panel, "Escape")
     }
     assert!(shows(&panel, "Ctrl+F1"));
+    for key in ["Enter", "Down", "Enter", "Enter"] {
+        press(&mut panel, key)
+    }
+    assert!(panel.bindings.listening());
+    panel.bindings.bind_button(Control::keyboard(KeyCode::F3));
+    for _ in 0..2 {
+        press(&mut panel, "Escape")
+    }
+    let rows = panel.dispatch("paint", [-1.; 2], &art).unwrap().1.unwrap();
+    let line = rows
+        .sequence_values::<Table>()
+        .map(|r| r.unwrap())
+        .find(|r| {
+            r.get::<String>(5)
+                .unwrap()
+                .contains("Ctrl+F3 Connection details")
+        })
+        .unwrap();
+    let label = line.get::<String>(5).unwrap();
+    assert!(8 + label.len() * 8 <= line.get::<usize>(3).unwrap());
     press(&mut panel, "Escape");
     assert!(!panel.active());
     assert!(panel.profile().changed(1));

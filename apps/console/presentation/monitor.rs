@@ -467,11 +467,11 @@ fn peer_monitor_distinguishes_prediction_correction_and_wait() {
             .iter()
             .any(|line| line.contains("F3 Details   Hold Ctrl"))
     );
-    assert!(compact.iter().all(|line| line.len() <= 53));
+    assert!(compact.iter().all(|line| 8 + line.len() * 8 <= 424));
     let copy = stats.summary().unwrap();
     assert!(copy.contains("F3 Hide   F4 Copy stats   Hold Ctrl"));
     assert!(copy.ends_with("Connected   138 ticks confirmed\nLatency unavailable   Packet loss unavailable\nAdded input delay 0 ticks\nPredicted ticks now 0   Peak 17\nMatch stalls 1   Rollbacks 1\nDeepest rollback 6   Repeated ticks 6"));
-    assert!(copy.lines().all(|l| l.len() <= 53));
+    assert!(copy.lines().all(|l| 8 + l.len() * 8 <= 424));
     stats.cycle();
     assert!(stats.summary().is_none());
     stats.cycle();
