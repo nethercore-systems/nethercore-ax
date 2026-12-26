@@ -431,7 +431,9 @@ fn unavailable_files_are_repairable_outside_the_playable_list() {
     crate::ax_compile_worker();
     let dir = tempfile::tempdir().unwrap();
     let budget = Budgets::new(32 << 20);
-    let path = dir.path().join("Local.axrom");
+    let pack = dir.path().join("Games");
+    fs::create_dir(&pack).unwrap();
+    let path = pack.join("Local.axrom");
     let game = build(Path::new("examples/pickup")).unwrap();
     game.publish(&path).unwrap();
     let mut app = Launcher::new(&budget).unwrap();
@@ -457,6 +459,10 @@ fn unavailable_files_are_repairable_outside_the_playable_list() {
     app.click("retry_game", None);
     app.start().unwrap();
     drop(app);
+    let renamed = dir.path().join("Old games");
+    fs::rename(&pack, &renamed).unwrap();
+    assert_eq!(reopen().recent[0].failure(), Some("Missing"));
+    fs::rename(&renamed, &pack).unwrap();
     let busy = File::options()
         .read(true)
         .share_mode(0)

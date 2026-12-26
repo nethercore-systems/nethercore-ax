@@ -57,8 +57,8 @@ fn extension(path: &Path, ext: &str) -> bool {
     path.extension()
         .is_some_and(|s| s.eq_ignore_ascii_case(ext))
 }
-fn local_path(path: &Path) -> Result<PathBuf> {
-    let error = "Choose a regular local file.";
+fn local_path(path: &Path) -> Result<PathBuf, Problem> {
+    let error = Problem::Unreadable("Choose a regular local file.");
     let path = std::path::absolute(path).map_err(|_| error)?;
     #[cfg(windows)]
     {
@@ -86,7 +86,7 @@ fn local_path(path: &Path) -> Result<PathBuf> {
         let parents: Vec<_> = path.ancestors().skip(1).collect();
         for parent in parents.into_iter().rev() {
             if fs::symlink_metadata(parent)
-                .map_err(|_| error)?
+                .map_err(Problem::access)?
                 .file_attributes()
                 & FILE_ATTRIBUTE_REPARSE_POINT
                 != 0
@@ -110,6 +110,13 @@ enum Problem {
 }
 
 impl Problem {
+    fn access(error: std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => Self::Missing,
+            _ => Self::Unreadable("Cannot read the file. Check access and try again."),
+        }
+    }
+
     fn message(self) -> &'static str {
         match self {
             Self::Missing => "File missing. Open another copy.",
@@ -125,15 +132,13 @@ impl Problem {
 }
 
 fn regular_file(path: &Path, ext: &str) -> Result<File, Problem> {
-    let path = local_path(path).map_err(Problem::Unreadable)?;
-    let access = |error: std::io::Error| match error.kind() {
-        std::io::ErrorKind::NotFound => Problem::Missing,
-        _ => Problem::Unreadable("Cannot read the file. Check access and try again."),
-    };
-    if !extension(&path, ext) || !launch::regular(&fs::symlink_metadata(&path).map_err(access)?) {
+    let path = local_path(path)?;
+    if !extension(&path, ext)
+        || !launch::regular(&fs::symlink_metadata(&path).map_err(Problem::access)?)
+    {
         return Err(Problem::Unreadable("Choose a regular local file."));
     }
-    File::open(path).map_err(access)
+    File::open(path).map_err(Problem::access)
 }
 
 fn file(path: &Path, ext: &str) -> Result<File> {
@@ -172,7 +177,7 @@ impl Cartridge {
         let mut stream = super::files::Hashed(regular_file(path, "axrom")?, sha2::Sha256::new());
         slot.read_rom(&mut stream, None).map_err(|e| {
             if e.is_host_error() {
-                Problem::Unreadable("Cannot load cartridge. Check file access and memory.")
+                Problem::Unreadable("Check file access or free memory and retry.")
             } else {
                 Problem::Invalid
             }

@@ -59,6 +59,15 @@ impl RomError {
     }
 }
 
+impl codec::DecodeError {
+    pub(super) fn in_rom(self, offset: usize) -> RomError {
+        match self {
+            Self::Invalid(message) => invalid(offset, message),
+            Self::Allocation => ALLOCATION,
+        }
+    }
+}
+
 fn invalid(at: usize, cause: &'static str) -> RomError {
     RomError(at, cause, "re-export", Cause::Rom)
 }
@@ -828,7 +837,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 let _work = budgets
                     .reserve(Pool::Temporary, tracker::SCRATCH)
                     .map_err(temporary)?;
-                tracker::scan(trackers, mesh_id, None).map_err(|e| invalid(tracker_at, e))?
+                tracker::scan(trackers, mesh_id, None).map_err(|e| e.in_rom(tracker_at))?
             } else {
                 0
             };
@@ -876,8 +885,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     },
                 )
                 .map_err(temporary)?;
-            let sample_error = |cause| invalid(sample_at, cause);
-            let sample_count = samples::count(samples).map_err(sample_error)?;
+            let sample_count = samples::count(samples).map_err(|e| invalid(sample_at, e))?;
             let sample_directory = budgets
                 .reserve(Pool::Resident, samples::directory_bytes(sample_count))
                 .map_err(resident_error)?;
@@ -889,7 +897,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 &streams,
                 trackers,
             )
-            .map_err(sample_error)?;
+            .map_err(|e| e.in_rom(sample_at))?;
             let sky_error = |e| invalid(sky_at, e);
             let sky = sky::plan(skies, |id| {
                 mesh_id.binary_search(&id).is_ok() || bank.index(id).is_some()
@@ -976,7 +984,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 atlas_count += 1;
                 material_upload += image.pixels.len();
             }
-            bank.decode(samples, pcm_bytes).map_err(sample_error)?;
+            bank.decode(samples, pcm_bytes)
+                .map_err(|e| e.in_rom(sample_at))?;
             drop(_sample_work);
             let models = if model_len != 0 {
                 let charge = budgets.hold_resident(model_len).map_err(resident_error)?;
@@ -1037,7 +1046,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 mesh.resize(start + record.resident, 0);
                 record
                     .decode(&mut mesh[start..])
-                    .map_err(|e| invalid(at, e))?;
+                    .map_err(|e| e.in_rom(at))?;
                 let cost = mesh::validate_geometry(&mesh[start..], record.quantized())
                     .map_err(|e| invalid(at, e))?;
                 material_upload = material_upload
@@ -1121,13 +1130,13 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     .map_err(|_| ALLOCATION)?;
                 modules.resize(tracker_len, 0);
                 tracker::scan(trackers, mesh_id, Some(&mut modules))
-                    .map_err(|e| invalid(tracker_at, e))?;
+                    .map_err(|e| e.in_rom(tracker_at))?;
             }
             let mut text = Vec::new();
             text.try_reserve_exact(len).map_err(|_| ALLOCATION)?;
             if expanded.is_some() {
                 text.resize(len, 0);
-                codec::decode(entry, &mut text).map_err(|e| invalid(start, e))?;
+                codec::decode(entry, &mut text).map_err(|e| e.in_rom(start))?;
                 check_text(&text, start)?;
             } else {
                 text.extend_from_slice(entry);
@@ -1299,7 +1308,7 @@ fn decode_section(frame: &[u8], len: usize, at: usize) -> Result<Vec<u8>, RomErr
     if len != 0 {
         data.try_reserve_exact(len).map_err(|_| ALLOCATION)?;
         data.resize(len, 0);
-        codec::decode(frame, &mut data).map_err(|e| invalid(at, e))?;
+        codec::decode(frame, &mut data).map_err(|e| e.in_rom(at))?;
     }
     Ok(data)
 }

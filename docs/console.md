@@ -86,7 +86,7 @@ The Console shows the title on selection and in **My games**, even after you ope
 
 Start a local game or reach confirmed play as host to remember the file. Console stores its title, full digest and path under `%LOCALAPPDATA%\Nethercore\AX\Library`. Playing the same bytes under another name keeps one entry. Different builds with the same title show **Build** and the first 12 digits of their SHA-256. Console checks the full digest when reusing a download. Invitations, player names, session settings and saves stay out of this folder.
 
-**My games** checks remembered cartridges in the background. You can open a file immediately. Choose **Fix or remove** to review missing, unreadable, invalid or changed files. Close any app locking the file and choose **Retry**, or use **Open cartridge** and play the matching copy to repair the entry. To play a newer export at the same path, open that file and play it.
+**My games** checks remembered cartridges in the background. You can open a file immediately. Choose **Fix or remove** to review missing, unreadable, unsupported, invalid or changed files. For an unreadable game, check file access or free memory and choose **Retry**. A legacy cartridge without a control layout needs a new export. Use **Open cartridge** and play a matching copy to repair a missing entry. If you replaced a local file with a newer export, choose **Retry** and play it to remember the new build.
 
 Choose **Remove games** (or **Fix or remove**) and select a build. **Forget game** keeps the original file. **Delete game** removes only a Console-managed download after confirmation. Neither action deletes your saves.
 

@@ -369,7 +369,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         line(nil, if owned then 'This deletes the saved copy. Game saves stay.' else 'Your original file and game saves stay.', 68)
         if problem ~= '' then
             local hint = if problem == 'Missing' then 'Open and play a matching copy.'
-                elseif problem == 'Unreadable' then 'Check access and retry.'
+                elseif problem == 'Unreadable' then 'Check access or free memory and retry.'
                 elseif problem == 'Unsupported' then 'Re-export with a control layout.'
                 elseif problem == 'Invalid ROM' then 'Open a working export.'
                 elseif owned then 'Rejoin to download this build.'

@@ -1,6 +1,6 @@
 //! One checksummed Zstd frame per independently installed payload.
 //! Section metadata stays readable so we can charge destinations before decoding.
-use std::io::Write;
+use std::io::{self, Write};
 use zstd::{stream::write::Encoder, zstd_safe};
 
 pub(super) const MAGIC: &[u8; 4] = b"AXZ1";
@@ -68,20 +68,58 @@ pub(super) fn expanded(input: &[u8]) -> Result<usize, &'static str> {
 // The Zstd window, block buffers and decoder context are live together.
 pub(super) const STREAM_SCRATCH: usize = (1 << WINDOW_LOG) + (512 << 10) + SCRATCH;
 
-pub(super) fn stream(frame: &[u8]) -> Result<impl std::io::Read + '_, &'static str> {
+pub(super) type Decoded<T> = Result<T, DecodeError>;
+
+#[derive(Debug)]
+pub(super) enum DecodeError {
+    Invalid(&'static str),
+    Allocation,
+}
+
+impl From<&'static str> for DecodeError {
+    fn from(message: &'static str) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+impl From<std::collections::TryReserveError> for DecodeError {
+    fn from(_: std::collections::TryReserveError) -> Self {
+        Self::Allocation
+    }
+}
+
+impl DecodeError {
+    pub(super) fn from_io(error: io::Error, fallback: &'static str) -> Self {
+        if error.kind() == io::ErrorKind::OutOfMemory {
+            Self::Allocation
+        } else {
+            Self::Invalid(fallback)
+        }
+    }
+}
+
+pub(super) fn stream(frame: &[u8]) -> Decoded<impl io::Read + '_> {
     expanded(frame)?;
-    let mut decoder = zstd::stream::read::Decoder::with_buffer(frame).map_err(|_| INVALID)?;
-    decoder.window_log_max(WINDOW_LOG).map_err(|_| INVALID)?;
+    let decode_error = |e| DecodeError::from_io(e, INVALID);
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(frame).map_err(decode_error)?;
+    decoder.window_log_max(WINDOW_LOG).map_err(decode_error)?;
     Ok(decoder.single_frame())
 }
 
-pub(super) fn decode(input: &[u8], output: &mut [u8]) -> Result<(), &'static str> {
+pub(super) fn decode(input: &[u8], output: &mut [u8]) -> Decoded<()> {
+    use zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_memory_allocation;
     if expanded(input)? != output.len() {
-        return Err(INVALID);
+        return Err(DecodeError::Invalid(INVALID));
     }
-    let mut ctx = zstd_safe::DCtx::try_create().ok_or("cannot allocate Zstd decoder")?;
-    if ctx.sizeof() > SCRATCH || ctx.decompress(output, input) != Ok(output.len()) {
-        return Err(INVALID);
+    let mut ctx = zstd_safe::DCtx::try_create().ok_or(DecodeError::Allocation)?;
+    if ctx.sizeof() > SCRATCH {
+        return Err(DecodeError::Invalid(INVALID));
     }
-    Ok(())
+    match ctx.decompress(output, input) {
+        Ok(len) if len == output.len() => Ok(()),
+        Err(code) if zstd_safe::is_error_kind(code, ZSTD_error_memory_allocation) => {
+            Err(DecodeError::Allocation)
+        }
+        _ => Err(DecodeError::Invalid(INVALID)),
+    }
 }

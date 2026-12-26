@@ -117,19 +117,23 @@ const _: () = assert!(size_of::<Sections>() + 2 * 64 + ax_tracker::IT_SCRATCH <=
 
 /// First pass checks all framing without expansion. Second pass writes directly
 /// into the reserved installation and checks each native slice independently.
-pub(super) fn scan(block: &[u8], mesh: &[&str], mut output: Option<&mut [u8]>) -> Check<usize> {
+pub(super) fn scan(
+    block: &[u8],
+    mesh: &[&str],
+    mut output: Option<&mut [u8]>,
+) -> codec::Decoded<usize> {
     let (mut data, digest) = block
         .split_last_chunk::<32>()
         .ok_or("missing tracker digest")?;
     if output.is_none() && Sha256::digest(data)[..] != *digest {
-        return Err("tracker checksum mismatch");
+        return Err("tracker checksum mismatch".into());
     }
     let mut conflict = false;
     let count = directory(&mut data, |id, _| {
         conflict |= mesh.binary_search(&id).is_ok()
     })?;
     if conflict {
-        return Err("duplicate mesh and tracker ID");
+        return Err("duplicate mesh and tracker ID".into());
     }
     let mut total = block.len() - 32 - data.len();
     if let Some(out) = &mut output {
@@ -144,7 +148,7 @@ pub(super) fn scan(block: &[u8], mesh: &[&str], mut output: Option<&mut [u8]>) -
         let n = long(h, 0);
         let input = take(&mut data, long(h, 4))?;
         if n == 0 || input.is_empty() {
-            return Err("empty tracker stream");
+            return Err("empty tracker stream".into());
         }
         total = total
             .checked_add(HEADER)
@@ -165,7 +169,7 @@ pub(super) fn scan(block: &[u8], mesh: &[&str], mut output: Option<&mut [u8]>) -
         // Group by length first to avoid scanning unequal-sized prefixes.
         payloads.sort_unstable_by_key(|p| (p.len(), *p));
         if payloads.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err("duplicate tracker payload; share one index");
+            return Err("duplicate tracker payload; share one index".into());
         }
     }
     Ok(total)
