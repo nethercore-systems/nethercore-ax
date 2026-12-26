@@ -392,6 +392,15 @@ fn palette_pressure() {
         let before = live();
         let err = scene.frame(&frame, [64, 64], None, &mut proof).unwrap_err();
         assert_eq!(err.reason, reason);
+        if pool == Temporary {
+            assert_eq!(
+                err.detail,
+                Some(format!(
+                    "Frame commands and uploads need {need} temporary bytes. {} available.",
+                    need - 1
+                ))
+            );
+        }
         assert_eq!(live(), before);
         println!("{pool:?} need={need} one short: {reason}");
         drop(one);

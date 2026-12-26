@@ -148,6 +148,15 @@ impl Recording {
         self.views.iter().any(|view| !view.meshes.is_empty())
     }
 
+    fn check_mesh(&self, has_mesh: bool) -> Result<()> {
+        if !has_mesh && self.draws_mesh() {
+            return Err(Failure::rom("missing_mesh", "mesh")
+                .phase("presentation")
+                .at(self.tick));
+        }
+        Ok(())
+    }
+
     fn uses_standard(&self) -> bool {
         self.views
             .iter()
@@ -1661,15 +1670,18 @@ impl<'a> Scene<'a> {
                 .map_err(|_| unsupported("frame_memory"))
         };
         let _graphics = reserve(dynamic)?;
+        let temporary = shared + largest_stream + dynamic + instances * size_of::<Command<'_>>();
         let _temp = self
             .budgets
             // GPU staging, commands and palettes span the whole frame.
             // Only the CPU instance arrays are scoped to one view.
-            .reserve(
-                Pool::Temporary,
-                shared + largest_stream + dynamic + instances * size_of::<Command<'_>>(),
-            )
-            .map_err(|_| unsupported("frame_staging"))?;
+            .reserve(Pool::Temporary, temporary)
+            .map_err(|_| {
+                unsupported("frame_staging").detail(format!(
+                    "Frame commands and uploads need {temporary} temporary bytes. {} available.",
+                    self.budgets.remaining(Pool::Temporary)
+                ))
+            })?;
         // Admit the complete first upload before acquiring even a native target.
         let install = hud.planned_bytes() != 0 && self.bitmap.is_none();
         let charges = if install {
@@ -1686,18 +1698,27 @@ impl<'a> Scene<'a> {
             .then(|| surface::Staging::for_bitmap(&self.device, &self.queue, self.budgets, []))
             .transpose()
             .map_err(unsupported)?;
-        if staging as u64 > self.device.limits().max_buffer_size {
-            return Err(unsupported("frame_staging"));
+        let limit = self.device.limits().max_buffer_size;
+        if staging as u64 > limit {
+            return Err(unsupported("frame_staging").detail(format!(
+                "Frame readback needs {staging} bytes. The device limit is {limit} bytes."
+            )));
         }
         let begin = Instant::now();
         let mut plan = self.prepare_views(views, size, display, palette_bytes)?;
         // The forward pass releases its queued layers before the next view.
         let layers = plan.layers.iter().map(|l| l.queued).max().unwrap();
         let glass = plan.layers.iter().any(|l| l.transmitting != 0);
+        let layer_bytes = layers * MeshPass::LAYER_BYTES;
         let _layers = self
             .budgets
-            .reserve(Pool::Temporary, layers * MeshPass::LAYER_BYTES)
-            .map_err(|_| unsupported("frame_staging"))?;
+            .reserve(Pool::Temporary, layer_bytes)
+            .map_err(|_| {
+                unsupported("frame_staging").detail(format!(
+                    "Queued layers need {layer_bytes} temporary bytes. {} available.",
+                    self.budgets.remaining(Pool::Temporary)
+                ))
+            })?;
         let mut mesh_plan_ns = begin.elapsed().as_nanos();
         let device = &self.device;
         // Allocate before acquiring the surface. Rejected attempts release
@@ -2194,18 +2215,19 @@ fn mesh_allocations(
 pub enum Output<'a> {
     Window(&'a mut super::Game, &'a [Option<u8>]),
     CheckWindow,
-    Texture { explicit: bool },
+    Texture {
+        game: &'a mut super::Game,
+        saved: &'a super::replay::Boundaries,
+        seats: &'a [Option<u8>],
+        screens: &'a [Screen],
+    },
 }
 
 pub(super) fn check_mesh(asset: &Artwork, frames: &[Recording]) -> Result<()> {
-    if asset.mesh().is_none()
-        && let Some(frame) = frames.iter().find(|f| f.draws_mesh())
-    {
-        return Err(Failure::rom("missing_mesh", "mesh")
-            .phase("presentation")
-            .at(frame.tick));
-    }
-    Ok(())
+    let has_mesh = asset.mesh().is_some();
+    frames
+        .iter()
+        .try_for_each(|frame| frame.check_mesh(has_mesh))
 }
 
 pub fn show(
@@ -2222,27 +2244,58 @@ pub fn show(
         dir,
         artifacts,
     };
-    if let Output::Texture { explicit } = output {
+    if let Output::Texture {
+        game,
+        saved,
+        seats,
+        screens,
+    } = output
+    {
         // A requested display size needs only final pixels. Keep the default
         // pair of sizes and its additional HDR and allocation checks intact.
-        let target = if explicit {
+        let target = if screens.len() == 1 {
             Target::Display
         } else {
             Target::CheckTexture
         };
-        let mut scene = Scene::offscreen_target(asset, budgets, generation, target)?;
-        scene.scale = frames[0].screen.scale;
+        let end = game.frame();
+        let mut checks = screens
+            .iter()
+            .flat_map(|&screen| ((end - 2).max(0)..end).map(move |tick| (screen, tick)));
+        let has_mesh = asset.mesh().is_some();
+        let mut draw = |frame: &mut Recording, (screen, tick)| {
+            frame.replace(tick, screen, || {
+                saved.record(game, tick, seats, screen, budgets)
+            })?;
+            frame.check_mesh(has_mesh)
+        };
+        // Validate the first picture before device admission. A missing
+        // adapter must not hide a later Game fault either.
+        let frame = &mut frames[0];
+        draw(frame, checks.next().expect("at least one texture check"))?;
+        let mut scene = match Scene::offscreen_target(asset, budgets, generation, target) {
+            Ok(scene) => scene,
+            Err(error) => {
+                for check in checks {
+                    draw(frame, check)?;
+                }
+                return Err(error);
+            }
+        };
+        scene.scale = frame.screen.scale;
         let sample = |scene: &Scene<'_>| {
             let images = scene.report["image_uploads"].as_u64()? as usize;
             let meshes = scene.report["mesh_uploads"].as_u64()? as usize;
             mesh_allocations(&scene.device, meshes, images, scene.skies.len())
         };
         let observe = scene.report.get("mesh_allocations").is_some();
-        for frame in frames.iter() {
+        loop {
             scene.frame(frame, frame.screen.size, None, &mut proof)?;
             if observe && scene.submissions == 1 {
                 scene.report["mesh_allocations"]["first"] = json!(sample(&scene));
             }
+            let Some(check) = checks.next() else { break };
+            draw(frame, check)?;
         }
         if observe {
             scene.report["mesh_allocations"]["last"] = json!(sample(&scene));
