@@ -50,21 +50,10 @@ impl Drop for Image {
 #[derive(Clone, Copy, Default, serde::Serialize)]
 pub(super) struct LoadHeap {
     #[serde(skip)]
-    live: usize,
+    pub(super) live: usize,
     pub heap_peak_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Allocation>,
-}
-
-impl LoadHeap {
-    /// Start the next measurement with the blocks still live after collection.
-    pub(super) fn for_init(self) -> Self {
-        Self {
-            heap_peak_bytes: self.live,
-            refusal: None,
-            ..self
-        }
-    }
 }
 
 #[derive(Clone, Copy, serde::Serialize)]

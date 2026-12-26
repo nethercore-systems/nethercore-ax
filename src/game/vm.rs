@@ -471,9 +471,12 @@ impl Vm {
             return Err(Fault::Callback(name));
         }
         if let Some(capture) = &diagnostics {
-            let heap = arena.loading.get().unwrap();
+            let mut heap = arena.loading.get().unwrap();
             unsafe { capture.loaded(l, setup_work, nodes, &vm.meter, heap) };
-            arena.loading.set(Some(heap.for_init()));
+            // The init peak includes every block kept by the module.
+            heap.heap_peak_bytes = heap.live;
+            heap.refusal = None;
+            arena.loading.set(Some(heap));
         }
         let init = vm.run("init", 1, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.init".as_ptr());
