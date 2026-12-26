@@ -66,8 +66,8 @@ pub(super) fn direction(schema: &ActionSchema, key: KeyCode) -> bool {
 
 type Labels = BTreeMap<u8, BTreeMap<Box<str>, Vec<String>>>;
 
-// Prepared once for each supported routing. The only runtime change is
-// the F2 handoff, which the samplers apply at the same input boundary.
+// Prompts describe the latest local controls. A stalled sampler may
+// still be finishing an F2 handoff from a previous layout.
 struct Prompts {
     normal: Labels,
     handoff: Option<Labels>,
@@ -77,7 +77,7 @@ struct Prompts {
 impl ax_core::game::BindingLabels for Prompts {
     fn label(&self, slot: u8, action: &str, index: usize) -> Option<&str> {
         let labels = if self.shared.get() {
-            self.handoff.as_ref()?
+            self.handoff.as_ref().unwrap_or(&self.normal)
         } else {
             &self.normal
         };
