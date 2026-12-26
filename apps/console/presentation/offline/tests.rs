@@ -291,8 +291,18 @@ fn reset_and_switch() {
             let reference = initial[if sprint { count } else { 0 }].get_or_insert(clean);
             assert_eq!(&live.game.draw(slots).unwrap(), reference);
             seats.queue_sprint();
-            for ms in [8, 16, 40, 70, 100] {
-                live.advance(Duration::from_millis(ms), &mut seats).unwrap();
+            // Early wakes, exact boundaries and a catch-up burst across
+            // multiple presses must preserve the same input rows and result.
+            let wakes: &[(u64, i32)] = if launches == 0 {
+                &[(8, 0), (16, 1), (40, 4), (70, 8), (100, 12)]
+            } else {
+                &[(8, 0), (16, 1), (25, 3), (25, 3), (100, 11), (100, 12)]
+            };
+            for &(ms, frame) in wakes {
+                let elapsed = Duration::from_millis(ms);
+                let wait = live.advance(elapsed, &mut seats).unwrap();
+                assert_eq!(live.game.frame(), frame);
+                assert_eq!(wait, crate::tick_wait(frame, elapsed));
             }
             seats.check_live();
             assert_ne!(&live.game.draw(slots).unwrap(), reference);

@@ -37,7 +37,13 @@ impl Offline<'_> {
         &mut self,
         elapsed: Duration,
         seats: &mut Seats<Id>,
-    ) -> Result<()> {
+    ) -> Result<Duration> {
+        // Input events can wake the window early. Poll controllers only for
+        // due work, using the observation time even when catching up.
+        let wait = crate::tick_wait(self.game.frame(), elapsed);
+        if !wait.is_zero() {
+            return Ok(wait);
+        }
         seats.poll_pads(elapsed.as_nanos() as u64)?;
         self.game.dispatch_audio(
             elapsed,
@@ -53,7 +59,7 @@ impl Offline<'_> {
         if self.game.work().stalls >= MAX_STALLS {
             return Err(Failure::host("stall_limit", "game"));
         }
-        Ok(())
+        Ok(crate::tick_wait(self.game.frame(), elapsed))
     }
 }
 

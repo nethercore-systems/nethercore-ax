@@ -92,6 +92,22 @@ impl Recording {
     }
 
     #[cfg(windows)]
+    fn refresh_live(
+        &mut self,
+        game: &mut super::Game,
+        slots: &[Option<u8>],
+        screen: Screen,
+        scene: &Scene<'_>,
+    ) -> Result<bool> {
+        let begin = Instant::now();
+        let changed = self.refresh(game, slots, screen, scene.budgets)?;
+        if changed && let Some(monitor) = &scene.monitor {
+            monitor.counters.draw(begin.elapsed());
+        }
+        Ok(changed)
+    }
+
+    #[cfg(windows)]
     pub(super) fn draw_peer(
         &mut self,
         game: &mut super::Game,
@@ -2477,7 +2493,7 @@ impl<'a> Host<'a> {
             // Start input and simulation together, after creating the window
             // and uploading the scene. Startup is never overdue gameplay.
             *origin = Instant::now();
-            if self.offline.is_some() || self.peer.is_some() {
+            if self.peer.is_some() {
                 events.set_control_flow(ControlFlow::Poll);
             }
         }
@@ -2689,7 +2705,7 @@ impl<'a> Host<'a> {
                 window.request_redraw();
             }
             #[cfg(windows)]
-            WindowEvent::Occluded(hidden) if self.peer.is_some() => {
+            WindowEvent::Occluded(hidden) if self.local.is_some() => {
                 self.display.occluded = hidden;
                 if !hidden {
                     window.request_redraw();
@@ -2700,7 +2716,7 @@ impl<'a> Host<'a> {
             // an unsubmitted correction to display its following frame.
             #[cfg(windows)]
             WindowEvent::RedrawRequested
-                if self.peer.is_some()
+                if self.local.is_some()
                     && !self.display.redraw_allowed(size, window.is_minimized()) => {}
             // A timed replay owns the confirmed cell only until the next
             // dispatch. Submit it synchronously at its presentation boundary.
@@ -2726,12 +2742,7 @@ impl<'a> Host<'a> {
                 }
                 #[cfg(windows)]
                 if let Some(offline) = &mut self.offline {
-                    let begin = Instant::now();
-                    if frame.refresh(&mut offline.game, &offline.locals, screen, self.budgets)?
-                        && let Some(monitor) = &scene.monitor
-                    {
-                        monitor.counters.draw(begin.elapsed());
-                    }
+                    frame.refresh_live(&mut offline.game, &offline.locals, screen, scene)?;
                 } else if let Some(peer) = &mut self.peer {
                     self.display.refresh(frame, peer, screen)?;
                     if !Viewports::for_views(&frame.views).fits(size) {
@@ -2833,31 +2844,35 @@ impl ApplicationHandler for Host<'_> {
             && let Some((origin, seats)) = &mut self.local
             && let Some((window, _, scene)) = &self.active
         {
-            let (before, tick, begin) = (offline.game.work(), offline.game.frame(), Instant::now());
-            match offline.advance(origin.elapsed(), seats).and_then(|()| {
-                if let Some(monitor) = &scene.monitor {
-                    monitor.counters.update(
-                        begin.elapsed(),
-                        offline.game.frame() - tick,
-                        before,
-                        offline.game.work(),
-                    );
-                }
-                refresh(
-                    &mut self.frames[0],
-                    &mut offline.game,
-                    scene,
-                    window,
-                    seats,
-                    &offline.locals,
-                )
-            }) {
-                Ok(_) => events.set_control_flow(ControlFlow::WaitUntil(
-                    Instant::now() + Duration::from_millis(1),
-                )),
+            let begin = Instant::now();
+            let tick = offline.game.frame();
+            let before = offline.game.work();
+            let wait = match offline.advance(begin.duration_since(*origin), seats) {
+                Ok(wait) => wait,
                 Err(e) => {
                     self.failure = Some(e);
                     events.exit();
+                    return;
+                }
+            };
+            events.set_control_flow(ControlFlow::WaitUntil(begin + wait));
+            let ran = offline.game.frame() - tick;
+            if let Some(monitor) = &scene.monitor
+                && (ran > 0 || offline.game.work().stalls != before.stalls)
+            {
+                monitor
+                    .counters
+                    .update(begin.elapsed(), ran, before, offline.game.work());
+            }
+            if ran > 0 {
+                if seats.title_change(false, false) {
+                    window.set_title(&seats.title());
+                }
+                if self
+                    .display
+                    .visible(window.inner_size().into(), window.is_minimized())
+                {
+                    window.request_redraw();
                 }
             }
         }
@@ -2870,33 +2885,6 @@ impl ApplicationHandler for Host<'_> {
             }
         }
     }
-}
-
-#[cfg(windows)]
-fn refresh(
-    current: &mut Recording,
-    game: &mut super::Game,
-    scene: &Scene<'_>,
-    window: &Window,
-    seats: &mut super::local::Seats,
-    slots: &[Option<u8>],
-) -> Result<()> {
-    let size = window.inner_size().into();
-    let screen = Screen {
-        size,
-        scale: scene.scale,
-    };
-    let begin = Instant::now();
-    if !screen.size.contains(&0) && current.refresh(game, slots, screen, scene.budgets)? {
-        if let Some(monitor) = &scene.monitor {
-            monitor.counters.draw(begin.elapsed());
-        }
-        if seats.title_change(false, false) {
-            window.set_title(&seats.title());
-        }
-        window.request_redraw();
-    }
-    Ok(())
 }
 
 // A bounded window uses the same event loop for live input and replay.
@@ -3060,24 +3048,38 @@ impl Desktop<'_> {
 
     pub fn pump(&mut self, game: &mut super::Game, slots: &[Option<u8>]) -> Result<Duration> {
         let host = &mut self.host;
-        let local = host.local.as_mut().unwrap();
+        let (origin, seats) = host.local.as_mut().unwrap();
         if let Some((window, _, scene)) = &host.active {
-            refresh(
-                &mut host.frames[0],
-                game,
-                scene,
-                window,
-                &mut local.1,
-                slots,
-            )?;
+            let frame = &mut host.frames[0];
+            let size = window.inner_size().into();
+            if host.display.visible(size, window.is_minimized()) {
+                let screen = Screen {
+                    size,
+                    scale: scene.scale,
+                };
+                if frame.refresh_live(game, slots, screen, scene)? {
+                    window.request_redraw();
+                }
+            } else {
+                // A restore event can paint inside the pump, before we borrow
+                // Game again. Never submit the pre-minimize picture then.
+                frame.views = Vec::new();
+                frame.charge = None;
+            }
+            if seats.title_change(false, false) {
+                window.set_title(&seats.title());
+            }
         }
-        self.poll(Duration::from_millis(1))?;
+        let wait = super::tick_wait(game.frame(), origin.elapsed());
+        self.poll(wait)?;
         if self.host.active.is_none() {
             return Ok(Duration::ZERO);
         }
         let (origin, seats) = self.host.local.as_mut().unwrap();
         let elapsed = origin.elapsed();
-        seats.poll_pads(elapsed.as_nanos() as u64)?;
+        if super::tick_wait(game.frame(), elapsed).is_zero() {
+            seats.poll_pads(elapsed.as_nanos() as u64)?;
+        }
         Ok(elapsed)
     }
 
