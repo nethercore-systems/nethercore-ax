@@ -175,8 +175,9 @@ impl<'a> Footprint<'a> {
         Ok(([lo, hi], magnitude.max(Vec4::ONE) * (64. * f32::EPSILON)))
     }
 
-    /// A possibly overlapping pair must preserve submission order. Validate
-    /// the transform even when the caller has no reason to reorder draws.
+    /// Test the same bounds for color and shadow clips. Only the camera needs
+    /// an ordering rectangle, and it must not be used for visibility: a
+    /// clamped edge can belong to an object on either side of the plane.
     pub fn project(
         &self,
         clip: Mat4,
@@ -184,29 +185,85 @@ impl<'a> Footprint<'a> {
         basis: Mat3,
         pose: &[[f32; 16]],
         size: Option<[u32; 2]>,
-    ) -> Result<Coverage> {
+    ) -> Result<(bool, Coverage)> {
         let ([lo, hi], round) = self.bounds_and_error(clip, origin, basis, pose)?;
-        let Some([width, height]) = size else {
-            return Ok(FULL);
-        };
         // A Blender object's pivot can be metres from all its vertices.
         // Bound around the geometry while allowing for transform cancellation.
         let midpoint = lo * 0.5 + hi * 0.5;
         let extent = hi * 0.5 - lo * 0.5;
         let center = clip * (basis * midpoint + origin).extend(1.);
-        let radius = clip.abs() * (basis.abs() * extent).extend(0.) + round;
-        if !center.is_finite() || !radius.is_finite() || center.w <= radius.w {
-            return Ok(FULL);
+        let world_extent = basis.abs() * extent;
+        let radius = clip.abs() * world_extent.extend(0.) + round;
+        if !center.is_finite() || !radius.is_finite() {
+            return Ok((true, FULL));
+        }
+        // Homogeneous wgpu clip planes: -w <= x,y <= w and 0 <= z <= w.
+        // Reject only an entire interval strictly outside one plane, before
+        // dividing by w. A crossing, touching or uncertain bound survives.
+        // Perspective z and w grow together. Bound their difference directly
+        // or a nearby spot can retain even distant casters.
+        let beyond_far = || {
+            let plane = clip.row(2) - clip.row(3);
+            let extent = plane.truncate().abs().dot(world_extent) + round.z + round.w;
+            center.z - center.w > extent
+        };
+        let max_w = center.w + radius.w;
+        let visible = center.x.abs() - radius.x <= max_w
+            && center.y.abs() - radius.y <= max_w
+            && center.z + radius.z >= 0.
+            && (center.z <= center.w || !beyond_far());
+        let Some([width, height]) = size else {
+            return Ok((visible, FULL));
+        };
+        if center.w <= radius.w {
+            return Ok((visible, FULL));
         }
         // For NDC x in [-1,1], |w x - X| <= |dX| + |dw|. Include raster
         // rounding on both edges. This rectangle is only used for batching.
         let xy = center.xy();
         let screen_extent = radius.xy() + radius.w;
         let pad = Vec2::new(4. / width as f32, 4. / height as f32);
-        Ok([
-            ((xy - screen_extent) / center.w - pad).clamp(Vec2::NEG_ONE, Vec2::ONE),
-            ((xy + screen_extent) / center.w + pad).clamp(Vec2::NEG_ONE, Vec2::ONE),
-        ])
+        Ok((
+            visible,
+            [
+                ((xy - screen_extent) / center.w - pad).clamp(Vec2::NEG_ONE, Vec2::ONE),
+                ((xy + screen_extent) / center.w + pad).clamp(Vec2::NEG_ONE, Vec2::ONE),
+            ],
+        ))
+    }
+}
+
+#[test]
+fn clipping_preserves_intersections_with_the_eye_and_near_plane() {
+    use glam::camera::rh::proj::directx::perspective;
+    let budgets = Budgets::new(0);
+    let box_mesh = Footprint {
+        bounds: [[-0.5; 3], [0.5; 3]],
+        geometry: Rc::new(GeometryBounds {
+            vertices: 8,
+            vertex_alpha: false,
+            joints: vec![],
+            _charge: budgets
+                .reserve(Pool::Resident, size_of::<GeometryBounds>())
+                .unwrap(),
+        }),
+    };
+    let clip = perspective(std::f32::consts::FRAC_PI_2, 1., 0.25, 10.);
+    let visible = |p| {
+        box_mesh
+            .project(clip, p, Mat3::IDENTITY, &[], None)
+            .unwrap()
+            .0
+    };
+    assert!(visible(Vec3::ZERO)); // crosses the eye
+    assert!(visible(Vec3::Z * 0.25)); // touches near
+    assert!(!visible(Vec3::Z * 0.26));
+    assert!(!visible(Vec3::Z));
+    assert!(visible(Vec3::NEG_Z * 10.5));
+    assert!(!visible(Vec3::NEG_Z * 11.));
+    for side in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y] {
+        assert!(visible(3. * side - 2. * Vec3::Z));
+        assert!(!visible(3.1 * side - 2. * Vec3::Z));
     }
 }
 
@@ -281,7 +338,8 @@ fn ordering_bounds_include_geometry_far_from_its_pivot() {
     for depth in [0., 0.8] {
         let mut clip = Mat4::IDENTITY;
         clip.z_axis.w = depth;
-        let [lo, hi] = rigid.project(clip, offset, basis, &[], Some(size)).unwrap();
+        let (visible, [lo, hi]) = rigid.project(clip, offset, basis, &[], Some(size)).unwrap();
+        assert!(visible);
         for point in faces.clone().flatten() {
             let v = clip * (basis * point + offset).extend(1.);
             let p = v.xy() / v.w;
@@ -294,7 +352,10 @@ fn ordering_bounds_include_geometry_far_from_its_pivot() {
     eye.z_axis.w = 1.;
     eye.w_axis.w = -0.5;
     assert_eq!(
-        rigid.project(eye, offset, basis, &[], Some(size)).unwrap(),
+        rigid
+            .project(eye, offset, basis, &[], Some(size))
+            .unwrap()
+            .1,
         FULL
     );
 }

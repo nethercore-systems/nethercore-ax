@@ -976,6 +976,8 @@ impl<'a> MeshStreams<'a> {
         self.draws = vertices("frame-local draws", cast_slice(draws));
         self.surfaces = vertices("surface factors", cast_slice(surfaces));
         self.remaining = 0..draws.len().try_into().unwrap();
+        self.stats.uploaded_instances += draws.len();
+        self.stats.upload_bytes += size_of_val(draws) + size_of_val(surfaces);
         self.stats.instance_buffers +=
             usize::from(self.draws.is_some()) + usize::from(self.surfaces.is_some());
     }
@@ -1001,6 +1003,8 @@ impl<'a> MeshStreams<'a> {
                 .is_none_or(|(last, _)| !std::ptr::eq(*last, palettes))
             {
                 self.stats.palette_buffers += 1;
+                self.stats.palette_bytes += size_of_val(palettes);
+                self.stats.upload_bytes += size_of_val(palettes);
                 self.palette = Some((
                     palettes,
                     buffer(
@@ -1054,6 +1058,12 @@ struct Layer<'a> {
 
 #[derive(Default)]
 pub struct MeshStats {
+    pub uploaded_instances: usize,
+    pub upload_bytes: usize,
+    pub cluster_bytes: usize,
+    pub palette_bytes: usize,
+    pub shadow_bytes: usize,
+    pub shadow_draws: usize,
     pub batches: usize,
     pub instance_buffers: usize,
     pub palette_buffers: usize,
@@ -1065,6 +1075,12 @@ pub struct MeshStats {
 
 impl std::ops::AddAssign for MeshStats {
     fn add_assign(&mut self, pass: Self) {
+        self.uploaded_instances += pass.uploaded_instances;
+        self.upload_bytes += pass.upload_bytes;
+        self.cluster_bytes += pass.cluster_bytes;
+        self.palette_bytes += pass.palette_bytes;
+        self.shadow_bytes += pass.shadow_bytes;
+        self.shadow_draws += pass.shadow_draws;
         self.batches += pass.batches;
         self.instance_buffers += pass.instance_buffers;
         self.palette_buffers += pass.palette_buffers;
@@ -1287,6 +1303,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         });
         let mut combined;
         let data = if let Some((maps, views)) = shadows {
+            self.stats.shadow_bytes += views.bytes();
             self.maps = Some(&maps.sample);
             self.frame.shadow_start = lights.len() as u32 + 1;
             combined = Vec::with_capacity(lights.len() + views.bytes() / 16);
@@ -1297,6 +1314,8 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             lights
         };
         if !data.is_empty() {
+            self.stats.upload_bytes += size_of_val(data);
+            self.stats.cluster_bytes += size_of_val(lights);
             self.clusters = Some(buffer(
                 self.device,
                 "light data",
@@ -1482,6 +1501,10 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
     fn prepare_uniform(&mut self) {
         self.uniform.get_or_insert_with(|| {
             self.stats.view_uploads += 1;
+            self.stats.upload_bytes += Self::VIEW_BYTES;
+            if self.caster {
+                self.stats.shadow_bytes += Self::VIEW_BYTES;
+            }
             buffer(
                 self.device,
                 "view and light",
@@ -1494,6 +1517,9 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
     pub fn finish(mut self) -> MeshStats {
         debug_assert!(self.layers.is_empty());
         self.stats += self.streams.finish();
+        if self.caster {
+            self.stats.shadow_draws = self.stats.draws;
+        }
         self.stats
     }
 

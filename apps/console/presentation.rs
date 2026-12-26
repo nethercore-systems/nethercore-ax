@@ -230,6 +230,9 @@ struct Command<'a> {
     draw: &'a MeshDraw,
     // The entire palette already fits a u32-sized storage binding.
     palette_start: u32,
+    camera: bool,
+    // One bit per retained shadow projection in this view.
+    casters: u8,
     coverage: [Vec2; 2],
     order: MeshOrder,
 }
@@ -1031,12 +1034,12 @@ impl<'a> Scene<'a> {
     fn compatible(&self, a: &Command<'_>, b: &Command<'_>) -> bool {
         let first = &self.assets[a.draw.asset];
         a.order == b.order
-            && if a.draw.asset == b.draw.asset {
-                !first.part.weighted
-                    || a.palette_start as usize + first.joints() == b.palette_start as usize
-            } else {
-                first.compatible(&self.assets[b.draw.asset])
-            }
+            // Clipping can leave a gap even between aliases. Never merge a
+            // shared pose into its neighbor: other parts use its exact slice.
+            && (!first.part.weighted
+                || (first.skin_part.is_none()
+                    && a.palette_start as usize + first.joints() == b.palette_start as usize))
+            && (a.draw.asset == b.draw.asset || first.compatible(&self.assets[b.draw.asset]))
     }
 
     fn prepare_views<'v>(
@@ -1100,7 +1103,7 @@ impl<'a> Scene<'a> {
                     cursor - retained.skin.map_or(0, |s| s.joint_count()) + joint.unwrap_or(0);
                 let pose = &palettes[palette_start..][..retained.joints()];
                 let (origin, basis) = retained.transform(draw, &palettes, palette_start);
-                let coverage = retained
+                let (camera, coverage) = retained
                     .part
                     .footprint
                     .project(
@@ -1118,6 +1121,8 @@ impl<'a> Scene<'a> {
                 // view boundary, or a potential depth tie.
                 let command = Command {
                     draw,
+                    camera,
+                    casters: 0,
                     palette_start: palette_start as u32,
                     coverage,
                     order: retained
@@ -1156,6 +1161,17 @@ impl<'a> Scene<'a> {
                 }
                 commands.insert(slot, command);
             }
+            if layers[i].transmitting != 0 && layers[i].blended != 0 {
+                let rows = &mut commands[start..];
+                // The first sorted pane sets the backdrop copy boundary for
+                // every pane. Even a clipped one can exclude intervening
+                // blended layers from the copy used by a visible pane.
+                if rows.iter().any(|c| c.camera && c.order.transmission) {
+                    for row in rows {
+                        row.camera |= row.order.transmission;
+                    }
+                }
+            }
         }
         Ok(PreparedViews {
             views,
@@ -1170,13 +1186,16 @@ impl<'a> Scene<'a> {
 
     fn instances(
         &self,
-        commands: &[Command<'_>],
+        commands: &mut [Command<'_>],
         palettes: &[[f32; 16]],
         extended: bool,
+        depth: bool,
     ) -> Result<(Vec<Draw>, Vec<Surface>)> {
         let mut draws = Vec::with_capacity(commands.len());
         let mut surfaces = Vec::with_capacity(if extended { commands.len() } else { 0 });
-        for command in commands {
+        for i in 0..commands.len() {
+            let command = &commands[i];
+            let upload = command.camera || (depth && command.casters != 0);
             let draw = command.draw;
             let retained = &self.assets[draw.asset];
             let (offset, basis) =
@@ -1198,7 +1217,9 @@ impl<'a> Scene<'a> {
                     {
                         return Err(fault("material"));
                     }
-                    surfaces.push(retained.part.draw_surface(s));
+                    if upload {
+                        surfaces.push(retained.part.draw_surface(s));
+                    }
                 }
                 if let Some([rough, metal, spec]) = draw.standard {
                     let material = Material::standard(color, rough, metal, spec)
@@ -1208,6 +1229,9 @@ impl<'a> Scene<'a> {
                     Draw::unlit(offset, color)
                 }
             } else {
+                if !upload {
+                    continue;
+                }
                 let (mut material, mut surface) = retained.part.mesh.material();
                 if let Some(factors) = draw.factors {
                     material = material.tinted(factors.tint);
@@ -1218,8 +1242,15 @@ impl<'a> Scene<'a> {
                 surfaces.push(retained.part.draw_surface(surface));
                 Draw::at(offset, material)
             };
-            placed.basis = basis.to_cols_array();
-            draws.push(placed);
+            // Preserve material validation above and the sampled palette
+            // addresses. Compact only the GPU stream, in submission order.
+            if upload {
+                if draws.len() != i {
+                    commands.swap(i, draws.len());
+                }
+                placed.basis = basis.to_cols_array();
+                draws.push(placed);
+            }
         }
         Ok((draws, surfaces))
     }
@@ -1230,14 +1261,14 @@ impl<'a> Scene<'a> {
         &self,
         encoder: &mut w::CommandEncoder,
         (output, target, shadows): (&w::TextureView, &mut Targets, &shadows::Frame<'_, '_>),
-        plan: &PreparedViews<'_>,
+        plan: &mut PreparedViews<'_>,
         size: [u32; 2],
         mesh_queries: Option<&w::QuerySet>,
         hdr: Option<(&w::Buffer, u32)>,
     ) -> Result<MeshStats> {
         let device = &self.device;
         let views = plan.views;
-        let mut commands = plan.commands.as_slice();
+        let mut commands = plan.commands.as_mut_slice();
         let layout = Viewports::for_views(views);
         let [span, rows] = layout.extent(size);
         let source = self.blit.source(device, &target.color);
@@ -1258,28 +1289,35 @@ impl<'a> Scene<'a> {
                     .unwrap_or_else(|| ax_graphics::Lights::daylight(glam::Mat3::IDENTITY)),
                 lit: true,
             };
-            let (visible_commands, rest) = commands.split_at(view.meshes.len());
+            let (recorded, rest) = commands.split_at_mut(view.meshes.len());
             commands = rest;
+            let shadow = shadows.view(i);
+            let depth = shadow.is_some() && shadows.needs_depth(i);
             let mut streams = MeshStreams::default();
-            let (draws, surfaces) = self.instances(visible_commands, &plan.palettes, extended)?;
+            let (draws, surfaces) = self.instances(recorded, &plan.palettes, extended, depth)?;
+            let visible_commands = &recorded[..draws.len()];
+            if plan.layers[i].queued != 0 {
+                plan.layers[i] = ViewLayers::default();
+                for cmd in visible_commands.iter().filter(|c| c.camera) {
+                    plan.layers[i].include(cmd.order);
+                }
+            }
             streams.upload(device, &draws, &surfaces);
-            let mut batches =
-                visible_commands
-                    .chunk_by(|a, b| self.compatible(a, b))
-                    .map(|batch| {
-                        let first = &self.assets[batch[0].draw.asset];
-                        let poses = batch[0].pose(&plan.palettes, first.joints() * batch.len());
-                        streams.batch(
-                            device,
-                            &first.part.renderer,
-                            &first.part.mesh,
-                            (batch.len(), poses),
-                            batch[0].order,
-                        )
-                    });
+            let mut batches = visible_commands
+                .chunk_by(|a, b| a.camera == b.camera && self.compatible(a, b))
+                .map(|batch| {
+                    let first = &self.assets[batch[0].draw.asset];
+                    let poses = batch[0].pose(&plan.palettes, first.joints() * batch.len());
+                    streams.batch(
+                        device,
+                        &first.part.renderer,
+                        &first.part.mesh,
+                        (batch.len(), poses),
+                        batch[0].order,
+                    )
+                });
             // Stream ordinary draws directly. Only retain GPU buffer handles
             // when we need to replay the same batches from the lights.
-            let shadow = shadows.view(i);
             let mut retained = Vec::new();
             if let Some((maps, lights)) = shadow
                 && shadows.needs_depth(i)
@@ -1288,7 +1326,7 @@ impl<'a> Scene<'a> {
                 retained.extend(batches.by_ref());
                 for (layer, &projection) in lights.projections().iter().enumerate() {
                     let mut pass = MeshPass::shadow(device, encoder, maps, layer, projection);
-                    shadows::submit(&mut pass, &retained, visible_commands);
+                    shadows::submit(&mut pass, &retained, visible_commands, layer);
                     stats += pass.finish();
                 }
             }
@@ -1304,9 +1342,15 @@ impl<'a> Scene<'a> {
                         let map = self.skies.get(index).ok_or_else(|| fault("unknown_sky"))?;
                         pass.sky(self.sky_renderer.as_ref().expect("uploaded sky"), map);
                     }
-                    pass.lighting(plan.clusters[i].as_ref(), shadow);
+                    if !visible_commands.is_empty() {
+                        pass.lighting(plan.clusters[i].as_ref(), shadow);
+                    }
+                    let mut rows = visible_commands;
                     for batch in retained.into_iter().chain(batches) {
-                        pass.submit(&batch);
+                        if rows[0].camera {
+                            pass.submit(&batch);
+                        }
+                        rows = &rows[batch.instance_count()..];
                     }
                     Ok(())
                 },
@@ -1646,11 +1690,10 @@ impl<'a> Scene<'a> {
             return Err(unsupported("frame_staging"));
         }
         let begin = Instant::now();
-        let plan = self.prepare_views(views, size, display, palette_bytes)?;
+        let mut plan = self.prepare_views(views, size, display, palette_bytes)?;
         // The forward pass releases its queued layers before the next view.
         let layers = plan.layers.iter().map(|l| l.queued).max().unwrap();
-        let glass_views = plan.layers.iter().filter(|l| l.transmitting != 0).count();
-        let glass = glass_views != 0;
+        let glass = plan.layers.iter().any(|l| l.transmitting != 0);
         let _layers = self
             .budgets
             .reserve(Pool::Temporary, layers * MeshPass::LAYER_BYTES)
@@ -1724,7 +1767,7 @@ impl<'a> Scene<'a> {
             .transpose()
             .map_err(unsupported)?;
         let begin = Instant::now();
-        let shadows = self.prepare_shadows(&plan, &mut attachments.shadows);
+        let shadows = self.prepare_shadows(&mut plan, &mut attachments.shadows);
         mesh_plan_ns += begin.elapsed().as_nanos();
         #[cfg(windows)]
         let acquiring = Instant::now();
@@ -1771,7 +1814,7 @@ impl<'a> Scene<'a> {
         let stats = self.record_views(
             &mut encoder,
             (&output_view, &mut attachments.scene, &shadows),
-            &plan,
+            &mut plan,
             size,
             queries.as_ref().filter(|_| mesh_queries != 0),
             readback
@@ -1779,7 +1822,9 @@ impl<'a> Scene<'a> {
                 .filter(|_| hdr_bytes != 0)
                 .map(|b| (b, hdr_stride)),
         )?;
-        debug_assert_eq!(view_uploads + shadows.uploads, stats.view_uploads);
+        debug_assert!(stats.view_uploads <= view_uploads + shadows.uploads);
+        debug_assert!(stats.upload_bytes <= scene_bytes + shadows.bytes);
+        debug_assert!(stats.shadow_bytes <= shadows.bytes);
         let mesh_encode_ns = begin.elapsed().as_nanos();
         if let (Some((resident, graphics)), Some(upload)) = (charges, &mut upload) {
             self.bitmap = Some((
@@ -1977,13 +2022,15 @@ impl<'a> Scene<'a> {
         // Report installation on the first frame, including transfers that
         // needed intermediate submissions before the scene was ready.
         let mesh_upload = self.submissions == 1 && !self.assets.is_empty();
+        let glass_views = plan.layers.iter().filter(|l| l.transmitting != 0).count();
         let mut metrics = json!({"tick":frame.tick, "predicted":frame.predicted, "presentation_ns":presentation_ns,
             "canvas_scale": if self.scale == Scale::Fit { "fit" } else { "integer" },
             "draw_work":views.iter().map(|v| v.work_units).collect::<Vec<_>>(),
-            "mesh_upload":mesh_upload,"palette_bytes":palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
+            "mesh_upload":mesh_upload,"palette_bytes":stats.palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
+            "uploaded_instances":stats.uploaded_instances,"shadow_draws":stats.shadow_draws,
             "mesh_batches":stats.batches, "instance_buffers":stats.instance_buffers, "palette_buffers":stats.palette_buffers,
             "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes+glass_views,"blended_instances":&plan.layers.map(|l|l.blended)[..count],"pipeline_binds":stats.pipeline_binds,"view_uploads":stats.view_uploads,"indexed_draws":stats.draws,"bind_groups":stats.bind_groups+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
-            "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":scene_bytes+shadows.bytes+hud.bytes()+hud.texel_bytes(),"charges":usage(self.budgets)});
+            "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":stats.upload_bytes+hud.bytes()+hud.texel_bytes(),"charges":usage(self.budgets)});
         if glass {
             metrics["transmission"] = json!({"instances":&plan.layers.map(|l|l.transmitting)[..count],"passes":glass_views,"backdrop_bytes":pixels*8});
         }
@@ -1991,7 +2038,7 @@ impl<'a> Scene<'a> {
             metrics["sky_draws"] = json!(sky_views);
         }
         if shadows.requested != 0 {
-            metrics["shadows"] = shadows.report(count);
+            metrics["shadows"] = shadows.report(count, stats.shadow_bytes);
         }
         drop(shadows);
         if proof.check && cluster_bytes != 0 {
@@ -2005,7 +2052,7 @@ impl<'a> Scene<'a> {
                     json!({"local":view.local_lights.len(), "assignments":entries, "peak":peak})
                 })
                 .collect::<Vec<_>>();
-            metrics["clusters"] = json!({"bytes":cluster_bytes, "build_ns":plan.cluster_build.as_nanos(), "views":usage});
+            metrics["clusters"] = json!({"bytes":stats.cluster_bytes, "build_ns":plan.cluster_build.as_nanos(), "views":usage});
         }
         if quads != 0 {
             metrics["hud"] = json!({"batches":batches,"instance_bytes":hud.bytes(),"planned_bytes":hud.planned_bytes(),"texture_upload":install,
@@ -3659,6 +3706,9 @@ fn retained_installation() {
             let mut lit = scene
                 .generation
                 .record(-1, game.draw(&[Some(1), Some(2)]).unwrap());
+            // Clipping cannot turn an invalid material into a valid frame.
+            let offset = lit.views[0].meshes[0].offset;
+            lit.views[0].meshes[0].offset[0] = 50.;
             lit.views[0].meshes[0].standard = Some([0.5, 0., f32::NAN]);
             assert_eq!(
                 scene
@@ -3667,6 +3717,7 @@ fn retained_installation() {
                     .reason,
                 "material"
             );
+            lit.views[0].meshes[0].offset = offset;
             lit.views[0].meshes[0].standard = Some([0.5, 0., 1.]);
             let copy = scene.hdr_copy;
             scene.hdr_copy = false;
@@ -3754,6 +3805,66 @@ fn retained_installation() {
                 assert_eq!(isolated["frame"]["shadows"]["passes"], 1);
                 assert_eq!(isolated["sha256"], reference["sha256"]);
             }
+
+            // Neither projector sees the center token. Each sees only its
+            // own side, including two separated ranges in the first light.
+            let view = &mut lit.views[0];
+            let token = view.meshes[0];
+            view.meshes = [0., -4., 4., -4., 15.]
+                .map(|x| MeshDraw {
+                    offset: [x, 0., 0.],
+                    ..token
+                })
+                .to_vec();
+            view.local_lights = [-4., 4.]
+                .map(|x| {
+                    ax_graphics::LocalLight::new(
+                        Vec3::new(x, 0., 4.),
+                        10.,
+                        Vec3::ONE,
+                        -Vec3::Z,
+                        0.,
+                        0.35,
+                    )
+                })
+                .to_vec();
+            view.shadows[0] = Some(ax_graphics::ShadowLight::Spot(0));
+            view.shadows[1] = Some(ax_graphics::ShadowLight::Spot(1));
+            // Both cameras build the clusters. Only the first needs them on the GPU.
+            lit.views[1].meshes = vec![lit.views[0].meshes[4]];
+            lit.views[1].local_lights = lit.views[0].local_lights.clone();
+            scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
+            let split = proof.artifacts.pop().unwrap();
+            let frame = &split["frame"];
+            assert_eq!(frame["shadows"]["passes"], 2);
+            assert_eq!(frame["clusters"]["views"][1]["local"], 2);
+            assert_eq!(frame["clusters"]["bytes"], Clusters::bytes(2));
+            assert_eq!(frame["instances"], 6);
+            assert_eq!(frame["uploaded_instances"], 4);
+            assert_eq!(frame["shadow_draws"], 3);
+            assert_eq!(frame["indexed_draws"], 4);
+
+            // With no visible receiver the same offscreen casters consume
+            // no per-frame mesh buffers. Both cameras still clear.
+            lit.views[0].meshes[0].offset[0] = 15.;
+            scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
+            let hidden = proof.artifacts.pop().unwrap();
+            let frame = &hidden["frame"];
+            assert_eq!(frame["instance_buffers"], 0);
+            assert_eq!(frame["indexed_draws"], 0);
+            assert_eq!(frame["view_uploads"], 0);
+            assert_eq!(frame["shadows"]["passes"], 0);
+            assert_eq!(frame["clusters"]["bytes"], 0);
+            assert_eq!(
+                frame["clusters"]["views"],
+                split["frame"]["clusters"]["views"]
+            );
+            assert_eq!(frame["frame_upload_bytes"], 0);
+            lit.views[0].meshes.clear();
+            lit.views[1].meshes.clear();
+            scene.frame(&lit, CHECK_SIZES[0], None, &mut proof).unwrap();
+            let empty = proof.artifacts.pop().unwrap();
+            assert_eq!(hidden["sha256"], empty["sha256"]);
             assert_eq!(b.usage(Temporary).live, 2 * View::RECORDING_BYTES);
             assert_eq!(b.usage(Pool::Display).live, 0);
         }
