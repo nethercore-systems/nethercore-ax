@@ -1337,9 +1337,11 @@ fn ordinary_edit_changes_confirmed_play_not_the_console() {
     assert_eq!(changed["result"], score(2, 0));
     assert_eq!(changed["identity"]["player_sha256"], binary);
     assert_eq!(hash(CONSOLE), binary);
+    assert_eq!(changed["limits"]["timeout_seconds"], 60);
     let long = c.run("long", "4097", "--neutral", 0);
     assert_eq!(long["limits"]["attempts"], 8194);
     assert_eq!(long["limits"]["updates"], 8194);
+    assert_eq!(long["limits"]["timeout_seconds"], 61);
 }
 
 #[test]

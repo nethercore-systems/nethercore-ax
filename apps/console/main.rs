@@ -45,20 +45,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use launch::{LIVE_TICKS, SCRIPT_TICKS, WINDOW};
+use launch::{LIVE_TICKS, SCRIPT_TICKS, WINDOW, timed_run_timeout};
 const MAX_STALLS: u64 = 32;
 
 // Preserve the short-run allowance. Longer scripts get room for one complete
 // set of corrections, without changing the prediction window or stall guard.
 fn work_limit(ticks: u16) -> u32 {
     (2 * u32::from(ticks)).max(8192)
-}
-
-// Allow the extra time on the presentation clock without extending the
-// per-input wait or the watchdog for short runs.
-fn timed_run_timeout(ticks: u16) -> Duration {
-    let extra = ticks.saturating_sub(LIVE_TICKS).div_ceil(TICK_HZ);
-    TIMEOUT + Duration::from_secs(u64::from(extra))
 }
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -885,13 +878,10 @@ impl<'a> Run<'a> {
     ) -> Result<()> {
         let origin = Instant::now();
         let limit_per_run = work_limit(ticks);
-        let mut timeout = TIMEOUT;
         let playback = matches!(render, Some(Render::Playback(..)));
         let mut saved = replay::Boundaries::default();
-        if playback || matches!(feed, Feed::Script { paced: true, .. }) {
-            timeout = timed_run_timeout(ticks);
-            self.limits["timeout_seconds"] = json!(timeout.as_secs());
-        }
+        let timeout = timed_run_timeout(ticks);
+        self.limits["timeout_seconds"] = json!(timeout.as_secs());
         let mut updates = 0;
         let mut stalled = 0;
         let fail = |reason, frame| {

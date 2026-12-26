@@ -5,11 +5,11 @@ pub mod frames;
 pub mod mix;
 #[path = "session.rs"]
 mod session;
-use ax_core::scheduler::TICK_HZ;
+use ax_core::scheduler::{RUN_TIMEOUT, TICK_HZ};
 use serde::Deserialize;
 pub use session::Session;
 use sha2::{Digest, Sha256};
-use std::{ffi::OsString, fs, io, io::Write, path::Path};
+use std::{ffi::OsString, fs, io, io::Write, path::Path, time::Duration};
 
 // Derived structs also accept positional sequences. Ask Serde for a map
 // without collecting it into a Value, which would discard duplicate keys.
@@ -67,6 +67,13 @@ pub const WINDOW: usize = 3;
 // tick. With a window of one, GGRS stalls even on consecutive on-time rows.
 pub const REPLAY_WINDOWS: std::ops::RangeInclusive<usize> = 2..=ax_core::MAX_PREDICTION;
 pub const INPUT_DELAY: usize = 0;
+
+/// Allow the same match length at any playback speed. Short runs retain
+/// the original watchdog. Longer runs also get the extra ticks at 120 Hz.
+pub fn timed_run_timeout(ticks: u16) -> Duration {
+    let extra = ticks.saturating_sub(LIVE_TICKS).div_ceil(TICK_HZ);
+    RUN_TIMEOUT + Duration::from_secs(u64::from(extra))
+}
 
 pub fn file_hash(file: impl io::Read) -> io::Result<sha2::digest::Output<Sha256>> {
     let mut reader = ax_core::peer::Hashed(file, Sha256::new());

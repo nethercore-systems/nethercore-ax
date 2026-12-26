@@ -725,8 +725,9 @@ impl Run {
         Ok(())
     }
 
-    fn collect(&self, child: &mut Console, case: &str) -> Result<(ExitStatus, Vec<u8>), Error> {
+    fn collect(&self, child: &mut Console, case: &Case) -> Result<(ExitStatus, Vec<u8>), Error> {
         let start = Instant::now();
+        let timeout = launch::timed_run_timeout(case.ticks) + Duration::from_secs(15);
         loop {
             self.check_cancel()?;
             if let Some(status) = child.try_wait()? {
@@ -737,8 +738,12 @@ impl Run {
                     .map_err(|_| child.no_receipt(status))?;
                 return Ok((status, data));
             }
-            if start.elapsed() > Duration::from_secs(75) {
-                return Err(Error::Stage(format!("{case}: Console timed out")));
+            if start.elapsed() > timeout {
+                return Err(Error::Stage(format!(
+                    "{}: Console timed out after {} s",
+                    case.name,
+                    timeout.as_secs()
+                )));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1098,7 +1103,7 @@ pub fn execute(
             }
             let mut child = spawn(&dir, &args, &receipt)?;
             run.receipts.push(stage);
-            let response = run.collect(&mut child, &case.name);
+            let response = run.collect(&mut child, case);
             // Reap Console before inspecting the fresh output it was writing.
             let report_path = child.receipt.clone();
             drop(child);
