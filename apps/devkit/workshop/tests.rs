@@ -1137,7 +1137,11 @@ fn test_selection() -> Result<()> {
     let original = fs::read_to_string(&manifest)?;
     app.click("reload")?;
     app.serve(root)?;
-    fs::write(&manifest, format!("{original}\n"))?;
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&manifest)?
+        .write_all(b"\n")?;
     wait_for_console(&mut app, 5)?;
     assert!(app.labels(SIZE)?.contains("ax.toml changed"));
     assert!(app.point("suite").is_err());
@@ -1201,6 +1205,12 @@ fn test_selection() -> Result<()> {
             .contains("picture.json changed")
     );
     run.verify_inputs(&pinned)?;
+    // Cancellation wins before discovery tries to read a required plan.
+    spec["scenarios"][0]["audio"] = "absent.json".into();
+    fs::write(&path, serde_json::to_vec(&spec)?)?;
+    assert!(open().err().unwrap().to_string().contains("absent.json"));
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(open().err().unwrap().to_string(), "Cancelled");
     Ok(())
 }
 
