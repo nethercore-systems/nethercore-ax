@@ -46,11 +46,11 @@ impl Frame<'_, '_> {
         self.depth[i] != Depth::Reused
     }
 
-    pub fn report(&self, count: usize) -> Value {
+    pub fn report(&self, count: usize, uploaded: usize) -> Value {
         let side = self.targets.map_or(0, |t| t.side as usize);
         let layers = self.targets.map_or(0, |t| t.layers);
         json!({"requested":self.requested, "passes":self.passes, "side":side,
-            "depth_bytes":side*side*layers*4, "upload_bytes":self.bytes, "views":&self.depth[..count],
+            "depth_bytes":side*side*layers*4, "upload_bytes":uploaded, "views":&self.depth[..count],
             "fallback":self.fallback})
     }
 }
@@ -60,19 +60,21 @@ pub(super) fn submit<'a>(
     pass: &mut MeshPass<'a, '_>,
     batches: &[MeshBatch<'a>],
     mut commands: &[Command<'_>],
+    layer: usize,
 ) {
+    let casts = |cmd: &Command<'_>| cmd.casters & (1 << layer) != 0;
     for batch in batches {
         let (rows, rest) = commands.split_at(batch.instance_count());
         commands = rest;
         let mut start = 0;
-        let runs = rows.chunk_by(|a, b| a.draw.casts_shadow() == b.draw.casts_shadow());
+        let runs = rows.chunk_by(|a, b| casts(a) == casts(b));
         pass.submit_casters(
             batch,
             runs.filter_map(|run| {
                 let end = start + run.len() as u32;
                 let range = start..end;
                 start = end;
-                run[0].draw.casts_shadow().then_some(range)
+                casts(&run[0]).then_some(range)
             }),
         );
     }
@@ -82,7 +84,7 @@ pub(super) fn submit<'a>(
 impl<'a> Scene<'a> {
     pub(super) fn prepare_shadows<'f>(
         &self,
-        plan: &PreparedViews<'_>,
+        plan: &mut PreparedViews<'_>,
         cache: &'f mut Option<Targets<'a>>,
     ) -> Frame<'f, 'a>
     where
@@ -112,12 +114,15 @@ impl<'a> Scene<'a> {
             let pose = cmd.pose(&plan.palettes, asset.joints());
             (&asset.part.footprint, offset, basis, pose)
         };
-        let mut commands = plan.commands.as_slice();
+        let mut commands = plan.commands.as_mut_slice();
         let (mut layers, mut bytes, mut uploads, mut scratch, mut passes) = (0, 0, 0, 0, 0);
         for (i, view) in plan.views.iter().enumerate() {
-            let (batch, rest) = commands.split_at(view.meshes.len());
+            let (batch, rest) = commands.split_at_mut(view.meshes.len());
             commands = rest;
-            if view.shadows[0].is_none() || !batch.iter().any(|cmd| cmd.draw.casts_shadow()) {
+            if view.shadows[0].is_none()
+                || !batch.iter().any(|cmd| cmd.camera)
+                || !batch.iter().any(|cmd| cmd.draw.casts_shadow())
+            {
                 continue;
             }
             let mut stride = None;
@@ -165,19 +170,33 @@ impl<'a> Scene<'a> {
                 Some(_) => Depth::ProjectionsChanged,
             };
             if frame.needs_depth(i) {
-                // A finite color transform can still overflow in a light's space.
+                // Never intersect with the camera: a hidden caster can shade
+                // a visible receiver. Rejected projections consume no layer.
+                const { assert!(ax_graphics::SHADOW_LIMIT <= u8::BITS as usize) };
+                let mut layer = 0;
                 v.retain(|projection| {
-                    batch.iter().filter(|c| c.draw.casts_shadow()).all(|cmd| {
+                    let bit = 1 << layer;
+                    for cmd in batch.iter_mut().filter(|c| c.draw.casts_shadow()) {
                         let (footprint, offset, basis, pose) = caster(cmd);
-                        footprint
-                            .bounds_and_error(
-                                projection.clip,
-                                offset - projection.origin,
-                                basis,
-                                pose,
-                            )
-                            .is_ok()
-                    })
+                        let Ok((visible, _)) = footprint.project(
+                            projection.clip,
+                            offset - projection.origin,
+                            basis,
+                            pose,
+                            None,
+                        ) else {
+                            // A valid camera transform can still overflow for one light.
+                            for cmd in batch.iter_mut() {
+                                cmd.casters &= !bit;
+                            }
+                            return false;
+                        };
+                        if visible {
+                            cmd.casters |= bit;
+                        }
+                    }
+                    layer += 1;
+                    true
                 });
                 passes += v.projections().len();
                 layers = layers.max(v.projections().len());

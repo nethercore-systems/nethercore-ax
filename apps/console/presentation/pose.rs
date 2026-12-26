@@ -153,7 +153,7 @@ fn weighted_pose_stays_within_projected_ordering_bounds() {
     let mut pose = [[0.; 16]; 2];
     for time in [None, Some(0.75), Some(2.25)] {
         asset.skin.unwrap().sample(time, &mut pose).unwrap();
-        let [lo, hi] = bounds
+        let (visible, [lo, hi]) = bounds
             .project(
                 clip,
                 Vec3::ZERO,
@@ -176,6 +176,9 @@ fn weighted_pose_stays_within_projected_ordering_bounds() {
             });
             assert_eq!(projected.next(), Some([a, b, c]));
             for p in [a, b, c] {
+                if p.abs().max_element() <= 1. && p.z >= 0. {
+                    assert!(visible);
+                }
                 let p = p.truncate().clamp(Vec2::NEG_ONE, Vec2::ONE);
                 assert!(lo.cmple(p).all() && hi.cmpge(p).all());
             }

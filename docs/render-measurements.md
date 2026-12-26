@@ -31,6 +31,8 @@ ax-console check-texture winch.axrom --session session.json --ticks 180 --neutra
 
 In `pictures/report.json`, compare the frame hashes and shadow plans first. Each game view uploads at most one draw buffer and one surface buffer. `instance_buffers` counts both, `palette_buffers` counts actual joint uploads, and `mesh_batches` counts the runs shared by color and shadow passes. `indexed_draws` includes the casters. `bind_groups` counts group creations, including composition. Check `frame_upload_bytes`, pool peaks and zero live bytes on unload. Repeat with separate cameras and different materials. Remove the temporary directory after inspection.
 
+`instances` counts recorded primitives across cameras. `uploaded_instances` counts those still needed by color or any shadow pass after conservative clipping, once per view. Subtract `shadow_draws` from `indexed_draws` for color draws. Compare display and HDR hashes on the same adapter with the same shadow plan. A light can still need a caster outside the camera. Admission reserves the full recording even when fewer bytes reach the GPU.
+
 For pacing, play the ROM in Console with F3 details. Record the adapter, backend, power mode, active views, resolution and background load. Alternate builds, skip startup and compare the same interval, including p95 and p99 frame times. Check CPU work, GPU time when available, acquire, present and wait separately. A live frame can finish on the GPU during the next update and recording. The wait includes retiring the previous submission before reusing targets. Captures wait for their own readback and cannot measure live pacing.
 
 ## pickup-unlit-v1: ordinary Console (#215)
