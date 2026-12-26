@@ -778,8 +778,9 @@ fn invite_again_after_decline_and_file_replacement() {
             click(&mut host, 32., 72.); // Reopen the host's replaced export.
             assert_eq!(host.selected.as_ref().unwrap().path, path);
         }
+        host.click("friends", None);
         if first.is_none() {
-            click(&mut host, 32., 138.); // Host player 2.
+            host.click("seat", None); // Host player 2.
             host.click("settings", None);
             host.click("seed", None);
             super::tests::enter(&mut host, "42");
@@ -791,9 +792,8 @@ fn invite_again_after_decline_and_file_replacement() {
         }
         assert_eq!(host.owners, [1, 0]);
         if !yes {
-            click(&mut host, 32., 138.); // A declined swap must not stick.
+            host.click("seat", None); // A declined swap must not stick.
         }
-        click(&mut host, 300., 88.); // Play with friends
         if first.is_none() {
             host.click("players", None);
             super::tests::enter(&mut host, "Sky Pilot");

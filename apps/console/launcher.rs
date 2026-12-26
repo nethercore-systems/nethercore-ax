@@ -597,7 +597,7 @@ impl<'a> Launcher<'a> {
                     let seed = self.setup.as_ref().unwrap().0.seed;
                     let previous = self.preset.as_ref().map(|p| p.index);
                     let next = if action == b"multiplayer" {
-                        self.preset.as_ref().and_then(|p| p.multiplayer)
+                        self.preset.as_ref().and_then(Preset::multiplayer)
                     } else {
                         None
                     };

@@ -2,7 +2,9 @@
 return function(s, game, choices, line, rows, event, x, y)
     local edit = choices and not choices.custom
     local list, field = s.list, s.field
-    local options = if list == 'modes' then choices.modes elseif list == 'layouts' then choices.layouts else game.params
+    local counts = list == 'counts'
+    local options = if counts then choices.counts elseif list == 'modes' then choices.modes
+        elseif list == 'layouts' then choices.layouts else game.params
     local first = s.first or 1
     local function start(id)
         s.list, s.focus, s.first, s.capture, s.team = id, nil, 1, nil, nil
@@ -14,7 +16,7 @@ return function(s, game, choices, line, rows, event, x, y)
     local function back()
         if field then
             s.field, s.text, s.focus = nil, nil, nil
-        elseif list then
+        elseif list and not counts then
             start(nil)
             s.focus = list
         else
@@ -64,12 +66,21 @@ return function(s, game, choices, line, rows, event, x, y)
         line('return', 'Back', 204)
     elseif list then
         local named = list == 'params'
-        line(nil, if named then 'Game parameters' elseif list == 'modes' then 'Game mode' else 'Player count and teams', 4)
+        line(nil, if counts then 'Players on this PC' elseif named then 'Game parameters'
+            elseif list == 'modes' then 'Game mode' else 'Player count and teams', 4)
         local current = if list == 'modes' then choices.mode elseif list == 'layouts' then choices.layout else nil
         for i=first,first+5 do
             local option = options[i]
             if not option then break end
-            local text = if named then option[1]..'    '..option[2] else (if i == current then '> ' else '  ')..option
+            local text
+            if counts then
+                local n = option[1]
+                text = (if n == game.players then '> ' else '  ')..(if n == 1 then '1 player' else n..' players')
+            elseif named then
+                text = option[1]..'    '..option[2]
+            else
+                text = (if i == current then '> ' else '  ')..option
+            end
             line(if edit then i else nil, text, 27+(i-first)*21)
         end
         if #options == 0 then line(nil, 'No game parameters set.', 27) end
@@ -139,6 +150,10 @@ return function(s, game, choices, line, rows, event, x, y)
             s.team = nil
             return {edit='swap', first=prev, second=action}
         end
+    elseif counts then
+        local choice = options[action]
+        -- Keep an explicit mode, teams and seed when the count is unchanged.
+        return if choice[1] == game.players then 'done' else choice[2]
     elseif list == 'params' then
         input('value', options[action][1], options[action][2])
     elseif list then

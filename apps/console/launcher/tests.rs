@@ -14,6 +14,9 @@ pub(super) fn enter(menu: &mut Launcher<'_>, text: &str) {
     assert!(!key(menu, "Enter"));
 }
 
+const START_GAME: &str = "return {init=function() end, update=function() end,
+            draw=function() ax.text(1,'Start',10,20,0xffffffff) end}";
+
 #[test]
 fn a_three_callback_game_opens_as_solo_with_no_match_files() {
     crate::ax_compile_worker();
@@ -21,12 +24,7 @@ fn a_three_callback_game_opens_as_solo_with_no_match_files() {
     let project = dir.path();
     let manifest = project.join("ax.toml");
     fs::write(&manifest, "entry='main.luau'\n").unwrap();
-    fs::write(
-        project.join("main.luau"),
-        "return {init=function() end, update=function() end,
-            draw=function() ax.text(1,'Start',10,20,0xffffffff) end}",
-    )
-    .unwrap();
+    fs::write(project.join("main.luau"), START_GAME).unwrap();
     let solo = build(project).unwrap();
     fs::write(
         &manifest,
@@ -40,11 +38,63 @@ fn a_three_callback_game_opens_as_solo_with_no_match_files() {
     let mut menu = Launcher::new(&budget).unwrap();
     menu.select(rom).unwrap();
     assert!(menu.button("friends").is_none());
+    assert!(menu.button("counts").is_none());
+    assert!(!menu.shows("Seed") && !menu.shows("Match settings"));
     assert_eq!(menu.slots(), 1);
     assert!(key(&mut menu, "Enter"));
     let (mut game, schema) = menu.start().unwrap();
     assert!(schema.declarations().is_empty());
     assert_eq!(game.draw(&[Some(1)]).unwrap().len(), 1);
+}
+
+#[test]
+fn local_play_offers_only_the_player_counts_in_the_cartridge() {
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    fs::write(
+        project.join("ax.toml"),
+        "contract=1\nentry='main.luau'\nactions=[]\n[modes]\narena=[[2,1,1],[2],[4],[7],[8],[9],[10],[16]]\npractice=[[1]]\n",
+    )
+    .unwrap();
+    fs::write(project.join("main.luau"), START_GAME).unwrap();
+    let rom = project.join("race.axrom");
+    build(project).unwrap().publish(&rom).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    menu.select(rom).unwrap();
+    let original = menu.setup.as_ref().unwrap().0.clone();
+    assert_eq!(original.mode, "practice");
+    assert!(!menu.shows("Seed") && !menu.shows("Network seats"));
+    menu.click("counts", None);
+    assert!(menu.shows("2 players") && !menu.shows("3 players"));
+    menu.click("next", None);
+    assert!(menu.shows("16 players"));
+    assert!(!key(&mut menu, "Escape"));
+    assert_eq!(menu.setup.as_ref().unwrap().0, original);
+    menu.click("counts", None);
+    menu.click("2", None);
+    let ctx = &menu.setup.as_ref().unwrap().0;
+    assert_eq!(ctx.teams, [None, None]);
+    assert_eq!(ctx.seed, original.seed);
+    assert_eq!(ctx.mode, "arena");
+    assert!(!menu.shows("Online player"));
+    assert!(key(&mut menu, "Enter"));
+    let (mut game, _) = menu.start().unwrap();
+    assert_eq!(game.draw(&[Some(1), Some(2)]).unwrap().len(), 2);
+    drop(game);
+
+    // Two supported layouts share this count. Reconfirming it must keep the chosen teams.
+    menu.click("advanced", None);
+    menu.click("settings", None);
+    menu.click("layouts", None);
+    menu.click("2", None);
+    menu.click("return", None);
+    menu.click("return", None);
+    menu.click("counts", None);
+    menu.click("2", None);
+    assert_eq!(menu.setup.as_ref().unwrap().0.teams, [Some(1), Some(2)]);
+    assert!(key(&mut menu, "Enter"));
 }
 
 #[test]
@@ -59,6 +109,10 @@ fn match_settings_travel_with_the_invitation() {
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();
     menu.select(rom.clone()).unwrap();
+    assert_eq!(menu.slots(), 2);
+    assert!(menu.button("counts").is_none());
+    assert!(!menu.shows("spawn_distance"));
+    menu.click("advanced", None);
     menu.click("settings", None);
     menu.click("layouts", None);
     menu.click("2", None);
@@ -99,6 +153,7 @@ fn match_settings_travel_with_the_invitation() {
     menu.click("2", None);
     key(&mut menu, "Backspace");
     key(&mut menu, "Escape");
+    menu.click("return", None);
     menu.click("return", None);
     menu.click("return", None);
     let ctx = menu.setup.as_ref().unwrap().0.clone();
@@ -554,6 +609,7 @@ fn round_trip() {
     menu.select(cart.clone()).unwrap();
     assert_eq!(menu.setup.as_ref().unwrap().0, original);
     menu.invitation.preset = None;
+    menu.click("advanced", None);
     menu.click("settings", None);
     menu.click("layouts", None);
     menu.click("2", None);
@@ -568,6 +624,7 @@ fn round_trip() {
     menu.click("layouts", None);
     menu.click("1", None);
     assert_eq!(menu.setup.as_ref().unwrap().0, original);
+    menu.click("return", None);
     menu.click("return", None);
 
     // An invalid optional override leaves normal Play intact.
@@ -693,8 +750,9 @@ fn peer_actions() {
     request("Up", 0.);
     request("Up", 0.);
     assert!(request("Enter", 0.).is_nil()); // Advanced
-    request("Down", 0.);
-    request("Down", 0.);
+    for _ in 0..4 {
+        request("Down", 0.);
+    }
     assert_eq!(
         request("Enter", 0.)
             .as_string()
@@ -713,8 +771,8 @@ fn peer_actions() {
     );
     menu.recording = Some("first.bin".into());
     key(&mut menu, "Escape");
-    menu.click("seat", None);
     menu.click("advanced", None);
+    menu.click("seat", None);
     menu.click("late", None);
     for event in ["1", "7", "9"] {
         assert!(!key(&mut menu, event));
@@ -800,12 +858,15 @@ fn choose_nonconsecutive_seats_before_inviting() {
             menu.session(&path).unwrap();
             menu.dispatch("reset", [-1.; 2]).unwrap();
             let mut old = menu.owners.clone();
-            click(&mut menu, 32., 143.);
+            if !invited {
+                menu.click("advanced", None);
+            }
+            menu.click("party", None);
             assert!(!menu.paint(&budgets).unwrap().0.is_empty());
             click(&mut menu, 32., 55.);
             menu.action("Escape", [-1.; 2], |_| unreachable!()).unwrap();
             assert_eq!(menu.owners, old);
-            click(&mut menu, 32., 143.);
+            menu.click("party", None);
             click(&mut menu, 32., 55.);
             let last = if n == 16 { 16 } else { 3 };
             click(
@@ -817,26 +878,18 @@ fn choose_nonconsecutive_seats_before_inviting() {
             old[1] ^= 1;
             old[last - 1] ^= 1;
             assert_eq!(menu.owners, old);
-            let labels: Vec<String> = menu
-                .dispatch("paint", [-1.; 2])
-                .unwrap()
-                .1
-                .unwrap()
-                .sequence_values::<Table>()
-                .map(|row| row.unwrap().get(5).unwrap())
-                .collect();
-            assert!(labels.iter().any(|row| row.starts_with("Network seats")));
-            assert!(labels.iter().any(|row| row.starts_with(if invited {
-                "Join"
-            } else {
-                "Play with friends"
-            })));
+            assert!(menu.shows("Network seats"));
+            if !invited {
+                assert!(menu.button("host").is_some());
+                menu.click("return", None);
+            }
+            assert!(menu.shows(if invited { "Join" } else { "Play with friends" }));
             if n == 4 && !invited {
-                click(&mut menu, 32., 143.);
+                menu.click("friends", None);
+                menu.click("party", None);
                 click(&mut menu, 32., 12.);
                 click(&mut menu, 32., 213.);
                 assert_eq!(menu.owners, [0, 0, 1, 2]);
-                menu.click("friends", None);
                 menu.click("players", None);
                 // Guests 3 and 4 choose their own names and devices.
                 assert!(menu.button("3").is_none());
@@ -1095,9 +1148,7 @@ fn retry_before_publication() {
         let start = if invited { "join" } else { "host" };
         let click = |menu: &mut Launcher<'_>, id: &str, file: Option<&Path>| {
             menu.dispatch("reset", [-1.; 2]).unwrap();
-            if id != "seat" {
-                menu.click("advanced", None);
-            }
+            menu.click("advanced", None);
             menu.click(id, file);
             assert_eq!(menu.owner != 0, invited);
             assert!(!menu.close);
