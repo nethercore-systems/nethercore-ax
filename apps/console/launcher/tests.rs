@@ -290,6 +290,90 @@ fn graphics_follow_the_device_across_restarts_without_the_game() {
 }
 
 #[test]
+fn exported_hotbar_follows_local_controls_without_changing_actions() {
+    use crate::local::{Control, Seats};
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = root.join("ax.toml");
+    let rom = root.join("hotbar.axrom");
+    let mut source = String::from("title='Hotbar'\nentry='main.luau'\nactions=[['move','vector'],");
+    for i in 1..=8 {
+        source.push_str(&format!("['skill{i}','button'],"));
+    }
+    source.push_str("['target','button'],['interact','button'],['swap','button'],['help','button']]\n[default_params]\nduration=90\n");
+    fs::write(
+        root.join("main.luau"),
+        r#"
+        return {init=function() end, update=function() end, draw=function()
+            local key = ax.binding(1, "skill1")
+            if not key then return end
+            assert(key == "9" and ax.binding(1, "skill1", 2) == "Right mouse")
+            assert(ax.binding(1, "skill1", 3) == "Pad North")
+            assert(not ax.binding(1, "skill1", 4) and not ax.binding(1, "skill1\0"))
+            assert(ax.binding(1, "skill8") == "8" and ax.binding(1, "swap") == "Space")
+            ax.text(1, key, 2, 3, 0xffffffff)
+        end}
+    "#,
+    )
+    .unwrap();
+    fs::write(&manifest, &source).unwrap();
+    let bare = build(root).unwrap();
+    let long = format!("{} done", "abcdefghij".repeat(12));
+    source.push_str(&format!("[controls]\nmove={{description='{long}'}}\nskill1={{key='1',mouse='Right',pad='North',description='Fire bolt'}}\n"));
+    for i in 2..=8 {
+        source.push_str(&format!("skill{i}={{key='{i}'}}\n"));
+    }
+    fs::write(&manifest, &source).unwrap();
+    let game = build(root).unwrap();
+    assert_eq!(game.manifest_version(), 16);
+    assert_eq!(game.actions(), bare.actions());
+    assert_eq!(
+        game.actions().unwrap().recording_json(),
+        bare.actions().unwrap().recording_json()
+    );
+    game.publish(&rom).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let open = || {
+        let mut menu = Launcher::new(&budgets).unwrap();
+        menu.open_library(root);
+        menu.select(rom.clone()).unwrap();
+        menu.click("controls", None);
+        menu
+    };
+    let mut menu = open();
+    assert!(menu.shows("skill1    1/Right mouse/Pad North  Fire bolt"));
+    menu.click("1", None);
+    assert!(menu.shows(&long[..55]) && menu.shows(&long[55..110]));
+    menu.click("help", None);
+    assert!(menu.shows(&long[110..]));
+    menu.click("return", None);
+    menu.click("2", None);
+    menu.click("1", None);
+    menu.bind_button(Control::keyboard(winit::keyboard::KeyCode::Digit9));
+    drop(menu);
+    let mut menu = open();
+    assert!(menu.shows("skill1    9/Right mouse/Pad North  Fire bolt"));
+    let (mut game, schema) = menu.start().unwrap();
+    let seats = Seats::<u8>::live(&schema, &[1], menu.local_controls(), true).unwrap();
+    assert!(game.draw(&[Some(1)]).unwrap()[0].hud.is_empty());
+    game.set_binding_labels(seats.labels(&[1]));
+    assert!(!game.draw(&[Some(1)]).unwrap()[0].hud.is_empty());
+    assert!(game.draw(&[None]).unwrap()[0].hud.is_empty());
+    for invalid in [
+        "bad={key='B'}",
+        "target={key='A'}",
+        "target={key='1'}",
+        "target={mouse='right'}",
+        "target={key='F8'}",
+        "target={pad='North'}",
+    ] {
+        fs::write(&manifest, format!("{source}{invalid}\n")).unwrap();
+        assert!(build(root).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn controls_follow_the_same_game_and_local_player_across_launches() {
     use crate::local::Control;
     use std::os::windows::fs::OpenOptionsExt;
@@ -324,8 +408,8 @@ fn controls_follow_the_same_game_and_local_player_across_launches() {
     menu.click("add", None);
     menu.bind_button(Control::keyboard(KeyCode::Semicolon));
     menu.click("return", None);
-    assert!(menu.shows("E/Semicolon/Left/Pad South"));
-    assert!(menu.shows("Space/Right/Pad East"));
+    assert!(menu.shows("E/Semicolon/Left mouse/Pad South"));
+    assert!(menu.shows("Space/Right mouse/Pad East"));
     let saved = menu.local_controls().profile;
     let schema = menu.schema().unwrap();
     let other = menu.load_profile(&[0; 32], &schema);
@@ -358,13 +442,13 @@ fn controls_follow_the_same_game_and_local_player_across_launches() {
     menu.click("swap", None);
     menu.click("return", None);
     menu.click("seat", None);
-    assert!(menu.shows("E/Semicolon/Left/Pad South"));
+    assert!(menu.shows("E/Semicolon/Left mouse/Pad South"));
     menu.click("defaults", None);
     menu.click("reset", None);
-    assert!(menu.shows("Space/Left/Pad South"));
+    assert!(menu.shows("Space/Left mouse/Pad South"));
     drop(menu);
     let mut menu = open();
-    assert!(menu.shows("Space/Left/Pad South"));
+    assert!(menu.shows("Space/Left mouse/Pad South"));
     menu.click("seat", None);
     assert!(menu.shows("fire    Pad East"));
     menu.click("defaults", None);

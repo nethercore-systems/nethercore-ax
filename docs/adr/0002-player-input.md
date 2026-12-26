@@ -33,6 +33,8 @@ Apply host calibration/dead zones and quantize **once** before committing the im
 
 History, networking and replays consume the same canonical action sample, identified by the cart’s action schema. Replay must not need the original devices, bindings, sensitivity or keyboard layout. Exact bit widths, rounding/saturation, packet budget and overflow policy belong to #16/#29 and qualification, not to this layout decision. Gyro, paddles, touch surfaces, haptics, online profiles and an action-layer stack are not baseline requirements.
 
+Cartridges can [suggest button bindings and describe actions](../luau-reference.md#suggest-controls-and-show-live-prompts). Console resolves defaults, player overrides and device assignments locally. During draw, `ax.binding(slot, action, index?)` returns one effective display label for a local player. Replays and scripted tests need no device profile. The ROM digest includes the author's suggestions. The action schema and tick bytes exclude all labels, defaults and overrides.
+
 ### Development sample (#209)
 
 A session or recording associates its ordered slots with one action schema: the exact ordered list of unique, nonblank names (at most 64 UTF-8 bytes each) and kinds. Within each kind, declaration order assigns the bit or array index. This profile admits 1–16 slots, up to 64 buttons and two each of scalar, vector and delta. Local bindings and physical IDs are not part of schema identity. A replay supplies its recorded schema and ordered samples, not events; both replay and local submission reject mismatched schemas, incorrect slot counts, nonzero undeclared fields and invalid values.

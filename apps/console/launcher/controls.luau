@@ -8,8 +8,8 @@ return function(s, guide, players, switch, line, rows, event, x, y)
     local player = 'P'..players[seat]
     local action = s.action and guide.actions[s.action]
     local first = s.first or 1
-    if action and first > #action.choices then first = 1 end
-    local page = 6
+    if action and action.button and first > #action.choices then first = 1 end
+    local page = if action and action.help then 4 else 6
     local function more(n, top)
         if n > page then
             local last = if first+page-1 < n then first+page-1 else n
@@ -37,12 +37,23 @@ return function(s, guide, players, switch, line, rows, event, x, y)
             line(nil, 'Release held buttons first. Esc cancels.', 79)
             if s.focus ~= 'add' then line(nil, 'Backspace removes this binding.', 104) end
         else
-            for i=first,first+page-1 do
-                if not action.choices[i] then break end
-                line(i, 'Change    '..action.choices[i], 29+(i-first)*22)
+            if action.help then
+                for i=1,#action.help do line(nil, action.help[i], 29+(i-1)*22) end
             end
-            more(#action.choices, 161)
-            line('add', 'Add another control...', 183)
+            if action.button then
+                local top = if action.help then 73 else 29
+                for i=first,first+page-1 do
+                    if not action.choices[i] then break end
+                    line(i, 'Change    '..action.choices[i], top+(i-first)*22)
+                end
+                more(#action.choices, 161)
+                line('add', 'Add another control...', 183)
+            else
+                line(nil, action.summary, 82)
+            end
+            if action.next then
+                half('help', if action.next == 0 then 'First help page' else 'Read more...', 161, true)
+            end
             line('return', 'Back to actions', 205)
         end
     else
@@ -54,7 +65,9 @@ return function(s, guide, players, switch, line, rows, event, x, y)
         for i=first,first+page-1 do
             local row = guide.actions[i]
             if not row then break end
-            line(if row.button then i else nil, row.name..'    '..row.summary, 47+(i-first)*22)
+            local label = row.name..'    '..row.summary
+            if row.preview then label ..= '  '..row.preview end
+            line(if row.button or row.help then i else nil, label, 47+(i-first)*22)
         end
         more(#guide.actions, 180)
         if #players > 1 then half('assign', 'Assign controllers...', 180, true) end
@@ -83,7 +96,11 @@ return function(s, guide, players, switch, line, rows, event, x, y)
         s.first, s.focus = if first + page > #list then 1 else first + page, nil
     elseif action then
         if id == 'return' then
-            s.first, s.focus, s.action = s.before, s.action, nil
+            local row = s.action
+            s.first, s.focus, s.action = s.before, row, nil
+            if action.next then return {binding='help', row=row-1, offset=0} end
+        elseif id == 'help' then
+            return {binding='help', row=s.action-1, offset=action.next}
         else
             return {binding='listen', action=action.button, index=if id == 'add' then #action.choices else id-1}
         end

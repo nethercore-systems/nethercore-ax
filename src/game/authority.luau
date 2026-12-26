@@ -498,6 +498,14 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
             assert(view and integer(slot, 1, players), "is_local requires draw and a valid slot")
             return table.find(view.local_slots, slot) ~= nil
         end,
+        binding = function(slot, action, index)
+            assert(view and integer(slot, 1, players), "binding requires draw and a valid slot")
+            assert(type(action) == "string", "expected action name")
+            if index == nil then index = 1 end
+            assert(integer(index, 1, 2147483647), "expected a positive binding index")
+            if not table.find(view.local_slots, slot) then return nil end
+            return record("binding", slot, action, index)
+        end,
         mouse_mode = function(mode)
             assert(view, "mouse_mode requires draw")
             record("mouse", mode)

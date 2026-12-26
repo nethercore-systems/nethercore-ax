@@ -107,9 +107,16 @@ pub fn valid_id(id: &str) -> bool {
     check_id(id).is_ok()
 }
 
-// Optional sections are encoded after the modes in order: actions, defaults, title.
-fn manifest_schema(actions: bool, titled: bool, defaults: bool) -> u16 {
-    1 + u16::from(actions) + 2 * u16::from(titled) + 4 * u16::from(defaults)
+// Optional sections after modes, in wire order: actions, controls, parameters, title.
+fn manifest_schema(
+    actions: Option<&crate::input::ActionSchema>,
+    titled: bool,
+    defaults: bool,
+) -> u16 {
+    1 + u16::from(actions.is_some())
+        + 2 * u16::from(titled)
+        + 4 * u16::from(defaults)
+        + 8 * u16::from(actions.is_some_and(crate::input::ActionSchema::has_controls))
 }
 
 fn valid_title(text: &str) -> bool {

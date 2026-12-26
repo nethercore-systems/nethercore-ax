@@ -68,6 +68,7 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `_VERSION` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `assert` | upstream | Yes 12 | Yes 12 | Yes 12 | Yes 12 | Yes 12 | Yes 12 | Yes 12 | Yes 12
 `ax` | AX | Yes 13 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
+`ax.binding` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
 `ax.camera` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
 `ax.canvas` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
 `ax.finish_match` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14

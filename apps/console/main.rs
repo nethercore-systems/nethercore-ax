@@ -701,6 +701,10 @@ impl<'a> Run<'a> {
             let (_bank, mut art) = slot.take_media().unwrap();
             let graphics = if split || playback {
                 let mut artifacts = Vec::new();
+                #[cfg(windows)]
+                if let Some(input) = &local {
+                    game.set_binding_labels(input.labels(&(1..=slots as u8).collect::<Vec<_>>()));
+                }
                 let mut desktop = presentation::Desktop::open(
                     &mut art,
                     budgets,

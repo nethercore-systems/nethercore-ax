@@ -135,6 +135,12 @@ pub(super) const GAME: &[Call] = &[
         help: "Check whether a valid match slot is on this Console. `local here = ax.is_local(2)`",
     },
     Call {
+        path: "ax.binding",
+        phase: DRAW,
+        forms: &["(slot: number, action: string, index: number?) -> string?"],
+        help: "Read a local control label in binding order, starting at 1. Missing or remote bindings return nil. `local key = ax.binding(1, \"jump\")`",
+    },
+    Call {
         path: "ax.mouse_mode",
         phase: DRAW,
         forms: &["(mode: \"free\" | \"confined\" | \"captured\") -> ()"],

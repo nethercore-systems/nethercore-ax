@@ -40,9 +40,7 @@ fn declarations(
     let session = session.unwrap_or(data.preview);
     if let Err(e) = super::super::reader::check_manifest(
         &data.manifest,
-        data.actions.is_some(),
-        data.defaults,
-        data.titled,
+        super::super::manifest_schema(data.actions.as_ref(), data.titled, data.defaults),
         Some(&session),
         &Budgets::new(limits.input_bytes),
     ) {

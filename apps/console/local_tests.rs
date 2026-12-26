@@ -102,7 +102,7 @@ fn one_local_seat_owns_only_space() {
     s.device(at(3), 2, key(Pressed)).unwrap();
     assert_eq!(s.row(3).unwrap(), first);
     assert_eq!(s.presses, [2]);
-    assert!(s.transfers.is_empty() && !s.shared);
+    assert!(s.transfers.is_empty() && !s.shared.get());
 }
 
 #[test]
@@ -120,7 +120,7 @@ fn invited_controls_begin_at_tick_zero_without_lobby_edges() {
     s.begin_with(state(true, false)).unwrap();
     s.device(0, 2, key(Pressed)).unwrap();
     assert_eq!(s.row(0).unwrap(), &[Sample::default(); 2]);
-    assert!(!s.shared && s.transfers.is_empty());
+    assert!(!s.shared.get() && s.transfers.is_empty());
     s.device(at(1), 2, key(Released)).unwrap();
     s.device(at(1), 2, key(Pressed)).unwrap();
     s.device(at(1), 1, mouse(Pressed)).unwrap();
@@ -295,6 +295,10 @@ fn pair(s: &mut Seats<u8>, tick: Frame) -> [char; 2] {
 fn device_order_is_local_and_a_retry_keeps_the_sealed_row() {
     let mut s = armed(false);
     s.assign(&[2, 4], &[1, 4, 3, 2]);
+    let labels = s.labels(&[2, 4]);
+    assert_eq!(labels.label(4, "move", 0), Some("Space"));
+    assert_eq!(labels.label(2, "move", 0), Some("Right mouse"));
+    assert_eq!(labels.label(1, "move", 0), None);
     assert!(
         s.peer_title(&[2, 4], false)
             .contains("P4 Space | P2 right mouse")
@@ -310,6 +314,8 @@ fn device_order_is_local_and_a_retry_keeps_the_sealed_row() {
     s.device(at(3), 2, mouse(Pressed)).unwrap();
     assert_eq!(pair(&mut s, 3), ['I', 'P']);
     assert_eq!(s.presses, [0, 2]);
+    assert_eq!(labels.label(2, "move", 0), Some("Pad South"));
+    assert_eq!(labels.label(4, "move", 2), Some("Right mouse"));
 }
 
 #[test]
@@ -558,7 +564,7 @@ fn start_wait_preserves_sealed_input_and_queued_edges() {
     s.device(at(1), 2, mouse(Released)).unwrap();
     assert_eq!(pair(&mut s, 1), ['H', 'I']);
     assert_eq!(pair(&mut s, 2), ['R', 'T']);
-    assert!(s.shared && s.transfers.is_empty());
+    assert!(s.shared.get() && s.transfers.is_empty());
     s.device(at(3), 2, mouse(Pressed)).unwrap();
     assert_eq!(pair(&mut s, 3), ['P', 'I']);
 }

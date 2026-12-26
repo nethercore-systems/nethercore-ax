@@ -1,6 +1,6 @@
-use super::DigitalSample;
+use super::{DigitalSample, controls::ButtonDefaults};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 pub const MAX_SLOTS: usize = 16;
 const BUTTONS: usize = 64;
@@ -38,11 +38,20 @@ pub struct Action<'a> {
 
 /// Declaration order within each kind is its sample index. Schema identity is
 /// the exact ordered list of names and kinds, never host bindings or device IDs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct ActionSchema {
     declarations: Vec<(Box<str>, ActionKind)>,
     counts: [usize; 4],
+    controls: Arc<[ButtonDefaults]>,
 }
+
+impl PartialEq for ActionSchema {
+    fn eq(&self, other: &Self) -> bool {
+        self.declarations == other.declarations
+    }
+}
+
+impl Eq for ActionSchema {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionError {
@@ -133,6 +142,24 @@ impl ActionSchema {
         &self.declarations
     }
 
+    pub(crate) fn set_controls(&mut self, rows: impl Iterator<Item = ButtonDefaults>) {
+        self.controls = rows.collect();
+        debug_assert_eq!(self.controls.len(), self.declarations.len());
+    }
+
+    pub(crate) fn has_controls(&self) -> bool {
+        !self.controls.is_empty()
+    }
+
+    /// Defaults in button order, just like buttons in an action sample.
+    pub fn button_defaults(&self) -> impl Iterator<Item = ButtonDefaults> + '_ {
+        self.declarations
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, k))| *k == ActionKind::Button)
+            .map(|(i, _)| self.controls.get(i).copied().unwrap_or_default())
+    }
+
     /// The ordered v1 companion to recorded tick bytes, for both live and authored runs.
     pub fn recording_json(&self) -> Vec<u8> {
         use serde_json::json;
@@ -154,6 +181,7 @@ impl ActionSchema {
                 .map(|a| (a.name.into(), a.kind))
                 .collect(),
             counts,
+            controls: Arc::default(),
         })
     }
 

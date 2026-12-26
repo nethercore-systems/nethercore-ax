@@ -15,6 +15,7 @@ struct Guide {
     seat: usize,
     listening: Option<Listener>,
     conflict: Option<Swap>,
+    help: (usize, usize),
 }
 
 struct Listener {
@@ -34,8 +35,42 @@ fn devices(layout: &Layout, seats: usize) -> Vec<String> {
     (0..seats).map(|i| layout.device_label(i)).collect()
 }
 
+// 456 logical pixels, 8 per glyph and a margin on each side. Only
+// copy what fits on screen into System, even for very long author text.
+const LINE: usize = 55;
+
+fn line_end(text: &str, width: usize) -> usize {
+    match text.char_indices().nth(width) {
+        None => text.len(),
+        Some((i, c)) if c.is_whitespace() => i,
+        Some((i, _)) => text[..i]
+            .rfind(char::is_whitespace)
+            .filter(|&n| n > 0)
+            .unwrap_or(i),
+    }
+}
+
+fn help_page(text: &str, offset: usize) -> (Vec<&str>, Option<usize>) {
+    let mut rest = &text[offset..];
+    let mut lines = Vec::new();
+    for _ in 0..2 {
+        if rest.is_empty() {
+            break;
+        }
+        let end = line_end(rest, LINE);
+        lines.push(&rest[..end]);
+        rest = rest[end..].trim_start();
+    }
+    let next = if rest.is_empty() {
+        (offset != 0).then_some(0)
+    } else {
+        Some(text.len() - rest.len())
+    };
+    (lines, next)
+}
+
 impl Bindings {
-    pub fn view(&self, lua: &Lua, room: &Table) -> mlua::Result<()> {
+    pub fn view(&self, lua: &Lua, room: &Table, rom: Option<&super::Rom<'_>>) -> mlua::Result<()> {
         let Some(guide) = &self.guide else {
             return Ok(());
         };
@@ -54,8 +89,23 @@ impl Bindings {
         let actions = lua.create_table()?;
         for (i, (name, summary, button)) in layout.legend(guide.seat).enumerate() {
             let row = lua.create_table()?;
-            row.set("name", name)?;
-            row.set("summary", summary)?;
+            row.set("name", name.as_str())?;
+            row.set("summary", summary.as_str())?;
+            if let Some(text) = rom.and_then(|r| r.action_description(i)) {
+                let offset = if guide.help.0 == i { guide.help.1 } else { 0 };
+                let (lines, next) = help_page(text, offset);
+                row.set("help", lines)?;
+                row.set("next", next)?;
+                let space = LINE.saturating_sub(name.len() + summary.len() + 6);
+                if space >= 8 {
+                    if text.chars().nth(space).is_some() {
+                        let prefix = &text[..line_end(text, space - 3)];
+                        row.set("preview", format!("{prefix}..."))?;
+                    } else {
+                        row.set("preview", text)?;
+                    }
+                }
+            }
             if let Some(action) = button {
                 row.set("button", action)?;
                 let target = Target {
@@ -66,10 +116,7 @@ impl Bindings {
                     .controls(target)
                     .unwrap()
                     .iter()
-                    .map(|c| match c {
-                        Control::Mouse(_) => format!("{} mouse", c.label()),
-                        _ => c.label(),
-                    })
+                    .map(|c| c.label())
                     .collect::<Vec<_>>();
                 row.set("choices", choices)?;
             }
@@ -152,12 +199,27 @@ impl<'a> Launcher<'a> {
                 seat: seat - 1,
                 listening: None,
                 conflict: None,
+                help: (0, 0),
             });
             return Ok(());
         }
         let guide = self.bindings.guide.as_mut().ok_or(invalid)?;
         let seat = guide.seat;
         match op.as_str() {
+            "help" => {
+                let row = request.get("row").map_err(|_| invalid)?;
+                let offset = request.get("offset").map_err(|_| invalid)?;
+                let text = self
+                    .slot
+                    .installed()
+                    .and_then(|r| r.action_description(row))
+                    .ok_or(invalid)?;
+                if !text.is_char_boundary(offset) {
+                    return Err(invalid);
+                }
+                guide.help = (row, offset);
+                Ok(())
+            }
             "listen" => {
                 let action = request.get("action").map_err(|_| invalid)?;
                 let index = request.get("index").map_err(|_| invalid)?;

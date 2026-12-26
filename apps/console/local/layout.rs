@@ -8,17 +8,28 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use winit::{keyboard::KeyCode, platform::scancode::PhysicalKeyExtScancode};
 
 use KeyCode::{
-    ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6,
-    KeyA, KeyC, KeyD, KeyE, KeyF, KeyG, KeyQ, KeyR, KeyS, KeyT, KeyW, KeyX, KeyZ, Space,
+    Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, KeyC, KeyE, KeyF, KeyG, KeyQ, KeyR, KeyT, KeyX,
+    KeyZ, Space,
 };
+use ax_core::input::controls::DIRECTIONS;
+use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 const KEYS: [KeyCode; 16] = [
     Space, KeyE, KeyQ, KeyF, KeyR, KeyC, KeyZ, KeyX, KeyT, KeyG, Digit1, Digit2, Digit3, Digit4,
     Digit5, Digit6,
 ];
-const DIRECTIONS: [[KeyCode; 4]; 2] = [
-    [KeyA, KeyD, KeyS, KeyW],
-    [ArrowLeft, ArrowRight, ArrowDown, ArrowUp],
-];
+// An author can suggest just one binding. Move any displaced default to
+// the newly free position, leaving other buttons playable. The cartridge
+// reader already guarantees that explicit suggestions are unique.
+fn suggest<T: Copy + Eq>(buttons: &mut [Option<T>], i: usize, suggestion: Option<T>) {
+    if let Some(value) = suggestion {
+        if let Some(j) = buttons.iter().position(|v| *v == Some(value)) {
+            buttons.swap(i, j);
+        } else {
+            buttons[i] = Some(value);
+        }
+    }
+}
+
 // winit raw button numbers, in binding order for the split mouse seat.
 const MOUSE: [u32; 5] = [1, 0, 2, 3, 4];
 pub(super) const RIGHT: Button = Button {
@@ -51,6 +62,27 @@ pub(super) fn direction(schema: &ActionSchema, key: KeyCode) -> bool {
         .filter(|(_, kind)| *kind == ActionKind::Vector)
         .count();
     DIRECTIONS[..count].iter().any(|keys| keys.contains(&key))
+}
+
+type Labels = BTreeMap<u8, BTreeMap<Box<str>, Vec<String>>>;
+
+// Prepared once for each supported routing. The only runtime change is
+// the F2 handoff, which the samplers apply at the same input boundary.
+struct Prompts {
+    normal: Labels,
+    handoff: Option<Labels>,
+    shared: Rc<Cell<bool>>,
+}
+
+impl ax_core::game::BindingLabels for Prompts {
+    fn label(&self, slot: u8, action: &str, index: usize) -> Option<&str> {
+        let labels = if self.shared.get() {
+            self.handoff.as_ref()?
+        } else {
+            &self.normal
+        };
+        Some(labels.get(&slot)?.get(action)?.get(index)?.as_str())
+    }
 }
 
 pub(crate) struct Layout {
@@ -99,25 +131,45 @@ impl Layout {
         let split = (2..=crate::input::GAMEPADS).contains(&slots)
             && actions.len() == buttons
             && (1..=MOUSE.len()).contains(&buttons);
+        let mut keys: Vec<_> = (0..buttons).map(|i| KEYS.get(i).copied()).collect();
+        let mut mouse: Vec<_> = (0..buttons)
+            .map(|i| {
+                if split {
+                    MOUSE.get(i).map(|&raw| raw as u8)
+                } else {
+                    (!single && i < MOUSE.len()).then_some(i as u8)
+                }
+            })
+            .collect();
+        let mut pad: Vec<_> = (0..buttons)
+            .map(|i| pads::button(i).map(|_| i as u8))
+            .collect();
+        for (i, defaults) in schema.button_defaults().enumerate() {
+            suggest(
+                &mut keys,
+                i,
+                defaults.key.filter(|&k| Control::keyboard(k).is_some()),
+            );
+            suggest(&mut mouse, i, defaults.mouse);
+            suggest(&mut pad, i, defaults.pad);
+        }
         let mut sets: Vec<_> = (0..slots)
             .map(|seat| {
                 (0..buttons)
                     .map(|i| {
                         let mut controls = Vec::new();
                         if seat == 0
-                            && let Some(&code) = KEYS.get(i)
+                            && let Some(code) = keys[i]
                         {
                             controls.push(Control::Key(key(code).control));
                         }
-                        if seat == usize::from(split) && (!single || split) && i < MOUSE.len() {
-                            controls.push(Control::Mouse(if split {
-                                MOUSE[i] as u8
-                            } else {
-                                i as u8
-                            }));
+                        if seat == usize::from(split)
+                            && let Some(button) = mouse[i]
+                        {
+                            controls.push(Control::Mouse(button));
                         }
-                        if pads::button(i).is_some() {
-                            controls.push(Control::Pad(i as u8));
+                        if let Some(button) = pad[i] {
+                            controls.push(Control::Pad(button));
                         }
                         controls
                     })
@@ -153,7 +205,11 @@ impl Layout {
         }
         let mut layout = Self {
             schema: schema.clone(),
-            single: single && !profile.changed(0) && !profile.changed(1),
+            single: single
+                && !profile.changed(0)
+                && !profile.changed(1)
+                && sets[0][0] == [Control::Key(key(Space).control), Control::Pad(0)]
+                && (!split || sets[1][0] == [Control::Mouse(1), Control::Pad(0)]),
             transfer: single && split && sets[1][0].contains(&Control::Mouse(1)),
             deltas: count(ActionKind::Delta) != 0,
             vectors,
@@ -300,6 +356,72 @@ impl Layout {
         }
     }
 
+    fn button_controls(
+        &self,
+        seat: usize,
+        i: usize,
+        shared: bool,
+    ) -> impl Iterator<Item = Control> + '_ {
+        self.sets[seat][i]
+            .iter()
+            .copied()
+            .filter(move |&c| !(shared && c.button(seat) == RIGHT))
+            .chain((shared && seat == 0).then_some(Control::Mouse(1)))
+    }
+
+    fn labels(&self, seat: usize, kind: ActionKind, i: usize, shared: bool) -> Vec<String> {
+        match kind {
+            ActionKind::Button => self
+                .button_controls(seat, i, shared)
+                .map(Control::label)
+                .collect(),
+            ActionKind::Scalar => vec![["Pad LT", "Pad RT"][i].into()],
+            ActionKind::Vector => {
+                let mut names = Vec::new();
+                if seat == 0 {
+                    names.push(direction_label(i));
+                }
+                if self.pad_order().any(|s| s == seat) {
+                    names.push(format!("Pad {} stick", ["L", "R"][i]));
+                }
+                names
+            }
+            ActionKind::Delta if seat == 0 => vec![["Mouse motion", "Mouse wheel"][i].into()],
+            ActionKind::Delta => Vec::new(),
+        }
+    }
+
+    pub(super) fn prompts(
+        &self,
+        players: &[usize],
+        slots: &[u8],
+        shared: Rc<Cell<bool>>,
+    ) -> Rc<dyn ax_core::game::BindingLabels> {
+        let collect = |handoff| {
+            players
+                .iter()
+                .enumerate()
+                .map(|(seat, &player)| {
+                    let rows = self
+                        .schema
+                        .declarations()
+                        .iter()
+                        .map(|(name, kind)| {
+                            let (_, i) = self.schema.lookup(name).unwrap();
+                            (name.clone(), self.labels(seat, *kind, i, handoff))
+                        })
+                        .collect();
+                    (slots[player], rows)
+                })
+                .collect()
+        };
+        Rc::new(Prompts {
+            normal: collect(false),
+            handoff: self.transfer.then(|| collect(true)),
+            shared,
+        })
+    }
+
     pub fn legend(
         &self,
         seat: usize,
@@ -317,33 +439,12 @@ impl Layout {
                     }
                 })
                 .collect();
+            let labels = self.labels(seat, *kind, i, false);
             let controls = match kind {
-                ActionKind::Button => {
-                    let buttons = &self.sets[seat][i];
-                    if buttons.is_empty() {
-                        "Unbound".into()
-                    } else {
-                        buttons
-                            .iter()
-                            .map(|c| c.label())
-                            .collect::<Vec<_>>()
-                            .join("/")
-                    }
-                }
-                ActionKind::Scalar => ["Pad LT", "Pad RT"][i].into(),
-                ActionKind::Vector if seat == 0 && !self.pad_order().any(|s| s == seat) => {
-                    direction_label(i)
-                }
-                ActionKind::Vector => {
-                    let stick = format!("Pad {} stick", ["L", "R"][i]);
-                    if seat == 0 {
-                        format!("{}   {stick}", direction_label(i))
-                    } else {
-                        stick
-                    }
-                }
-                ActionKind::Delta if seat == 0 => ["Mouse motion", "Mouse wheel"][i].into(),
-                ActionKind::Delta => "No local mouse".into(),
+                ActionKind::Delta if labels.is_empty() => "No local mouse".into(),
+                ActionKind::Vector => labels.join("   "),
+                _ if labels.is_empty() => "Unbound".into(),
+                _ => labels.join("/"),
             };
             (name, controls, (*kind == ActionKind::Button).then_some(i))
         })
@@ -358,14 +459,8 @@ impl Layout {
             indices[*kind as usize] += 1;
             match kind {
                 ActionKind::Button => {
-                    for &control in &self.sets[seat][i] {
-                        let button = control.button(seat);
-                        if !(shared && button == RIGHT) {
-                            routes.push((action, Source::Button(button)));
-                        }
-                    }
-                    if shared && seat == 0 {
-                        routes.push((action, Source::Button(RIGHT)));
+                    for control in self.button_controls(seat, i, shared) {
+                        routes.push((action, Source::Button(control.button(seat))));
                     }
                 }
                 ActionKind::Vector => {
@@ -403,5 +498,6 @@ fn direction_label(i: usize) -> String {
     if i == 1 {
         return "Arrows".into();
     }
-    [KeyW, KeyA, KeyS, KeyD].into_iter().map(label).collect()
+    let [left, right, down, up] = DIRECTIONS[i];
+    [up, left, down, right].into_iter().map(label).collect()
 }

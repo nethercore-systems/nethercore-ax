@@ -1,36 +1,37 @@
 //! Windows Gaming Input supplies standard controls and stable object identity.
 //! Read only on the window thread. Polling is never part of replay or resimulation.
 use super::{Button, Event, Result, Seats};
-use ax_core::input::PadAxes;
+use ax_core::input::{PadAxes, controls::PAD};
 use std::{marker::PhantomData, rc::Rc};
 use windows::{
     Gaming::Input::{Gamepad, GamepadButtons as Key, GamepadReading},
     Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize},
 };
 
-const BUTTONS: [(Key, &str); 14] = [
-    (Key::A, "South"),
-    (Key::B, "East"),
-    (Key::X, "West"),
-    (Key::Y, "North"),
-    (Key::LeftShoulder, "LB"),
-    (Key::RightShoulder, "RB"),
-    (Key::LeftThumbstick, "L3"),
-    (Key::RightThumbstick, "R3"),
-    (Key::DPadUp, "D-up"),
-    (Key::DPadDown, "D-down"),
-    (Key::DPadLeft, "D-left"),
-    (Key::DPadRight, "D-right"),
-    (Key::Menu, "Menu"),
-    (Key::View, "View"),
+const BUTTONS: [Key; 14] = [
+    Key::A,
+    Key::B,
+    Key::X,
+    Key::Y,
+    Key::LeftShoulder,
+    Key::RightShoulder,
+    Key::LeftThumbstick,
+    Key::RightThumbstick,
+    Key::DPadUp,
+    Key::DPadDown,
+    Key::DPadLeft,
+    Key::DPadRight,
+    Key::Menu,
+    Key::View,
 ];
 
 pub(super) fn button(i: usize) -> Option<(u16, &'static str)> {
-    match i {
-        14 => Some((Button::PAD_LT, "LT")),
-        15 => Some((Button::PAD_RT, "RT")),
-        _ => BUTTONS.get(i).map(|&(k, label)| (k.0 as u16, label)),
-    }
+    let code = match i {
+        14 => Button::PAD_LT,
+        15 => Button::PAD_RT,
+        _ => BUTTONS.get(i)?.0 as u16,
+    };
+    Some((code, PAD[i]))
 }
 
 pub(super) fn device(seat: usize) -> u16 {
@@ -131,7 +132,7 @@ impl ButtonCapture {
         if !self.ready {
             return None;
         }
-        if let Some(i) = BUTTONS.iter().position(|(b, _)| data.buttons.contains(*b)) {
+        if let Some(i) = BUTTONS.iter().position(|b| data.buttons.contains(*b)) {
             return Some(i as u8);
         }
         data.axes
@@ -163,7 +164,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         };
         let now = Reading::from(data);
         let previous = self.pads[seat].last.replace(now);
-        for (code, _) in BUTTONS {
+        for code in BUTTONS {
             let button = Button {
                 device,
                 control: code.0 as u16,

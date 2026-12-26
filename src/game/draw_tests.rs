@@ -239,6 +239,9 @@ fn local_membership_is_frozen_and_only_visible_in_draw() {
         "ax.project({0,0/0,1})",
         "ax.canvas(160, 128).scale = 0",
         "ax.is_local(3)",
+        "ax.binding(3,'no')",
+        "ax.binding(1,'no',0)",
+        "ax.binding(1,2)",
         "ax.mouse_mode('locked')",
         "ax.mouse_mode('captured\\0')",
         "ax.mouse_mode(nil)",
@@ -652,6 +655,7 @@ fn recording_is_bounded_and_only_available_in_draw() {
     for call in [
         "ax.rect(0,0,1,1,0)",
         "ax.is_local(1)",
+        "ax.binding(1,'move')",
         "ax.mouse_mode('captured')",
         "ax.project({0,0,0})",
         "ax.view('shared')",
