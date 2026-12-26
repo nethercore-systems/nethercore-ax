@@ -100,7 +100,7 @@ For a quick test, [export Pickup](first-duel.md#3-move-the-rom-and-replay-the-la
 
 Moving or renaming the same ROM keeps its saves. A different build starts fresh. To transfer progress, check that the game supports the older format. Select the destination profile, choose **Copy progress from another build**, verify the source build ID and confirm. This replaces the destination with the same profile’s data from that build. The source stays intact. **Clear progress for this build** removes just the selected profile’s progress after confirmation.
 
-Check F1 or the message on return if saving stops. Close other copies of the game, check disk space and folder access, then reopen. Console keeps the last successful write and refuses stale changes. To back up or recover, close Console first. Keep a copy of `%LOCALAPPDATA%\Nethercore\AX\Progress`. Files use the full ROM SHA-256 followed by a dot and the profile number. Number 0 stores assignments. Restore a damaged record from the matching backup or move it aside to start fresh. Leave lock files alone.
+Check F1 or the message on return if saving stops. Close other copies of the game, check disk space and folder access, then reopen. A damaged profile or a failed write stops saving for everyone in that local session. Console keeps each last successful write and refuses stale changes. To back up or recover, close Console first. Keep a copy of `%LOCALAPPDATA%\Nethercore\AX\Progress`. Files use the full ROM SHA-256 followed by a dot and the profile number. Number 0 stores assignments. Restore a damaged record from the matching backup or move it aside to start fresh. Leave lock files alone.
 
 ### Starting from one cartridge
 

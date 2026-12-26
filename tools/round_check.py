@@ -95,13 +95,16 @@ def key_checks(root, play, exporter, run, tie):
     original = (kite / 'mesh.bin').read_bytes()
     manifest = project / 'ax.toml'
     text = manifest.read_text()
-    # Two clips cross the former import ceiling and still play. Four
-    # using those same samplers exceed the entire 256 MiB resident pool.
-    keys = (128 << 20) // (2 * 16)
+    # Reuse the samplers in a bank of shorter motions. Keep the expanded
+    # 128 MiB boundary test independent of the compressed 16 MiB ROM limit.
+    clips = 128
+    doc['animations'].extend(dict(doc['animations'][i % 2], name=f'clip-{i}')
+                             for i in range(2, clips))
+    keys = (128 << 20) // (clips * 16)
     for n, too_large in ((keys, False), (keys+1, False), (keys+1, True)):
         if too_large:
             doc['animations'].extend(dict(clip, name='repeat'+str(i))
-                                     for i, clip in enumerate(doc['animations'][:2]))
+                                     for i, clip in enumerate(doc['animations'][:clips]))
         data = bytearray(original)
         data.extend(b'\0' * (-len(data) % 4))
         times = array.array('f', range(n))
