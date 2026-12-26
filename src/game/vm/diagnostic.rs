@@ -407,7 +407,7 @@ impl Diagnostics {
                     ));
                 }
                 if nodes > 0 {
-                    detail.push_str(&format!(" {nodes} model nodes share this heap."));
+                    detail.push_str(&format!(" The cartridge has {nodes} model nodes."));
                 }
                 detail
             }

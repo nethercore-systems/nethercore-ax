@@ -18,6 +18,9 @@ const EXPORT: &str = "export";
 const SYNTAX: i32 = 73;
 const STOPPED: i32 = 5;
 const DIAGNOSTIC_CHARS: usize = 200;
+// The wrapper length is bounded by the 4 MiB reply. A flagged reply
+// includes a u16 byte length and optional hierarchy reads before the chunks.
+const HAS_READS: u32 = 1 << 31;
 
 #[cfg(target_os = "linux")]
 pub fn limit_worker(seconds: u64, memory_bytes: usize) -> Option<()> {
@@ -133,7 +136,11 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
     {
         process::exit(STOPPED);
     }
-    let (wrapper, guest) = match chunks(&source, probe) {
+    let Chunks {
+        wrapper,
+        guest,
+        reads,
+    } = match chunks(&source, probe) {
         Ok(chunks) => chunks,
         Err(Fault::Invalid(message)) => {
             // A diagnostic is never a successful reply. Only the authoring
@@ -149,7 +156,15 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
     };
     // Only this child writes the private reply pipe. stdout belongs to libtest.
     // Frame both chunks together; never interpret diagnostics as bytecode.
-    let mut reply = (wrapper.len() as u32).to_le_bytes().to_vec();
+    let mut size = wrapper.len() as u32;
+    if !reads.is_empty() {
+        size |= HAS_READS;
+    }
+    let mut reply = size.to_le_bytes().to_vec();
+    if !reads.is_empty() {
+        reply.extend((reads.len() as u16).to_le_bytes());
+        reply.extend(reads);
+    }
     reply.extend(wrapper);
     reply.extend(guest);
     reply.extend(Sha256::digest(&reply));
@@ -159,7 +174,11 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
     process::exit(0);
 }
 
-type Chunks = (Vec<u8>, Vec<u8>);
+pub(super) struct Chunks {
+    pub wrapper: Vec<u8>,
+    pub guest: Vec<u8>,
+    pub reads: Vec<u8>,
+}
 
 fn chunks(source: &str, probe: fn(&str, &mlua::chunk::Compiler)) -> Result<Chunks, Fault> {
     let compiler = compiler();
@@ -168,7 +187,10 @@ fn chunks(source: &str, probe: fn(&str, &mlua::chunk::Compiler)) -> Result<Chunk
         .map_err(|_| Fault::Compiler)?;
     probe(source, &compiler);
     use super::source::Rejection;
-    let status = super::source::parse(source, &mut []);
+    // Zero bytes means all hierarchies. A literal-only list is optional:
+    // neither many reads nor a near-limit chunk may shrink the code budget.
+    let mut reads = vec![0; (source.len() + 1).min(u16::MAX as usize)];
+    let status = super::source::parse_with_reads(source, &mut [], &mut reads);
     match &status {
         Err(Rejection::Stopped) => return Err(Fault::Compiler),
         Err(e @ Rejection::Policy(..)) => return Err(Fault::Invalid(e.to_string())),
@@ -190,14 +212,22 @@ fn chunks(source: &str, probe: fn(&str, &mlua::chunk::Compiler)) -> Result<Chunk
         ),
         _ => Fault::Compiler,
     })?;
-    if let Err(error) = status {
-        return Err(Fault::Invalid(error.to_string()));
-    }
+    let (_, used) = status.map_err(|error| Fault::Invalid(error.to_string()))?;
     // Both chunks, a u32 wrapper length and the SHA-256 trailer.
-    if 4 + wrapper.len() + guest.len() + 32 > Game::COMPILER_REPLY {
+    let size = 4 + wrapper.len() + guest.len() + 32;
+    if size > Game::COMPILER_REPLY {
         return Err(Fault::Compiler);
     }
-    Ok((wrapper, guest))
+    reads.truncate(if size + 2 + used <= Game::COMPILER_REPLY {
+        used
+    } else {
+        0
+    });
+    Ok(Chunks {
+        wrapper,
+        guest,
+        reads,
+    })
 }
 
 /// DevKit validates the exact entry before publication without executing it.
@@ -210,7 +240,7 @@ pub(crate) fn validate_entry(source: &str) -> Result<usize, String> {
         chunks(source, |_, _| {})
     };
     match result {
-        Ok((_, guest)) => Ok(guest.len()),
+        Ok(chunks) => Ok(chunks.guest.len()),
         Err(Fault::Invalid(message)) => Err(message),
         _ => Err(
             "1: Game compiler stopped. Check host resources and simplify the linked entry.".into(),
@@ -294,10 +324,25 @@ fn worker(source: &str, mode: &str) -> Result<Chunks, Fault> {
     if data.len() < 6 || Sha256::digest(data)[..] != *digest {
         return Err(Fault::Compiler);
     }
-    let n = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
-    if n == 0 || n >= data.len() - 4 {
+    let size = u32::from_le_bytes(data[..4].try_into().unwrap());
+    let (reads, chunks) = if size & HAS_READS != 0 {
+        let len = u16::from_le_bytes(data[4..6].try_into().unwrap()) as usize;
+        let (reads, chunks) = data[6..].split_at_checked(len).ok_or(Fault::Compiler)?;
+        if reads.first() != Some(&0) || reads.last() != Some(&0) {
+            return Err(Fault::Compiler);
+        }
+        (reads, chunks)
+    } else {
+        (&[][..], &data[4..])
+    };
+    let n = (size & !HAS_READS) as usize;
+    if n == 0 || n >= chunks.len() {
         return Err(Fault::Compiler);
     }
-    let (wrapper, guest) = data[4..].split_at(n);
-    Ok((wrapper.to_vec(), guest.to_vec()))
+    let (wrapper, guest) = chunks.split_at(n);
+    Ok(Chunks {
+        wrapper: wrapper.to_vec(),
+        guest: guest.to_vec(),
+        reads: reads.to_vec(),
+    })
 }
