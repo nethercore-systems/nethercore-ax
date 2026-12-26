@@ -1,11 +1,14 @@
 //! Only the desktop System can remember a local file or a received cartridge.
 //! Look up one full digest. No invitation, match state or Game-supplied path.
-use super::{Cartridge, Launcher, Result, file, launch, local_path};
+use super::{
+    Budgets, Cartridge, CartridgeSlot, Launcher, Problem, Result, file, launch, local_path,
+};
 use crate::files;
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::mpsc,
 };
 
 // The existing library record safeguard fits a full Windows path and
@@ -143,6 +146,7 @@ impl Library {
         Some(Cartridge {
             path,
             label: title.to_owned(),
+            problem: None,
             digest,
             downloaded: source.is_empty(),
         })
@@ -238,6 +242,7 @@ impl Library {
             label,
             digest,
             downloaded: true,
+            problem: None,
         };
         let new = !game.path.exists();
         publish(&game.path, |f| f.write_all(bytes)).ok()?;
@@ -288,6 +293,28 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
+pub(super) type Checks = mpsc::Receiver<([u8; 32], Option<Problem>)>;
+
+impl Cartridge {
+    pub(super) fn check(&self, result: Result<[u8; 32], Problem>) -> Option<Problem> {
+        match result {
+            Err(reason) => Some(reason),
+            Ok(id) if id != self.digest => Some(Problem::Changed),
+            Ok(_) => None,
+        }
+    }
+
+    pub(super) fn failure(&self) -> Option<&'static str> {
+        Some(match self.problem? {
+            Problem::Checking => return None,
+            Problem::Missing => "Missing",
+            Problem::Unreadable(_) => "Unreadable",
+            Problem::Invalid => "Invalid ROM",
+            Problem::Changed => "Changed",
+        })
+    }
+}
+
 impl Launcher<'_> {
     // Desktop opens one profile at startup, before the first player action.
     pub(crate) fn open_library(&mut self, base: &Path) {
@@ -304,6 +331,63 @@ impl Launcher<'_> {
         self.library = Some(lib);
     }
 
+    // Inspect in display order without executing game code. Only one cartridge
+    // is resident and replies carry no assets, file handles or launch authority.
+    pub(crate) fn check_library(&mut self, wake: impl Fn() + Send + 'static) {
+        if self.recent.is_empty() {
+            return;
+        }
+        let games = self.recent.clone();
+        let (send, receive) = mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new().spawn(move || {
+            let budgets = Budgets::new(32 << 20);
+            for game in games {
+                let result = Cartridge::inspect(&mut CartridgeSlot::new(&budgets), &game.path);
+                if send.send((game.digest, game.check(result))).is_err() {
+                    break;
+                }
+                wake();
+            }
+        });
+        if worker.is_err() {
+            self.library_warning = Some("Could not check games. Retry on opening.");
+            return;
+        }
+        for game in &mut self.recent {
+            game.problem = Some(Problem::Checking);
+        }
+        self.checks = Some(receive);
+    }
+
+    pub(crate) fn poll_library(&mut self) -> bool {
+        // Do not move a row under the player's confirmation. The bounded
+        // channel also parks the worker while the player is in a game.
+        if self.managing || self.selected.is_some() {
+            return false;
+        }
+        let Some(checks) = &self.checks else {
+            return false;
+        };
+        let mut changed = false;
+        for (digest, problem) in checks.try_iter() {
+            // A direct open can repair or replace an entry during inspection.
+            if let Some(game) = self.recent.iter_mut().find(|g| g.digest == digest)
+                && game.problem == Some(Problem::Checking)
+            {
+                game.problem = problem;
+                changed = true;
+            }
+        }
+        if !self
+            .recent
+            .iter()
+            .any(|c| c.problem == Some(Problem::Checking))
+        {
+            self.checks = None;
+        }
+        changed
+    }
+
     pub(super) fn remove_game(&mut self, index: usize) -> Result<()> {
         let item = self.recent.get(index).ok_or("Select a game.")?;
         if let Some(lib) = &self.library {
@@ -317,9 +401,6 @@ impl Launcher<'_> {
             }
         }
         self.recent.remove(index);
-        if self.first >= self.recent.len() {
-            self.first = self.first.saturating_sub(6);
-        }
         Ok(())
     }
 }

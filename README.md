@@ -29,7 +29,7 @@ To [play with friends](docs/peer-input.md#private-playtests), check the seats an
 
 For [testing multiple windows on one PC](docs/peer-input.md#host-and-join-on-windows-260), select a multiplayer group, then open **Advanced**. Adjust **Network seats** for three or more players and choose **Test in … windows on this PC**. In each new Console, open the same ROM and choose **Join**.
 
-**My games** remembers local games by path. Invited guests can keep a copy or play once. Use **Manage** to remove a game. Forgetting a local game leaves the original in place. See [the library](docs/console.md#my-games-on-windows) for storage details. Reset reopens the selected cartridge and checks its contents. If you replaced or moved the file, open it again from the menu. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/console.md#wait-for-console-on-windows). Contributors can [verify the two applications](docs/console.md#check-the-distribution) separately.
+**My games** lists each playable build once. Invited guests can keep a copy or play once. Use **Fix or remove** to retry unavailable games or **Remove games** to clean up the list. Forgetting a local game leaves the original in place. See [the library](docs/console.md#my-games-on-windows) for storage details. Reset reopens the selected cartridge and checks its contents. If you replaced or moved the file, open it again from the menu. Neither reset nor return writes saves. For scripts, [wait for Console and check its exit code](docs/console.md#wait-for-console-on-windows). Contributors can [verify the two applications](docs/console.md#check-the-distribution) separately.
 
 ## Change a material in Workshop on Windows
 

@@ -405,6 +405,77 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     assert_eq!(fs::read(&duplicate).unwrap(), b.bytes());
 }
 
+fn inspect_library(menu: &mut Launcher<'_>) {
+    let (wake, events) = std::sync::mpsc::channel();
+    menu.check_library(move || {
+        let _ = wake.send(());
+    });
+    while menu.checks.is_some() {
+        events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        menu.poll_library();
+    }
+}
+
+#[test]
+fn unavailable_files_are_repairable_outside_the_playable_list() {
+    use std::os::windows::fs::OpenOptionsExt;
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Budgets::new(32 << 20);
+    let path = dir.path().join("Local.axrom");
+    let game = build(Path::new("examples/pickup")).unwrap();
+    game.publish(&path).unwrap();
+    let mut app = Launcher::new(&budget).unwrap();
+    app.open_library(dir.path());
+    app.select(path.clone()).unwrap();
+    app.start().unwrap();
+    app.back("");
+    let moved = dir.path().join("Renamed.axrom");
+    fs::rename(&path, &moved).unwrap();
+    let reopen = || {
+        let mut app = Launcher::new(&budget).unwrap();
+        app.open_library(dir.path());
+        inspect_library(&mut app);
+        app
+    };
+    drop(app);
+    let mut app = reopen();
+    assert!(app.button("1").is_none(), "missing game is still playable");
+    app.click("manage", None);
+    app.click("1", None);
+    assert!(app.shows("Missing") && app.shows("Forget game"));
+    fs::copy(&moved, &path).unwrap();
+    app.click("retry_game", None);
+    app.start().unwrap();
+    drop(app);
+    let busy = File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let mut app = reopen();
+    assert!(app.button("1").is_none());
+    app.click("manage", None);
+    app.click("1", None);
+    assert!(app.shows("Unreadable") && !app.shows("Invalid ROM"));
+    drop(busy);
+    app.click("retry_game", None);
+    app.start().unwrap();
+    drop(app);
+    fs::write(&path, b"not an AX cartridge").unwrap();
+    let mut app = reopen();
+    assert!(app.button("1").is_none());
+    app.click("manage", None);
+    app.click("1", None);
+    assert!(app.shows("Invalid ROM"));
+    app.click("remove_game", None);
+    assert!(reopen().recent.is_empty());
+    assert_eq!(fs::read(path).unwrap(), b"not an AX cartridge");
+    assert_eq!(fs::read(moved).unwrap(), game.bytes());
+}
+
 #[test]
 fn same_named_downloads_are_distinct_across_pages() {
     use sha2::Digest;
@@ -426,9 +497,10 @@ fn same_named_downloads_are_distinct_across_pages() {
             "spawn_distance = 60",
             &format!("spawn_distance = {distance}"),
         );
+        let title = if distance == 60 { "Arcade " } else { "Arcade" };
         fs::write(
             project.join("ax.toml"),
-            format!("title = 'Arcade'\n{revision}"),
+            format!("title = '{title}'\n{revision}"),
         )
         .unwrap();
         let game = build(&project).unwrap();
@@ -437,7 +509,7 @@ fn same_named_downloads_are_distinct_across_pages() {
             .library
             .as_ref()
             .unwrap()
-            .save(id, "Arcade".into(), game.bytes())
+            .save(id, title.into(), game.bytes())
             .unwrap();
         // Several saves can share the same timestamp on Windows.
         File::options()
@@ -468,6 +540,7 @@ fn same_named_downloads_are_distinct_across_pages() {
     drop(busy);
     menu.open_library(dir.path());
     assert!(!menu.shows("could not be read") && menu.recent.len() == 7);
+    inspect_library(&mut menu);
     for game in [&first, &last] {
         if game.digest == last.digest {
             menu.click("next_games", None);
@@ -479,6 +552,18 @@ fn same_named_downloads_are_distinct_across_pages() {
             crate::files::hex(&game.digest[..6])
         );
     }
+    // A valid cartridge stored under the wrong key must never appear as
+    // another playable build or make cleanup target the first page.
+    fs::copy(&first.path, &last.path).unwrap();
+    menu = Launcher::new(&budget).unwrap();
+    menu.open_library(dir.path());
+    inspect_library(&mut menu);
+    assert!(menu.button("next_games").is_none() && menu.shows("Fix or remove (1)"));
+    menu.click("manage", None);
+    assert!(menu.shows("Changed"));
+    menu.click("1", None);
+    assert!(!key(&mut menu, "Enter")); // Cancel gets focus first.
+    assert!(last.path.exists());
     menu.click("manage", None);
     menu.click("1", None);
     assert!(menu.shows(&crate::files::hex(&last.digest[..6])));

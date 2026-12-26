@@ -361,12 +361,26 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             line('back', 'Back to games', 201)
         end
     elseif state.remove then
-        line(nil, if room.owned[state.remove] then 'Delete this downloaded game?' else 'Forget this game?', 22)
-        line(nil, names[state.remove], 58)
-        line(nil, if room.owned[state.remove] then 'Joining again will need another download.' else 'The original file stays on your computer.', 92)
-        line('cancel_remove', 'Cancel', 148)
-        line('remove_game', if room.owned[state.remove] then 'Delete game' else 'Forget game', 175)
+        local item = state.remove
+        local problem = room.problems[item]
+        local owned = room.owned[item]
+        line(nil, if owned then 'Delete this downloaded game?' else 'Forget this game?', 12)
+        line(nil, names[item], 40)
+        line(nil, if owned then 'This deletes the saved copy. Game saves stay.' else 'Your original file and game saves stay.', 68)
+        if problem ~= '' then
+            local hint = if problem == 'Missing' then 'Open and play a matching copy.'
+                elseif problem == 'Unreadable' then 'Check access and retry.'
+                elseif problem == 'Invalid ROM' then 'Open a working export.'
+                elseif owned then 'Rejoin to download this build.'
+                else 'Retry to open the new build.'
+            line(nil, problem..'   '..hint, 96)
+            line('retry_game', 'Retry', 124)
+        end
+        line('cancel_remove', 'Cancel', 152)
+        line('remove_game', if owned then 'Delete game' else 'Forget game', 180)
+        rows[rows.n][6] = 0x612835ff
     else
+        local unavail = room.unavailable or 0
         if room.total > 6 then
             widgets.row(rows, 'prev_games', 'Previous', 12, 12, 112, 20, 468, 270)
             widgets.row(rows, 'next_games', 'Next', 356, 12, 112, 20, 468, 270)
@@ -374,22 +388,35 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         else
             line(nil, if invited then 'Join as Console '..(owner+1)..' - Local cartridges' else 'My games', 12)
             if not invited and #names == 0 then
-                line(nil, 'Have an .axrom? Open it to play or host.', 86)
-                line(nil, 'Joining a friend? Paste their invite with Ctrl+V.', 112)
-                line(nil, 'Your games will appear here.', 146)
+                if room.checking then
+                    line(nil, 'Checking saved games...', 86)
+                elseif unavail > 0 then
+                    line(nil, 'No playable games.', 86)
+                    line(nil, 'Open Fix or remove to review unavailable files.', 112)
+                else
+                    line(nil, 'Have an .axrom? Open it to play or host.', 86)
+                    line(nil, 'Joining a friend? Paste their invite with Ctrl+V.', 112)
+                    line(nil, 'Your games will appear here.', 146)
+                end
             end
         end
-        if windows and #names > 0 and not invited then
-            widgets.row(rows, 'open', 'Open cartridge...', 12, 40, 272, 20, 468, 270)
+        local canManage = windows and not invited and (room.managing or #names > 0 or unavail > 0)
+        if canManage then
+            widgets.row(rows, 'open', 'Open cartridge...', 12, 40, 218, 20, 468, 270)
         else
             line('open', 'Open cartridge...', 40)
         end
-        for i = 1, #names do line(i, names[i], 42 + i*21) end
-        if windows and #names > 0 and not invited then
-            widgets.row(rows, 'manage', if state.manage then 'Done' else 'Manage...', 288, 40, 180, 20, 468, 270)
+        for i = 1, #names do
+            local title = names[i]
+            if room.managing and room.problems[i] ~= '' then title = room.problems[i]..'   '..title end
+            line(i, title, 42 + i*21)
         end
-        if state.manage then
-            line(nil, 'Choose a game to remove from your library.', 196)
+        if canManage then
+            local caption = if room.managing then 'Done' elseif unavail > 0 then 'Fix or remove ('..unavail..')' else 'Remove games...'
+            widgets.row(rows, 'manage', caption, 234, 40, 234, 20, 468, 270)
+        end
+        if room.managing then
+            line(nil, 'Choose a game to remove or retry if unavailable.', 196)
         elseif not invited then
             widgets.row(rows, 'lan_find', if room.rejoin then 'Rejoin playtest...' else 'Join playtest...', 12, 196, 224, 20, 468, 270)
             if room.resume then
@@ -426,7 +453,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     end
     if event == 'Escape' then
         if state.remove then state.remove, state.focus = nil, 'manage' return nil end
-        if state.manage then state.manage, state.focus = nil, 'manage' return nil end
+        if room.managing then state.focus = 'manage' return 'manage' end
         if state.build then state.build = false return nil end
         if room.mode then return if waiting then 'lan_stop' else 'lan_leave' end
         if waiting then return if invited then 'close' else 'cancel' end
@@ -441,15 +468,16 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     end
     local action = widgets.update(rows, state, event, x, y)
     if action then state.capture = nil end
-    if action == 'manage' then state.manage = not state.manage return nil end
-    if state.manage and action and names[action] then
+    if action == 'manage' then return 'manage' end
+    if room.managing and action and names[action] then
         state.remove, state.focus = action, 'cancel_remove'
         return nil
     end
-    if action == 'remove_game' or action == 'cancel_remove' then
+    if action == 'remove_game' or action == 'cancel_remove' or action == 'retry_game' then
         local item = state.remove
-        state.remove, state.focus, state.manage = nil, 'manage', nil
-        return if action == 'remove_game' then {remove=item} else nil
+        state.remove, state.focus = nil, 'manage'
+        if action == 'retry_game' then return item end
+        return if action == 'remove_game' then {remove=item} else 'manage'
     end
     if room.mode == 'join' and (event == 'Paste' or action == 'lan_paste') then
         state.focus = 'lan_connect'

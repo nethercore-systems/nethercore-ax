@@ -97,12 +97,45 @@ fn local_path(path: &Path) -> Result<PathBuf> {
     }
     Ok(path)
 }
-fn file(path: &Path, ext: &str) -> Result<File> {
-    let path = local_path(path)?;
-    if !extension(&path, ext) || !fs::symlink_metadata(&path).is_ok_and(|m| launch::regular(&m)) {
-        return Err("Choose a regular local file.");
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Problem {
+    Missing,
+    Unreadable(&'static str),
+    Invalid,
+    #[cfg(windows)]
+    Changed,
+    #[cfg(windows)]
+    Checking,
+}
+
+impl Problem {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Missing => "File missing. Open another copy.",
+            Self::Unreadable(reason) => reason,
+            Self::Invalid => "Invalid or unsupported ROM. Choose another cartridge.",
+            #[cfg(windows)]
+            Self::Changed => "Saved copy changed.",
+            #[cfg(windows)]
+            Self::Checking => "Checking game...",
+        }
     }
-    File::open(path).map_err(|_| "Cannot read the file. Check access and try again.")
+}
+
+fn regular_file(path: &Path, ext: &str) -> Result<File, Problem> {
+    let path = local_path(path).map_err(Problem::Unreadable)?;
+    let access = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::NotFound => Problem::Missing,
+        _ => Problem::Unreadable("Cannot read the file. Check access and try again."),
+    };
+    if !extension(&path, ext) || !launch::regular(&fs::symlink_metadata(&path).map_err(access)?) {
+        return Err(Problem::Unreadable("Choose a regular local file."));
+    }
+    File::open(path).map_err(access)
+}
+
+fn file(path: &Path, ext: &str) -> Result<File> {
+    regular_file(path, ext).map_err(Problem::message)
 }
 
 fn label(path: &Path, title: Option<&str>) -> String {
@@ -123,22 +156,43 @@ struct Cartridge {
     path: PathBuf,
     label: String,
     digest: [u8; 32],
+    problem: Option<Problem>,
     #[cfg(windows)]
     downloaded: bool,
 }
 
 impl Cartridge {
-    fn library_label(&self, games: &[Self]) -> String {
-        if games.iter().any(|other| {
-            other.digest != self.digest && other.label.eq_ignore_ascii_case(&self.label)
-        }) {
-            format!(
-                "{:.34}   {}",
-                self.label,
-                super::files::hex(&self.digest[..6])
-            )
+    fn inspect<'a>(
+        slot: &mut CartridgeSlot<'a, Rom<'a>>,
+        path: &Path,
+    ) -> Result<[u8; 32], Problem> {
+        use sha2::Digest;
+        let mut stream = super::files::Hashed(regular_file(path, "axrom")?, sha2::Sha256::new());
+        slot.read_rom(&mut stream, None).map_err(|e| {
+            if e.is_host_error() {
+                Problem::Unreadable("Cannot load cartridge. Check file access and memory.")
+            } else {
+                Problem::Invalid
+            }
+        })?;
+        Ok(stream.1.finalize().into())
+    }
+
+    fn library_label(&self, games: &[Self], managing: bool) -> String {
+        let label = self.label.trim();
+        if managing
+            || games.iter().any(|other| {
+                other.digest != self.digest && other.label.trim().eq_ignore_ascii_case(label)
+            })
+        {
+            let build = super::files::hex(&self.digest[..6]);
+            if managing {
+                format!("{label:.24}   {build}")
+            } else {
+                format!("{label:.28}   Build {build}")
+            }
         } else {
-            self.label.clone()
+            label.to_owned()
         }
     }
 }
@@ -148,6 +202,9 @@ pub struct Launcher<'a> {
     vm: HostVm,
     slot: CartridgeSlot<'a, Rom<'a>>,
     recent: Vec<Cartridge>,
+    managing: bool,
+    #[cfg(windows)]
+    checks: Option<library::Checks>,
     #[cfg(windows)]
     library: Option<library::Library>,
     #[cfg(windows)]
@@ -194,6 +251,9 @@ impl<'a> Launcher<'a> {
             vm,
             slot: CartridgeSlot::new(budgets),
             recent: vec![],
+            managing: false,
+            #[cfg(windows)]
+            checks: None,
             #[cfg(windows)]
             library: None,
             #[cfg(windows)]
@@ -235,6 +295,8 @@ impl<'a> Launcher<'a> {
     pub fn back(&mut self, message: &'static str) {
         self.slot.unload();
         self.selected = None;
+        self.managing = false;
+        self.first = 0;
         self.digest = [0; 32];
         #[cfg(windows)]
         {
@@ -260,7 +322,7 @@ impl<'a> Launcher<'a> {
         {
             self.slot.unload();
             self.library_warning = Some("Open a good copy to repair it, or rejoin.");
-            return Err(loaded.err().unwrap_or("Saved copy changed."));
+            return Err(loaded.err().unwrap_or(Problem::Changed.message()));
         }
         self.digest = loaded?;
         let label = label(
@@ -277,6 +339,7 @@ impl<'a> Launcher<'a> {
             path,
             label,
             digest: self.digest,
+            problem: None,
         });
         #[cfg(windows)]
         if let Some((digest, index, context)) = &self.invitation.preset
@@ -289,17 +352,35 @@ impl<'a> Launcher<'a> {
         self.choose(None, u16::from_le_bytes(seed))
     }
     fn load(&mut self, path: &Path) -> Result<[u8; 32]> {
-        use sha2::Digest;
-        let mut stream = super::files::Hashed(file(path, "axrom")?, sha2::Sha256::new());
-        self.slot.read_rom(&mut stream, None).map_err(|e| {
-            if e.is_host_error() {
-                "Cannot load cartridge. Check file access and memory."
-            } else {
-                "Invalid or unsupported ROM. Choose another cartridge."
+        let result = Cartridge::inspect(&mut self.slot, path);
+        #[cfg(windows)]
+        if let Some(item) = self.recent.iter_mut().find(|c| c.path == path) {
+            // A working external export can be replaced mid-session. Only
+            // committing play changes its saved identity, never a declined offer.
+            if item.downloaded || result.is_err() || result == Ok(item.digest) {
+                item.problem = item.check(result);
             }
-        })?;
-        Ok(stream.1.finalize().into())
+        }
+        result.map_err(Problem::message)
     }
+
+    fn listing(&self) -> impl Iterator<Item = (usize, &Cartridge)> + Clone {
+        self.recent.iter().enumerate().filter(|(_, c)| {
+            #[cfg(windows)]
+            if c.problem == Some(Problem::Checking) {
+                return false;
+            }
+            self.managing || c.problem.is_none()
+        })
+    }
+
+    fn row_index(&self, row: usize) -> Result<usize, SystemFailure> {
+        self.listing()
+            .nth(self.first + row.checked_sub(1).ok_or(SystemFailure)?)
+            .map(|(i, _)| i)
+            .ok_or(SystemFailure)
+    }
+
     fn session(&mut self, path: &Path) -> Result<()> {
         let error = "Invalid session. Choose a matching session file.";
         let bytes = super::files::bounded(file(path, "json")?, "session", input::JSON_LIMIT)
@@ -382,10 +463,10 @@ impl<'a> Launcher<'a> {
                 let lobby = lua.create_table()?;
                 lobby.set("controls", self.controls.as_slice())?;
                 lobby.set("first", self.first)?;
-                lobby.set("total", self.recent.len())?;
+                lobby.set("total", self.listing().count())?;
                 let page = self
-                    .recent
-                    .iter()
+                    .listing()
+                    .map(|(_, c)| c)
                     .skip(self.first)
                     .take(if self.selected.is_none() { 6 } else { 0 });
                 #[cfg(windows)]
@@ -394,6 +475,12 @@ impl<'a> Launcher<'a> {
                     self.video.view(&lobby)?;
                     lobby.set("save", self.library.is_some())?;
                     lobby.set("libraryWarning", self.library_warning)?;
+                    lobby.set("managing", self.managing)?;
+                    lobby.set("checking", self.checks.is_some())?;
+                    let failures = self.recent.iter().filter_map(Cartridge::failure);
+                    lobby.set("unavailable", failures.count())?;
+                    let problems = page.clone().map(|c| c.failure().unwrap_or_default());
+                    lobby.set("problems", problems.collect::<Vec<_>>())?;
                     lobby.set(
                         "owned",
                         page.clone().map(|c| c.downloaded).collect::<Vec<_>>(),
@@ -403,7 +490,7 @@ impl<'a> Launcher<'a> {
                     event,
                     x,
                     y,
-                    page.map(|p| p.library_label(&self.recent))
+                    page.map(|p| p.library_label(&self.recent, self.managing))
                         .collect::<Vec<_>>(),
                     self.selected.as_ref().map(|p| p.label.as_str()),
                     self.setup.as_ref().map(|s| &s.1),
@@ -473,8 +560,10 @@ impl<'a> Launcher<'a> {
                     && request.contains_key("remove").map_err(|_| SystemFailure)? =>
             {
                 let row: usize = request.get("remove").map_err(|_| SystemFailure)?;
-                let index = self.first + row.checked_sub(1).ok_or(SystemFailure)?;
+                let index = self.row_index(row)?;
                 self.message = self.remove_game(index).err().unwrap_or("");
+                self.managing = false;
+                self.first = 0;
                 return Ok(false);
             }
             #[cfg(windows)]
@@ -543,7 +632,7 @@ impl<'a> Launcher<'a> {
                 return Ok(false);
             }
             Value::Integer(i) if self.selected.is_none() => {
-                let index = self.first + (i as usize).checked_sub(1).ok_or(SystemFailure)?;
+                let index = self.row_index(i as usize)?;
                 let path = self.recent.get(index).ok_or(SystemFailure)?.path.clone();
                 self.select(path).inspect_err(|_| {
                     #[cfg(windows)]
@@ -552,13 +641,24 @@ impl<'a> Launcher<'a> {
                     }
                     #[cfg(not(windows))]
                     self.recent.remove(index);
-                    self.first = 0;
                 })
             }
             Value::String(s) => match s.as_bytes().as_ref() {
+                #[cfg(windows)]
+                b"manage" if self.selected.is_none() => {
+                    self.managing = !self.managing;
+                    let problem = self.listing().position(|(_, c)| c.problem.is_some());
+                    if let Some(row) = problem {
+                        self.first = row / 6 * 6;
+                    } else if !self.managing {
+                        self.first = 0;
+                    }
+                    self.message = "";
+                    return Ok(false);
+                }
                 b"next_games" | b"prev_games" if self.selected.is_none() => {
                     self.first = if s.as_bytes().as_ref() == b"next_games" {
-                        if self.first + 6 < self.recent.len() {
+                        if self.first + 6 < self.listing().count() {
                             self.first + 6
                         } else {
                             0
