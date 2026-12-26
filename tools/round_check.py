@@ -16,7 +16,7 @@ def round_result(scores):
                                       values={'1': scores[0], '2': scores[1]}))
 
 
-def expected(w, h, positions, scores, prompt):
+def expected(w, h, positions, scores, prompt, last_win):
     # Independent 2x bitmap reference, including both views and the scene at the margins.
     clear = bytes([*map(display, (.024, .031, .044)), 255])
     image = bytearray(clear * (w*h))
@@ -53,6 +53,8 @@ def expected(w, h, positions, scores, prompt):
                 fill(x-36, 6, 52, 22, white)
             number(x, 12, points, black if points else white)
         badges(21, 17, 113, 17)
+        if last_win:
+            fill(13 if last_win[0] else 105, 36, 6, 3, cyan if last_win[0] else gold)
         fill(20, 49, 60, 2, (120, 129, 140))
         fill(80, 77, 60, 2, (120, 129, 140))
         badges(positions[0], 50, positions[1], 78)
@@ -356,12 +358,14 @@ def main(root):
                 data = bytearray((play / name / a['path']).read_bytes())
                 assert digest(data) == a['sha256'] and len(data) == w*h*4
                 data[0::4], data[2::4] = data[2::4], data[0::4]
-                reference = expected(w, h, positions, scores, prompt)
+                # Reset clears the score but keeps the first win until the rematch finishes.
+                last_win = scores if scores != zero else result
+                reference = expected(w, h, positions, scores, prompt, last_win)
                 check = compare(data, reference, w)
                 assert not check['bad_channels'], (name, w, check)
                 print(name, w, a['sha256'], 'PASS')
                 if label == 'again':
-                    wrong = expected(w, h, positions, first, prompt)
+                    wrong = expected(w, h, positions, first, prompt, last_win)
                     diff = compare(data, wrong, w)['bad_channels']
                     assert diff > 0
                     print('wrong winner rejected:', diff, 'channels')
