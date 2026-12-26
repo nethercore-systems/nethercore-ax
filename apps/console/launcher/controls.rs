@@ -80,7 +80,7 @@ impl Bindings {
     }
 }
 
-impl Launcher<'_> {
+impl<'a> Launcher<'a> {
     pub(super) fn load_profile(&self, digest: &[u8; 32], schema: &crate::ActionSchema) -> Profile {
         self.library
             .as_ref()
@@ -88,17 +88,27 @@ impl Launcher<'_> {
             .unwrap_or_default()
     }
 
-    // A guest may have no selected cartridge or a different one. Even
-    // Play once resolves preferences against the admitted bytes.
-    pub(super) fn peer_controls(&self, round: &crate::direct::Round<'_>) -> Controls<'_> {
-        let profile = round
-            .live_layout()
-            .map(|(digest, schema)| self.load_profile(digest, schema))
-            .unwrap_or_default();
-        Controls {
-            order: &self.controls,
+    // Resolve the admitted bytes, even for Play once or a guest with a
+    // different selection. Keep the validated profile through Ready.
+    pub(super) fn stage_round(
+        &self,
+        round: crate::direct::Round<'a>,
+        charge: Option<super::Reservation<'a>>,
+    ) -> crate::Result<super::Pending<'a>> {
+        let profile = if let Some((digest, schema, slots)) = round.live_layout() {
+            let profile = self.load_profile(digest, schema);
+            if slots > crate::input::GAMEPADS {
+                Layout::for_play(schema, slots, &profile)?;
+            }
+            profile
+        } else {
+            Profile::default()
+        };
+        Ok(super::Pending {
+            round,
             profile,
-        }
+            _charge: charge,
+        })
     }
 
     pub(crate) fn local_controls(&self) -> Controls<'_> {

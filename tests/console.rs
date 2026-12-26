@@ -771,7 +771,7 @@ fn large_matches_check_each_couch_and_preview_one() {
     );
     c.put(
         "session.json",
-        &json!({"version":1,"mode":"pickup-duel","player_count":16,
+        json!({"version":1,"mode":"pickup-duel","player_count":16,
         "slots": (1..=16).collect::<Vec<_>>(), "teams": vec![();16],
         "seed":2,"params":{},"starting_saves":vec![();16]})
         .to_string(),

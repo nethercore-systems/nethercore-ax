@@ -248,10 +248,18 @@ pub struct Launcher<'a> {
     #[cfg(windows)]
     budgets: &'a Budgets,
     #[cfg(windows)]
-    pending: Option<(super::direct::Round<'a>, Option<Reservation<'a>>)>,
+    pending: Option<Pending<'a>>,
     #[cfg(windows)]
     pub connection: Option<super::direct::Wire>,
 }
+
+#[cfg(windows)]
+struct Pending<'a> {
+    round: super::direct::Round<'a>,
+    profile: crate::local::Profile,
+    _charge: Option<Reservation<'a>>,
+}
+
 impl<'a> Launcher<'a> {
     pub fn new(budgets: &'a Budgets) -> Result<Self> {
         let (vm, handler) = HostVm::system(SOURCE).map_err(|_| "system")?;
@@ -894,7 +902,10 @@ impl<'a> Launcher<'a> {
             seats,
         )
         .map_err(|e| peer_message(&e))?;
-        self.pending = Some((round, charge));
+        self.pending = Some(
+            self.stage_round(round, charge)
+                .map_err(|e| peer_message(&e))?,
+        );
         Ok(())
     }
 
@@ -904,11 +915,19 @@ impl<'a> Launcher<'a> {
         events: &mut winit::event_loop::EventLoop<()>,
         wire: super::direct::Wire,
     ) {
-        let (round, _charge) = self.pending.take().unwrap();
+        let Pending {
+            round,
+            profile,
+            _charge,
+        } = self.pending.take().unwrap();
         let mut retry = false;
         let private = wire.transport().is_some();
         let peer = wire.local.peer;
-        let player = crate::video::Player::new(self.peer_controls(&round), &self.video);
+        let controls = crate::local::Controls {
+            order: &self.controls,
+            profile,
+        };
+        let player = crate::video::Player::new(controls, &self.video);
         let (confirmed, result) = super::direct::window(events, self.budgets, wire, round, player);
         let result = result.map_err(|e| {
             if private
@@ -969,6 +988,11 @@ impl<'a> Launcher<'a> {
     }
     fn start(&mut self) -> Result<(Game, super::ActionSchema)> {
         let schema = self.schema()?;
+        #[cfg(windows)]
+        if self.slots() > input::GAMEPADS {
+            crate::local::Layout::for_play(&schema, self.slots(), &self.bindings.profile)
+                .map_err(|e| play_message(&e))?;
+        }
         let (context, _) = self.setup.as_ref().ok_or("Choose a cartridge.")?;
         let rom = self.slot.installed().ok_or("Choose a cartridge.")?;
         let game = Game::from_rom(rom, context, Delivery::Live).map_err(|e| match e {
@@ -1021,7 +1045,8 @@ impl<'a> Launcher<'a> {
 #[cfg(windows)]
 pub(super) fn play_message(e: &super::Failure) -> &'static str {
     match e.reason {
-        "local_capacity" => "Check controls. One player needs keys or mouse.",
+        "local_controls" => "One seat needs keys. Reset player 1 in Controls.",
+        "local_capacity" => "Too many players here. Try more Consoles.",
         "frame_memory" => "Scene exceeds the game's graphics memory limit.",
         "bitmap_staging" | "target_memory" => "Not enough display memory. Try a smaller window.",
         _ => "Game stopped. Check cartridge and display settings.",
@@ -1051,7 +1076,6 @@ fn peer_message(e: &super::Failure) -> &'static str {
             "params" => "Parameters differ. Choose matching sessions.",
             _ => "Match recording lengths and delay ticks.",
         },
-        "local_capacity" => "Too many players here. Try more Consoles.",
         "peer_admission" => "Check the cartridge and session.",
         "late_range" => "Leave a tick after the delayed input.",
         "peer_timeout" | "peer_io" | "peer_disconnected" | "window_closed" => {

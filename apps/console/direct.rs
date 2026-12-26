@@ -305,6 +305,9 @@ pub(super) fn prepare<'a>(
         return Err(Failure::input("changed_rom", "rom"));
     }
 
+    if let Some((owners, _)) = seats {
+        check_seats(owners, &setup)?;
+    }
     let (ticks, samples) = if let Some((schema, bytes)) = recording {
         let source = input::schema_bytes(schema, setup.schema())?;
         let width = locals.as_ref().map_or(1, Vec::len);
@@ -895,7 +898,7 @@ pub(super) struct Round<'a> {
 }
 #[cfg(windows)]
 impl Round<'_> {
-    pub(super) fn live_layout(&self) -> Option<(&[u8; 32], &crate::ActionSchema)> {
+    pub(super) fn live_layout(&self) -> Option<(&[u8; 32], &crate::ActionSchema, usize)> {
         self.samples.is_empty().then(|| {
             (
                 self.installation
@@ -903,6 +906,7 @@ impl Round<'_> {
                     .try_into()
                     .expect("ROM digest"),
                 self.installation.schema(),
+                self.locals.as_ref().map_or(1, Vec::len),
             )
         })
     }

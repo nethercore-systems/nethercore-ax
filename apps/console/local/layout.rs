@@ -69,6 +69,19 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    // Controls may show an incomplete mapping so a player can repair it.
+    // Admission and device setup must agree on what can actually be played.
+    pub fn for_play(schema: &ActionSchema, slots: usize, profile: &Profile) -> crate::Result<Self> {
+        if slots > crate::input::local_limit(schema) {
+            return Err(crate::input::local_capacity());
+        }
+        let layout = Self::with_profile(schema, slots, profile);
+        if slots > crate::input::GAMEPADS && !(0..slots).any(|seat| layout.desktop(seat)) {
+            return Err(crate::Failure::input("local_controls", "seats"));
+        }
+        Ok(layout)
+    }
+
     pub fn with_profile(schema: &ActionSchema, slots: usize, profile: &Profile) -> Self {
         let actions = schema.declarations();
         let count = |kind| actions.iter().filter(|(_, k)| *k == kind).count();
