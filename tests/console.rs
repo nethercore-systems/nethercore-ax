@@ -243,10 +243,16 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
     };
     devkit(["copy", "winch", "dock"]);
-    devkit(["export", "dock", "game.axrom"]);
+    let ledger = devkit(["export", "dock", "game.axrom"]);
     let report = c.inspect();
+    let directory = report["models"]["decoded"].as_u64().unwrap();
+    let prepared = report["models"]["prepared"].as_u64().unwrap();
+    assert!(ledger.contains(&format!(
+        "nodes=18 directory_decoded={directory} prepared={prepared}"
+    )));
     let context = Context {
         version: 1,
         mode: "pickup-duel".into(),

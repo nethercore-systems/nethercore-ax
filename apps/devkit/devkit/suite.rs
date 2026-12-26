@@ -616,6 +616,7 @@ type FileRecord = (PathBuf, usize, String);
 #[derive(Default)]
 pub struct Run {
     pub capture: bool,
+    paced: bool,
     pub comparison: Option<Comparison>,
     selection: Option<String>,
     verified: Option<std::time::SystemTime>,
@@ -635,11 +636,13 @@ pub fn run(
     project: &Path,
     selected: Option<&str>,
     capture: bool,
+    paced: bool,
     out: &mut impl Write,
 ) -> Result<(), Error> {
     let tests = open(project, selected, capture, None)?;
     let mut run = Run {
         capture,
+        paced,
         ..Default::default()
     };
     let result = execute(&mut run, &tests, selected, Path::new(""), None, out);
@@ -772,9 +775,10 @@ impl Run {
             }
             if start.elapsed() > timeout {
                 return Err(Error::Stage(format!(
-                    "{}: Console timed out after {} s",
+                    "{}: Console timed out after {} s in {} mode",
                     case.name,
-                    timeout.as_secs()
+                    timeout.as_secs(),
+                    if self.paced { "paced" } else { "fast" }
                 )));
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -890,6 +894,16 @@ pub fn execute(
             "Capture unsupported. Select a scenario with frames in tests.json or turn capture off."
                 .into(),
         ));
+    }
+    if let Err(error) = cartridge::check_packaged_size(tests.build.bytes()) {
+        // Workshop displays the summary. The CLI gets the same ledger as export.
+        tests
+            .build
+            .report()
+            .write_summary(&mut run.summary)
+            .expect("writing to a String cannot fail");
+        writeln!(out, "{}", tests.build).map_err(|e| Error::Output("size report".into(), e))?;
+        return Err(Error::Publish(error.to_string()));
     }
     let schema = &tests.schema;
     let path = executable()?;
@@ -1112,6 +1126,9 @@ pub fn execute(
             if mix.is_some() {
                 args.extend(["--audio", &audio]);
             }
+            if run.paced {
+                args.push("--paced");
+            }
             writeln!(
                 out,
                 "{}: ax-console {} --out rerun-{receipt}",
@@ -1190,7 +1207,7 @@ pub fn execute(
                     .is_none_or(|Object(e)| id["seed"] == e.seed)
                 && id["slots"] == case.held.len()
                 && id["neutral"] == false
-                && id["paced"] == false
+                && id["paced"] == run.paced
                 && id["format"]["sample_bytes"] == Sample::BYTE_LEN
                 && id["format"]["manifest"] == tests.build.manifest_version()
                 && id["format"]["contract"] == cartridge::MATCH_CONTRACT_VERSION
@@ -1340,6 +1357,13 @@ pub fn execute(
                 }
                 if let Some(pictures) = media {
                     diagnostic.push_str(&format!(" [{}]", pictures.request.profile));
+                }
+                if report["reason"] == "watchdog" {
+                    diagnostic.push_str(if run.paced {
+                        " [paced mode]"
+                    } else {
+                        " [fast mode]"
+                    });
                 }
                 writeln!(out, "{diagnostic}").map_err(output)?;
                 // Console already explains the profile on stderr. Workshop

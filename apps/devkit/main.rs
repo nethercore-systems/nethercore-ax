@@ -69,8 +69,9 @@ const USAGE: launch::Usage = launch::Usage {
         ),
         (
             "test",
-            &[" PROJECT_DIR [--scenario NAME] [--capture]"],
+            &[" PROJECT_DIR [--scenario NAME] [--capture] [--paced]"],
             "Run the saved suite or choose one scenario. Add --capture to check all declared frames.
+Add --paced to follow the 120 Hz clock. The watchdog stays the same.
 Try ax-devkit test study --capture after ax-devkit copy room study.
 For runs of the same project in the current directory,
 a verified pass or completed mismatch replaces the last complete set,
@@ -237,6 +238,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [cmd, project, options @ ..] if cmd == "test" => {
             let mut selected = None;
             let mut capture = false;
+            let mut paced = false;
             let mut args = options.iter();
             while let Some(arg) = args.next() {
                 match arg.to_str() {
@@ -244,6 +246,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         selected = Some(args.next().and_then(|s| s.to_str()).ok_or(USAGE)?)
                     }
                     Some("--capture") if !capture => capture = true,
+                    Some("--paced") if !paced => paced = true,
                     _ => return Err(USAGE.into()),
                 }
             }
@@ -251,6 +254,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Path::new(project),
                 selected,
                 capture,
+                paced,
                 &mut out,
             )?);
         }

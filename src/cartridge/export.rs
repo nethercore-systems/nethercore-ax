@@ -195,6 +195,16 @@ pub struct MeshReport {
     packed_geometry: usize,
     animation: usize,
     images: mesh::ImageCosts,
+    model: Option<ModelReport>,
+}
+
+#[derive(Debug)]
+struct ModelReport {
+    primitives: usize,
+    placements: usize,
+    nodes: usize,
+    directory: usize,
+    prepared: usize,
 }
 
 impl MeshReport {
@@ -347,12 +357,27 @@ impl Report {
                 "mesh {} id={} encoding={} original={} compiled={payload} stored={} resident={payload} planned_gpu={} packed={}",
                 m.source, m.id, m.encoding, m.original, m.stored, m.planned_graphics, m.packed
             )?;
+            if let Some(model) = &m.model {
+                writeln!(
+                    f,
+                    "  model primitives={} placements={} nodes={} directory_decoded={} prepared={}",
+                    model.primitives,
+                    model.placements,
+                    model.nodes,
+                    model.directory,
+                    model.prepared
+                )?;
+            }
             if m.animation_index_bytes != 0 {
                 writeln!(f, "  animation index resident={}", m.animation_index_bytes)?;
             }
             // Keep simple, untextured props to one ledger line. Show the
-            // complete breakdown on refusal, even for pure geometry.
-            if self.final_bytes > MAX_PACKAGED_BYTES || m.images.bytes != 0 || m.animation != 0 {
+            // complete breakdown for grouped models and on refusal.
+            if self.final_bytes > MAX_PACKAGED_BYTES
+                || m.images.bytes != 0
+                || m.animation != 0
+                || m.model.is_some()
+            {
                 let images = m.images.bytes;
                 writeln!(
                     f,
@@ -439,7 +464,7 @@ impl Report {
         if size > MAX_PACKAGED_BYTES && self.model_stored == largest {
             write!(
                 f,
-                "\nmodels: remove unused tracks or simplify animation keys"
+                "\nmodels: compare directory_decoded per file. Remove unused placements or simplify animation keys."
             )?;
         } else if size > MAX_PACKAGED_BYTES
             && self.skies.stored == largest
@@ -1037,7 +1062,11 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         scene_stored,
         primitive_count,
         model_bytes,
-        prepared_bytes: model::rest_count(&directory)? * size_of::<model::Rest>(),
+        prepared_bytes: meshes
+            .iter()
+            .filter_map(|m| m.model.as_ref())
+            .map(|m| m.prepared)
+            .sum(),
         model_stored,
         atlas_pixels: atlas_bytes - 12 * atlases.len(),
         project_bytes: config.len(),
@@ -1191,13 +1220,39 @@ impl MeshInput {
     ) -> Result<MeshReport, Diagnostic> {
         let (input, original) = self.load(root, limit)?;
         let error = |why| format!("{}: {why}", self.name());
-        let grouped = input.model.is_some();
         let animation_index_bytes = input.animation_index_bytes();
-        if let Some(model) = input.model {
+        let model_report = if let Some(model) = input.model {
+            let rigid = model.rig.is_none();
+            let placements = if rigid {
+                model.nodes.iter().filter(|node| node.count > 0).count()
+            } else if model.placements.is_empty() {
+                1
+            } else {
+                model.placements.len()
+            };
+            let nodes = model
+                .rig
+                .as_ref()
+                .map_or(model.nodes.len(), |rig| rig.joints.len());
+            let prepared = if rigid {
+                model.nodes.len() * size_of::<model::Rest>()
+            } else {
+                0
+            };
+            let start = directory.len();
             model
                 .encode(sections.len(), input.parts.len(), directory)
                 .map_err(error)?;
-        }
+            Some(ModelReport {
+                primitives: input.parts.len(),
+                placements,
+                nodes,
+                directory: directory.len() - start,
+                prepared,
+            })
+        } else {
+            None
+        };
         let mut report = MeshReport {
             encoding: "model",
             id: self.id.clone(),
@@ -1212,6 +1267,7 @@ impl MeshInput {
             packed_geometry: 0,
             animation: 0,
             images: Default::default(),
+            model: model_report,
         };
         for geometry in input.parts {
             let (bytes, cost) =
@@ -1219,7 +1275,7 @@ impl MeshInput {
             let payload = bytes.len() - mesh::CHECKSUM;
             let record = mesh::compact::Record::parse(&bytes[..payload]).map_err(error)?;
             let (encoding, resident) = (record.encoding(), record.resident);
-            if !grouped {
+            if report.model.is_none() {
                 report.encoding = encoding;
             }
             report.packed_geometry += record.packed_geometry_bytes();

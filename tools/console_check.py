@@ -150,7 +150,7 @@ def check_help(exe, root, env, syntax, error):
         for private in (b'--ax-compile-worker', b'--devkit-out', b'--workshop'):
             assert private not in p.stdout, p
         assert set(root.iterdir()) == before
-    topics = (('test', (b'--scenario', b'--capture')), ) if exe.stem == 'ax-devkit' else (
+    topics = (('test', (b'--scenario', b'--capture', b'--paced')), ) if exe.stem == 'ax-devkit' else (
         ('run', (b'--check-draw', b'--frames', b'--replay', b'--out')),
         ('check-texture', (b'--fit', b'--local-slots', b'--size')))
     for command, options in topics:
@@ -633,6 +633,10 @@ def check_distribution(bin_dir, root, env):
             if code:
                 assert remaining < 0 and b'reduce atlas dimensions' in project
                 assert b'reduce atlas dimensions' in report, report
+                before = set(root.glob('ax-test-*'))
+                rejected = run('test atlas', 1)
+                assert rejected.stdout.strip() == report.strip() and b'packaged cartridge' in rejected.stderr
+                assert set(root.glob('ax-test-*')) == before
             else:
                 kept = (root / 'kept.axrom').read_bytes()
                 assert remaining >= 0 and len(kept) == final and kept == (root / 'staged.axrom').read_bytes()
@@ -658,6 +662,7 @@ def check_distribution(bin_dir, root, env):
     assert passed(suite, b'late') and passed(suite, b'opening')
     # Ordinary scenarios exercise a real correction without a replay block.
     assert suite.count(b'rollback verified') == 4
+    assert b'--paced' not in suite
     for i in (0, 1):
         local, corrected = [json.loads((staged / f'{tag}-{i}/report.json').read_bytes())
                             for tag in ('case', 'corrected')]
@@ -666,6 +671,7 @@ def check_distribution(bin_dir, root, env):
         assert 'draw_breakdown' not in corrected['limits']
         assert corrected['resimulated'] == corrected['max_depth'] == 2
         assert local['result'] == corrected['result']
+        assert local['identity']['paced'] is corrected['identity']['paced'] is False
         inputs = digest((staged / f'inputs-{i}.bin').read_bytes())
         assert inputs == local['confirmed_inputs_sha256'] == corrected['confirmed_inputs_sha256']
     # An explicit correction already does this work.
@@ -708,14 +714,20 @@ def check_distribution(bin_dir, root, env):
                               for i in range(29))
     spec.write_bytes(json.dumps(local).encode().ljust((256 << 10) + 1))
     prior = set(root.glob('ax-test-*'))
-    assert passed(run('test edited --scenario late').stdout, b'late')
+    output = run('test edited --scenario late --paced').stdout
+    assert passed(output, b'late')
+    commands = [line for line in output.splitlines() if b': ax-console run ' in line]
+    assert len(commands) == 4 and sum(line.startswith(b'Reproduce:') for line in commands) == 1
+    assert all(line.split().count(b'--paced') == 1 for line in commands)
     local_run, = set(root.glob('ax-test-*')) - prior
     for tag in ('case', 'replay'):
         result = json.loads((local_run / f'{tag}-2/report.json').read_bytes())
         assert result['identity']['roster'] == 'local' and result['restores'] == 0
+        assert result['identity']['paced'] is True
         assert result['trace_sha256'] == late['trace_sha256']
     corrected = json.loads((local_run / 'corrected-2/report.json').read_bytes())
     assert corrected['restores'] == corrected['resimulated'] == 1
+    assert corrected['identity']['paced'] is True
     assert corrected['trace_sha256'] == late['trace_sha256']
     assert len(list(local_run.glob('inputs-*.bin'))) == 1
     # A final-tick change cannot arrive late without inventing another update.
