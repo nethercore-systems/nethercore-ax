@@ -14,7 +14,7 @@ use mlua::{Function, Table};
 use std::rc::Rc;
 use winit::{
     event::{MouseButton, WindowEvent},
-    keyboard::{KeyCode, PhysicalKey},
+    keyboard::KeyCode,
 };
 
 pub(crate) struct Playing {
@@ -205,13 +205,14 @@ impl Playing {
                 event,
                 is_synthetic: false,
                 ..
-            } if focused && event.state.is_pressed() && !event.repeat => match event.physical_key {
-                PhysicalKey::Code(KeyCode::Escape) => "Escape",
-                PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => "Enter",
-                PhysicalKey::Code(KeyCode::ArrowUp) => "Up",
-                PhysicalKey::Code(KeyCode::ArrowDown | KeyCode::Tab) => "Down",
-                _ => return Ok(false),
-            },
+            } if focused && event.state.is_pressed() && !event.repeat => {
+                let Some(action) =
+                    crate::desktop::navigation(&event.logical_key, event.physical_key)
+                else {
+                    return Ok(false);
+                };
+                action
+            }
             _ => return Ok(false),
         };
         let point = crate::desktop::canvas(size)
@@ -312,6 +313,7 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
         press(&mut panel, key)
     }
     assert!(panel.bindings.listening());
+    assert!(shows(&panel, "Esc Cancel") && !shows(&panel, "Enter Select"));
     panel.bindings.bind_button(Control::keyboard(KeyCode::F1));
     assert!(shows(&panel, "Change    F1"));
     for _ in 0..2 {

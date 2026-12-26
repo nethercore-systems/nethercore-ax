@@ -20,7 +20,7 @@ return function(event, p)
             elseif p.bindings.handoff then
                 line(nil, 'Editing saved controls. F2 lent right mouse to P'..p.bindings.mouse, 225)
             end
-            line(nil, 'Match continues    Up / Down   Enter Select   Esc Back', 246)
+            line(nil, if p.bindings.listening then 'Match continues    Esc Cancel' else 'Match continues    Up / Down   Enter Select   Esc Back', 246)
             return nil, rows
         end
         if request == 'return' then
