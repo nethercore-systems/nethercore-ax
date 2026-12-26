@@ -752,6 +752,7 @@ def check_distribution(bin_dir, root, env):
         previous = stage
         for kind in ('case', 'replay', 'straight'):
             result = json.loads((stage / f'{kind}-2/report.json').read_bytes())
+            assert result['limits']['timeout_seconds'] == 60
             assert result['identity']['prediction_window'] == depth + 1
             assert (result['max_depth'], result['stalls']) == (
                 (0, 0) if kind == 'straight' else (depth, stalls))
@@ -772,7 +773,10 @@ def check_distribution(bin_dir, root, env):
     stage, = set(root.glob('ax-test-*')) - prior
     assert not previous.exists() and staged.is_dir()
     previous = stage
-    final = json.loads((stage / 'replay-2/report.json').read_bytes())
+    reports = {kind: json.loads((stage / f'{kind}-2/report.json').read_bytes())
+               for kind in ('case', 'replay', 'straight')}
+    assert all(r['limits']['timeout_seconds'] == 96 for r in reports.values())
+    final = reports['replay']
     assert final['max_depth'] == 17 and final['last_confirmed'] == lead + 198
     assert final['result'] == dict(late['result'], tick=lead + 179)
     scenario['replay']['depth'] = 18
