@@ -370,7 +370,7 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     end
 "#;
     let source = fs::read_to_string(&entry).unwrap();
-    // Draw a later model three ways. A reflected, nonuniform basis makes
+    // Draw a later model several ways. A reflected, nonuniform basis makes
     // reassociating parent multiplications visible in the final transforms.
     let placements = r#"    local w = {0.12,0,-1.75, 0,0.7,0, -0.9,0,-0.08, 3.1,0,-12.2}
     ax.mesh("bay40", w, {glow=0.25}, {cast_shadow=false})
@@ -378,9 +378,19 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     local b = ax.model("bay40", w, {glow=0.25, nodes={
         Crane={cast_shadow=false}, Freight={cast_shadow=true},
     }})
+    local edits = {Ivory={tint=0xff8800, emission_scale=0}}
+    local seed = ax.session().seed
+    if seed == 101 then edits.Missing = {}
+    elseif seed == 102 then edits[IVORY] = {}
+    elseif seed == 103 then edits.Ivory.emission_scale = 2 end
+    local paint = if seed == 104 then 0xffffff else {glow=0.25}
+    ax.mesh("bay40", w, paint, {materials=edits, cast_shadow=false})
+    local dim = ax.model("bay40", w, {materials=edits, glow=0.25, cast_shadow=false})
+    edits.Ivory.emission_scale = 1
     local rest = ax.model("bay40", w, {visible=false})
     local hidden = ax.model("bay40", w, {visible=false, glow=1, nodes={Lamp={visible=true}}})
     for i=1,12 do
+        assert(dim.Lamp[i] == a.Lamp[i] and dim[ax.nodes("bay40").index.Lamp][i] == a.Lamp[i])
         assert(a.Lamp[i] == b.Lamp[i] and a.Lamp[i] == hidden.Lamp[i] and a.Lamp[i] == rest.Lamp[i])
     end
     local swing = ax.model("bay40", w, {visible=false, clips={SwingMotion=0.5}})
@@ -392,14 +402,18 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     for i=1,3 do
         assert(math.abs(held.Reach[9+i] - (moving.Boom[9+i] + 2*moving.Boom[6+i])) < 0.000001)
     end
-    ax.canvas(320, 180)"#;
+    ax.canvas(320, 180)"#.replace("IVORY", &band.to_string());
     fs::write(
         &entry,
-        check.to_owned() + &source.replace("    ax.canvas(320, 180)", placements),
+        check.to_owned() + &source.replace("    ax.canvas(320, 180)", &placements),
     )
     .unwrap();
     fs::remove_file(c.cwd.join("game.axrom")).unwrap();
     devkit(["export", "dock", "game.axrom"]);
+    let bay_first = c.inspect()["models"]["assets"]["bay40"]["first"]
+        .as_u64()
+        .unwrap() as usize
+        - 1;
     let loaded = &c.run("roster", "1", "--neutral", 0)["limits"]["load"];
     assert_eq!(loaded["model_nodes"], 720);
     let luau = loaded["luau_bytes"].as_u64().unwrap();
@@ -410,6 +424,30 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
         Some(&context),
     )
     .unwrap();
+    for (seed, reason) in [
+        (101, "ax.mesh: unknown material"),
+        (102, "ax.mesh: two controls for material"),
+        (103, "expected emission scale"),
+        (
+            104,
+            "materials require a model or skin with imported finishes",
+        ),
+    ] {
+        let faults = Diagnostics::default();
+        let mut invalid = Game::from_rom_with_diagnostics(
+            slot.installed().unwrap(),
+            &Context {
+                seed,
+                ..context.clone()
+            },
+            Delivery::OfflineReplay,
+            Some(faults.clone()),
+        )
+        .unwrap();
+        assert!(invalid.draw(&[Some(1)]).is_err());
+        let (_, detail) = faults.take().unwrap();
+        assert!(detail.contains(reason), "{detail}");
+    }
     let mut game = Game::from_rom_with_diagnostics(
         slot.installed().unwrap(),
         &context,
@@ -422,23 +460,38 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     let original_model = draw[0]["model"].as_u64().unwrap();
     let views = game.draw(&[Some(1)]).unwrap();
     let parts = &views[0].meshes;
-    assert_eq!(parts.len(), 3 * 16 + 34);
+    assert_eq!(parts.len(), 5 * 16 + 34);
     assert_eq!(parts[..16], parts[16..32]);
     assert_eq!(parts[..16], parts[32..48]);
-    assert_ne!(parts[0].asset, parts[48].asset);
+    assert_eq!(parts[48..64], parts[64..80]);
+    let mut dimmed = 0;
+    for (base, dim) in parts[..16].iter().zip(&parts[48..64]) {
+        assert!(base.factors.is_none());
+        let mut expected = *base;
+        if finishes["slots"][base.asset - bay_first] == band {
+            expected.factors = Some(ax_core::game::MaterialFactors {
+                tint: 0xff8800,
+                emission_scale: 0.,
+            });
+            dimmed += 1;
+        }
+        assert_eq!(*dim, expected);
+    }
+    assert_eq!(dimmed, 3);
+    assert_ne!(parts[0].asset, parts[80].asset);
     // A disabled root also excludes descendants. Other placements still cast.
-    assert!(parts[..48].iter().all(|p| !p.casts_shadow()));
-    assert!(parts[48..].iter().all(|p| p.casts_shadow()));
+    assert!(parts[..80].iter().all(|p| !p.casts_shadow()));
+    assert!(parts[80..].iter().all(|p| p.casts_shadow()));
     let draw = serde_json::to_value(diagnostics.draw_usage().unwrap()).unwrap();
     assert_eq!(
         draw[0]["mesh"],
-        original_mesh + work["mesh"].as_u64().unwrap() + 2 * 27
+        original_mesh + 2 * work["mesh"].as_u64().unwrap() + 3 * 27 + 3
     );
-    // Four resting poses and three hidden animated poses. Each active
+    // Five resting poses and three hidden animated poses. Each active
     // clock has one channel and rebuilds one local matrix, even with an override.
     assert_eq!(
         draw[0]["model"],
-        original_model + 7 * work["rest"].as_u64().unwrap() + 3 * (1 + 2 + 2)
+        original_model + 8 * work["rest"].as_u64().unwrap() + 3 * (1 + 2 + 2) + 3
     );
     assert_eq!(game.draw(&[Some(1)]).unwrap(), views);
     drop(game);

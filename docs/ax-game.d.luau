@@ -41,9 +41,10 @@ export type AXLocal = {
     visible: boolean?, cast_shadow: boolean?,
 }
 export type AXFinish = {tint: number?, emission_scale: number?}
+export type AXFinishes = {[string | number]: AXFinish}
 export type AXModel = {
     clips: {[string]: number}?, nodes: {[string]: AXLocal}?, pose: {AXJoint}?,
-    materials: {[string | number]: AXFinish}?, glow: number?, visible: boolean?, cast_shadow: boolean?,
+    materials: AXFinishes?, glow: number?, visible: boolean?, cast_shadow: boolean?,
 }
 export type AXMaterial = number | {glow: number} | AXPaint
 export type AXPaint = {
@@ -51,7 +52,7 @@ export type AXPaint = {
     opacity: number?, ao: number?, vertex_color: boolean?, blend: ("alpha" | "additive")?,
     emission: (number | {number})?, emissive_map: number?, base_map: number?, orm: number?, normal: number?,
 }
-export type AXMeshOptions = {source: {number}?, cast_shadow: boolean?}
+export type AXMeshOptions = {source: {number}?, cast_shadow: boolean?, materials: AXFinishes?}
 export type AXAmbient = {color: number?, intensity: number?}
 export type AXDirectional = AXAmbient & {toward: {number}, shadows: boolean?}
 export type AXPoint = AXAmbient & {position: {number}, range: number}
@@ -136,7 +137,7 @@ declare ax: {
         & ((kind: "point", options: AXPoint) -> ())
         & ((kind: "spot", options: AXSpot) -> ())
         & ((kind: "sky", options: AXSky) -> ()),
-    --- Draw only. Use a declared ID and affine transform. XYZ shorthand needs at most one mesh. `ax.mesh("kite", world, nil, "Rise", seconds)`
+    --- Draw only. Use a declared ID and affine transform. XYZ shorthand needs at most one mesh. Adjust imported finishes without a pose. `ax.mesh("rack", world, nil, {materials={Panel={emission_scale=0}}} :: AXMeshOptions)`
     mesh: ((id: string, world: AXAffine, material: AXMaterial?, options: AXMeshOptions?) -> ())
         & ((id: string, world: AXAffine, material: AXMaterial?, clip: string, seconds: number, options: AXMeshOptions?) -> ())
         & ((x: number, y: number, z: number, material: AXMaterial?, options: AXMeshOptions?) -> ())

@@ -209,7 +209,7 @@ pub(super) const GAME: &[Call] = &[
             "(x: number, y: number, z: number, material: AXMaterial?, options: AXMeshOptions?) -> ()",
             "(x: number, y: number, z: number, material: AXMaterial?, clip: string, seconds: number, options: AXMeshOptions?) -> ()",
         ],
-        help: "Use a declared ID and affine transform. XYZ shorthand needs at most one mesh. `ax.mesh(\"kite\", world, nil, \"Rise\", seconds)`",
+        help: "Use a declared ID and affine transform. XYZ shorthand needs at most one mesh. Adjust imported finishes without a pose. `ax.mesh(\"rack\", world, nil, {materials={Panel={emission_scale=0}}} :: AXMeshOptions)`",
     },
     Call {
         path: "ax.model",

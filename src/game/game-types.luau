@@ -39,9 +39,10 @@ export type AXLocal = {
     visible: boolean?, cast_shadow: boolean?,
 }
 export type AXFinish = {tint: number?, emission_scale: number?}
+export type AXFinishes = {[string | number]: AXFinish}
 export type AXModel = {
     clips: {[string]: number}?, nodes: {[string]: AXLocal}?, pose: {AXJoint}?,
-    materials: {[string | number]: AXFinish}?, glow: number?, visible: boolean?, cast_shadow: boolean?,
+    materials: AXFinishes?, glow: number?, visible: boolean?, cast_shadow: boolean?,
 }
 export type AXMaterial = number | {glow: number} | AXPaint
 export type AXPaint = {
@@ -49,7 +50,7 @@ export type AXPaint = {
     opacity: number?, ao: number?, vertex_color: boolean?, blend: ("alpha" | "additive")?,
     emission: (number | {number})?, emissive_map: number?, base_map: number?, orm: number?, normal: number?,
 }
-export type AXMeshOptions = {source: {number}?, cast_shadow: boolean?}
+export type AXMeshOptions = {source: {number}?, cast_shadow: boolean?, materials: AXFinishes?}
 export type AXAmbient = {color: number?, intensity: number?}
 export type AXDirectional = AXAmbient & {toward: {number}, shadows: boolean?}
 export type AXPoint = AXAmbient & {position: {number}, range: number}
