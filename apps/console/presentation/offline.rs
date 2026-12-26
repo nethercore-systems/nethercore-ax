@@ -76,6 +76,7 @@ pub fn play(
     let seats = Seats::live(&schema, &players, player.controls, true)?;
     let (audio, mut art) = media;
     let mut offline = Offline::new(game, schema, slots)?;
+    offline.game.set_binding_labels(seats.labels(&players));
     offline.sound = crate::audio::Output::new(
         &audio,
         budgets,
@@ -109,7 +110,6 @@ pub(crate) struct Peer<'a> {
     pub ready_route: Option<&'static str>,
     pub roster: &'a [String],
     pub slots: &'a [u8],
-    pub schema: &'a ActionSchema,
     pub end_frame: Option<i32>,
     pub samples: &'a [crate::Sample],
     pub realign: &'a std::cell::Cell<Option<Instant>>,
@@ -188,28 +188,9 @@ pub(crate) fn peer(
     budgets: &Budgets,
     peer: Peer<'_>,
     mute: Option<crate::audio::Mute>,
-    player: crate::video::Player<'_>,
+    controls: (Seats, crate::video::Live),
 ) -> Result<()> {
-    let seats = if peer.samples.is_empty() {
-        Seats::live(
-            peer.schema,
-            peer.slots,
-            player.controls,
-            peer.ready_route.is_none(),
-        )?
-    } else {
-        Seats::new(peer.schema, peer.slots.len(), 0)?
-    };
-    install(
-        events,
-        asset,
-        budgets,
-        (seats, player.live),
-        None,
-        Some(peer),
-        mute,
-    )
-    .map(|_| ())
+    install(events, asset, budgets, controls, None, Some(peer), mute).map(|_| ())
 }
 
 fn install<'a>(

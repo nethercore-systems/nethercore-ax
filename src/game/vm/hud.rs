@@ -1,6 +1,6 @@
 //! The private paint callback writes final canvas commands directly. The
 //! stable List outlives every draw and VM image. No Game value can name it.
-use super::{Meter, State, View, Viewports, charge_draw, ffi};
+use super::{DrawCall, Meter, State, View, Viewports, charge_draw, ffi};
 use crate::game::MouseMode;
 use ax_graphics::canvas::{Canvas, Image, LABEL_FONT, Quad, Scale};
 use std::cell::{Cell, RefCell};
@@ -10,6 +10,7 @@ pub(super) struct List {
     quads: RefCell<Vec<Quad>>,
     canvas: Cell<(u32, bool)>,
     mouse: Cell<Option<MouseMode>>,
+    pub(super) labels: Option<std::rc::Rc<dyn crate::game::BindingLabels>>,
     projection: Cell<Option<Projection>>,
     points: Cell<u32>,
 }
@@ -39,7 +40,7 @@ struct Projection {
 unsafe fn project(l: State, list: &List, meter: &Meter) -> i32 {
     unsafe {
         let count = list.points.get() + 1;
-        charge_draw(l, meter, "project", count.into(), 4);
+        charge_draw(l, meter, DrawCall::Project, count.into(), 4);
         list.points.set(count);
         let size = [
             ffi::lua_tonumber(l, 2) as u32,
@@ -152,6 +153,27 @@ pub(super) unsafe fn record(l: State, meter: &Meter, kind: &'static str) -> i32 
         if kind == "project" {
             return project(l, list, meter);
         }
+        if kind == "binding" {
+            let slot = ffi::lua_tointeger(l, 2) as u8;
+            let mut len = 0;
+            let name = ffi::luaL_checklstring(l, 3, &mut len);
+            let index = ffi::lua_tointeger(l, 4);
+            charge_draw(l, meter, DrawCall::Binding, index, 1);
+            if len > crate::input::ActionSchema::MAX_NAME {
+                ffi::lua_pushnil(l);
+                return 1;
+            }
+            let action =
+                std::str::from_utf8(std::slice::from_raw_parts(name.cast::<u8>(), len)).ok();
+            if let (Some(labels), Some(action)) = (&list.labels, action)
+                && let Some(label) = labels.label(slot, action, index as usize - 1)
+            {
+                ffi::lua_pushlstring(l, label.as_ptr().cast(), label.len());
+            } else {
+                ffi::lua_pushnil(l);
+            }
+            return 1;
+        }
         if kind == "mouse" {
             let mut len = 0;
             let mode = ffi::luaL_checklstring(l, 2, &mut len);
@@ -170,9 +192,14 @@ pub(super) unsafe fn record(l: State, meter: &Meter, kind: &'static str) -> i32 
             // Text may emit several quads. Mark the actual boundary in this list.
             return canvas_transform(l, list, count as u32);
         }
+        let call = if kind == "sprite" {
+            DrawCall::Sprite
+        } else {
+            DrawCall::Text
+        };
         let mut push = |quad| {
             count += 1;
-            charge_draw(l, meter, kind, count as _, View::HUD_QUAD as u32);
+            charge_draw(l, meter, call, count as _, View::HUD_QUAD as u32);
             // No fallible VM calls while borrowing the host list. Capacity
             // counts against this view just like the mesh and rectangle lists.
             list.quads.borrow_mut().push(quad);
@@ -181,7 +208,7 @@ pub(super) unsafe fn record(l: State, meter: &Meter, kind: &'static str) -> i32 
         let coordinate = |i| integer(l, i, i32::MIN.into(), i32::MAX.into()) as i32;
         let extent = |i| integer(l, i, 1, i32::MAX.into()) as i32;
         let id = word(2);
-        if kind == "sprite" {
+        if call == DrawCall::Sprite {
             let src = [
                 integer(l, 3, 0, i32::MAX.into()) as u32,
                 integer(l, 4, 0, i32::MAX.into()) as u32,

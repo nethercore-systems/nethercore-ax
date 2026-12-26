@@ -226,6 +226,36 @@ The [playable round](../examples/pickup/round.luau) uses `ax.held(slot, 1)` for 
 
 For vectors, scalars and deltas, `i` is 1 or 2. With look and wheel declared as deltas in that order, read `s.deltas[1]` for look and `s.deltas[2]` for wheel. To report a score, pickup calls `ax.finish_match({scores = score})` in `update()`. Only a [confirmed result](adr/0006-gameplay-lifecycle-and-multiplayer.md#when-an-outcome-may-leave-the-simulation) leaves Game.
 
+### Suggest controls and show live prompts
+
+Declare actions in `ax.toml` before any tables. Add optional entries under `[controls]` by exact action name. Players can change button bindings in [Console Controls](console.md#local-controls-on-windows).
+
+```toml
+entry = "main.luau"
+actions = [["walk", "vector"], ["bolt", "button"], ["shield", "button"]]
+
+[controls]
+walk = {description = "Move your hero."}
+bolt = {key = "1", mouse = "Left", pad = "South", description = "Fire a bolt."}
+shield = {key = "2", description = "Hold to block."}
+```
+
+Any action can have a nonblank, single-line description. Only buttons accept `key`, `mouse` and `pad`. Leave out a device to use its usual assignments. A suggestion swaps with a displaced default on that device. Two explicit suggestions cannot claim the same control. Suggestions use physical positions and ignore case.
+
+- Keys include A–Z, 0–9, Space, Tab, Enter, ShiftLeft, ShiftRight, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Comma, Period, Slash, Backslash, Semicolon, Quote, BracketLeft, BracketRight, Minus, Equal, Backquote, Home, End, PageUp, PageDown, Insert, Delete, F1, F3, F4, F6, F7 and F12. A first movement vector reserves WASD, a second reserves the arrows. Unavailable keys fall back to the Console layout.
+- Mouse buttons are Left, Right, Middle, Side1 and Side2. Console routes the mouse to the local seat that owns it.
+- Pad buttons are South, East, West, North, LB, RB, L3, R3, D-up, D-down, D-left, D-right, Menu, View, LT and RT.
+
+Read prompts in `draw()`. On a shared screen, use the slot for each player whose prompt you draw.
+
+```luau
+local slot = ax.view().local_slots[1]
+local key = slot and ax.binding(slot, "bolt")
+ax.text(2, key or "Fire", 12, 12, 0xffffffff)
+```
+
+`ax.binding(slot, action, index?)` returns a display string. The index starts at 1 and defaults to 1. Ask for 2, 3 and so on to show alternatives. It returns `nil` for a remote player, an unknown action, a missing binding, or a display without live controls such as a replay. Keep using action samples in `update()`. See [Pulse](../examples/pulse/ax.toml) for defaults and [Cue Desk](../examples/cue/main.luau) for prompts.
+
 ### Choose the local mouse mode in `draw()`
 
 ```luau

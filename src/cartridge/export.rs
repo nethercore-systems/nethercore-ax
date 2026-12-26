@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     game::Context,
-    input::{Action, ActionKind, ActionSchema},
+    input::{Action, ActionKind, ActionSchema, controls::ButtonDefaults},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -976,7 +976,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         2
     };
     bytes.extend(envelope.to_le_bytes());
-    let schema = super::manifest_schema(actions.is_some(), titled, defaults);
+    let schema = super::manifest_schema(actions.as_ref(), titled, defaults);
     bytes.extend(schema.to_le_bytes());
     bytes.extend(word(manifest.len())?);
     bytes.extend(word(compressed.len())?);
@@ -1324,6 +1324,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 | "default_params"
                 | "modes"
                 | "actions"
+                | "controls"
                 | "mesh"
                 | "meshes"
                 | "models"
@@ -1622,7 +1623,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     }
     // Preserve the distinct absent schema for existing explicit modes.
     let empty = toml_edit::value(Array::new());
-    let actions = if let Some(item) = root.get("actions").or_else(|| solo.then_some(&empty)) {
+    let mut actions = if let Some(item) = root.get("actions").or_else(|| solo.then_some(&empty)) {
         let rows = item
             .as_array()
             .filter(|a| a.len() <= ActionSchema::MAX_ACTIONS)
@@ -1663,6 +1664,76 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     } else {
         None
     };
+    if let Some(item) = root.get("controls") {
+        let err = |reason: &str| field("controls", reason);
+        let table = item
+            .as_table_like()
+            .ok_or_else(|| err("expected a table by action name"))?;
+        let schema = actions
+            .as_mut()
+            .ok_or_else(|| err("declare actions before controls"))?;
+        for (name, _) in table.iter() {
+            if schema.lookup(name).is_none() {
+                return Err(err(&format!("unknown action {name}")));
+            }
+        }
+        if !table.is_empty() {
+            let mut hints = Vec::new();
+            let vectors = schema
+                .declarations()
+                .iter()
+                .filter(|(_, k)| *k == ActionKind::Vector)
+                .count();
+            for (name, kind) in schema.declarations() {
+                let Some(item) = table.get(name.as_ref()) else {
+                    bytes.extend(0u32.to_le_bytes());
+                    hints.push((ButtonDefaults::default(), ""));
+                    continue;
+                };
+                let issue = |reason: &str| {
+                    Diagnostic::located(
+                        "root",
+                        None,
+                        "controls",
+                        detail(item.span(), &format!("{name}: {reason}")),
+                    )
+                };
+                let row = item
+                    .as_table_like()
+                    .filter(|r| !r.is_empty())
+                    .ok_or_else(|| issue("expected key, mouse, pad or description"))?;
+                for (field, _) in row.iter() {
+                    if !matches!(field, "key" | "mouse" | "pad" | "description") {
+                        return Err(issue(&format!("unknown control field {field}")));
+                    }
+                }
+                let field = |id| match row.get(id) {
+                    None => Ok(""),
+                    Some(item) => item
+                        .as_str()
+                        .filter(|s| super::valid_title(s))
+                        .ok_or_else(|| issue(&format!("expected one nonblank line for {id}"))),
+                };
+                let (key, mouse, pad, text) = (
+                    field("key")?,
+                    field("mouse")?,
+                    field("pad")?,
+                    field("description")?,
+                );
+                let defaults = ButtonDefaults::parse(key, mouse, pad).map_err(issue)?;
+                defaults
+                    .check(*kind, vectors, hints.iter().map(|h| h.0))
+                    .map_err(issue)?;
+                let data = bitcode::encode(&(key, mouse, pad, text));
+                let length =
+                    u32::try_from(data.len()).map_err(|_| issue("record too large for ROM"))?;
+                bytes.extend(length.to_le_bytes());
+                bytes.extend(data);
+                hints.push((defaults, text));
+            }
+            schema.set_controls(&hints);
+        }
+    }
     // The editor's test session is private. Only explicit game defaults ship.
     let mut defaults = BTreeMap::new();
     if let Some(item) = root.get("default_params") {

@@ -397,6 +397,12 @@ struct Authority {
     final_result: Option<MatchResult>,
 }
 
+/// Local display text only. The host resolves device mappings before play.
+/// No binding or device ID is part of a simulation image.
+pub trait BindingLabels {
+    fn label(&self, slot: u8, action: &str, index: usize) -> Option<&str>;
+}
+
 pub struct Game {
     clock: FixedClock,
     state: Authority,
@@ -405,6 +411,12 @@ pub struct Game {
 }
 
 impl Game {
+    pub fn set_binding_labels(&mut self, labels: std::rc::Rc<dyn BindingLabels>) {
+        if let Some(vm) = &mut self.vm {
+            vm.set_binding_labels(labels);
+        }
+    }
+
     // Current development profile, also reported by the Console.
     // Keep the compiler pipe independent of decoded asset capacity. The
     // reader charges the expanded source together with every other asset.

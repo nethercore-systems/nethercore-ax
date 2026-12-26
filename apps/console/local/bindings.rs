@@ -65,7 +65,7 @@ impl Control {
     pub fn label(self) -> String {
         match self {
             Self::Key(_) => layout::label(self.code().unwrap()),
-            Self::Mouse(i) => ["Left", "Right", "Middle", "Side1", "Side2"][i as usize].into(),
+            Self::Mouse(i) => format!("{} mouse", ax_core::input::controls::MOUSE[i as usize]),
             Self::Pad(i) => format!("Pad {}", pads::button(i.into()).unwrap().1),
         }
     }

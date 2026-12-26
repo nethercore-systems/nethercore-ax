@@ -389,7 +389,6 @@ fn peer_progress() {
         roster: &[],
         realign: &Default::default(),
         slots: &[1, 2],
-        schema: &schema,
         end_frame: Some(18),
         samples: &[],
         step: Box::new(|request| {
@@ -591,7 +590,6 @@ fn every_redraw() {
             roster: &[],
             realign: &Default::default(),
             slots: if multi { &[2] } else { &[1] },
-            schema: &schema,
             end_frame: (recorded || late.is_some()).then_some(count),
             samples: &samples,
             step: Box::new(|request| {

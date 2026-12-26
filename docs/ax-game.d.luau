@@ -114,6 +114,8 @@ declare ax: {
         & ((layout: "shared" | "split" | "grid") -> AXView),
     --- Draw only. Check whether a valid match slot is on this Console. `local here = ax.is_local(2)`
     is_local: (slot: number) -> boolean,
+    --- Draw only. Read a local control label in binding order, starting at 1. Missing or remote bindings return nil. `local key = ax.binding(1, "jump")`
+    binding: (slot: number, action: string, index: number?) -> string?,
     --- Draw only. Request a visible free or confined pointer, or hidden relative aiming. The first local view with a request decides. `ax.mouse_mode("captured")`
     mouse_mode: (mode: "free" | "confined" | "captured") -> (),
     --- Draw only. Fit later sprites and text once per view. Earlier draws keep view pixels. Match sizes across local cameras with `ax.canvas(320, 180, "uniform")`.

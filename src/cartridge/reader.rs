@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     game::Context,
-    input::{Action, ActionKind, ActionSchema, MAX_SLOTS},
+    input::{Action, ActionKind, ActionSchema, MAX_SLOTS, controls::ButtonDefaults},
 };
 use sha2::{Digest, Sha256};
 use std::{fmt, io::Read, time::Duration};
@@ -23,6 +23,7 @@ const ACQUISITION: usize = MAX_PACKAGED_BYTES + 1;
 const MAX_MANIFEST: usize = 9 + MAX_MODES * (MAX_ID_BYTES + 2 + MAX_LAYOUTS * (2 + MAX_SLOTS));
 const MAX_ACTION_BYTES: usize = 1 + ActionSchema::MAX_ACTIONS * (ActionSchema::MAX_NAME + 2);
 type Actions<'a> = [Action<'a>; ActionSchema::MAX_ACTIONS];
+type Hints<'a> = [(ButtonDefaults, &'a str); ActionSchema::MAX_ACTIONS];
 type Prefix = (u16, u16, u8, u16, u16);
 // One mode view, the session's three slot arrays and the largest singleton decoder.
 // No collection decoder, set, or scratch proportional to a wire count.
@@ -198,6 +199,7 @@ pub struct Rom<'a> {
     modes_end: usize,
     declarations_end: usize,
     title_start: usize,
+    schema: u16,
     source: String,
     duration: Option<Duration>,
     pub(crate) budgets: &'a Budgets,
@@ -586,11 +588,7 @@ impl Rom<'_> {
         MATCH_CONTRACT_VERSION
     }
     pub fn manifest_version(&self) -> u16 {
-        super::manifest_schema(
-            self.modes_end != self.declarations_end,
-            self.title().is_some(),
-            self.title_start != self.declarations_end,
-        )
+        self.schema
     }
     pub fn expected_match_duration(&self) -> Option<Duration> {
         self.duration
@@ -632,10 +630,22 @@ impl Rom<'_> {
         }
         let _scratch = self
             .budgets
-            .reserve(Pool::Temporary, scratch() + size_of::<Actions>())
+            .reserve(Pool::Temporary, scratch())
             .map_err(temporary)?;
-        read_actions(&self.manifest, self.modes_end, ActionSchema::new)
-            .map(|(schema, _)| Some(schema))
+        read_actions(
+            &self.manifest,
+            self.modes_end,
+            self.schema,
+            self.budgets,
+            |rows, hints| {
+                let mut schema = ActionSchema::new(rows)?;
+                if !hints.is_empty() {
+                    schema.set_controls(hints);
+                }
+                Ok(schema)
+            },
+        )
+        .map(|(schema, _)| Some(schema))
     }
 
     pub fn visit_modes(&self, visit: impl FnMut(Mode<'_>)) -> Result<(), RomError> {
@@ -705,9 +715,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let Sections {
                 envelope,
                 manifest,
-                actions,
-                titled,
-                defaults,
+                schema,
                 entry,
                 expanded,
                 trackers,
@@ -726,7 +734,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 modes_end,
                 declarations_end,
                 title_start,
-            } = check_manifest(manifest, actions, defaults, titled, session, budgets)?;
+            } = check_manifest(manifest, schema, session, budgets)?;
             let start = HEADER + manifest.len() + if expanded.is_some() { 4 } else { 0 };
             let sky_at = start + entry.len() + 4;
             let sample_at = sky_at + skies.len() + 4 * usize::from(envelope >= 11);
@@ -1173,6 +1181,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 manifest: declarations,
                 modes_end,
                 declarations_end,
+                schema,
                 title_start,
                 source: String::from_utf8(text)
                     .map_err(|_| invalid(start, "expected UTF-8 Luau source"))?,
@@ -1279,9 +1288,7 @@ struct Sections<'a> {
     atlases: &'a [u8],
     envelope: u16,
     manifest: &'a [u8],
-    actions: bool,
-    titled: bool,
-    defaults: bool,
+    schema: u16,
     entry: &'a [u8],
     expanded: Option<usize>,
     mesh: Option<&'a [u8]>,
@@ -1329,7 +1336,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         _ => return Err(invalid(4, "unsupported envelope")),
     };
     let schema = u16::from_le_bytes(header[6..8].try_into().unwrap());
-    if !(1..=8).contains(&schema) || (!compressed && schema != 1) {
+    if !matches!(schema, 1..=8 | 10 | 12 | 14 | 16) || (!compressed && schema != 1) {
         return Err(invalid(6, "unsupported schema"));
     }
     let flags = schema - 1;
@@ -1341,7 +1348,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let m = length(8)?;
     let extra = usize::from(actions) * MAX_ACTION_BYTES
         + usize::from(defaults) * (1 + super::MAX_PARAMS * (1 + MAX_ID_BYTES + 4));
-    if m < 14 + usize::from(actions) || (!titled && m > MAX_MANIFEST + extra) {
+    if m < 14 + usize::from(actions) || (!titled && flags & 8 == 0 && m > MAX_MANIFEST + extra) {
         return Err(invalid(8, "invalid manifest length"));
     }
     let s = length(12)?;
@@ -1414,9 +1421,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         mesh,
         scene,
         manifest,
-        actions,
-        titled,
-        defaults,
+        schema,
         entry,
         expanded,
     })
@@ -1480,9 +1485,7 @@ pub(super) struct ManifestIndex {
 
 pub(super) fn check_manifest(
     manifest: &[u8],
-    actions: bool,
-    defaults: bool,
-    titled: bool,
+    schema: u16,
     session: Option<&Context>,
     budgets: &Budgets,
 ) -> Result<ManifestIndex, RomError> {
@@ -1494,16 +1497,17 @@ pub(super) fn check_manifest(
             selected = Some(ctx.check_mode(MATCH_CONTRACT_VERSION, Some(&mode)));
         }
     })?;
-    let declarations_end = if actions {
-        let _views = budgets
-            .reserve(Pool::Temporary, size_of::<Actions>())
-            .map_err(temporary)?;
-        read_actions(manifest, modes_end, ActionSchema::validate)?.1
+    let flags = schema - 1;
+    let declarations_end = if flags & 1 != 0 {
+        read_actions(manifest, modes_end, schema, budgets, |rows, _| {
+            ActionSchema::validate(rows)
+        })?
+        .1
     } else {
         modes_end
     };
     let mut inherited = 0;
-    let title_start = if defaults {
+    let title_start = if flags & 4 != 0 {
         read_defaults(manifest, declarations_end, |key, _| {
             if session.is_some_and(|ctx| !ctx.params.contains_key(key)) {
                 inherited += 1;
@@ -1513,7 +1517,7 @@ pub(super) fn check_manifest(
         declarations_end
     };
     let tail = &manifest[title_start..];
-    if titled {
+    if flags & 2 != 0 {
         if !std::str::from_utf8(tail).is_ok_and(super::valid_title) {
             return Err(invalid(HEADER + title_start, "invalid cartridge title"));
         }
@@ -1631,8 +1635,20 @@ fn scan(
 fn read_actions<T>(
     bytes: &[u8],
     start: usize,
-    consume: impl FnOnce(&[Action<'_>]) -> Result<T, crate::input::ActionError>,
+    schema: u16,
+    budgets: &Budgets,
+    consume: impl FnOnce(
+        &[Action<'_>],
+        &[(ButtonDefaults, &str)],
+    ) -> Result<T, crate::input::ActionError>,
 ) -> Result<(T, usize), RomError> {
+    let described = (schema - 1) & 8 != 0;
+    let _views = budgets
+        .reserve(
+            Pool::Temporary,
+            size_of::<Actions>() + usize::from(described) * size_of::<Hints>(),
+        )
+        .map_err(temporary)?;
     let mut r = Records {
         rest: &bytes[start..],
         at: HEADER + start,
@@ -1663,7 +1679,39 @@ fn read_actions<T>(
         };
         *action = Action { name, kind };
     }
-    let schema = consume(&actions[..count])
-        .map_err(|_| invalid(HEADER + start, "invalid action declaration"))?;
+    let rows = &actions[..count];
+    let mut hints = [(ButtonDefaults::default(), ""); ActionSchema::MAX_ACTIONS];
+    let hints = if described {
+        let vectors = rows.iter().filter(|a| a.kind == ActionKind::Vector).count();
+        let mut any = false;
+        for (i, row) in rows.iter().enumerate() {
+            let length = u32::from_le_bytes(r.take(4)?.try_into().unwrap()) as usize;
+            if length == 0 {
+                continue;
+            }
+            let at = r.at;
+            let (key, mouse, pad, text): (&str, &str, &str, &str) = r.record(length)?;
+            let defaults =
+                ButtonDefaults::parse(key, mouse, pad).map_err(|reason| invalid(at, reason))?;
+            defaults
+                .check(row.kind, vectors, hints[..i].iter().map(|h| h.0))
+                .map_err(|reason| invalid(at, reason))?;
+            if (!text.is_empty() && !super::valid_title(text))
+                || (text.is_empty() && defaults == ButtonDefaults::default())
+            {
+                return Err(invalid(at, "invalid action description or empty controls"));
+            }
+            hints[i] = (defaults, text);
+            any = true;
+        }
+        if !any {
+            return Err(invalid(r.at, "empty controls section"));
+        }
+        &hints[..count]
+    } else {
+        &[][..]
+    };
+    let schema =
+        consume(rows, hints).map_err(|_| invalid(HEADER + start, "invalid action declaration"))?;
     Ok((schema, r.at - HEADER))
 }

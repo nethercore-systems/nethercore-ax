@@ -5,6 +5,11 @@ actions = [["drive", "vector"], ["fire", "button"], ["aim", "vector"], ["guard",
 [modes]
 pulse = [[2, 1, 1]]
 
+[controls]
+drive = {description="Steer your pilot."}
+fire = {key="Space", mouse="Left", pad="South", description="Fire a shot. Bank it off a rail to hit the other pilot."}
+guard = {key="E", mouse="Right", pad="East", description="Block incoming shots. Release to fire."}
+
 [samples]
 drive = {source="drive.wav", loop=[0,4800]}
 fire = "fire.wav"

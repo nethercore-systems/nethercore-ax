@@ -66,7 +66,10 @@ local function draw()
         box(16,y,62,42,if lit then white else color)
         ax.text(2,if slot == 1 then "P1" else "P2",24,y+10,ink)
         if ax.is_local(slot) then
-            ax.text(2,if slot == v.local_slots[1] then "SPACE" else "RMB",24,y+24,ink)
+            local label = ax.binding(slot, "tap") or "Tap"
+            if string.len(label) > 18 then label = string.sub(label,1,15) .. "..." end
+            box(16,y+26,16+string.len(label)*8,16,if lit then white else color)
+            ax.text(2,label,24,y+30,ink)
         end
         box(176,y+3,16,36,if lit then color else 0x28384aff)
         box(183,y+3,2,36,white)

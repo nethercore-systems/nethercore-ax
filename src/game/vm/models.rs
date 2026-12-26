@@ -384,7 +384,7 @@ unsafe fn animate(
             let channels = tracks.clip(index);
             charge(
                 l,
-                "model",
+                super::DrawCall::Model,
                 row,
                 1 + channels.len() as u32 * View::MODEL_CHANNEL,
             );
@@ -413,7 +413,7 @@ unsafe fn override_vector<const N: usize>(l: State, slot: i32) -> Option<[f32; N
     }
 }
 
-unsafe fn charge(l: State, call: &'static str, row: usize, cost: u32) {
+unsafe fn charge(l: State, call: super::DrawCall, row: usize, cost: u32) {
     unsafe {
         let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
         charge_draw(l, meter, call, row as _, cost);
@@ -455,7 +455,11 @@ unsafe fn build_pose(l: State) -> Result<i32, &'static str> {
         let row = ffi::lua_tointeger(l, 6) as usize;
         let custom = ffi::lua_isnil(l, 5) == 0;
         let sample = ffi::lua_isnil(l, 2) != 0;
-        let call = if sample { "sample_pose" } else { "model" };
+        let call = if sample {
+            super::DrawCall::SamplePose
+        } else {
+            super::DrawCall::Model
+        };
         let selected = (ffi::lua_tointeger(l, 3) as usize).saturating_sub(1);
         let seconds = (ffi::lua_isnil(l, 4) == 0).then(|| ffi::lua_tonumber(l, 4) as f32);
         let clock = seconds.filter(|_| !custom).map(|t| (selected, t));
@@ -678,7 +682,12 @@ unsafe fn expand(l: State) -> Result<(), &'static str> {
         // Cover every parent composition and returned matrix up front.
         // The number of visible primitives depends on inherited visibility.
         let base = View::rest_work(node_count, 0, true);
-        charge(l, "model", row + 1, base.min(u32::MAX as u64) as u32);
+        charge(
+            l,
+            super::DrawCall::Model,
+            row + 1,
+            base.min(u32::MAX as u64) as u32,
+        );
         // Slot 6 stays rooted through sampling and publication.
         let parts = ffi::lua_newbuffer(l, node_count * size_of::<Instance>()).cast::<Instance>();
         let source = model_bytes(l);
@@ -731,7 +740,7 @@ unsafe fn expand(l: State) -> Result<(), &'static str> {
                 }
             }
             let local = if let Some(edit) = edit {
-                charge(l, "model", row + 1, View::MODEL_EDIT);
+                charge(l, super::DrawCall::Model, row + 1, View::MODEL_EDIT);
                 edit.matrix()?
             } else {
                 Affine3A::from_cols_array(&node.local)
@@ -752,7 +761,12 @@ unsafe fn expand(l: State) -> Result<(), &'static str> {
             // additional instances before publishing them for expansion.
             let extra = View::rest_work(node_count, (row - before) as u64, true) - base;
             if extra != 0 {
-                charge(l, "model", before + 1, extra.min(u32::MAX as u64) as u32);
+                charge(
+                    l,
+                    super::DrawCall::Model,
+                    before + 1,
+                    extra.min(u32::MAX as u64) as u32,
+                );
             }
             ffi::lua_pushvalue(l, 6);
             if ffi::lua_isnil(l, 5) == 0 {

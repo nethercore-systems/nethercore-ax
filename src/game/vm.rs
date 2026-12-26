@@ -20,7 +20,7 @@ pub(super) use arena::Image;
 use arena::{Arena, allocator};
 use ax_graphics::canvas::{Quad, Scale};
 pub use diagnostic::Diagnostics;
-use diagnostic::guest_call;
+use diagnostic::{DrawCall, guest_call};
 use mlua::ffi;
 use std::{collections::BTreeMap, ffi::CStr, ptr, rc::Rc, time::Instant};
 
@@ -60,7 +60,7 @@ unsafe extern "C-unwind" fn interrupt(l: State, gc: i32) {
     }
 }
 
-unsafe fn charge_draw(l: State, meter: &Meter, name: &'static str, row: i64, cost: u32) {
+unsafe fn charge_draw(l: State, meter: &Meter, name: DrawCall, row: i64, cost: u32) {
     unsafe {
         // Keep the last attempted row too. The interpreter can exhaust the
         // shared allowance between two successful native charges.
@@ -88,15 +88,15 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
             b"material" => diagnostic::model_fault(l, "material"),
             b"visible" => diagnostic::model_fault(l, "visible"),
             b"skinned_nodes" => diagnostic::model_fault(l, "skinned_nodes"),
-            b"modulate" => ("model", 2),
-            b"rect" => ("rect", View::RECT_FIELDS),
+            b"modulate" => (DrawCall::Model, 2),
+            b"rect" => (DrawCall::Rect, View::RECT_FIELDS),
             b"mesh" => {
                 // Independent optional lanes for emission and the source rectangle.
                 let extra = [3, 6]
                     .into_iter()
                     .filter(|&i| ffi::lua_type(l, i) == ffi::LUA_TTABLE)
                     .count();
-                ("mesh", View::MESH_FIELDS + 4 * extra)
+                (DrawCall::Mesh, View::MESH_FIELDS + 4 * extra)
             }
             kind @ (b"light" | b"local_light") => {
                 let count = ffi::lua_tointeger(l, 3) as usize;
@@ -120,8 +120,9 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
                 if shadows > ax_graphics::SHADOW_LIMIT {
                     diagnostic::light_limit(l, "shadowed", shadows, ax_graphics::SHADOW_LIMIT);
                 }
-                ("light", fields + usize::from(shadows != 0))
+                (DrawCall::Light, fields + usize::from(shadows != 0))
             }
+            b"binding" => return hud::record(l, meter, "binding"),
             b"mouse" => return hud::record(l, meter, "mouse"),
             b"project" => return hud::record(l, meter, "project"),
             b"canvas" => return hud::record(l, meter, "canvas"),
@@ -130,7 +131,7 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
             _ => ffi::lua_error(l),
         };
         let mut work = fields as u32 + 1;
-        if name == "mesh" && ffi::lua_gettop(l) >= 5 {
+        if name == DrawCall::Mesh && ffi::lua_gettop(l) >= 5 {
             match ffi::lua_type(l, 5) {
                 ffi::LUA_TTABLE => {
                     ffi::lua_rawgetfield(l, 5, c"work".as_ptr());
@@ -147,7 +148,7 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
         charge_draw(l, meter, name, ffi::lua_tointeger(l, 2), work);
         // Validate the caller's affine while its source location is live.
         // Rigid models also check each composed transform on expansion.
-        if name == "mesh"
+        if name == DrawCall::Mesh
             && ffi::lua_isnil(l, 4) == 0
             && !crate::cartridge::scene::valid_world(&models::read_transform(l, 4))
         {
@@ -541,6 +542,10 @@ impl Vm {
             return Err(Fault::Guest(phase, stop));
         }
         Ok(())
+    }
+
+    pub(super) fn set_binding_labels(&mut self, labels: Rc<dyn super::BindingLabels>) {
+        self.hud.labels = Some(labels);
     }
 
     pub(super) fn save(&self) -> Image {

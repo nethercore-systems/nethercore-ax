@@ -12,6 +12,7 @@ struct DrawWork {
     mesh: u32,
     rect: u32,
     light: u32,
+    binding: u32,
     project: u32,
     sprite: u32,
     text: u32,
@@ -33,8 +34,21 @@ struct Capture {
     last: Cell<Option<(Option<u32>, String)>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DrawCall {
+    Model,
+    SamplePose,
+    Mesh,
+    Rect,
+    Light,
+    Binding,
+    Project,
+    Sprite,
+    Text,
+}
+
 enum Operation {
-    Draw(&'static str, i64),
+    Draw(DrawCall, i64),
     Query {
         requests: usize,
         targets: Option<usize>,
@@ -55,14 +69,14 @@ unsafe fn record(l: State, operation: Operation, cost: u32, remaining: u32) {
             && let Some(view) = capture.draws.borrow_mut().last_mut()
         {
             let units = match name {
-                "model" | "sample_pose" => &mut view.model,
-                "mesh" => &mut view.mesh,
-                "rect" => &mut view.rect,
-                "light" => &mut view.light,
-                "project" => &mut view.project,
-                "sprite" => &mut view.sprite,
-                "text" => &mut view.text,
-                _ => unreachable!("unknown AX drawing operation"),
+                DrawCall::Model | DrawCall::SamplePose => &mut view.model,
+                DrawCall::Mesh => &mut view.mesh,
+                DrawCall::Rect => &mut view.rect,
+                DrawCall::Light => &mut view.light,
+                DrawCall::Binding => &mut view.binding,
+                DrawCall::Project => &mut view.project,
+                DrawCall::Sprite => &mut view.sprite,
+                DrawCall::Text => &mut view.text,
             };
             *units += cost;
         }
@@ -74,7 +88,7 @@ unsafe fn record(l: State, operation: Operation, cost: u32, remaining: u32) {
     }
 }
 
-pub(super) unsafe fn draw_row(l: State, call: &'static str, row: i64, cost: u32, remaining: u32) {
+pub(super) unsafe fn draw_row(l: State, call: DrawCall, row: i64, cost: u32, remaining: u32) {
     unsafe { record(l, Operation::Draw(call, row), cost, remaining) }
 }
 
@@ -236,11 +250,16 @@ impl Charge {
         match operation {
             Operation::Draw(call, row) => {
                 let max = Game::DRAW_WORK;
-                let list = match call {
-                    "project" => "point",
-                    "sprite" | "text" => "HUD quad",
-                    "sample_pose" => "sample before mesh",
-                    _ => call,
+                let (call, list) = match call {
+                    DrawCall::Model => ("model", "model"),
+                    DrawCall::SamplePose => ("sample_pose", "sample before mesh"),
+                    DrawCall::Mesh => ("mesh", "mesh"),
+                    DrawCall::Rect => ("rect", "rect"),
+                    DrawCall::Light => ("light", "light"),
+                    DrawCall::Binding => ("binding", "control"),
+                    DrawCall::Project => ("project", "point"),
+                    DrawCall::Sprite => ("sprite", "HUD quad"),
+                    DrawCall::Text => ("text", "HUD quad"),
                 };
                 if remaining < cost {
                     format!(
@@ -331,7 +350,15 @@ impl Diagnostics {
         let v = draws.last_mut().unwrap();
         v.remaining = remaining;
         v.complete = complete;
-        let native = v.fixed + v.model + v.mesh + v.rect + v.light + v.project + v.sprite + v.text;
+        let native = v.fixed
+            + v.model
+            + v.mesh
+            + v.rect
+            + v.light
+            + v.binding
+            + v.project
+            + v.sprite
+            + v.text;
         v.luau = (Game::DRAW_WORK - remaining).saturating_sub(native);
     }
 

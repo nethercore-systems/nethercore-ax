@@ -1,6 +1,7 @@
 //! Host input mapping and the development action-sample contract.
 
 mod actions;
+pub mod controls;
 pub use actions::{Action, ActionError, ActionKind, ActionSample, ActionSchema, MAX_SLOTS};
 mod mapper;
 pub use mapper::{ActionSampler, Source};

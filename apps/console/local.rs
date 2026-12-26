@@ -13,7 +13,7 @@ pub(crate) use layout::Layout;
 use layout::{RIGHT, Snapshot};
 pub(crate) use pads::ButtonCapture;
 use pads::{Apartment, Pad};
-use std::{collections::VecDeque, path::Path};
+use std::{cell::Cell, collections::VecDeque, path::Path, rc::Rc};
 use windows_sys::Win32::UI::{
     Input::KeyboardAndMouse::{
         GetKeyState, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RWIN,
@@ -96,7 +96,7 @@ pub struct Seats<Id = DeviceId> {
     modifiers: [bool; SHORTCUTS.len()],
     pending: Vec<TimedDigitalEvent>,
     transfers: VecDeque<u64>,
-    shared: bool,
+    shared: Rc<Cell<bool>>,
     mouse_down: bool,
     presses: Vec<usize>,
     samples: Vec<Sample>,
@@ -208,7 +208,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             modifiers: [false; SHORTCUTS.len()],
             pending: Vec::new(),
             transfers: VecDeque::new(),
-            shared: false,
+            shared: Rc::default(),
             mouse_down: false,
             presses: vec![0; slots],
             samples: Vec::with_capacity(usize::from(ticks.max(1)) * slots),
@@ -466,6 +466,11 @@ impl<Id: Copy + Eq> Seats<Id> {
         self.acquire(ns, state(&self.layout), [false, true])
     }
 
+    pub fn labels(&self, slots: &[u8]) -> Rc<dyn ax_core::game::BindingLabels> {
+        self.layout
+            .prompts(&self.players, slots, self.shared.clone())
+    }
+
     pub fn assign(&mut self, slots: &[u8], order: &[u8]) {
         self.players.sort_by_key(|&i| {
             order
@@ -520,12 +525,12 @@ impl<Id: Copy + Eq> Seats<Id> {
                 transfer = !transfer;
             }
             if transfer {
-                self.shared = !self.shared;
+                self.shared.set(!self.shared.get());
                 for seat in 0..2 {
                     self.samplers[seat]
                         .rebind(
                             Some(pads::device(seat)),
-                            &self.layout.bindings(seat, self.shared),
+                            &self.layout.bindings(seat, self.shared.get()),
                         )
                         .map_err(invalid)?;
                 }
@@ -630,7 +635,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             ready: ready.then(|| self.ready_prompt()),
             reconnect: !self.start_on_focus && !self.desktop_ready(),
             unavailable: self.pads_unavailable,
-            shared: self.shared,
+            shared: self.shared.get(),
             pads: [None; ax_core::input::MAX_SLOTS],
             counters: [(false, 0); 2],
         };
@@ -678,7 +683,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             }
             title.push_str(&format!("P{} ", slots[self.players[0]]));
             let second = self.players.get(1).map_or(2, |&i| slots[i]);
-            title.push_str(&self.layout.summary(self.shared, second));
+            title.push_str(&self.layout.summary(self.shared.get(), second));
             self.pad_status(&mut title, |i| slots[i]);
         }
         title.push_str(" | Esc: Disconnect");
@@ -723,7 +728,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         let second = self.players.get(1).map_or(2, |&i| i as u8 + 1);
         if !self.show_presses() {
             let mut title = format!("Nethercore AX Console | {controls}{join}P{keyboard} ");
-            title.push_str(&self.layout.summary(self.shared, second));
+            title.push_str(&self.layout.summary(self.shared.get(), second));
             self.pad_status(&mut title, |i| (i + 1) as u8);
             return title;
         }
@@ -734,7 +739,11 @@ impl<Id: Copy + Eq> Seats<Id> {
                 self.presses[0]
             );
         }
-        let mouse = if self.shared { keyboard as u8 } else { second };
+        let mouse = if self.shared.get() {
+            keyboard as u8
+        } else {
+            second
+        };
         format!(
             "Nethercore AX Console | {controls}{join}Space: {keyboard} | Right mouse: {mouse} (F2) | 1: {} ({}) | 2: {} ({})",
             state(0),

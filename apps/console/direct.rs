@@ -1150,6 +1150,24 @@ fn play<'a>(
         let mut saved = replay::Boundaries::default();
         #[cfg(windows)]
         let counters = window.as_ref().map(|w| w.player.live.counters.clone());
+        #[cfg(windows)]
+        let window = window
+            .map(|w| -> Result<_> {
+                let seats = if samples.is_empty() {
+                    let seats = crate::local::Seats::live(
+                        &source,
+                        &locals,
+                        w.player.controls,
+                        ready_route.is_none(),
+                    )?;
+                    game.set_binding_labels(seats.labels(&locals));
+                    seats
+                } else {
+                    crate::local::Seats::new(&source, locals.len(), 0)?
+                };
+                Ok((w.events, (seats, w.player.live)))
+            })
+            .transpose()?;
         let mut step = |request: PeerFrame<'_>| -> Result<_> {
             let (sample, controls) = match request {
                 PeerFrame::Tick(sample) => (Some(sample), None),
@@ -1348,9 +1366,9 @@ fn play<'a>(
         #[cfg(windows)]
         let mut window_work = None;
         #[cfg(windows)]
-        if let Some(window) = window {
+        if let Some((events, controls)) = window {
             presentation::peer(
-                window.events,
+                events,
                 display.take().unwrap(),
                 budgets,
                 presentation::Peer {
@@ -1362,10 +1380,9 @@ fn play<'a>(
                     samples: &samples,
                     realign: &realign,
                     step: Box::new(&mut step),
-                    schema: &source,
                 },
                 mute,
-                window.player,
+                controls,
             )?;
         }
         if !desktop {

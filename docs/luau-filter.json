@@ -44,6 +44,7 @@
     "Game": [
       "assert",
       "ax",
+      "ax.binding",
       "ax.camera",
       "ax.canvas",
       "ax.finish_match",
@@ -145,7 +146,7 @@
       "error"
     ]
   },
-  "membership_sha256": "1c108f671ac23afb69450ffddd30516c772538377164abcbe7969b4670daa307",
+  "membership_sha256": "1c41a5f202393adc0a2ef1625641afafff9f34c650f6b7b9c94ccea9d41b715b",
   "packages": {
     "libm": {
       "checksum": "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981",
