@@ -37,6 +37,7 @@ pub struct Inputs {
 struct Reads {
     root: PathBuf,
     inputs: Inputs,
+    cancel: Option<Arc<AtomicBool>>,
 }
 thread_local! {
     static READS: RefCell<Option<Reads>> = const { RefCell::new(None) };
@@ -74,6 +75,13 @@ pub(super) fn observe_input(
 ) -> Result<(), Diagnostic> {
     READS.with_borrow_mut(|reads| {
         if let Some(job) = reads {
+            if job
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                return Err("Cancelled".into());
+            }
             let path = root
                 .strip_prefix(&job.root)
                 .map_err(|_| "Invalid source folder")?
@@ -249,10 +257,15 @@ impl Inputs {
         self.files.iter().filter(|(p, _)| artwork(p))
     }
 
-    fn record<T, E>(root: &Path, read: impl FnOnce() -> Result<T, E>) -> Result<(T, Self), E> {
+    fn record<T, E>(
+        root: &Path,
+        cancel: Option<Arc<AtomicBool>>,
+        read: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(T, Self), E> {
         let prior = READS.replace(Some(Reads {
             root: root.to_owned(),
             inputs: Self::default(),
+            cancel,
         }));
         let result = read();
         let inputs = READS.replace(prior).unwrap().inputs;
@@ -263,26 +276,57 @@ impl Inputs {
         root: &Path,
         limit: impl Into<SourceLimits>,
     ) -> Result<(super::Build, Self), String> {
-        Self::record(root, || super::build_with_limit(root, limit))
+        Self::compile_with_cancel(root, limit.into(), None)
+    }
+
+    /// Workshop can stop between dependencies, before hashing and converting the next one.
+    pub fn compile_with_cancel(
+        root: &Path,
+        limits: SourceLimits,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<(super::Build, Self), String> {
+        Self::record(root, cancel, || super::build_with_limit(root, limits))
     }
 
     pub fn verify(&self, root: &Path, limits: impl Into<SourceLimits>) -> Result<(), String> {
+        self.verify_with_cancel(root, limits.into(), None)
+    }
+
+    pub fn verify_with_cancel(
+        &self,
+        root: &Path,
+        limits: SourceLimits,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), String> {
         if !self.files.contains_key(Path::new(NAME)) {
             return Err("Missing project revision".into());
         }
-        self.verify_files(root, limits.into()).map_err(|e| e.detail)
+        self.verify_files(
+            root,
+            limits,
+            Work {
+                meter: None,
+                cancel,
+            },
+        )
+        .map_err(|e| e.detail)
     }
 
     /// Verify worker output from scratch and keep the local file versions
     /// observed during that comparison for subsequent in-memory edits.
     pub fn verify_for_refresh(&mut self, root: &Path, limits: SourceLimits) -> Result<(), String> {
-        let ((), checked) = Self::record(root, || self.verify(root, limits))?;
+        let ((), checked) = Self::record(root, None, || self.verify(root, limits))?;
         self.versions = checked.versions;
         self.headers = checked.headers;
         Ok(())
     }
 
-    fn verify_files(&self, root: &Path, limits: SourceLimits) -> Result<(), Diagnostic> {
+    fn verify_files(
+        &self,
+        root: &Path,
+        limits: SourceLimits,
+        work: Work,
+    ) -> Result<(), Diagnostic> {
         check_root(root)?;
         for (relative, (size, expected)) in &self.files {
             if !relative
@@ -331,7 +375,7 @@ impl Inputs {
             {
                 observe_headers(&name, headers);
             }
-            verify_content(&file, &name, *size, expected, Work::default())?;
+            verify_content(&file, &name, *size, expected, work)?;
         }
         Ok(())
     }
@@ -607,7 +651,7 @@ impl Buffer {
         };
         // Observe exact inputs, including sidecars chosen by glTF. WAV
         // validation visits only the headers. Export checks the full file.
-        let ((meshes, warning), inputs) = Inputs::record(&buffer.root, || {
+        let ((meshes, warning), inputs) = Inputs::record(&buffer.root, None, || {
             let limit = sources.artwork_bytes;
             super::skies::pack(&buffer.root, &buffer.declarations.skies, limit, None)?;
             super::pack_atlases(&buffer.root, &buffer.declarations.atlases, limit, None)?;
@@ -665,7 +709,7 @@ impl Buffer {
             if work.cancelled() {
                 return Err("save cancelled".into());
             }
-            let ((), inputs) = Inputs::record(&self.root, || self.recordings(work))?;
+            let ((), inputs) = Inputs::record(&self.root, None, || self.recordings(work))?;
             self.dependencies.files.retain(|path, _| artwork(path));
             self.dependencies.files.extend(inputs.files);
             self.dependencies.headers = inputs.headers;

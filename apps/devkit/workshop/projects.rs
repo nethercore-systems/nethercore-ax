@@ -15,6 +15,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc::{SyncSender, sync_channel},
     },
     thread::JoinHandle,
 };
@@ -142,16 +143,29 @@ pub(super) struct Panel {
     worker: Option<Worker>,
 }
 
+enum Completed {
+    Reload(std::result::Result<Arc<suite::Tests>, Error>),
+    Run(Box<suite::Run>, std::result::Result<(), Error>),
+}
+
 struct Worker {
     cancel: Arc<AtomicBool>,
-    thread: Option<JoinHandle<(suite::Run, std::result::Result<(), Error>)>>,
+    thread: Option<JoinHandle<Completed>>,
+    verify: Option<SyncSender<()>>,
     focus: String,
+}
+
+impl Worker {
+    fn stop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.verify.take();
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
-            self.cancel.store(true, Ordering::Relaxed);
+            self.stop();
             // The suite owns Console. Join only after its normal kill/reap path.
             let _ = thread.join();
         }
@@ -198,13 +212,23 @@ impl App {
             .preview_sources()
             .map_err(|e| e.detail)?;
         if op == "reload" {
-            let tests = suite::open(&root, None, false, Some(limit))?;
-            let cases = self.vm.run(|lua| lua.create_sequence_from(tests.names()))?;
-            state.set("cases", cases)?;
-            state.set("index", 1)?;
-            state.set("focus", "suite")?;
-            self.tests.snapshot = Some(Arc::new(tests));
-            return Ok(());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stop = cancel.clone();
+            let (verify, active) = sync_channel(0);
+            let thread = std::thread::Builder::new().spawn(move || {
+                let result = suite::open(&root, None, false, Some((limit, stop.clone()))).and_then(
+                    |tests| {
+                        // Like Save, wait for a fresh poll before checking the saved inputs.
+                        active
+                            .recv()
+                            .map_err(|_| Error::Stage("Cancelled".into()))?;
+                        tests.verify_reload(&stop)?;
+                        Ok(Arc::new(tests))
+                    },
+                );
+                Completed::Reload(result)
+            })?;
+            return self.start_test(op, cancel, thread, Some(verify));
         }
         let tests = self.tests.snapshot.clone().ok_or("Reload tests.")?;
         let replay = if op == "replay" {
@@ -240,13 +264,26 @@ impl App {
             drop(replay);
             // Keep verification and retirement on the cancellable worker.
             let result = run.finish(&tests, result);
-            (run, result)
+            Completed::Run(Box::new(run), result)
         })?;
+        self.start_test(op, cancel, thread, None)
+    }
+
+    fn start_test(
+        &mut self,
+        op: &str,
+        cancel: Arc<AtomicBool>,
+        thread: JoinHandle<Completed>,
+        verify: Option<SyncSender<()>>,
+    ) -> Result<()> {
         self.tests.worker = Some(Worker {
             cancel,
             thread: Some(thread),
+            verify,
             focus: op.into(),
         });
+        let state = &self.state;
+        state.set("preparing", op == "reload")?;
         state.set("running", true)?;
         state.set("focus", "stop")?;
         Ok(())
@@ -262,11 +299,13 @@ impl App {
         Ok(())
     }
 
-    fn finish_test(&mut self, cancel: bool) -> Result<()> {
+    fn finish_test(&mut self) -> Result<()> {
         let mut worker = self.tests.worker.take().unwrap();
         let state = &self.state;
         state.set("capture", Nil)?;
         state.set("running", false)?;
+        state.set("preparing", false)?;
+        state.set("stopping", false)?;
         state.set(
             "focus",
             if worker.focus == "replay" {
@@ -275,11 +314,27 @@ impl App {
                 &worker.focus
             },
         )?;
-        if cancel {
+        if worker.cancel.load(Ordering::Relaxed) {
             return self.test_report("Cancelled");
         }
-        let Ok((mut run, result)) = worker.thread.take().unwrap().join() else {
-            return self.test_report("Test worker stopped. Reload tests.");
+        let (mut run, result) = match worker.thread.take().unwrap().join() {
+            Err(_) => return self.test_report("Test worker stopped. Reload tests."),
+            Ok(Completed::Reload(Err(e))) => return self.test_report(&e.to_string()),
+            Ok(Completed::Reload(Ok(tests))) => {
+                if let Err(e) = self.test_project() {
+                    return self.test_report(&format!("Results discarded: {e}"));
+                }
+                let cases = match self.vm.run(|lua| lua.create_sequence_from(tests.names())) {
+                    Ok(cases) => cases,
+                    Err(error) => return self.test_report(&error.to_string()),
+                };
+                state.set("cases", cases)?;
+                state.set("index", 1)?;
+                state.set("focus", "suite")?;
+                self.tests.snapshot = Some(tests);
+                return Ok(());
+            }
+            Ok(Completed::Run(run, result)) => (*run, result),
         };
         if let Err(e) = self
             .test_project()
@@ -337,7 +392,9 @@ impl App {
         if let Some(worker) = &self.tests.worker {
             let finished = worker.thread.as_ref().unwrap().is_finished();
             if finished {
-                self.finish_test(false)?;
+                self.finish_test()?;
+            } else if let Some(verify) = &worker.verify {
+                let _ = verify.try_send(());
             }
             return Ok(finished);
         }
@@ -385,7 +442,10 @@ impl App {
                 }
             }
             "leaveTests" => self.tests = Panel::default(),
-            "stop" if self.tests.worker.is_some() => self.finish_test(true)?,
+            "stop" if self.tests.worker.is_some() => {
+                self.tests.worker.as_mut().unwrap().stop();
+                self.state.set("stopping", true)?;
+            }
             "stop" => self.finish("Stopped")?,
             "run" | "check" | "console" => {
                 self.finish("")?;

@@ -659,7 +659,8 @@ pub fn hash_input(
     hash_until(path, label, limit, || false)
 }
 
-fn hash_until(
+/// Like `hash_input`, checking for cancellation before each block.
+pub fn hash_until(
     path: &Path,
     label: impl fmt::Display,
     limit: usize,

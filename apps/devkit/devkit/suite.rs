@@ -301,12 +301,21 @@ struct Specification {
     plans: BTreeMap<String, Result<String, String>>,
 }
 
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), Error> {
+    if cancel.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+        return Err(Error::Stage("Cancelled".into()));
+    }
+    Ok(())
+}
+
 fn specification(
     project: &Path,
     selected: Option<&str>,
     capture: bool,
     limit: Option<SourceLimits>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Specification, Error> {
+    check_cancel(cancel)?;
     let limits = limit.unwrap_or_else(|| usize::MAX.into());
     let document_bytes = limits.input_bytes.min(INPUT_BYTES);
     let suite_bytes = cartridge::export::import_memory().unwrap_or(INPUT_BYTES);
@@ -323,6 +332,7 @@ fn specification(
     let mut names = BTreeSet::new();
     let mut plans = BTreeMap::new();
     for (index, Object(case)) in suite.scenarios.iter().enumerate() {
+        check_cancel(cancel)?;
         let invalid = |rule: &str| Error::Stage(format!("tests.json: scenarios[{index}]: {rule}"));
         launch::check_name(&case.name, false).map_err(|rule| invalid(&format!("name: {rule}")))?;
         if !names.insert(case.name.as_str()) {
@@ -401,6 +411,7 @@ fn specification(
         // bytes or making a picture error block CPU-only play.
         if limit.is_some() || selected.is_none_or(|name| name == case.name) {
             for file in case.plans(capture || limit.is_some()) {
+                check_cancel(cancel)?;
                 let plan = plans.entry(file.clone()).or_insert_with(|| {
                     input(project, file, document_bytes)
                         .map(|bytes| hash(&bytes))
@@ -457,7 +468,7 @@ pub(super) fn validate(
     checks: Option<&cartridge::export::DeclarationsCheck>,
     session: Option<&ax_core::game::Context>,
 ) -> Result<(), Error> {
-    let Specification { suite, plans, .. } = specification(project, None, true, None)?;
+    let Specification { suite, plans, .. } = specification(project, None, true, None, None)?;
     if let Some(checks) = checks {
         schema(&suite, checks.actions.as_ref())?;
     }
@@ -491,8 +502,9 @@ pub fn open(
     project: &Path,
     selected: Option<&str>,
     capture: bool,
-    limit: Option<SourceLimits>,
+    editor: Option<(SourceLimits, Arc<AtomicBool>)>,
 ) -> Result<Tests, Error> {
+    let (limit, cancel) = editor.unzip();
     // Workshop supplies its canonical grant; CLI also accepts relative folders.
     let root = if limit.is_some() {
         project.to_owned()
@@ -503,8 +515,10 @@ pub fn open(
     };
     let project = root.as_path();
     let limits = limit.unwrap_or_else(|| usize::MAX.into());
-    let Specification { suite, spec, plans } = specification(project, selected, capture, limit)?;
-    let (build, sources) = Inputs::compile(project, limits).map_err(Error::Build)?;
+    let Specification { suite, spec, plans } =
+        specification(project, selected, capture, limit, cancel.as_deref())?;
+    let (build, sources) =
+        Inputs::compile_with_cancel(project, limits, cancel).map_err(Error::Build)?;
     let schema = schema(&suite, build.actions())?;
     Ok(Tests {
         suite,
@@ -563,13 +577,30 @@ impl Tests {
         self.suite.scenarios.iter().map(|Object(c)| c.name.as_str())
     }
 
-    fn verify(&self) -> Result<(), Error> {
+    pub fn verify_reload(&self, cancel: &AtomicBool) -> Result<(), Error> {
+        self.verify(cancel)?;
+        // Reload pins every case, even pictures which are optional for CPU-only runs.
+        // Missing picture plans stay deferred errors until capture.
+        for (file, expected) in &self.plans {
+            check_cancel(Some(cancel))?;
+            if expected.is_ok() {
+                self.plan(file)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify(&self, cancel: &AtomicBool) -> Result<(), Error> {
         self.sources
-            .verify(&self.root, self.limit)
+            .verify_with_cancel(&self.root, self.limit, Some(cancel))
             .map_err(|e| Error::Stage(format!("{e}. Reload tests.")))?;
-        let (size, actual) =
-            cartridge::export::hash_input(&self.root.join("tests.json"), "tests.json", self.spec.0)
-                .map_err(Error::Stage)?;
+        let (size, actual) = cartridge::export::hash_until(
+            &self.root.join("tests.json"),
+            "tests.json",
+            self.spec.0,
+            || cancel.load(Ordering::Relaxed),
+        )
+        .map_err(Error::Stage)?;
         if size != self.spec.0 as u64 || format!("{actual:x}") != self.spec.1 {
             return Err(Error::Stage("tests.json changed. Reload tests.".into()));
         }
@@ -627,13 +658,14 @@ pub fn run(
 
 impl Run {
     pub fn verify_inputs(&self, tests: &Tests) -> Result<(), Error> {
-        tests.verify()?;
+        tests.verify(&self.cancel)?;
         let mut seen = BTreeSet::new();
         for Object(case) in &tests.suite.scenarios {
             if self.selection.as_ref().is_some_and(|n| *n != case.name) {
                 continue;
             }
             for file in case.plans(self.capture) {
+                self.check_cancel()?;
                 if seen.insert(file) {
                     tests.plan(file)?;
                 }
@@ -750,10 +782,7 @@ impl Run {
     }
 
     fn check_cancel(&self) -> Result<(), Error> {
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(Error::Stage("Cancelled".into()));
-        }
-        Ok(())
+        check_cancel(Some(&self.cancel))
     }
 }
 
