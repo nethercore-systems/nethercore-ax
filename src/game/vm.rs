@@ -232,7 +232,11 @@ impl Vm {
                 catalog_work += model.clip_count;
             }
         }
-        let (wrapper, guest) = super::compile::compile(source)?;
+        let super::compile::Chunks {
+            wrapper,
+            guest,
+            reads,
+        } = super::compile::compile(source)?;
         // Prepare immutable presentation metadata outside the guest. The
         // catalog grant bounds total clip keys before allocation. Scans
         // of admitted nodes and channels are bounded by resident bytes.
@@ -261,11 +265,11 @@ impl Vm {
             })
             .collect();
         let groups = || {
-            rom.into_iter()
-                .flat_map(|r| r.models())
-                .filter(|m| m.rig.is_none())
+            assets().filter_map(|(_, mesh, model)| {
+                model.filter(|m| m.rig.is_none()).map(|m| (mesh.id, m))
+            })
         };
-        let bindings: Vec<_> = groups().map(|m| m.bindings()).collect();
+        let bindings: Vec<_> = groups().map(|(_, m)| m.bindings()).collect();
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
         if diagnostics.is_some() {
             arena.loading.set(Some(Default::default()));
@@ -302,7 +306,7 @@ impl Vm {
             }
         }
         let hierarchies =
-            models::prepare(&mut vm, groups(), skins(), nodes).inspect_err(report_load)?;
+            models::prepare(&mut vm, groups(), skins(), nodes, &reads).inspect_err(report_load)?;
         let mut missing = None;
         vm.run("load", load_work as u32, |l| unsafe {
             ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);

@@ -1,6 +1,7 @@
 // Linked against the parser already built by mlua-sys. No Luau objects cross the ABI.
 #include "Luau/Parser.h"
 #include <climits>
+#include <cstring>
 #include <string_view>
 #include <vector>
 
@@ -10,6 +11,22 @@ using namespace Luau;
 struct Policy : AstVisitor {
     unsigned line = 0;
     const char* reason = nullptr;
+
+    // Game exposes ax only as a frozen global. Account for every spelling
+    // in the lexer as well, so an unvisited expression or ambiguous use
+    // retains every hierarchy. The optional output starts with a NUL,
+    // followed by NUL-terminated, parser-decoded literal IDs.
+    char* reads = nullptr;
+    size_t capacity = 0, used = 0;
+    size_t tokens = 0, direct = 0;
+    AstExprGlobal* fieldBase = nullptr;
+
+    bool visit(AstExprIndexName* field) override {
+        auto base = field->expr->as<AstExprGlobal>();
+        if (base && base->name == "ax" && field->op == '.' && field->index != "nodes")
+            fieldBase = base;
+        return true;
+    }
 
     bool reject(Location location, const char* message) {
         if (!line || location.begin.line + 1 < line) {
@@ -30,6 +47,21 @@ struct Policy : AstVisitor {
             else
                 arg.typePack->visit(this);
         }
+        // Only this exact callee can consume a nodes field. The visitor
+        // reaches its global base before any argument, even for nested calls.
+        auto field = call->func->as<AstExprIndexName>();
+        auto base = field ? field->expr->as<AstExprGlobal>() : nullptr;
+        if (reads && base && base->name == "ax" && field->index == "nodes" &&
+            !call->self && call->args.size == 1) {
+            auto id = call->args.data[0]->as<AstExprConstantString>();
+            if (id && id->value.size && id->value.size < capacity - used &&
+                !std::memchr(id->value.data, 0, id->value.size)) {
+                std::memcpy(reads + used, id->value.data, id->value.size);
+                used += id->value.size;
+                reads[used++] = 0;
+                fieldBase = base;
+            }
+        }
         return true;
     }
     static constexpr auto reservedClass = "Game reserves the name class";
@@ -48,6 +80,12 @@ struct Policy : AstVisitor {
         return true;
     }
     bool visit(AstExprGlobal* node) override {
+        if (node->name == "ax") {
+            if (node != fieldBase)
+                reads = nullptr;
+            ++direct;
+            fieldBase = nullptr;
+        }
         if (node->name == "ipairs") {
             if (iterators.empty() || iterators.back() != node)
                 return reject(node->location, "Use ipairs directly in for i, value in ipairs(items) do");
@@ -70,11 +108,17 @@ struct Policy : AstVisitor {
 
 // Return 0 for admitted, positive for policy refusal, negative for parse failure.
 // A refusal points only to a static diagnostic, never a token or AST allocation.
-extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_t lines, unsigned* header, const char** reason) noexcept {
+extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_t lines, unsigned* header, const char** reason,
+                        char* reads, size_t* length) noexcept {
     try {
         Allocator allocator;
         AstNameTable names(allocator);
         Policy policy;
+        if (*length) {
+            policy.reads = reads;
+            policy.capacity = *length;
+            reads[policy.used++] = 0;
+        }
         // The AST doesn't visit every binding or attribute. Use upstream tokens for those.
         Lexer lexer(text, size, names);
         for (;;) {
@@ -85,6 +129,8 @@ extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_
                 comments[token.location.begin.line] = token.location.begin.column + 1;
             if (token.type == Lexeme::Name) {
                 std::string_view name(token.name);
+                if (name == "ax")
+                    ++policy.tokens;
                 if (name == "require" || name == "loadstring" || name == "loadfile" || name == "dofile")
                     policy.reject(token.location, "Game reserves require, loadstring, loadfile and dofile. Use --@import for project modules");
                 if (name == "class")
@@ -109,6 +155,7 @@ extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_
                 policy.reject(comment.location, "Game does not support --!optimize or --!native directives");
         }
         result.root->visit(&policy);
+        *length = policy.reads && policy.tokens == policy.direct ? policy.used : 0;
         *reason = policy.reason;
         return int(policy.line);
     } catch (...) {

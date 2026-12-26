@@ -553,7 +553,7 @@ Use `[models]` to keep the pivot and hierarchy even for one object. A rigid glTF
 ```luau
 -- Inside draw, using the track names from Winch.
 local crane = ax.record("left")
-local nodes = ax.nodes(crane.mesh)
+local nodes = ax.nodes("crane")
 local hook = nodes[nodes.index.Lower]
 local pose = ax.model(crane.mesh, crane.world, {
     clips = {
@@ -568,6 +568,8 @@ local pose = ax.model(crane.mesh, crane.world, {
 })
 local lamp = pose.Lamp
 ```
+
+For a fixed model, use a literal ID as in `ax.nodes("crane")`. AX can then keep unrelated rigid transforms out of the Game heap and rollback snapshots. A dynamic ID such as `ax.nodes(crane.mesh)` or an alias such as `local read = ax.nodes` can select any model, so AX prepares every hierarchy at load. Drawing a model or editing a named part works either way. Compare [load costs](console.md#load-cost) on a large scene.
 
 * `ax.nodes(id)` returns the same read-only hierarchy on every call for that ID. AX prepares the tables and name lookups during load, before the first module runs. Iterate from 1 to `nodes.count` in parent-first order. A node has `name`, a one-based `parent` or nil for a root, `primitives` and rest-local `translation`, `rotation`, `scale`. An unnamed static node has an empty name and no name lookup. An empty socket has zero primitives. Identify a node by its model and index. Each node has its own entry. Matching translations, rotations or scales can share a frozen vector, even across models. Resolve names again after reimport.
 * `ax.model(id, world)` uses the rest pose. For both `ax.model` and `ax.mesh`, supply a finite column-major 3×3 basis followed by finite XYZ translation. The basis must be invertible, including after composition with each node. The optional third argument applies clip times in seconds, clamped per channel. Two active clips targeting the same property of one node cause a draw error. Controls in `nodes` replace the sampled local properties before parent composition. Supply XYZ translation in metres, a unit XYZW quaternion or positive XYZ scale. Set `nodes.Freight.visible=false` to hide Freight and its descendants. Use `visible=false` at the top level to hide the whole placement, even if a child has `visible=true`. Use [`cast_shadow=false`](#light-a-view) to keep the model or subtree visible without casting shadows. Controls last one call.

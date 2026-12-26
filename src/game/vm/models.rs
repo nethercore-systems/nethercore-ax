@@ -34,9 +34,10 @@ unsafe fn vector(l: State, values: &[f32], frozen: bool) {
 // several models or end inside one. Only registry roots cross a GC boundary.
 pub(super) fn prepare<'a>(
     vm: &mut Vm,
-    models: impl Iterator<Item = Model<'a>>,
+    models: impl Iterator<Item = (&'a str, Model<'a>)>,
     skins: impl Iterator<Item = Skin<'a>>,
     count: usize,
+    reads: &[u8],
 ) -> Result<Vec<i32>, Fault> {
     const ROW: u32 = 14; // Ten TRS components, name, parent, primitive count and index.
     const BATCH: usize = (Game::BASE_WORK / ROW) as usize;
@@ -44,15 +45,23 @@ pub(super) fn prepare<'a>(
     let mut translations = HashMap::new();
     let mut rotations = HashMap::new();
     let mut scales = HashMap::new();
-    let rigid = models.flat_map(|m| {
+    // A rigid submission uses the ROM's prepared transforms and only needs
+    // the private name index for overrides. Duplicate rows into the GC and
+    // rollback arena only for potential ax.nodes reads. Skins always use
+    // their full hierarchy for pose sampling.
+    let ids: std::collections::BTreeSet<_> = reads.split(|&b| b == 0).collect();
+    let rigid = models.flat_map(|(id, m)| {
+        let full = reads.is_empty() || ids.contains(id.as_bytes());
         m.nodes()
             .enumerate()
-            .map(move |(i, n)| (m.node_count, i, n.name, n.parent, n.count, n.local))
+            .map(move |(i, n)| (full, m.node_count, i, n.name, n.parent, n.count, n.local))
     });
     let skinned = skins.flat_map(|s| {
         s.nodes()
             .enumerate()
-            .map(move |(i, (name, parent, local))| (s.joint_count(), i, name, parent, 0, local))
+            .map(move |(i, (name, parent, local))| {
+                (true, s.joint_count(), i, name, parent, 0, local)
+            })
     });
     let mut rows = rigid.chain(skinned);
     for start in (0..count).step_by(BATCH) {
@@ -65,14 +74,15 @@ pub(super) fn prepare<'a>(
             .map_err(|_| "insufficient host memory for model vectors")?;
         vm.run("load", ROW * len as u32, |l| unsafe {
             ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
-            for (at, (size, index, name, parent, parts, local)) in
+            for (at, (full, size, index, name, parent, parts, local)) in
                 rows.by_ref().take(len).enumerate()
             {
                 if index == 0 {
-                    ffi::lua_createtable(l, size as _, 2);
+                    let capacity = if full { size as i32 } else { 0 };
+                    ffi::lua_createtable(l, capacity, 2);
                     super::int_field(l, c"count", size as _);
                     tables.push(ffi::lua_ref(l, -1));
-                    ffi::lua_createtable(l, 0, size as _);
+                    ffi::lua_createtable(l, 0, capacity);
                     ffi::lua_pushvalue(l, -1);
                     ffi::lua_rawsetfield(l, -3, c"index".as_ptr());
                 } else if at == 0 {
@@ -92,19 +102,21 @@ pub(super) fn prepare<'a>(
                     }
                     ffi::lua_rawset(l, -3);
                 }
-                ffi::lua_createtable(l, 0, 6);
-                text(l, name);
-                ffi::lua_rawsetfield(l, -2, c"name".as_ptr());
-                if let Some(parent) = parent {
-                    super::int_field(l, c"parent", (parent + 1) as _);
+                if full {
+                    ffi::lua_createtable(l, 0, 6);
+                    text(l, name);
+                    ffi::lua_rawsetfield(l, -2, c"name".as_ptr());
+                    if let Some(parent) = parent {
+                        super::int_field(l, c"parent", (parent + 1) as _);
+                    }
+                    super::int_field(l, c"primitives", parts as _);
+                    let row = (*tables.last().unwrap(), (index + 1) as i32);
+                    rest_field(l, c"translation", local.translation, &mut translations, row);
+                    rest_field(l, c"rotation", local.rotation, &mut rotations, row);
+                    rest_field(l, c"scale", local.scale, &mut scales, row);
+                    ffi::lua_setreadonly(l, -1, 1);
+                    ffi::lua_rawseti(l, -3, (index + 1) as _);
                 }
-                super::int_field(l, c"primitives", parts as _);
-                let row = (*tables.last().unwrap(), (index + 1) as i32);
-                rest_field(l, c"translation", local.translation, &mut translations, row);
-                rest_field(l, c"rotation", local.rotation, &mut rotations, row);
-                rest_field(l, c"scale", local.scale, &mut scales, row);
-                ffi::lua_setreadonly(l, -1, 1);
-                ffi::lua_rawseti(l, -3, (index + 1) as _);
                 if index + 1 == size {
                     ffi::lua_setreadonly(l, -1, 1);
                     ffi::lua_setreadonly(l, -2, 1);

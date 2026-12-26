@@ -357,10 +357,65 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     );
 
     let entry = dock.join("main.luau");
+    let source = fs::read_to_string(&entry).unwrap();
+    // Only the entry's crane and a linked module's bay39 expose their rows.
+    // The remaining bays must still support poses and named controls. Make
+    // the first module read in update, including the corrected input.
+    fs::write(
+        dock.join("rig.luau"),
+        r#"--@module game 1
+return function() return ax.nodes("bay\x33\057") end"#,
+    )
+    .unwrap();
+    let selected = source
+        .replace(
+            "local function update()",
+            r#"local function update()
+    if ax.pressed(1, 1) then
+        local n = rig39()
+        assert(n == rig39() and n[n.index.Lamp].parent == n.index.Lower)
+    end"#,
+        )
+        .replace(
+            "    ax.canvas(320, 180)",
+            r#"    local w = ax.record("left").world
+    local a = ax.model("bay40", w, {visible=false, nodes={Reach={translation={0,0,2}}}})
+    local b = ax.model("crane", w, {visible=false, nodes={Reach={translation={0,0,2}}}})
+    for i=1,12 do assert(a.Reach[i] == b.Reach[i] and a.Lamp[i] == b.Lamp[i]) end
+    ax.canvas(320, 180)"#,
+        );
+    fs::write(&entry, format!("--@import rig39 rig\n{selected}")).unwrap();
+    fs::remove_file(c.cwd.join("game.axrom")).unwrap();
+    devkit(["export", "dock", "game.axrom"]);
+    c.put("move.json", SCHEMA.replace("move", "drop"));
+    c.put("both.bin", script(b"..P.H.R."));
+    let before = c.run("selected", "4", &format!("{BOTH} --check-draw"), 0);
+    assert_eq!(before["limits"]["load"]["model_nodes"], 720);
+    let record = |name: &str, remote: Value, arrivals: Value| -> Value {
+        c.put(
+            "plan.json",
+            json!({"version":1,"remote":remote,"arrivals":arrivals,
+                   "watches":[["drops",1]],"checks":[[0,[0]],[1,[2]],[3,[2]]]})
+            .to_string(),
+        );
+        c.invoke(name, "4", &format!("{BOTH} --record plan.json"), 0);
+        serde_json::from_slice(&fs::read(c.cwd.join(name).join("report.json")).unwrap()).unwrap()
+    };
+    let straight = record("straight", Value::Null, json!([]));
+    let corrected = record("corrected", json!(1), json!([0, 4, 4, 4]));
+    assert_eq!(straight["restores"], 0);
+    assert_eq!(corrected["resimulated"], 2);
+    assert_eq!(straight["trace_sha256"], corrected["trace_sha256"]);
+    assert_eq!(
+        corrected["identity"]["inputs_sha256"],
+        before["identity"]["inputs_sha256"]
+    );
+
     let check = r#"local crane = ax.nodes("crane")
+    local read = ax.nodes
     for i=2,40 do
         local n = ax.nodes("bay"..i)
-        assert(n == ax.nodes("bay"..i) and n ~= crane)
+        assert(n == read("bay"..i) and n ~= crane)
         local lamp = n[n.index.Lamp]
         assert(lamp.parent == n.index.Lower and lamp ~= crane[crane.index.Lamp])
         assert(lamp.translation == crane[crane.index.Lamp].translation)
@@ -369,7 +424,6 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
         assert(n[n.index.Stem].scale == crane[crane.index.Stem].scale)
     end
 "#;
-    let source = fs::read_to_string(&entry).unwrap();
     // Draw a later model several ways. A reflected, nonuniform basis makes
     // reassociating parent multiplications visible in the final transforms.
     let placements = r#"    local w = {0.12,0,-1.75, 0,0.7,0, -0.9,0,-0.08, 3.1,0,-12.2}
@@ -417,6 +471,11 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     let loaded = &c.run("roster", "1", "--neutral", 0)["limits"]["load"];
     assert_eq!(loaded["model_nodes"], 720);
     let luau = loaded["luau_bytes"].as_u64().unwrap();
+    let selected_bytes = before["limits"]["load"]["luau_bytes"].as_u64().unwrap();
+    assert!(
+        selected_bytes + 100_000 < luau,
+        "{selected_bytes} vs {luau}"
+    );
     assert!(luau > 0 && loaded["heap_peak_bytes"].as_u64().unwrap() > luau);
     assert!(loaded.get("refusal").is_none());
     slot.read_rom(
