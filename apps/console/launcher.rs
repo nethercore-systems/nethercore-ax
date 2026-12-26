@@ -487,7 +487,7 @@ impl<'a> Launcher<'a> {
                     .take(if self.selected.is_none() { 6 } else { 0 });
                 #[cfg(windows)]
                 {
-                    self.bindings.view(lua, &lobby)?;
+                    self.bindings.view(lua, &lobby, self.slot.installed())?;
                     self.video.view(&lobby)?;
                     lobby.set("save", self.library.is_some())?;
                     lobby.set("libraryWarning", self.library_warning)?;

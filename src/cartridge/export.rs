@@ -1687,7 +1687,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             for (name, kind) in schema.declarations() {
                 let Some(item) = table.get(name.as_ref()) else {
                     bytes.extend(0u32.to_le_bytes());
-                    hints.push((ButtonDefaults::default(), ""));
+                    hints.push(ButtonDefaults::default());
                     continue;
                 };
                 let issue = |reason: &str| {
@@ -1722,16 +1722,16 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 );
                 let defaults = ButtonDefaults::parse(key, mouse, pad).map_err(issue)?;
                 defaults
-                    .check(*kind, vectors, hints.iter().map(|h| h.0))
+                    .check(*kind, vectors, hints.iter().copied())
                     .map_err(issue)?;
                 let data = bitcode::encode(&(key, mouse, pad, text));
                 let length =
                     u32::try_from(data.len()).map_err(|_| issue("record too large for ROM"))?;
                 bytes.extend(length.to_le_bytes());
                 bytes.extend(data);
-                hints.push((defaults, text));
+                hints.push(defaults);
             }
-            schema.set_controls(&hints);
+            schema.set_controls(hints.into_iter());
         }
     }
     // The editor's test session is private. Only explicit game defaults ship.

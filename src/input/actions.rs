@@ -42,7 +42,7 @@ pub struct Action<'a> {
 pub struct ActionSchema {
     declarations: Vec<(Box<str>, ActionKind)>,
     counts: [usize; 4],
-    controls: Arc<[(ButtonDefaults, Box<str>)]>,
+    controls: Arc<[ButtonDefaults]>,
 }
 
 impl PartialEq for ActionSchema {
@@ -142,12 +142,9 @@ impl ActionSchema {
         &self.declarations
     }
 
-    pub(crate) fn set_controls(&mut self, rows: &[(ButtonDefaults, &str)]) {
-        debug_assert_eq!(rows.len(), self.declarations.len());
-        self.controls = rows
-            .iter()
-            .map(|&(defaults, text)| (defaults, text.into()))
-            .collect();
+    pub(crate) fn set_controls(&mut self, rows: impl Iterator<Item = ButtonDefaults>) {
+        self.controls = rows.collect();
+        debug_assert_eq!(self.controls.len(), self.declarations.len());
     }
 
     pub(crate) fn has_controls(&self) -> bool {
@@ -160,14 +157,7 @@ impl ActionSchema {
             .iter()
             .enumerate()
             .filter(|(_, (_, k))| *k == ActionKind::Button)
-            .map(|(i, _)| self.controls.get(i).map(|r| r.0).unwrap_or_default())
-    }
-
-    pub fn description(&self, row: usize) -> Option<&str> {
-        self.controls
-            .get(row)
-            .map(|(_, t)| t.as_ref())
-            .filter(|s| !s.is_empty())
+            .map(|(i, _)| self.controls.get(i).copied().unwrap_or_default())
     }
 
     /// The ordered v1 companion to recorded tick bytes, for both live and authored runs.

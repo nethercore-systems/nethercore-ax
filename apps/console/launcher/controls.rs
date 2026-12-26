@@ -70,7 +70,7 @@ fn help_page(text: &str, offset: usize) -> (Vec<&str>, Option<usize>) {
 }
 
 impl Bindings {
-    pub fn view(&self, lua: &Lua, room: &Table) -> mlua::Result<()> {
+    pub fn view(&self, lua: &Lua, room: &Table, rom: Option<&super::Rom<'_>>) -> mlua::Result<()> {
         let Some(guide) = &self.guide else {
             return Ok(());
         };
@@ -91,7 +91,7 @@ impl Bindings {
             let row = lua.create_table()?;
             row.set("name", name.as_str())?;
             row.set("summary", summary.as_str())?;
-            if let Some(text) = layout.schema.description(i) {
+            if let Some(text) = rom.and_then(|r| r.action_description(i)) {
                 let offset = if guide.help.0 == i { guide.help.1 } else { 0 };
                 let (lines, next) = help_page(text, offset);
                 row.set("help", lines)?;
@@ -209,7 +209,11 @@ impl<'a> Launcher<'a> {
             "help" => {
                 let row = request.get("row").map_err(|_| invalid)?;
                 let offset = request.get("offset").map_err(|_| invalid)?;
-                let text = guide.layout.schema.description(row).ok_or(invalid)?;
+                let text = self
+                    .slot
+                    .installed()
+                    .and_then(|r| r.action_description(row))
+                    .ok_or(invalid)?;
                 if !text.is_char_boundary(offset) {
                     return Err(invalid);
                 }

@@ -470,6 +470,50 @@ fn cartridge_defaults_are_canonical_and_session_overrides_win() {
 }
 
 #[test]
+fn action_help_shares_manifest_storage_across_input_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    let help = "Block incoming shots. ".repeat(2048);
+    fs::write(root.path().join("main.luau"), ENTRY).unwrap();
+    fs::write(
+        root.path().join("ax.toml"),
+        format!(
+            "actions=[['block','button']]\n{PROJECT}[controls]\nblock={{description='{help}'}}\n"
+        ),
+    )
+    .unwrap();
+    let cart = build(root.path()).unwrap();
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(cart.bytes(), None).unwrap();
+    let rom = slot.installed().unwrap();
+    let manifest = u32::from_le_bytes(cart.bytes()[8..12].try_into().unwrap()) as usize;
+    let charged = manifest + rom.source().len();
+    let text = rom.action_description(0).unwrap();
+    assert_eq!(text, help);
+    assert_eq!(rom.action_description(1), None);
+    let inputs = [(); 2].map(|_| rom.actions().unwrap().unwrap());
+    for input in &inputs {
+        assert_eq!(
+            input.recording_json(),
+            cart.actions().unwrap().recording_json()
+        );
+    }
+    assert!(std::ptr::eq(rom.action_description(0).unwrap(), text));
+    assert_eq!(b.usage(Resident).live, charged);
+    assert_eq!(b.usage(Temporary).live, 0);
+    let mut bad = cart.bytes().to_vec();
+    bad[16 + manifest - 1] = 0xff;
+    assert!(slot.read_rom(&bad[..], None).is_err());
+    assert_eq!(
+        slot.installed().unwrap().action_description(0),
+        Some(help.as_str())
+    );
+    slot.unload();
+    assert_eq!(b.usage(Resident).live, 0);
+    assert_eq!(inputs[0], inputs[1]);
+}
+
+#[test]
 fn display_title_does_not_supply_actions() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();

@@ -24,6 +24,8 @@ const MAX_MANIFEST: usize = 9 + MAX_MODES * (MAX_ID_BYTES + 2 + MAX_LAYOUTS * (2
 const MAX_ACTION_BYTES: usize = 1 + ActionSchema::MAX_ACTIONS * (ActionSchema::MAX_NAME + 2);
 type Actions<'a> = [Action<'a>; ActionSchema::MAX_ACTIONS];
 type Hints<'a> = [(ButtonDefaults, &'a str); ActionSchema::MAX_ACTIONS];
+// Validated UTF-8 offsets into the resident manifest. No action text in input sessions.
+type Descriptions = [std::ops::Range<u32>; ActionSchema::MAX_ACTIONS];
 type Prefix = (u16, u16, u8, u16, u16);
 // One mode view, the session's three slot arrays and the largest singleton decoder.
 // No collection decoder, set, or scratch proportional to a wire count.
@@ -32,6 +34,9 @@ fn scratch() -> usize {
         + 3 * MAX_SLOTS
         + size_of::<<Prefix as bitcode::Decode>::Decoder>()
             .max(size_of::<<(&str, u8) as bitcode::Decode>::Decoder>())
+            .max(size_of::<
+                <(&str, &str, &str, &str) as bitcode::Decode>::Decoder,
+            >())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -198,6 +203,7 @@ pub struct Rom<'a> {
     _scene_charge: Reservation<'a>,
     modes_end: usize,
     declarations_end: usize,
+    descriptions: Descriptions,
     title_start: usize,
     schema: u16,
     source: String,
@@ -623,6 +629,16 @@ impl Rom<'_> {
         self.modes_end != self.declarations_end
     }
 
+    /// Display help is borrowed from the cartridge, independent of session bindings.
+    pub fn action_description(&self, row: usize) -> Option<&str> {
+        let range = self.descriptions.get(row)?;
+        if range.is_empty() {
+            return None;
+        }
+        let bytes = &self.manifest[range.start as usize..range.end as usize];
+        Some(std::str::from_utf8(bytes).expect("validated control description"))
+    }
+
     /// The returned schema belongs to the input session, not the installation.
     pub fn actions(&self) -> Result<Option<ActionSchema>, RomError> {
         if !self.has_actions() {
@@ -640,7 +656,7 @@ impl Rom<'_> {
             |rows, hints| {
                 let mut schema = ActionSchema::new(rows)?;
                 if !hints.is_empty() {
-                    schema.set_controls(hints);
+                    schema.set_controls(hints.iter().map(|h| h.0));
                 }
                 Ok(schema)
             },
@@ -733,6 +749,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 duration,
                 modes_end,
                 declarations_end,
+                descriptions,
                 title_start,
             } = check_manifest(manifest, schema, session, budgets)?;
             let start = HEADER + manifest.len() + if expanded.is_some() { 4 } else { 0 };
@@ -1181,6 +1198,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 manifest: declarations,
                 modes_end,
                 declarations_end,
+                descriptions,
                 schema,
                 title_start,
                 source: String::from_utf8(text)
@@ -1480,6 +1498,7 @@ pub(super) struct ManifestIndex {
     duration: Option<Duration>,
     modes_end: usize,
     declarations_end: usize,
+    descriptions: Descriptions,
     title_start: usize,
 }
 
@@ -1498,9 +1517,17 @@ pub(super) fn check_manifest(
         }
     })?;
     let flags = schema - 1;
+    let mut descriptions = [const { 0..0 }; ActionSchema::MAX_ACTIONS];
     let declarations_end = if flags & 1 != 0 {
-        read_actions(manifest, modes_end, schema, budgets, |rows, _| {
-            ActionSchema::validate(rows)
+        read_actions(manifest, modes_end, schema, budgets, |rows, hints| {
+            ActionSchema::validate(rows)?;
+            for (range, &(_, text)) in descriptions.iter_mut().zip(hints) {
+                if !text.is_empty() {
+                    let start = text.as_ptr().addr() - manifest.as_ptr().addr();
+                    *range = start as u32..(start + text.len()) as u32;
+                }
+            }
+            Ok(())
         })?
         .1
     } else {
@@ -1540,6 +1567,7 @@ pub(super) fn check_manifest(
         duration,
         modes_end,
         declarations_end,
+        descriptions,
         title_start,
     })
 }
