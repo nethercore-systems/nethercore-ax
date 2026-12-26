@@ -170,6 +170,9 @@ impl<Id: Copy + Eq> Seats<Id> {
         if !(1..=ax_core::input::MAX_SLOTS).contains(&slots) {
             return Err(Failure::input("invalid_slots", "session.slots"));
         }
+        if slots > crate::input::local_limit(cart) {
+            return Err(crate::input::local_capacity());
+        }
         // A successful timed take must fit the same reader used for replay,
         // even when action names expand to JSON escape sequences.
         if ticks != 0 && cart.recording_json().len() > super::input::JSON_LIMIT {
@@ -179,6 +182,9 @@ impl<Id: Copy + Eq> Seats<Id> {
             return Err(Failure::host("binding_failed", "inputs"));
         }
         let layout = Layout::with_profile(cart, slots, profile);
+        if slots > crate::input::GAMEPADS && !(0..slots).any(|seat| layout.desktop(seat)) {
+            return Err(crate::input::local_capacity());
+        }
         let samplers = (0..slots)
             .map(|seat| {
                 ActionSampler::new(

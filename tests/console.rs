@@ -760,6 +760,52 @@ fn display_checks_require_a_valid_texture_size() {
 }
 
 #[test]
+fn large_matches_check_each_couch_and_preview_one() {
+    let mut c = Case::with_project(
+        "couches",
+        &PROJECT.replace("[2, 1, 1]", "[16]"),
+        r#"return {init=function() end, update=function() end, draw=function()
+            local v = ax.view("grid")
+            ax.rect(0,0,1,1,v.slot)
+        end}"#,
+    );
+    c.put(
+        "session.json",
+        &json!({"version":1,"mode":"pickup-duel","player_count":16,
+        "slots": (1..=16).collect::<Vec<_>>(), "teams": vec![();16],
+        "seed":2,"params":{},"starting_saves":vec![();16]})
+        .to_string(),
+    );
+    c.command = "run";
+    let smoke = c.run("first", "2", "--neutral --check-draw", 0);
+    assert_eq!(
+        smoke["limits"]["draw_breakdown"].as_array().unwrap().len(),
+        4
+    );
+    assert_eq!(
+        smoke["limits"]["draw_groups"],
+        json!([
+            {"slots": [1, 2, 3, 4], "views": 4},
+            {"slots": [5, 6, 7, 8], "views": 4},
+            {"slots": [9, 10, 11, 12], "views": 4},
+            {"slots": [13, 14, 15, 16], "views": 4}
+        ])
+    );
+    c.command = "draw";
+    for (out, args, slots) in [
+        ("here", "--neutral", [1, 2, 3, 4]),
+        ("mixed", "--neutral --local-slots 2,5,8,16", [2, 5, 8, 16]),
+    ] {
+        let report = c.run(out, "2", args, 0);
+        let views = report["views"].as_array().unwrap();
+        assert_eq!(views.len(), 4);
+        for (v, slot) in views.iter().zip(slots) {
+            assert_eq!(v["rects"][0][4], slot);
+        }
+    }
+}
+
+#[test]
 fn grid_uses_local_seat_order_and_whole_pixels() {
     let mut c = Case::with_project(
         "grid",

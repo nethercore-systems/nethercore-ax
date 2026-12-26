@@ -54,7 +54,7 @@ fn local_play_offers_only_the_player_counts_in_the_cartridge() {
     let project = dir.path();
     fs::write(
         project.join("ax.toml"),
-        "contract=1\nentry='main.luau'\nactions=[]\n[modes]\narena=[[2,1,1],[2],[4],[7],[8],[9],[10],[16]]\npractice=[[1]]\n",
+        "contract=1\nentry='main.luau'\nactions=[]\n[modes]\narena=[[2,1,1],[2],[4],[5],[7],[8],[9],[10],[16]]\npractice=[[1]]\n",
     )
     .unwrap();
     fs::write(project.join("main.luau"), START_GAME).unwrap();
@@ -68,8 +68,7 @@ fn local_play_offers_only_the_player_counts_in_the_cartridge() {
     assert!(!menu.shows("Seed") && !menu.shows("Network seats"));
     menu.click("counts", None);
     assert!(menu.shows("2 players") && !menu.shows("3 players"));
-    menu.click("next", None);
-    assert!(menu.shows("16 players"));
+    assert!(menu.shows("5 players") && !menu.shows("7 players"));
     assert!(!key(&mut menu, "Escape"));
     assert_eq!(menu.setup.as_ref().unwrap().0, original);
     menu.click("counts", None);
@@ -95,6 +94,22 @@ fn local_play_offers_only_the_player_counts_in_the_cartridge() {
     menu.click("2", None);
     assert_eq!(menu.setup.as_ref().unwrap().0.teams, [Some(1), Some(2)]);
     assert!(key(&mut menu, "Enter"));
+
+    menu.click("friends", None);
+    menu.click("settings", None);
+    menu.click("layouts", None);
+    menu.click("next", None);
+    assert!(menu.shows("16 players"));
+    menu.click("9", None);
+    menu.click("return", None);
+    menu.click("return", None);
+    assert!(menu.button("play").is_none());
+    assert!(menu.button("friends").is_some());
+    assert!(menu.shows("4 consoles"));
+    menu.click("counts", None);
+    menu.click("4", None);
+    assert_eq!(menu.slots(), 5);
+    assert!(menu.button("play").is_some() && menu.shows("keyboard"));
 }
 
 #[test]
@@ -985,12 +1000,20 @@ fn choose_nonconsecutive_seats_before_inviting() {
             menu.session(&path).unwrap();
             menu.dispatch("reset", [-1.; 2]).unwrap();
             let mut old = menu.owners.clone();
+            if n == 16 {
+                assert_eq!(old, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
+                assert!(menu.button("play").is_none());
+            }
             if !invited {
                 menu.click("advanced", None);
             }
             menu.click("party", None);
             assert!(!menu.paint(&budgets).unwrap().0.is_empty());
             click(&mut menu, 32., 55.);
+            if n == 16 {
+                menu.click("3", None);
+                assert!(menu.button("apply").is_none() && menu.shows("Console 2"));
+            }
             menu.action("Escape", [-1.; 2], |_| unreachable!()).unwrap();
             assert_eq!(menu.owners, old);
             menu.click("party", None);
@@ -1002,8 +1025,8 @@ fn choose_nonconsecutive_seats_before_inviting() {
                 if n == 16 { 188. } else { 77. },
             );
             click(&mut menu, 32., 213.);
-            old[1] ^= 1;
-            old[last - 1] ^= 1;
+            old[1] = 1;
+            old[last - 1] = 0;
             assert_eq!(menu.owners, old);
             assert!(menu.shows("Network seats"));
             if !invited {

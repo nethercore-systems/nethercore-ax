@@ -201,11 +201,9 @@ impl Launcher<'_> {
         let Some(capture) = &mut guide.listening else {
             return false;
         };
-        let index = guide
-            .layout
-            .pad_order()
-            .position(|i| i == guide.seat)
-            .unwrap();
+        let Some(index) = guide.layout.pad_order().position(|i| i == guide.seat) else {
+            return false;
+        };
         let Some(control) = capture.pad.poll(index as u32) else {
             return false;
         };

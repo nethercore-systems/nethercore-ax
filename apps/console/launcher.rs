@@ -408,8 +408,7 @@ impl<'a> Launcher<'a> {
         if self.setup.is_none() {
             self.bindings.profile = self.load_profile(&self.digest, &schema);
         }
-        #[cfg(not(windows))]
-        let _ = schema;
+        let local_limit = input::local_limit(&schema);
         let ctx = self
             .slot
             .installed()
@@ -422,8 +421,9 @@ impl<'a> Launcher<'a> {
                 let info = lua.create_table()?;
                 info.set("game", settings::view(lua, &ctx)?)?;
                 info.set("custom", preset.is_none())?;
+                info.set("localLimit", local_limit)?;
                 if let Some(p) = &preset {
-                    p.show(&info)?;
+                    p.show(&info, local_limit)?;
                 }
                 #[cfg(windows)]
                 {
@@ -434,9 +434,8 @@ impl<'a> Launcher<'a> {
             .map_err(|_| "Cannot show session controls.")?;
         let slots = ctx.teams.len();
         if slots != self.slots() {
-            self.owners = (0..slots)
-                .map(|i| u8::from(i >= slots.div_ceil(2)))
-                .collect();
+            let consoles = slots.div_ceil(input::GAMEPADS).max(2);
+            self.owners = (0..slots).map(|i| (i * consoles / slots) as u8).collect();
             #[cfg(windows)]
             {
                 // Either end can retry an existing desktop invitation after a mismatch.
@@ -628,7 +627,7 @@ impl<'a> Launcher<'a> {
                     .vm
                     .run(|_| seats.sequence_values().collect::<mlua::Result<Vec<u8>>>())
                     .map_err(|_| SystemFailure)?;
-                if !super::direct::valid_owners(&owners, self.slots())
+                if !super::direct::valid_owners(&owners, self.slots(), input::MAX_LOCAL)
                     || (self.owner != 0 && owners.iter().max() != self.owners.iter().max())
                 {
                     return Err(SystemFailure);
@@ -1022,6 +1021,7 @@ impl<'a> Launcher<'a> {
 #[cfg(windows)]
 pub(super) fn play_message(e: &super::Failure) -> &'static str {
     match e.reason {
+        "local_capacity" => "Check controls. One player needs keys or mouse.",
         "frame_memory" => "Scene exceeds the game's graphics memory limit.",
         "bitmap_staging" | "target_memory" => "Not enough display memory. Try a smaller window.",
         _ => "Game stopped. Check cartridge and display settings.",
@@ -1051,6 +1051,7 @@ fn peer_message(e: &super::Failure) -> &'static str {
             "params" => "Parameters differ. Choose matching sessions.",
             _ => "Match recording lengths and delay ticks.",
         },
+        "local_capacity" => "Too many players here. Try more Consoles.",
         "peer_admission" => "Check the cartridge and session.",
         "late_range" => "Leave a tick after the delayed input.",
         "peer_timeout" | "peer_io" | "peer_disconnected" | "window_closed" => {

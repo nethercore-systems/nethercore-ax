@@ -99,6 +99,12 @@ fn game_diagnostic(
         && let Some(views) = report["limits"]["draw_breakdown"].as_array()
         && views.last().is_some_and(|v| v["complete"] == false)
     {
+        if let Some(groups) = report["limits"]["draw_groups"].as_array()
+            && groups.len() > 1
+            && let Some(slots) = groups.last()?["slots"].as_array()
+        {
+            at.push_str(&format!(", slots {}-{}", slots.first()?, slots.last()?));
+        }
         at.push_str(&format!(", view {}", views.len()));
         // A disagreement between two layouts has no single source line.
         if report["game_line"].is_null() || detail.is_none() {
