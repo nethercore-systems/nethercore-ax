@@ -307,6 +307,16 @@ fn decision(profile: &str, path: &str) -> Value {
             "native byte length",
             "docs/core-vm.md #344",
         ),
+        "string.byte" | "string.sub" | "@meta.string.__index.byte" | "@meta.string.__index.sub"
+            if game =>
+        {
+            (
+                "modified",
+                "string",
+                "native byte ranges with checked signed index conversion",
+                "docs/core-vm.md #344",
+            )
+        }
         "tostring" if game => (
             "modified",
             "formatting",

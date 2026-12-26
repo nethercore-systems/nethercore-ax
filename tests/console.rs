@@ -1711,7 +1711,7 @@ fn profile_access() {
         ("pressed", "ax.pressed(1,1)"),
         ("released", "ax.released(1,1)"),
         ("readonly", "ax.session = error"),
-        ("method", "local suffix = ('abc'):sub(2)"),
+        ("method", "local repeat_text = ('abc'):rep(2)"),
         ("frozen-string", "rawset(string, 'len', error)"),
         ("frozen-table", "table.clone = error"),
         ("length-type", "local n = string.len({})"),

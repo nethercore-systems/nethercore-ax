@@ -66,6 +66,21 @@ local function format(pattern, ...)
     return string.format(pattern, ...)
 end
 
+-- Luau 748 casts both slice positions to signed int before clipping.
+-- Keep native defaults and coercion, including fractions that truncate in range.
+local function byte_index(v)
+    if v == nil then return nil end
+    local n = tonumber(v)
+    assert(n and n > -2147483649 and n < 2147483648, "expected a signed 32-bit string index")
+    return n
+end
+
+local function slice(op)
+    return function(s, first, last)
+        return op(s, byte_index(first), byte_index(last))
+    end
+end
+
 local function unary(op)
     return function(v) return op(word(v)) end
 end
@@ -829,7 +844,9 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
     env.math, env.bit32 = numbers, bits
     env.table = table.freeze({clone = table.clone, pack = table.pack})
     env.tostring = scalar_text
-    env.string = table.freeze({len = string.len, format = format})
+    env.string = table.freeze({
+        len = string.len, byte = slice(string.byte), sub = slice(string.sub), format = format,
+    })
     -- Primitive method lookup must use exactly the same grants as string.*.
     local methods = getmetatable("")
     methods.__index = env.string

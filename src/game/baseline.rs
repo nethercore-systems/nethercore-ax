@@ -198,7 +198,7 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
             lua_pushnil(l);
             while lua_next(l, -2) != 0 {
                 // Numbers are pinned by value in access.rs. Game guards
-                // conversion domains before calling these two native functions.
+                // conversion domains before calling these native functions.
                 let guarded = game
                     && lua_type(l, -2) == LUA_TSTRING
                     && matches!(
@@ -206,7 +206,7 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
                             library.to_bytes(),
                             CStr::from_ptr(lua_tostring(l, -2)).to_bytes()
                         ),
-                        (b"math", b"random") | (b"string", b"format")
+                        (b"math", b"random") | (b"string", b"byte" | b"sub" | b"format")
                     );
                 if guarded {
                     same &= lua_type(l, -1) == LUA_TFUNCTION && lua_iscfunction(l, -1) == 0;
@@ -331,6 +331,8 @@ fn restore_replays_game_rng_not_document_state() {
             local a, b = random_u16(), math.random(0,65535)
             assert(fmt("%d:%d", a, b) == label(a)..":"..label(b))
             assert(fmt("%s", x) == x)
+            local middle = x:sub(2, -2)
+            assert(middle:len() == 524286 and string.byte(middle, -1) == 120)
             ax.finish_match({scores={a, b}})
         end}
     "#,
@@ -801,6 +803,14 @@ fn game_operations_match_the_linked_interpreter() {
     // Run the same operations in an unmodified, freshly seeded upstream state
     // and at Game entry. Never derive expected results from the AX environment.
     let cases = r#"
+        local raw = "A\0\255Z"
+        assert(raw.byte == string.byte and raw.sub == string.sub)
+        local lo, hi = raw:byte(2, 3)
+        assert(lo == 0 and hi == 255 and string.sub(raw, -3, -2) == "\0\255")
+        assert(raw:byte() == 65 and string.byte(raw, -1) == 90 and raw:sub(2, 1) == "")
+        assert(select('#', raw:byte(5)) == 0 and select('#', string.byte(raw, nil, -1)) == 4)
+        assert(string.byte(42, "2") == 50 and raw:sub(2.9, nil) == "\0\255Z")
+        assert(raw:sub(-2147483648.5, 2147483647.5) == raw and raw:byte(0, 1) == 65)
         local bytes = "Dü中\0X"
         assert(bytes.len == string.len and bytes:len() == 8 and string.len(bytes) == 8)
         assert(("\255\0\128"):len() == 3 and string.len("") == 0 and string.len(12345) == 5)
