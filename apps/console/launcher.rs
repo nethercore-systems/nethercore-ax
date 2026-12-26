@@ -21,6 +21,8 @@ pub struct SystemFailure;
 #[cfg(windows)]
 mod controls;
 #[cfg(windows)]
+pub(crate) use controls::playing::Playing;
+#[cfg(windows)]
 mod library;
 #[cfg(windows)]
 mod room;
@@ -40,6 +42,9 @@ const SOURCE: &str = concat!(
     "\nend)()\n",
     "local controls = (function()\n",
     include_str!("launcher/controls.luau"),
+    "\nend)()\n",
+    "local playing = (function()\n",
+    include_str!("launcher/playing.luau"),
     "\nend)()\n",
     include_str!("launcher.luau")
 );
@@ -210,7 +215,7 @@ impl Cartridge {
 
 pub struct Launcher<'a> {
     handler: Function,
-    vm: HostVm,
+    vm: std::rc::Rc<HostVm>,
     slot: CartridgeSlot<'a, Rom<'a>>,
     recent: Vec<Cartridge>,
     managing: bool,
@@ -267,7 +272,7 @@ impl<'a> Launcher<'a> {
         let (owner, invitation) = super::direct::Invitation::guest().unwrap_or_default();
         Ok(Self {
             handler,
-            vm,
+            vm: std::rc::Rc::new(vm),
             slot: CartridgeSlot::new(budgets),
             recent: vec![],
             managing: false,
@@ -487,7 +492,8 @@ impl<'a> Launcher<'a> {
                     .take(if self.selected.is_none() { 6 } else { 0 });
                 #[cfg(windows)]
                 {
-                    self.bindings.view(lua, &lobby, self.slot.installed())?;
+                    self.bindings
+                        .view(lua, &lobby, self.slot.installed().map(|r| &**r))?;
                     self.video.view(&lobby)?;
                     lobby.set("save", self.library.is_some())?;
                     lobby.set("libraryWarning", self.library_warning)?;
@@ -927,7 +933,11 @@ impl<'a> Launcher<'a> {
             order: &self.controls,
             profile,
         };
-        let player = crate::video::Player::new(controls, &self.video);
+        let player = self.player(
+            controls,
+            round.live_layout().map(|(digest, _, _)| *digest),
+            true,
+        );
         let (confirmed, result) = super::direct::window(events, self.budgets, wire, round, player);
         let result = result.map_err(|e| {
             if private
@@ -961,6 +971,12 @@ impl<'a> Launcher<'a> {
             let (game, schema) = self.start()?;
             if !run(self, game, schema)? {
                 return Ok(());
+            }
+            // F5 starts a fresh installation. Pick up edits made during play.
+            #[cfg(windows)]
+            {
+                let schema = self.schema()?;
+                self.bindings.profile = self.load_profile(&self.digest, &schema);
             }
         }
     }

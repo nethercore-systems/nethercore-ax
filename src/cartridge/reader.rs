@@ -167,6 +167,10 @@ pub struct SoundBank<'a> {
 
 /// An upload owns its decoded storage and the graphics reservation.
 pub struct Artwork {
+    // The System guide borrows description ranges after the inspection
+    // slot is consumed. Keep the single validated manifest with the display.
+    manifest: Vec<u8>,
+    descriptions: Descriptions,
     uploaded: bool,
     first: mesh::Entry,
     rest: Vec<mesh::Entry>,
@@ -194,7 +198,6 @@ pub struct Rom<'a> {
     stream_stored: usize,
     sample_stored: usize,
     sky_stored: usize,
-    manifest: Vec<u8>,
     model_stored: usize,
     scene: Vec<u8>,
     scene_stored: usize,
@@ -203,7 +206,6 @@ pub struct Rom<'a> {
     _scene_charge: Reservation<'a>,
     modes_end: usize,
     declarations_end: usize,
-    descriptions: Descriptions,
     title_start: usize,
     schema: u16,
     source: String,
@@ -357,6 +359,16 @@ impl<'a> Rom<'a> {
 }
 
 impl Artwork {
+    /// Display help stays independent of session bindings and Game state.
+    pub fn action_description(&self, row: usize) -> Option<&str> {
+        let range = self.descriptions.get(row)?;
+        if range.is_empty() {
+            return None;
+        }
+        let bytes = &self.manifest[range.start as usize..range.end as usize];
+        Some(std::str::from_utf8(bytes).expect("validated control description"))
+    }
+
     // A single primitive can inline its rig after the pixels. Isolate those
     // bytes before publishing VM pointers. Grouped rigs already live in the
     // model directory. Keep the original allocation if scratch is busy.
@@ -427,8 +439,13 @@ impl Artwork {
         self.sky_pixels = Vec::new();
         self.atlases = Vec::new();
         self.atlas_count = 0;
+        if self.descriptions.iter().all(|r| r.is_empty()) {
+            self.manifest = Vec::new();
+        }
         self._resident.shrink_to(
-            self.rest.capacity() * size_of::<mesh::Entry>() + self.sky_directory.capacity(),
+            self.rest.capacity() * size_of::<mesh::Entry>()
+                + self.sky_directory.capacity()
+                + self.manifest.len(),
         );
         // On the low-memory path an inline rig still points into this allocation.
         if let Some(storage) = std::rc::Rc::get_mut(&mut self.mesh) {
@@ -631,12 +648,7 @@ impl Rom<'_> {
 
     /// Display help is borrowed from the cartridge, independent of session bindings.
     pub fn action_description(&self, row: usize) -> Option<&str> {
-        let range = self.descriptions.get(row)?;
-        if range.is_empty() {
-            return None;
-        }
-        let bytes = &self.manifest[range.start as usize..range.end as usize];
-        Some(std::str::from_utf8(bytes).expect("validated control description"))
+        self.art.action_description(row)
     }
 
     /// The returned schema belongs to the input session, not the installation.
@@ -987,9 +999,11 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let audio_charge = budgets
                 .reserve(Pool::Resident, tracker_len + pcm_bytes)
                 .map_err(resident_error)?;
-            let art_charge = budgets.hold_resident(art_len).map_err(resident_error)?;
+            let art_charge = budgets
+                .hold_resident(art_len + manifest.len())
+                .map_err(resident_error)?;
             let resident = budgets
-                .reserve(Pool::Resident, manifest.len() + len)
+                .reserve(Pool::Resident, len)
                 .map_err(resident_error)?;
             let mesh_charge = budgets.hold_resident(mesh_len).map_err(resident_error)?;
             let atlases = decode_section(atlases, atlas_len, atlas_at)?;
@@ -1195,10 +1209,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 atlas_stored,
                 scene_work,
                 _scene_charge: scene_charge,
-                manifest: declarations,
                 modes_end,
                 declarations_end,
-                descriptions,
                 schema,
                 title_start,
                 source: String::from_utf8(text)
@@ -1215,6 +1227,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     _resident: audio_charge,
                 },
                 art: Artwork {
+                    manifest: declarations,
+                    descriptions,
                     uploaded: false,
                     first,
                     rest,

@@ -70,7 +70,7 @@ return function(s, guide, players, switch, line, rows, event, x, y)
             line(if row.button or row.help then i else nil, label, 47+(i-first)*22)
         end
         more(#guide.actions, 180)
-        if #players > 1 then half('assign', 'Assign controllers...', 180, true) end
+        if not s.playing and #players > 1 then half('assign', 'Assign controllers...', 180, true) end
         if guide.changed or guide.reclaims then half('defaults', 'Reset '..player..' controls...', 203, false) end
         half('return', 'Back', 203, true)
     end

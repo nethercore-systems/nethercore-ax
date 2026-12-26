@@ -75,9 +75,19 @@ struct Caption {
     counters: [(bool, usize); 2],
 }
 
+// The desktop filters new events with the latest layout immediately.
+// Each earlier layout still owns the unsampled ticks before its replacement.
+struct PreviousLayout {
+    layout: Layout,
+    until: u64,
+}
+
 pub struct Seats<Id = DeviceId> {
+    menu: bool,
+    profile: Profile,
     caption: Option<Caption>,
     layout: Layout,
+    previous: VecDeque<PreviousLayout>,
     pads: Vec<Pad>,
     apartment: Option<Apartment>,
     start_on_focus: bool,
@@ -191,7 +201,10 @@ impl<Id: Copy + Eq> Seats<Id> {
             })
             .collect::<Result<_>>()?;
         Ok(Self {
+            menu: false,
+            profile: profile.clone(),
             layout,
+            previous: VecDeque::new(),
             samplers,
             players: (0..slots).collect(),
             pads: (0..slots).map(|_| Pad::default()).collect(),
@@ -219,21 +232,111 @@ impl<Id: Copy + Eq> Seats<Id> {
     }
 
     fn room(&self) -> Result<()> {
-        if self.pending.len() + self.transfers.len() >= MAX_PENDING {
+        if self.pending.len() + self.transfers.len() + self.previous.len() >= MAX_PENDING {
             return Err(Failure::host("event_limit", "inputs").phase("update"));
         }
         Ok(())
     }
 
+    pub fn players(&self, slots: Option<&[u8]>) -> Vec<u8> {
+        self.players
+            .iter()
+            .map(|&i| slots.map_or(i as u8 + 1, |s| s[i]))
+            .collect()
+    }
+
+    pub fn schema(&self) -> &ActionSchema {
+        &self.layout.schema
+    }
+    pub fn shared_mouse(&self) -> bool {
+        self.shared.get()
+    }
+
+    pub fn assigned_pads(&self) -> Vec<Option<u32>> {
+        self.pads
+            .iter()
+            .map(|p| p.joined().then_some(p.number))
+            .collect()
+    }
+
+    pub fn enable_menu(&mut self) {
+        self.menu = true;
+    }
+    pub fn menu_hint(&self) -> &'static str {
+        if self.layout.keyboard(KeyCode::F1).is_some() {
+            "Ctrl+F1 Help & controls"
+        } else {
+            "F1 Help & controls"
+        }
+    }
+
+    // Treat System as a focus handoff. The same acquisition snapshots as
+    // alt-tab require a release before held keys, buttons or axes rearm.
+    pub fn open_menu(&mut self, ns: u64) -> Result<()> {
+        self.focus(ns, false, snapshot)
+    }
+
+    pub fn resume(&mut self, ns: u64, profile: &Profile) -> Result<bool> {
+        self.modifiers = SHORTCUTS.map(|(_, vk)| down(vk));
+        self.resume_with(ns, profile, snapshot)
+    }
+
+    fn resume_with(
+        &mut self,
+        ns: u64,
+        profile: &Profile,
+        state: impl FnOnce(&Layout) -> Snapshot,
+    ) -> Result<bool> {
+        let changed = profile != &self.profile;
+        if changed {
+            self.room()?;
+            let layout = Layout::for_play(&self.layout.schema, self.players.len(), profile)?;
+            if !self.layout.mouse_enabled() && layout.mouse_enabled() {
+                self.enabled[1] = true;
+            }
+            // Even a very short menu must not reinterpret an earlier tap
+            // in the same tick. Keep reacquisition and new events together.
+            if let Some(last) = self.pending.last() {
+                self.input_floor_ns = tick_deadline_ns(tick_at(last.ns, TICK_HZ) as u32);
+            } else if let Some(last) = self.live_frame.filter(|&f| f >= 0) {
+                self.input_floor_ns = tick_deadline_ns(last as u32);
+            }
+            self.previous.push_back(PreviousLayout {
+                layout: std::mem::replace(&mut self.layout, layout),
+                until: tick_at(ns.max(self.input_floor_ns), TICK_HZ),
+            });
+            self.profile = profile.clone();
+            self.caption = None;
+        }
+        self.focus(ns, true, state)?;
+        Ok(changed)
+    }
+
     // A paced peer can hold at the start while another catches up. Keep
     // queued events in source order at the next unsealed input boundary.
+    // Compact each layout separately: a tick can only have one mapping.
     pub fn realign(&mut self) {
         if let Some(last) = self.live_frame.filter(|&f| f >= 0) {
-            self.input_floor_ns = tick_deadline_ns(last as u32);
-            for event in &mut self.pending {
-                event.ns = self.input_floor_ns;
+            let mut frame = last as u64 + 1;
+            let mut events = self.pending.as_mut_slice();
+            let mut transfers = self.transfers.make_contiguous();
+            for previous in &mut self.previous {
+                let n = events.partition_point(|e| tick_at(e.ns, TICK_HZ) < previous.until);
+                let m = transfers.partition_point(|&tick| tick < previous.until);
+                for e in &mut events[..n] {
+                    e.ns = tick_deadline_ns(frame as u32 - 1);
+                }
+                transfers[..m].fill(frame);
+                events = &mut events[n..];
+                transfers = &mut transfers[m..];
+                frame += u64::from(n != 0 || m != 0);
+                previous.until = frame;
             }
-            self.transfers.make_contiguous().fill(last as u64 + 1);
+            self.input_floor_ns = tick_deadline_ns(frame as u32 - 1);
+            for e in events {
+                e.ns = self.input_floor_ns;
+            }
+            transfers.fill(frame);
         }
     }
 
@@ -449,7 +552,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         self.pointer
             .request(ax_core::game::MouseMode::requested(views));
         if self.focused && self.enabled[1] {
-            return self.pointer.present(window);
+            return self.pointer.present(window, self.menu);
         }
         None
     }
@@ -480,6 +583,18 @@ impl<Id: Copy + Eq> Seats<Id> {
         });
     }
 
+    fn rebind(&mut self, count: usize) -> std::result::Result<(), ax_core::input::DigitalError> {
+        let layout = self.previous.front().map_or(&self.layout, |p| &p.layout);
+        self.shared.set(self.shared.get() && layout.transfer);
+        for (seat, sampler) in self.samplers[..count].iter_mut().enumerate() {
+            sampler.rebind(
+                Some(pads::device(seat)),
+                &layout.bindings(seat, self.shared.get()),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn row(&mut self, frame: Frame) -> std::result::Result<&[Sample], GgrsError> {
         let width = self.samplers.len();
         let start = if self.live_frame.is_some() {
@@ -497,6 +612,16 @@ impl<Id: Copy + Eq> Seats<Id> {
             if let Some(last) = &mut self.live_frame {
                 *last = frame;
                 self.samples.clear();
+            }
+            // Retry never reaches this point. Change the samplers exactly
+            // once before the first row of the next layout, not at menu exit.
+            if self
+                .previous
+                .front()
+                .is_some_and(|p| p.until == frame as u64)
+            {
+                self.previous.pop_front();
+                self.rebind(width).map_err(invalid)?;
             }
             // All samplers advance across the same tick boundary.
             let mut consumed = 0;
@@ -526,14 +651,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             }
             if transfer {
                 self.shared.set(!self.shared.get());
-                for seat in 0..2 {
-                    self.samplers[seat]
-                        .rebind(
-                            Some(pads::device(seat)),
-                            &self.layout.bindings(seat, self.shared.get()),
-                        )
-                        .map_err(invalid)?;
-                }
+                self.rebind(2).map_err(invalid)?;
                 self.pending.insert(
                     0,
                     TimedDigitalEvent {
@@ -604,9 +722,9 @@ impl<Id: Copy + Eq> Seats<Id> {
         }
     }
 
-    // Unmodified F3/F4 still belong to the game if a player bound them.
+    // Unmodified F1/F3/F4 still belong to the game if a player bound them.
     // Modified keys already stay out of the raw action stream.
-    pub fn monitor_shortcut(&self, code: KeyCode) -> bool {
+    pub fn system_shortcut(&self, code: KeyCode) -> bool {
         self.monitor_key(code, down)
     }
 
@@ -678,6 +796,10 @@ impl<Id: Copy + Eq> Seats<Id> {
         if recorded {
             title.push_str("Recorded input");
         } else {
+            if self.menu {
+                title.push_str(self.menu_hint());
+                title.push_str(" | ");
+            }
             if !self.start_on_focus && !self.desktop_ready() {
                 title.push_str("F8: reconnect input | ");
             }
@@ -719,10 +841,12 @@ impl<Id: Copy + Eq> Seats<Id> {
         } else {
             ""
         };
-        let controls = if self.live_frame.is_some() {
-            "F5: Reset | Esc: Launcher | "
+        let controls = if self.menu {
+            format!("{} | F5: Reset | Esc: Launcher | ", self.menu_hint())
+        } else if self.live_frame.is_some() {
+            "F5: Reset | Esc: Launcher | ".to_owned()
         } else {
-            ""
+            String::new()
         };
         let keyboard = self.players[0] + 1;
         let second = self.players.get(1).map_or(2, |&i| i as u8 + 1);

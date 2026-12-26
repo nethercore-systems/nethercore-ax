@@ -151,6 +151,14 @@ impl Drop for Apartment {
 }
 
 impl<Id: Copy + Eq> Seats<Id> {
+    // Follow the joined device, even if another pad was unplugged and
+    // Windows renumbered the list while the menu was open.
+    pub fn capture_pad(&self, seat: usize, capture: &mut ButtonCapture) -> Option<super::Control> {
+        let pad = self.pads[seat].owner.as_ref()?;
+        let reading = pad.GetCurrentReading().ok()?;
+        capture.read(reading).map(super::Control::Pad)
+    }
+
     pub(super) fn pad_report(
         &mut self,
         ns: u64,

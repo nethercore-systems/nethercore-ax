@@ -934,6 +934,8 @@ pub(super) enum Inspection {
 
 pub(super) enum PeerFrame<'a> {
     #[cfg(windows)]
+    Labels(std::rc::Rc<dyn ax_core::game::BindingLabels>),
+    #[cfg(windows)]
     Controls(bool),
     Tick(&'a [Sample]),
     #[cfg(windows)]
@@ -1171,6 +1173,11 @@ fn play<'a>(
         let mut step = |request: PeerFrame<'_>| -> Result<_> {
             let (sample, controls) = match request {
                 PeerFrame::Tick(sample) => (Some(sample), None),
+                #[cfg(windows)]
+                PeerFrame::Labels(labels) => {
+                    game.set_binding_labels(labels);
+                    return Ok(None);
+                }
                 #[cfg(windows)]
                 PeerFrame::Controls(ready) => (None, Some(ready)),
                 #[cfg(windows)]

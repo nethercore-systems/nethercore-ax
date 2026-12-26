@@ -197,7 +197,7 @@ fn install<'a>(
     events: &mut EventLoop<()>,
     asset: &'a mut Artwork,
     budgets: &'a Budgets,
-    (seats, live): (Seats, crate::video::Live),
+    (mut seats, live): (Seats, crate::video::Live),
     offline: Option<Offline<'a>>,
     peer: Option<Peer<'_>>,
     mute: Option<crate::audio::Mute>,
@@ -216,6 +216,9 @@ fn install<'a>(
             artifacts: &mut artifacts,
         },
     );
+    if live.menu.is_some() {
+        seats.enable_menu();
+    }
     host.live = Some(live);
     host.mute = mute;
     host.offline = offline;

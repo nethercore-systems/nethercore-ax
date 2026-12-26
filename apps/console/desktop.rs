@@ -17,7 +17,7 @@ use winit::{
     dpi::LogicalSize,
     event::{MouseButton, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
-    keyboard::KeyCode,
+    keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
     platform::{
         modifier_supplement::KeyEventExtModifierSupplement, run_on_demand::EventLoopExtRunOnDemand,
     },
@@ -26,8 +26,33 @@ use winit::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-fn canvas([w, h]: [u32; 2]) -> Canvas {
+pub(crate) fn canvas([w, h]: [u32; 2]) -> Canvas {
     Canvas::new([0, 0, w.max(1), h.max(1)], Some([480, 270]))
+}
+
+// Windows can report an arrow as a physical keypad key. Both System
+// surfaces navigate by its logical meaning after physical binding capture.
+pub(crate) fn navigation(logical: &Key, physical: PhysicalKey) -> Option<&'static str> {
+    match (logical, physical) {
+        (Key::Named(NamedKey::ArrowDown), _) => Some("Down"),
+        (Key::Named(NamedKey::ArrowUp), _) => Some("Up"),
+        (_, PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter)) => Some("Enter"),
+        (_, PhysicalKey::Code(KeyCode::ArrowDown | KeyCode::Tab)) => Some("Down"),
+        (_, PhysicalKey::Code(KeyCode::ArrowUp)) => Some("Up"),
+        (_, PhysicalKey::Code(KeyCode::Escape)) => Some("Escape"),
+        _ => None,
+    }
+}
+
+#[test]
+fn system_arrows_take_precedence_over_keypad_digits() {
+    for (arrow, pad, digit, action) in [
+        (NamedKey::ArrowDown, KeyCode::Numpad2, "2", "Down"),
+        (NamedKey::ArrowUp, KeyCode::Numpad8, "8", "Up"),
+    ] {
+        assert_eq!(navigation(&Key::Named(arrow), pad.into()), Some(action));
+        assert_eq!(navigation(&Key::Character(digit.into()), pad.into()), None);
+    }
 }
 
 fn title(menu: &Launcher<'_>) -> String {
@@ -204,41 +229,8 @@ impl ApplicationHandler for Desktop<'_> {
             return;
         }
         #[cfg(windows)]
-        if self.menu.listening() {
-            match &event {
-                WindowEvent::Focused(false) => self.menu.cancel_binding(),
-                WindowEvent::KeyboardInput {
-                    event,
-                    is_synthetic: false,
-                    ..
-                } if idle.window.has_focus() && event.state.is_pressed() && !event.repeat => {
-                    use winit::keyboard::PhysicalKey::Code;
-                    match event.physical_key {
-                        Code(KeyCode::Escape) => self.menu.cancel_binding(),
-                        Code(KeyCode::Backspace) => self.menu.bind_button(None),
-                        key => {
-                            if let Code(code) = key
-                                && !crate::local::shortcut_held()
-                                && let Some(c) = crate::local::Control::keyboard(code)
-                            {
-                                self.menu.bind_button(Some(c));
-                            } else {
-                                self.menu.message = "Reserved or unsupported key. Choose another.";
-                            }
-                        }
-                    }
-                    return idle.window.request_redraw();
-                }
-                WindowEvent::MouseInput { button, state, .. }
-                    if state.is_pressed() && idle.window.has_focus() =>
-                {
-                    if let Some(c) = crate::local::pointer_button(*button) {
-                        self.menu.bind_button(Some(c));
-                    }
-                    return idle.window.request_redraw();
-                }
-                _ => {}
-            }
+        if self.menu.capture_binding(&event, idle.window.has_focus()) {
+            return idle.window.request_redraw();
         }
         let action = match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => return events.exit(),
@@ -273,15 +265,10 @@ impl ApplicationHandler for Desktop<'_> {
                 is_synthetic: false,
                 ..
             } if idle.window.has_focus() && event.state.is_pressed() && !event.repeat => {
-                use winit::keyboard::{Key, NamedKey};
-                match event.physical_key {
-                    _ if event.logical_key == Key::Named(NamedKey::ArrowDown) => "Down",
-                    _ if event.logical_key == Key::Named(NamedKey::ArrowUp) => "Up",
-                    winit::keyboard::PhysicalKey::Code(code) => match code {
-                        KeyCode::Enter | KeyCode::NumpadEnter => "Enter",
-                        KeyCode::ArrowDown | KeyCode::Tab => "Down",
-                        KeyCode::ArrowUp => "Up",
-                        KeyCode::Escape => "Escape",
+                if let Some(action) = navigation(&event.logical_key, event.physical_key) {
+                    action
+                } else if let PhysicalKey::Code(code) = event.physical_key {
+                    match code {
                         KeyCode::Backspace => "Backspace",
                         _ if event.text_with_all_modifiers() == Some("\x16") => "Paste",
                         _ if event
@@ -302,8 +289,9 @@ impl ApplicationHandler for Desktop<'_> {
                         KeyCode::Digit8 | KeyCode::Numpad8 => "8",
                         KeyCode::Digit9 | KeyCode::Numpad9 => "9",
                         _ => return,
-                    },
-                    _ => return,
+                    }
+                } else {
+                    return;
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -497,7 +485,7 @@ fn run(path: Option<PathBuf>) -> Result<()> {
                     game,
                     schema,
                     menu.slots(),
-                    crate::video::Player::new(menu.local_controls(), &menu.video),
+                    menu.local_player(),
                 )
                 .map_err(|e| crate::launcher::play_message(&e))
             }

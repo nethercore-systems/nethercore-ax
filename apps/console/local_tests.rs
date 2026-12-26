@@ -319,6 +319,188 @@ fn device_order_is_local_and_a_retry_keeps_the_sealed_row() {
 }
 
 #[test]
+fn stalled_menu_edit_keeps_the_old_tap_and_release_boundary() {
+    for held in [false, true] {
+        let mut s = armed(false);
+        s.live_frame = Some(-1);
+        if held {
+            s.device(0, 1, key(Pressed)).unwrap();
+        }
+        let sealed = pair(&mut s, 0);
+        if !held {
+            s.device(at(1), 1, key(Pressed)).unwrap();
+            s.device(at(1) + 1, 1, key(Released)).unwrap();
+        }
+        s.open_menu(at(2)).unwrap();
+        change_key(&mut s, 3, KeyCode::KeyJ);
+        s.device(at(3) + 1, 1, physical(KeyCode::KeyJ, Pressed))
+            .unwrap();
+        assert_eq!(pair(&mut s, 0), sealed);
+        assert_eq!(pair(&mut s, 1), [if held { 'H' } else { 'T' }, 'I']);
+        assert_eq!(pair(&mut s, 2), [if held { 'R' } else { 'I' }, 'I']);
+        assert_eq!(pair(&mut s, 3), ['P', 'I']);
+    }
+}
+
+fn change_key(s: &mut Seats<u8>, frame: u64, code: KeyCode) {
+    let (profile, conflict) = s
+        .profile
+        .edit(
+            &s.layout,
+            Target { seat: 0, action: 0 },
+            0,
+            Control::keyboard(code),
+        )
+        .unwrap();
+    assert!(conflict.is_none());
+    assert!(
+        s.resume_with(at(frame), &profile, state(false, false))
+            .unwrap()
+    );
+}
+
+#[test]
+fn stalled_menu_edits_preserve_same_tick_taps_and_f2_across_realign() {
+    let mut s = armed(false);
+    s.live_frame = Some(-1);
+    assert_eq!(pair(&mut s, 0), ['I', 'I']);
+    // The clock will collapse these onto the same unsealed tick. Separate
+    // the three sets of events only where a new mapping must take effect.
+    let ns = at(60);
+    for event in [key(Pressed), key(Released)] {
+        s.device(ns, 1, event).unwrap();
+    }
+    s.command(ns, KeyCode::F2, |_| unreachable!()).unwrap();
+    s.open_menu(ns).unwrap();
+    change_key(&mut s, 60, KeyCode::KeyJ);
+    for state in [Pressed, Released] {
+        s.device(ns, 1, physical(KeyCode::KeyJ, state)).unwrap();
+    }
+    s.open_menu(ns).unwrap();
+    change_key(&mut s, 60, KeyCode::KeyK);
+    s.realign();
+    s.realign();
+    s.device(at(1), 2, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['I', 'I']);
+    assert_eq!(pair(&mut s, 1), ['T', 'I']);
+    assert_eq!(pair(&mut s, 1), ['T', 'I']);
+    assert!(s.shared_mouse());
+    assert_eq!(pair(&mut s, 2), ['T', 'I']);
+    assert_eq!(pair(&mut s, 3), ['P', 'I']);
+    assert!(s.previous.is_empty());
+    s.device(at(4), 2, mouse(Released)).unwrap();
+    assert_eq!(pair(&mut s, 4), ['R', 'I']);
+    s.device(at(5), 1, physical(KeyCode::KeyK, Pressed))
+        .unwrap();
+    assert_eq!(pair(&mut s, 5), ['P', 'I']);
+}
+
+#[test]
+fn stalled_menu_keeps_an_earlier_handoff_when_new_layout_removes_f2() {
+    let mut s = armed(false);
+    s.live_frame = Some(-1);
+    s.row(0).unwrap();
+    s.command(at(1), KeyCode::F2, |_| unreachable!()).unwrap();
+    s.device(at(2), 2, mouse(Pressed)).unwrap();
+    s.open_menu(at(3)).unwrap();
+    let (profile, _) = s
+        .profile
+        .edit(&s.layout, Target { seat: 1, action: 0 }, 0, None)
+        .unwrap();
+    s.resume_with(at(4), &profile, state(false, false)).unwrap();
+    let labels = s.labels(&[1, 2]);
+    assert_eq!(pair(&mut s, 1), ['I', 'I']);
+    assert_eq!(labels.label(1, "move", 0), Some("Space"));
+    assert_eq!(pair(&mut s, 2), ['P', 'I']);
+    assert_eq!(pair(&mut s, 3), ['R', 'I']);
+    assert_eq!(pair(&mut s, 4), ['I', 'I']);
+    assert!(!s.shared_mouse());
+}
+
+#[test]
+fn stalled_menu_swap_keeps_a_physical_key_on_its_original_action_until_resume() {
+    let schema = ActionSchema::new(&[
+        ax_core::input::Action {
+            name: "jump",
+            kind: ActionKind::Button,
+        },
+        ax_core::input::Action {
+            name: "fire",
+            kind: ActionKind::Button,
+        },
+    ])
+    .unwrap();
+    let mut s = Seats::<u8>::local(&schema, 1, 0).unwrap();
+    s.focus(0, true, state(false, false)).unwrap();
+    s.row(0).unwrap();
+    for event in [key(Pressed), key(Released)] {
+        s.device(at(1), 1, event).unwrap();
+    }
+    s.open_menu(at(2)).unwrap();
+    let (swap, other) = s
+        .profile
+        .edit(
+            &s.layout,
+            Target { seat: 0, action: 1 },
+            0,
+            Control::keyboard(KeyCode::Space),
+        )
+        .unwrap();
+    assert_eq!(other, Some(Target { seat: 0, action: 0 }));
+    s.resume_with(at(3), &swap, state(false, false)).unwrap();
+    s.device(at(3), 1, key(Pressed)).unwrap();
+    let tap = s.row(1).unwrap()[0].buttons;
+    assert_eq!((tap.pressed, tap.released), (1, 1));
+    assert_eq!(s.row(2).unwrap()[0].buttons.pressed, 0);
+    assert_eq!(s.row(3).unwrap()[0].buttons.pressed, 2);
+}
+
+#[test]
+fn controls_leave_a_sealed_row_alone_and_wait_for_neutral_on_resume() {
+    let mut s = armed(false);
+    s.assign(&[2, 4], &[4, 2]);
+    s.device(1, 1, key(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['I', 'P']);
+    s.open_menu(at(1)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['I', 'P']);
+    assert_eq!(pair(&mut s, 1), ['I', 'R']);
+    for event in [
+        key(Released),
+        key(Pressed),
+        mouse(Pressed),
+        physical(KeyCode::F1, Pressed),
+    ] {
+        s.device(at(2), 1, event).unwrap();
+    }
+    assert_eq!(pair(&mut s, 2), ['I', 'I']);
+    let (profile, conflict) = s
+        .profile
+        .edit(
+            &s.layout,
+            Target { seat: 0, action: 0 },
+            0,
+            Control::keyboard(KeyCode::F1),
+        )
+        .unwrap();
+    assert!(conflict.is_none());
+    assert!(
+        s.resume_with(at(3), &profile, |l| l.snapshot(false, |_| true))
+            .unwrap()
+    );
+    assert!(s.menu_hint().starts_with("Ctrl+F1"));
+    assert_eq!(s.labels(&[2, 4]).label(4, "move", 0), Some("F1"));
+    for (n, state) in [Pressed, Released, Pressed].into_iter().enumerate() {
+        let ns = at(3 + n as u64);
+        s.device(ns, 1, key(state)).unwrap();
+        s.device(ns, 1, physical(KeyCode::F1, state)).unwrap();
+        s.device(ns, 2, mouse(state)).unwrap();
+    }
+    assert_eq!(pair(&mut s, 3), ['I', 'I']);
+    assert_eq!(pair(&mut s, 4), ['I', 'I']);
+    assert_eq!(pair(&mut s, 5), ['P', 'P']);
+}
+
+#[test]
 fn monitor_shortcuts_leave_saved_game_buttons_alone() {
     let mut seats = focused();
     let schema = &seats.layout.schema;

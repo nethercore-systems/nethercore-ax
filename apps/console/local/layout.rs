@@ -66,8 +66,8 @@ pub(super) fn direction(schema: &ActionSchema, key: KeyCode) -> bool {
 
 type Labels = BTreeMap<u8, BTreeMap<Box<str>, Vec<String>>>;
 
-// Prepared once for each supported routing. The only runtime change is
-// the F2 handoff, which the samplers apply at the same input boundary.
+// Prompts describe the latest local controls. A stalled sampler may
+// still be finishing an F2 handoff from a previous layout.
 struct Prompts {
     normal: Labels,
     handoff: Option<Labels>,
@@ -77,7 +77,7 @@ struct Prompts {
 impl ax_core::game::BindingLabels for Prompts {
     fn label(&self, slot: u8, action: &str, index: usize) -> Option<&str> {
         let labels = if self.shared.get() {
-            self.handoff.as_ref()?
+            self.handoff.as_ref().unwrap_or(&self.normal)
         } else {
             &self.normal
         };
@@ -337,6 +337,14 @@ impl Layout {
     }
 
     pub fn device_label(&self, seat: usize) -> String {
+        let pad = self
+            .pad_order()
+            .position(|i| i == seat)
+            .map(|i| i as u32 + 1);
+        self.assigned_label(seat, pad)
+    }
+
+    pub fn assigned_label(&self, seat: usize, pad: Option<u32>) -> String {
         let set = &self.sets[seat];
         let keys =
             (seat == 0 && self.vectors > 0) || set.iter().flatten().any(|c| c.code().is_some());
@@ -348,9 +356,9 @@ impl Layout {
             (false, true) => "Mouse",
             _ => "",
         };
-        match self.pad_order().position(|i| i == seat) {
-            Some(i) if desktop.is_empty() => format!("Pad {}", i + 1),
-            Some(i) => format!("{desktop} / Pad {}", i + 1),
+        match pad {
+            Some(i) if desktop.is_empty() => format!("Pad {i}"),
+            Some(i) => format!("{desktop} / Pad {i}"),
             None if desktop.is_empty() => "No device".into(),
             None => desktop.into(),
         }

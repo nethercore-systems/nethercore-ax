@@ -33,7 +33,7 @@ impl Pointer {
         self.requested != MouseMode::Free
     }
 
-    pub fn present(&mut self, window: &Arc<Window>) -> Option<&'static str> {
+    pub fn present(&mut self, window: &Arc<Window>, menu: bool) -> Option<&'static str> {
         if !self.wants_grab() || !window.has_focus() {
             return None;
         }
@@ -49,7 +49,11 @@ impl Pointer {
         // One hint per game, even if a menu releases and reclaims the mouse.
         self.held.as_ref()?;
         let first = self.first_grab.get_or_insert_with(Instant::now);
-        (first.elapsed().as_secs() < 4).then_some("Ctrl+F8 to release the mouse")
+        (first.elapsed().as_secs() < 4).then_some(if menu {
+            "Ctrl+F1 Help    Ctrl+F8 Free mouse"
+        } else {
+            "Ctrl+F8 to release the mouse"
+        })
     }
 
     fn grab(&mut self, window: &Arc<Window>) -> bool {

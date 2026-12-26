@@ -291,6 +291,7 @@ impl Counters {
 
 #[derive(Default)]
 pub struct Live {
+    pub menu: Option<Box<crate::launcher::Playing>>,
     pub settings: Settings,
     pub counters: Counters,
     display: Option<MonitorHandle>,
