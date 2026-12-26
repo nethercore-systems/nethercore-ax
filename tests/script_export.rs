@@ -34,12 +34,9 @@ fn compressed_admission_is_exact_and_recoverable() {
     for pool in [Temporary, Resident] {
         let over = b.reserve(pool, 1).unwrap();
         let before = [Temporary, Resident].map(|p| b.usage(p).live);
-        assert!(
-            slot.read_rom(V2, None)
-                .unwrap_err()
-                .to_string()
-                .contains("budget")
-        );
+        let error = slot.read_rom(V2, None).unwrap_err();
+        assert!(error.to_string().contains("budget"));
+        assert_eq!(error.is_host_error(), matches!(pool, Temporary));
         assert_eq!([Temporary, Resident].map(|p| b.usage(p).live), before);
         assert_eq!(slot.installed().unwrap().source(), "hello");
         drop(over);
@@ -63,7 +60,10 @@ fn compressed_admission_is_exact_and_recoverable() {
     ] {
         let mut bad = V2.to_vec();
         bad[at] = value;
-        assert!(slot.read_rom(&bad[..], None).is_err(), "{at}");
+        assert!(
+            !slot.read_rom(&bad[..], None).unwrap_err().is_host_error(),
+            "{at}"
+        );
     }
     // Valid Zstd streams still need both the frame checksum and content size.
     let mut unknown = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();

@@ -84,11 +84,13 @@ The Console shows the title on selection and in **My games**, even after you ope
 
 ### My games on Windows
 
-Start a local game or reach confirmed play as host to remember its file. Console stores the title, full cartridge digest and local path under `%LOCALAPPDATA%\Nethercore\AX\Library`. It leaves that file in place. Use **Manage** and select the game to forget it. Reopening a local export after a rebuild uses the new version.
+Start a local game or reach confirmed play as host to remember the file. Console stores its title, full digest and path under `%LOCALAPPDATA%\Nethercore\AX\Library`. Playing the same bytes under another name keeps one entry. Different builds with the same title show **Build** and the first 12 digits of their SHA-256. Console checks the full digest when reusing a download. Invitations, player names, session settings and saves stay out of this folder.
 
-An invited player can choose **Play once** or **Save to library and play**. Saved games live in the same folder. When two entries have the same name, the list and deletion prompt show the first 12 digits of each build's SHA-256. **Manage** asks before deleting a saved game. Console checks the full digest before reusing a file, even when the title matches. Invites, player names, session settings and saves stay out of the library.
+**My games** checks remembered cartridges in the background. You can open a file immediately. Choose **Fix or remove** to review missing, unreadable, unsupported, invalid or changed files. For an unreadable game, check file access or free memory and choose **Retry**. A legacy cartridge without a control layout needs a new export. Use **Open cartridge** and play a matching copy to repair a missing entry. If you replaced a local file with a newer export, choose **Retry** and play it to remember the new build.
 
-To repair a missing or damaged download, play another exact copy or rejoin the host and save it again. If another app has locked the download, the good copy still plays. Console warns you and keeps the original library entry. Close the app holding the file and play the good copy again. If the library is unavailable, you can still play without saving.
+Choose **Remove games** (or **Fix or remove**) and select a build. **Forget game** keeps the original file. **Delete game** removes only a Console-managed download after confirmation. Neither action deletes your saves.
+
+An invited player can choose **Play once** or **Save to library and play**. To repair a download, play another exact copy or rejoin the host and save it again. If a locked download prevents repair, the good copy still plays. Console warns you and keeps the original entry.
 
 ### Starting from one cartridge
 

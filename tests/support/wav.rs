@@ -459,7 +459,8 @@ fn sample_bank() {
         damaged[start - 4..start].copy_from_slice(&((end - start + 32) as u32).to_le_bytes());
         let digest = Sha256::digest(&damaged[start..end]);
         damaged[end..end + 32].copy_from_slice(&digest);
-        assert!(slot.read_rom(damaged.as_slice(), None).is_err(), "{at}");
+        let error = slot.read_rom(damaged.as_slice(), None).unwrap_err();
+        assert!(!error.is_host_error(), "{at}");
         assert_eq!(
             slot.installed().unwrap().sample("b").unwrap().alias,
             Some("a")

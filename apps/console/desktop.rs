@@ -343,6 +343,12 @@ impl ApplicationHandler for Desktop<'_> {
 
     #[cfg(windows)]
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        // A completed inspection wakes the event loop via the same proxy as device errors.
+        if self.menu.poll_library()
+            && let Some(idle) = &self.idle
+        {
+            idle.window.request_redraw();
+        }
         if self.menu.listening()
             && let Some(idle) = &self.idle
             && idle.window.has_focus()
@@ -451,6 +457,10 @@ fn run(path: Option<PathBuf>) -> Result<()> {
     #[cfg(windows)]
     if let Some(base) = std::env::var_os("LOCALAPPDATA") {
         desktop.menu.open_library(std::path::Path::new(&base));
+        let proxy = events.create_proxy();
+        desktop.menu.check_library(move || {
+            let _ = proxy.send_event(());
+        });
     }
     if let Some(path) = path
         && let Err(message) = desktop.menu.select(path)

@@ -1,5 +1,7 @@
 //! Static mono/stereo QOA 1.0. See https://qoaformat.org/qoa-specification.pdf.
 //! The encoder analyzes each scale using the very same predictor as the decoder.
+use super::codec::{DecodeError, Decoded};
+
 const SLICE: usize = 20;
 const FRAME: usize = SLICE * 256;
 pub(super) const MAX_FRAME_BYTES: usize = 8 + 2 * (16 + 8 * 256);
@@ -214,12 +216,13 @@ pub(super) fn read(
     mut data: impl std::io::Read,
     remaining_pcm: usize,
     mut output: Option<&mut [i16]>,
-) -> Result<Format, &'static str> {
+) -> Decoded<Format> {
+    let read_error = |e| DecodeError::from_io(e, INVALID);
     let mut header = [0; 8];
-    data.read_exact(&mut header).map_err(|_| INVALID)?;
+    data.read_exact(&mut header).map_err(read_error)?;
     let frames = u32::from_be_bytes(header[4..].try_into().unwrap());
     let mut buf = [0; MAX_FRAME_BYTES];
-    data.read_exact(&mut buf[..4]).map_err(|_| INVALID)?;
+    data.read_exact(&mut buf[..4]).map_err(read_error)?;
     let desc = u32::from_be_bytes(buf[..4].try_into().unwrap());
     let spec = Format {
         channels: (desc >> 24) as u8,
@@ -232,10 +235,12 @@ pub(super) fn read(
         || !supported_rate(spec.rate)
         || output.as_ref().is_some_and(|p| p.len() != spec.pcm_len())
     {
-        return Err(INVALID);
+        return Err(INVALID.into());
     }
     if spec.pcm_len() > remaining_pcm {
-        return Err("sample exceeds remaining resident budget");
+        return Err(DecodeError::Invalid(
+            "sample exceeds remaining resident budget",
+        ));
     }
     let channels = spec.channels as usize;
     let mut left = frames as usize;
@@ -244,19 +249,19 @@ pub(super) fn read(
         let size = spec.frame_size(n);
         let block = &mut buf[..size];
         let offset = if left == frames as usize { 4 } else { 0 };
-        data.read_exact(&mut block[offset..]).map_err(|_| INVALID)?;
+        data.read_exact(&mut block[offset..]).map_err(read_error)?;
         if block[..4] != desc.to_be_bytes()
             || block[4..6] != (n as u16).to_be_bytes()
             || block[6..8] != (size as u16).to_be_bytes()
         {
-            return Err(INVALID);
+            return Err(INVALID.into());
         }
         let (seed, slices) = block[8..].split_at(channels * 16);
         if !n.is_multiple_of(SLICE) {
             let mask = (1u64 << (3 * (SLICE - n % SLICE))) - 1;
             for word in slices.rchunks_exact(8).take(channels) {
                 if u64::from_be_bytes(word.try_into().unwrap()) & mask != 0 {
-                    return Err(INVALID);
+                    return Err(INVALID.into());
                 }
             }
         }
@@ -276,8 +281,8 @@ pub(super) fn read(
         }
         left -= n;
     }
-    if !matches!(data.read(&mut [0]), Ok(0)) {
-        return Err(INVALID);
+    if data.read(&mut [0]).map_err(read_error)? != 0 {
+        return Err(INVALID.into());
     }
     Ok(spec)
 }

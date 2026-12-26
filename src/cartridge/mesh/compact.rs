@@ -1,4 +1,5 @@
 //! Mesh-v12: one bounded Zstd frame. Installed meshes use the ordinary float layouts.
+use super::super::codec;
 use super::{HEADER, SKIN_SURFACE, SKINNED, SMOOTH, STATIC, SURFACE, StaticMesh, point, valid_id};
 use glam::DVec3;
 use sha2::{Digest, Sha256};
@@ -134,7 +135,7 @@ fn compress(
         bytes.extend(r.1.to_le_bytes());
     }
     // Keep image and skin data in the caller's allocation.
-    super::super::codec::encode(&mut bytes, &[body, tail])?;
+    codec::encode(&mut bytes, &[body, tail])?;
     bytes.extend(Sha256::digest(&bytes));
     Ok(bytes)
 }
@@ -671,11 +672,11 @@ impl<'a> Record<'a> {
 
     // Inflate at the front of the final allocation and widen backwards: no
     // second mesh or uncharged scratch proportional to an untrusted count.
-    pub fn decode(&self, bytes: &mut [u8]) -> Result<()> {
+    pub fn decode(&self, bytes: &mut [u8]) -> codec::Decoded<()> {
         let (header, body) = bytes.split_at_mut(self.header.len());
         header.copy_from_slice(self.header);
         header[..4].copy_from_slice(&[self.header[2] & !COLOR, 0, self.target as u8, 0]);
-        super::super::codec::decode(self.stream, &mut body[..self.expanded])?;
+        codec::decode(self.stream, &mut body[..self.expanded])?;
         if self.target == self.stride {
             return Ok(());
         }
