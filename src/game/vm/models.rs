@@ -8,6 +8,7 @@ use crate::cartridge::{
     scene, skin,
 };
 use glam::{Affine3A, Mat4};
+use std::{collections::HashMap, ffi::CStr};
 
 unsafe fn text(l: State, value: &str) {
     unsafe {
@@ -40,7 +41,9 @@ pub(super) fn prepare<'a>(
     const ROW: u32 = 14; // Ten TRS components, name, parent, primitive count and index.
     const BATCH: usize = (Game::BASE_WORK / ROW) as usize;
     let mut tables = vec![];
-    let mut defaults = [None; 3];
+    let mut translations = HashMap::new();
+    let mut rotations = HashMap::new();
+    let mut scales = HashMap::new();
     let rigid = models.flat_map(|m| {
         m.nodes()
             .enumerate()
@@ -54,6 +57,12 @@ pub(super) fn prepare<'a>(
     let mut rows = rigid.chain(skinned);
     for start in (0..count).step_by(BATCH) {
         let len = BATCH.min(count - start);
+        // Grow only as the Game heap admits rows, even for an oversized ROM.
+        translations
+            .try_reserve(len)
+            .and_then(|_| rotations.try_reserve(len))
+            .and_then(|_| scales.try_reserve(len))
+            .map_err(|_| "insufficient host memory for model vectors")?;
         vm.run("load", ROW * len as u32, |l| unsafe {
             ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
             for (at, (size, index, name, parent, parts, local)) in
@@ -90,7 +99,11 @@ pub(super) fn prepare<'a>(
                     super::int_field(l, c"parent", (parent + 1) as _);
                 }
                 super::int_field(l, c"primitives", parts as _);
-                push_trs(l, local, Some(&mut defaults));
+                let row = (*tables.last().unwrap(), (index + 1) as i32);
+                rest_field(l, c"translation", local.translation, &mut translations, row);
+                rest_field(l, c"rotation", local.rotation, &mut rotations, row);
+                rest_field(l, c"scale", local.scale, &mut scales, row);
+                ffi::lua_setreadonly(l, -1, 1);
                 ffi::lua_rawseti(l, -3, (index + 1) as _);
                 if index + 1 == size {
                     ffi::lua_setreadonly(l, -1, 1);
@@ -98,48 +111,33 @@ pub(super) fn prepare<'a>(
                     ffi::lua_pop(l, 2);
                 }
             }
-            if start + len == count {
-                for id in defaults.into_iter().flatten() {
-                    ffi::lua_unref(l, id);
-                }
-            }
         })?;
     }
     Ok(tables)
 }
 
-unsafe fn push_trs(l: State, local: Trs, mut defaults: Option<&mut [Option<i32>; 3]>) {
-    // Only the frozen ax.nodes hierarchy can share default vectors. Preserve
-    // signed zero, and always give a mutable sampled pose its own tables.
-    let frozen = defaults.is_some();
-    let fields: [(&std::ffi::CStr, &[f32], &[f32]); 3] = [
-        (c"translation", &local.translation, &[0.; 3]),
-        (c"rotation", &local.rotation, &[0., 0., 0., 1.]),
-        (c"scale", &local.scale, &[1.; 3]),
-    ];
+// Remember the first row for each exact value (including signed zero).
+// Its hierarchy is already rooted across batches, so even a unique vector
+// needs no additional registry slot in the Game heap.
+unsafe fn rest_field<const N: usize>(
+    l: State,
+    field: &CStr,
+    values: [f32; N],
+    sources: &mut HashMap<[u32; N], (i32, i32)>,
+    row: (i32, i32),
+) {
+    let bits = values.map(f32::to_bits);
     unsafe {
-        for (i, (key, values, identity)) in fields.into_iter().enumerate() {
-            let cache = defaults.as_mut().map(|refs| &mut refs[i]).filter(|_| {
-                values
-                    .iter()
-                    .zip(identity)
-                    .all(|(x, y)| x.to_bits() == y.to_bits())
-            });
-            match cache {
-                Some(&mut Some(id)) => {
-                    ffi::lua_rawgeti(l, ffi::LUA_REGISTRYINDEX, id.into());
-                }
-                slot => {
-                    vector(l, values, frozen);
-                    if let Some(slot) = slot {
-                        *slot = Some(ffi::lua_ref(l, -1));
-                    }
-                }
-            }
-            ffi::lua_rawsetfield(l, -2, key.as_ptr());
-        }
-        if frozen {
-            ffi::lua_setreadonly(l, -1, 1);
+        if let Some(&(table, index)) = sources.get(&bits) {
+            ffi::lua_rawgeti(l, ffi::LUA_REGISTRYINDEX, table.into());
+            ffi::lua_rawgeti(l, -1, index.into());
+            ffi::lua_rawgetfield(l, -1, field.as_ptr());
+            ffi::lua_rawsetfield(l, -4, field.as_ptr());
+            ffi::lua_pop(l, 2);
+        } else {
+            vector(l, &values, true);
+            ffi::lua_rawsetfield(l, -2, field.as_ptr());
+            sources.insert(bits, row);
         }
     }
 }
@@ -518,7 +516,13 @@ unsafe fn build_pose(l: State) -> Result<i32, &'static str> {
                 vector(l, &world.to_cols_array(), true);
             } else {
                 ffi::lua_createtable(l, 0, 3);
-                push_trs(l, local, None);
+                // Sampled poses are editable, even when two joints agree.
+                vector(l, &local.translation, false);
+                ffi::lua_rawsetfield(l, -2, c"translation".as_ptr());
+                vector(l, &local.rotation, false);
+                ffi::lua_rawsetfield(l, -2, c"rotation".as_ptr());
+                vector(l, &local.scale, false);
+                ffi::lua_rawsetfield(l, -2, c"scale".as_ptr());
             }
             ffi::lua_rawseti(l, -2, (i + 1) as _);
         }
