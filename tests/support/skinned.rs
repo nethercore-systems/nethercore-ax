@@ -500,6 +500,7 @@ fn attachment_after_unload(parts: usize) {
     let dir = project(&c, "mesh.glb");
     let (mut doc, data) = fixture();
     doc["nodes"][1]["children"] = json!([6]);
+    doc["nodes"][5]["rotation"] = json!([0., -0.0, 0., 1.]);
     doc["nodes"]
         .as_array_mut()
         .unwrap()
@@ -531,6 +532,7 @@ local rig = ax.nodes("pickup")
 local tip = rig.index.tip
 assert(rig.count == (if rig.index.cap then 7 else 6) and rig[tip].parent == rig.index.pivot)
 assert(rig[rig.index.grip].parent == tip)
+assert(1 / rig[rig.index.spare].rotation[2] < 0 and 1 / rig[tip].rotation[2] > 0)
 local function draw()
     local world = {1,0,0,0,1,0,0,0,1,3,0,0}
     local localPose = ax.sample_pose("pickup", "Turn & snap", 0.75)
@@ -549,6 +551,8 @@ local function draw()
     for i=1,12 do
         assert(a.grip[i] == clip.grip[i] and b.grip[i] == edited.grip[i])
     end
+    localPose[tip].scale[1] = 2
+    assert(localPose[rig.index.grip].scale[1] == 1 and rig[tip].scale[1] == 1)
 end
 return {init=function() end, update=function() end, draw=draw}
 "#,

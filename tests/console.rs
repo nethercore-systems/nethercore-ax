@@ -357,10 +357,16 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
     );
 
     let entry = dock.join("main.luau");
-    let check = r#"for i=2,40 do
+    let check = r#"local crane = ax.nodes("crane")
+    for i=2,40 do
         local n = ax.nodes("bay"..i)
-        assert(n == ax.nodes("bay"..i) and n ~= ax.nodes("crane"))
-        assert(n[n.index.Lamp].parent == n.index.Lower)
+        assert(n == ax.nodes("bay"..i) and n ~= crane)
+        local lamp = n[n.index.Lamp]
+        assert(lamp.parent == n.index.Lower and lamp ~= crane[crane.index.Lamp])
+        assert(lamp.translation == crane[crane.index.Lamp].translation)
+        assert(lamp.translation ~= n[n.index.Lower].translation)
+        assert(n[n.index.Swing].rotation == crane[crane.index.Swing].rotation)
+        assert(n[n.index.Stem].scale == crane[crane.index.Stem].scale)
     end
 "#;
     let source = fs::read_to_string(&entry).unwrap();
