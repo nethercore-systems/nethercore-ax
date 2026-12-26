@@ -1151,7 +1151,13 @@ fn play<'a>(
         let realign = std::cell::Cell::new(None);
         let mut saved = replay::Boundaries::default();
         #[cfg(windows)]
-        let counters = window.as_ref().map(|w| w.player.live.counters.clone());
+        let mut window = window;
+        #[cfg(windows)]
+        let counters = window.as_mut().map(|w| {
+            let counters = &mut w.player.live.counters;
+            counters.connection = Some(Default::default());
+            counters.clone()
+        });
         #[cfg(windows)]
         let window = window
             .map(|w| -> Result<_> {
@@ -1230,6 +1236,13 @@ fn play<'a>(
                 result.map_err(|e| e.phase("play").at(tick))
             };
             if !predict && !deliver(history.tick())? {
+                #[cfg(windows)]
+                if let Some(link) = counters.as_ref().and_then(|c| c.connection.as_ref()) {
+                    link.set(crate::video::Connection {
+                        waiting: true,
+                        ..link.get()
+                    });
+                }
                 return Ok(None);
             }
             let start = Instant::now();
@@ -1278,7 +1291,18 @@ fn play<'a>(
                 return Err(Failure::host("peer_stall", "peer").at(tick));
             }
             let confirmed = run.last_confirmed.unwrap_or(-1);
-            receipt.peak_unconfirmed = receipt.peak_unconfirmed.max(run.forward - confirmed - 1);
+            let predicted = run.forward - confirmed - 1;
+            receipt.peak_unconfirmed = receipt.peak_unconfirmed.max(predicted);
+            #[cfg(windows)]
+            if let Some(link) = counters.as_ref().and_then(|c| c.connection.as_ref()) {
+                link.set(crate::video::Connection {
+                    confirmed: confirmed + 1,
+                    predicted,
+                    peak: receipt.peak_unconfirmed,
+                    work: run.work,
+                    waiting: run.forward == tick,
+                });
+            }
             let after = late.map(i32::from) == Some(tick - 1);
             // Only the explicit delayed-tick control asks for a speculative
             // spectator picture. Ordinary receipts hash confirmed rows once,

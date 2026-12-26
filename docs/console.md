@@ -603,6 +603,14 @@ Set **Performance monitor** here or press **F3** during play to cycle between co
 
 FPS and p95/p99 measure the last 120 intervals between returns from presenting a frame. Simulation runs at 120 Hz. **Update** includes repeated ticks, **Game draw** records views and **Render** prepares GPU commands. Detailed timings are averages per presented frame. **GPU** samples GPU work when supported and reads **n/a** otherwise. **GPU wait** is time the CPU spent waiting for completion. Catch-up counts extra forward ticks beyond one per frame. Rollbacks and repeated ticks are separate. Compare the same scene windowed and fullscreen with **F11** and note both output and render sizes.
 
+In a peer match, **F3** shows the connection and number of confirmed ticks. **Waiting for input** means this Console cannot advance until another input arrives. The detailed monitor and **F4** include match totals even if you turned the monitor on late.
+
+- **Predicted ticks** are simulated ticks still awaiting confirmation. The peak can be high even when every prediction was correct. **Deepest rollback** counts the longest correction. Repeated ticks sum the work across corrections.
+- **Match stalls** counts simulation attempts that could not advance. Polling for missing input does not add more stalls. A timed match can wait for its final input without a stall.
+- **Added input delay** is the configured delay of zero ticks. Network travel time is separate. AX has no live latency or packet loss reading for this connection and adds no probes.
+
+After a disconnect the launcher distinguishes leaving locally, a connection closing, a timeout and a connection error. A closed connection alone cannot tell you why the other Console went away.
+
 ## Local controls on Windows
 
 During a game started from the Windows launcher, press **F1** for shortcuts and choose **Controls**. If a game binding uses F1, F3 or F4, hold **Ctrl** with that key to use the Console command. Help shows the shortcuts for this match. You can edit your local players’ buttons after the round starts, including as a guest.

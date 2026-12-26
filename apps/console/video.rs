@@ -258,8 +258,22 @@ pub struct TickWork {
     pub stalls: u64,
 }
 
+// Match totals survive presentation sampling and toggling the monitor.
+// Only numeric evidence from this Console can enter the copied summary.
+#[derive(Clone, Copy, Default)]
+pub struct Connection {
+    pub confirmed: i32,
+    pub predicted: i32,
+    pub peak: i32,
+    pub work: ax_core::game::Work,
+    pub waiting: bool,
+}
+
 #[derive(Clone, Default)]
-pub struct Counters(std::rc::Rc<std::cell::Cell<TickWork>>);
+pub struct Counters {
+    frame: std::rc::Rc<std::cell::Cell<TickWork>>,
+    pub connection: Option<std::rc::Rc<std::cell::Cell<Connection>>>,
+}
 
 impl Counters {
     pub fn update(
@@ -269,23 +283,23 @@ impl Counters {
         previous: ax_core::game::Work,
         current: ax_core::game::Work,
     ) {
-        let mut work = self.0.get();
+        let mut work = self.frame.get();
         work.update += elapsed;
         work.ticks += ran.max(0) as u64;
         work.repeats += current.resimulated - previous.resimulated;
         work.corrections += current.restores - previous.restores;
         work.stalls += current.stalls - previous.stalls;
-        self.0.set(work);
+        self.frame.set(work);
     }
 
     pub fn draw(&self, elapsed: std::time::Duration) {
-        let mut work = self.0.get();
+        let mut work = self.frame.get();
         work.draw += elapsed;
-        self.0.set(work);
+        self.frame.set(work);
     }
 
     pub fn take(&self) -> TickWork {
-        self.0.take()
+        self.frame.take()
     }
 }
 

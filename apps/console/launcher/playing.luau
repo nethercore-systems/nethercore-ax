@@ -38,7 +38,7 @@ return function(event, p)
     line(nil, key(1)..' Help  '..key(3)..' Monitor  '..key(4)..' Copy if visible', 55)
     line(nil, if g.f1 or g.f3 or g.f4 then 'Ctrl shown when the game uses the key alone.' else 'In play    F8 reconnect devices', 76)
     line(nil, (if p.sound then 'F9 Sound    ' else '')..'F10 Canvas scale    F11 Fullscreen', 97)
-    line(nil, if p.online then 'Esc Disconnect' else 'F5 Restart game    Esc Return to launcher', 118)
+    line(nil, if p.online then 'Esc Disconnect    '..key(3)..' Monitor details show connection' else 'F5 Restart game    Esc Return to launcher', 118)
     line(nil, 'Ctrl+F8 Free grabbed mouse    Click or F8 to resume', 139)
     local extra = if g.f1 or g.f3 or g.f4 then 'F8 Reconnect    ' else ''
     if g.transfer then extra ..= 'F2 Pass right mouse (now P'..g.mouse..')' end

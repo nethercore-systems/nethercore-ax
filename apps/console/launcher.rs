@@ -940,13 +940,8 @@ impl<'a> Launcher<'a> {
         );
         let (confirmed, result) = super::direct::window(events, self.budgets, wire, round, player);
         let result = result.map_err(|e| {
-            if private
-                && matches!(
-                    e.reason,
-                    "window_closed" | "peer_io" | "peer_timeout" | "peer_disconnected"
-                )
-            {
-                return playtest_disconnect(peer, confirmed);
+            if private && let Some(message) = playtest_disconnect(peer, confirmed, e.reason) {
+                return message;
             }
             retry = !private && matches!(e.reason, "incompatible_setup" | "incompatible_context");
             peer_message(&e)
@@ -1070,14 +1065,29 @@ pub(super) fn play_message(e: &super::Failure) -> &'static str {
 }
 
 #[cfg(windows)]
-fn playtest_disconnect(peer: u8, confirmed: Option<super::Frame>) -> &'static str {
+fn playtest_disconnect(
+    peer: u8,
+    confirmed: Option<super::Frame>,
+    reason: &str,
+) -> Option<&'static str> {
     // The invited host is peer zero even after a seat swap.
     // Without confirmation, the previous build remains resumable.
-    match (peer, confirmed) {
-        (0, None) => "Disconnected. Open the cartridge to retry.",
-        (0, Some(_)) => "Disconnected. Choose Resume your room.",
-        _ => "Disconnected. Rejoin when the host is ready.",
+    macro_rules! advice {
+        ($why:literal) => {
+            match (peer, confirmed) {
+                (0, None) => concat!($why, " Open the cartridge to retry."),
+                (0, Some(_)) => concat!($why, " Choose Resume your room."),
+                _ => concat!($why, " Rejoin when the host is ready."),
+            }
+        };
     }
+    Some(match reason {
+        "window_closed" => advice!("You left the match."),
+        "peer_io" => advice!("Connection error."),
+        "peer_timeout" => advice!("Connection timed out."),
+        "peer_disconnected" => advice!("Connection closed."),
+        _ => return None,
+    })
 }
 
 #[cfg(windows)]
@@ -1094,9 +1104,10 @@ fn peer_message(e: &super::Failure) -> &'static str {
         },
         "peer_admission" => "Check the cartridge and session.",
         "late_range" => "Leave a tick after the delayed input.",
-        "peer_timeout" | "peer_io" | "peer_disconnected" | "window_closed" => {
-            "Disconnected. Host a new session."
-        }
+        "peer_timeout" => "Connection timed out. Host a new session.",
+        "peer_io" => "Connection error. Host a new session.",
+        "peer_disconnected" => "Connection closed. Host a new session.",
+        "window_closed" => "You left the match. Host a new session.",
         "schema_mismatch" => "Choose a recording with a matching schema.json.",
         "invalid_schema" | "invalid_json" => "Check the recording's schema.json.",
         "recording_length" | "invalid_sample" => {

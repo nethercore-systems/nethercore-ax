@@ -16,6 +16,8 @@ use input::{ActionSchema, MAX_SLOTS};
 use std::marker::PhantomData;
 
 pub const MAX_PREDICTION: usize = 18;
+/// Ticks added to each local input before the simulation consumes it.
+pub const INPUT_DELAY: usize = 0;
 
 pub struct Ax<S>(PhantomData<S>);
 impl<S: 'static> Config for Ax<S> {
@@ -77,7 +79,7 @@ impl<S: 'static> InputSession<S> {
         let mut builder = SessionBuilder::new()
             .with_num_players(roster.len())?
             .with_fps(usize::from(scheduler::TICK_HZ))?
-            .with_input_delay(0)
+            .with_input_delay(INPUT_DELAY)
             // Both GGRS endpoints live in this process. Loading a cart or waiting
             // for a real peer can outlast GGRS's default two seconds. Console
             // owns the run deadline and the shorter network wait.

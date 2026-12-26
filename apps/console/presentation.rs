@@ -1755,6 +1755,7 @@ impl<'a> Scene<'a> {
         let mut encoder = device.create_command_encoder(&Default::default());
         #[cfg(windows)]
         if let Some(monitor) = &mut self.monitor {
+            monitor.prepare(Instant::now(), self.mouse_notice.as_ref().map(|n| n.text));
             monitor.begin(&mut encoder, self.submissions);
         }
         let queries = timed.then(|| {
@@ -1814,28 +1815,38 @@ impl<'a> Scene<'a> {
                 .as_ref()
                 .map(Panel::Message)
                 .or_else(|| self.menu_rows.as_ref().map(|(q, _)| Panel::Controls(q)))
-                .or_else(|| self.mouse_notice.as_ref().map(Panel::Message))
                 .or_else(|| {
                     self.monitor
                         .as_ref()
-                        .filter(|m| !m.quads.is_empty())
+                        .filter(|m| {
+                            !m.quads.is_empty()
+                                && (self.mouse_notice.is_none() || m.shows_connection())
+                        })
                         .map(|m| Panel::Monitor(&m.quads))
-                }),
+                })
+                .or_else(|| self.mouse_notice.as_ref().map(Panel::Message)),
             &surface,
         ) {
             let optional = matches!(panel, Panel::Monitor(_));
-            match self.overlay.draw(
-                panel,
-                (device, &self.queue),
-                &mut encoder,
-                &frame.texture,
-                self.bitmap.as_ref().map(|(b, ..)| b),
-                self.budgets,
-            ) {
+            let mut draw = |panel: Panel<'_>| {
+                self.overlay.draw(
+                    panel,
+                    (device, &self.queue),
+                    &mut encoder,
+                    &frame.texture,
+                    self.bitmap.as_ref().map(|(b, ..)| b),
+                    self.budgets,
+                )
+            };
+            match draw(panel) {
                 Ok(guards) => Some(guards),
                 // Stats are optional. Never refuse a playable game or lower
                 // its resolution to make room for the monitor.
-                Err(e) if optional && e.status == "unsupported" => None,
+                Err(e) if optional && e.status == "unsupported" => self
+                    .mouse_notice
+                    .as_ref()
+                    .map(|notice| draw(Panel::Message(notice)))
+                    .transpose()?,
                 Err(e) => return Err(e),
             }
         } else {
@@ -2582,7 +2593,19 @@ impl<'a> Host<'a> {
                 events.set_control_flow(ControlFlow::WaitUntil(due));
                 return Ok(());
             }
-            let Some(batch) = peer.advance(tick, origin.elapsed(), seats)? else {
+            let waiting = scene
+                .monitor
+                .as_ref()
+                .is_some_and(monitor::Monitor::waiting);
+            let batch = peer.advance(tick, origin.elapsed(), seats)?;
+            let changed = scene
+                .monitor
+                .as_mut()
+                .is_some_and(|m| m.wait_changed(waiting));
+            let Some(batch) = batch else {
+                if changed && visible {
+                    window.request_redraw();
+                }
                 events.set_control_flow(ControlFlow::WaitUntil(
                     Instant::now() + Duration::from_millis(1),
                 ));
@@ -2727,6 +2750,9 @@ impl<'a> Host<'a> {
                     window.request_redraw();
                 } else {
                     monitor.copy();
+                    if monitor.waiting() {
+                        window.request_redraw();
+                    }
                 }
                 return Ok(());
             }

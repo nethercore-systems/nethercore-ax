@@ -303,6 +303,7 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
             .any(|r| r.unwrap().get::<String>(5).unwrap().contains(text))
     };
     assert!(shows(&panel, "Esc Disconnect") && !shows(&panel, "F5") && !shows(&panel, "F9"));
+    assert!(shows(&panel, "F3 Monitor details show connection"));
     let press = |p: &mut Playing, event| p.action(event, [-1.; 2], &art).unwrap();
     press(&mut panel, "Enter");
     assert!(shows(&panel, "Online controls    P4") && shows(&panel, "Jump the gap"));

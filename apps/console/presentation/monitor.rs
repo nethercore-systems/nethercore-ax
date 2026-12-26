@@ -107,6 +107,7 @@ pub(super) struct Monitor {
     last: Option<Instant>,
     refresh: Option<Instant>,
     message: Option<(&'static str, Instant)>,
+    notice: Option<&'static str>,
     recent: VecDeque<Sample>,
     pub quads: Vec<canvas::Quad>,
 }
@@ -151,8 +152,9 @@ impl Monitor {
     }
 
     fn summary(&self) -> Option<String> {
-        (self.level != Level::Off && !self.recent.is_empty())
-            .then(|| format!("AX Console {}\n{}", self.build, self.lines(true).join("\n")))
+        (self.level != Level::Off
+            && (!self.recent.is_empty() || self.counters.connection.is_some()))
+        .then(|| format!("AX Console {}\n{}", self.build, self.lines(true).join("\n")))
     }
 
     pub fn copy(&mut self) {
@@ -219,6 +221,40 @@ impl Monitor {
                 gpu_ms: self.gpu_ms,
             });
         }
+    }
+
+    // During an input wait the next presentation may be several seconds
+    // away. Refresh before submission, including on the last frame we have.
+    pub fn waiting(&self) -> bool {
+        self.level != Level::Off
+            && self
+                .counters
+                .connection
+                .as_ref()
+                .is_some_and(|c| c.get().waiting)
+    }
+
+    pub fn wait_changed(&mut self, before: bool) -> bool {
+        let changed = before != self.waiting();
+        if changed {
+            self.refresh = None;
+        }
+        changed
+    }
+
+    pub fn shows_connection(&self) -> bool {
+        self.level != Level::Off && self.counters.connection.is_some()
+    }
+
+    pub fn prepare(&mut self, presented: Instant, notice: Option<&'static str>) {
+        if self.level == Level::Off && self.message.is_none() {
+            return;
+        }
+        let notice = notice.filter(|_| self.shows_connection());
+        if self.notice != notice {
+            self.notice = notice;
+            self.refresh = None;
+        }
         if self.refresh.is_some_and(|t| t > presented) {
             return;
         }
@@ -227,6 +263,11 @@ impl Monitor {
             self.message = None;
         }
         self.quads.clear();
+        // A stalled peer may not present another frame. Keep pointer release
+        // instructions alongside diagnostics, outside the clipboard summary.
+        if let Some(text) = notice {
+            crate::rows::line(&mut self.quads, text, [8, 8, 512, 24], 0x10263bff);
+        }
         let mut lines = if self.level != Level::Off {
             self.lines(self.level == Level::Details)
         } else {
@@ -249,6 +290,36 @@ impl Monitor {
     }
 
     fn lines(&self, detailed: bool) -> Vec<String> {
+        let mut lines = self.performance(detailed);
+        if let Some(link) = &self.counters.connection {
+            let c = link.get();
+            let state = if c.waiting {
+                "Waiting for input"
+            } else {
+                "Connected"
+            };
+            lines.push(format!("{state}   {} ticks confirmed", c.confirmed));
+            if detailed {
+                lines.push("Latency unavailable   Packet loss unavailable".into());
+                lines.push(format!("Added input delay {} ticks", ax_core::INPUT_DELAY));
+                lines.push(format!(
+                    "Predicted ticks now {}   Peak {}",
+                    c.predicted, c.peak
+                ));
+                lines.push(format!(
+                    "Match stalls {}   Rollbacks {}",
+                    c.work.stalls, c.work.restores
+                ));
+                lines.push(format!(
+                    "Deepest rollback {}   Repeated ticks {}",
+                    c.work.max_depth, c.work.resimulated
+                ));
+            }
+        }
+        lines
+    }
+
+    fn performance(&self, detailed: bool) -> Vec<String> {
         let mut lines = Vec::new();
         let Some(last) = self.recent.back() else {
             return vec![self.adapter.clone(), "Measuring frames...".into()];
@@ -319,14 +390,18 @@ impl Monitor {
                 "{} views   {} instances   {} indexed draws",
                 last.render.views, last.render.instances, last.render.draws
             ));
-            lines.push(format!(
-                "{n} frames   {} ticks   {extra} catch-up   {} stalls",
-                g.ticks, g.stalls
-            ));
-            lines.push(format!(
-                "{} rollbacks   {} ticks repeated",
-                g.corrections, g.repeats
-            ));
+            if self.counters.connection.is_some() {
+                lines.push(format!("{n} frames   {} ticks   {extra} catch-up", g.ticks));
+            } else {
+                lines.push(format!(
+                    "{n} frames   {} ticks   {extra} catch-up   {} stalls",
+                    g.ticks, g.stalls
+                ));
+                lines.push(format!(
+                    "{} rollbacks   {} ticks repeated",
+                    g.corrections, g.repeats
+                ));
+            }
             if self.fallback {
                 lines.push("GPU preference unavailable. Automatic selected.".into());
             }
@@ -336,6 +411,63 @@ impl Monitor {
         }
         lines
     }
+}
+
+#[test]
+fn peer_monitor_distinguishes_prediction_correction_and_wait() {
+    use crate::video::Connection;
+    let mut stats = Monitor::default();
+    let link = stats.counters.connection.insert(Default::default()).clone();
+    link.set(Connection {
+        confirmed: 120,
+        predicted: 17,
+        peak: 17,
+        ..Default::default()
+    });
+    stats.cycle();
+    let now = Instant::now();
+    stats.prepare(now, None);
+    let before = stats.quads.clone();
+    let summary = stats.summary().unwrap();
+    assert!(summary.contains("Connected   120 ticks confirmed"));
+    assert!(summary.contains("Deepest rollback 0"));
+    assert!(summary.contains("Predicted ticks now 17   Peak 17"));
+    let waiting = stats.waiting();
+    let mut stalled = link.get();
+    stalled.waiting = true;
+    stalled.work.stalls = 1;
+    link.set(stalled);
+    assert!(stats.wait_changed(waiting));
+    stats.prepare(now, Some("Ctrl+F8 to release the mouse"));
+    assert_ne!(before, stats.quads);
+    assert!(stats.quads.iter().any(|q| q.dst[0] == 8));
+    assert!(stats.quads.iter().any(|q| q.dst[0] == 528));
+    assert!(!stats.summary().unwrap().contains("Ctrl+F8"));
+    assert!(!stats.wait_changed(true));
+    assert!(stats.summary().unwrap().contains("Waiting for input"));
+    stats.cycle();
+    stats.finish(now, Rendering::default());
+    stats.finish(now + REFRESH, Rendering::default());
+    link.set(Connection {
+        confirmed: 138,
+        predicted: 0,
+        peak: 17,
+        waiting: false,
+        work: ax_core::game::Work {
+            restores: 1,
+            max_depth: 6,
+            resimulated: 6,
+            stalls: 1,
+        },
+    });
+    assert!(stats.wait_changed(true));
+    let copy = stats.summary().unwrap();
+    assert!(copy.ends_with("Connected   138 ticks confirmed\nLatency unavailable   Packet loss unavailable\nAdded input delay 0 ticks\nPredicted ticks now 0   Peak 17\nMatch stalls 1   Rollbacks 1\nDeepest rollback 6   Repeated ticks 6"));
+    assert!(copy.lines().all(|l| l.len() <= 53));
+    stats.cycle();
+    assert!(stats.summary().is_none());
+    stats.cycle();
+    assert!(stats.summary().unwrap().contains("Match stalls 1"));
 }
 
 #[test]
@@ -365,6 +497,7 @@ fn monitor_distinguishes_frame_pacing_from_game_work() {
         stats.finish(now, frame);
     }
     let summary = stats.summary().unwrap();
+    assert!(!summary.contains("Connected") && !summary.contains("Latency"));
     for value in [
         "0123456789ab",
         "Vulkan   Test GPU",

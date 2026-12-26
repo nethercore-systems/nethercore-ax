@@ -736,18 +736,28 @@ fn disconnect_keeps_a_failed_library_write_visible() {
     fs::rename(&profile, dir.path().join("unavailable")).unwrap();
     menu.start().unwrap();
     assert!(menu.library_warning.is_some());
-    menu.back(playtest_disconnect(0, None));
-    assert!(menu.shows("Disconnected. Open the cartridge to retry."));
+    menu.back(playtest_disconnect(0, None, "peer_timeout").unwrap());
+    assert!(menu.shows("Connection timed out. Open the cartridge to retry."));
     let open = menu.button("open").unwrap().get::<String>(5).unwrap();
     assert!(open.contains("Open cartridge"));
     assert!(menu.button("lan_resume").is_none());
     assert!(menu.shows("not saved"));
-    menu.back(playtest_disconnect(0, Some(0)));
-    assert!(menu.shows("Disconnected. Choose Resume your room."));
+    menu.back(playtest_disconnect(0, Some(0), "peer_disconnected").unwrap());
+    assert!(menu.shows("Connection closed. Choose Resume your room."));
     for confirmed in [None, Some(0)] {
-        menu.back(playtest_disconnect(1, confirmed));
-        assert!(menu.shows("Disconnected. Rejoin when the host is ready."));
+        menu.back(playtest_disconnect(1, confirmed, "window_closed").unwrap());
+        assert!(menu.shows("You left the match. Rejoin when the host is ready."));
+        menu.back(playtest_disconnect(1, confirmed, "peer_io").unwrap());
+        assert!(menu.shows("Connection error. Rejoin when the host is ready."));
     }
+    menu.back(playtest_disconnect(1, None, "peer_timeout").unwrap());
+    let rows = menu.dispatch("paint", [-1.; 2]).unwrap().1.unwrap();
+    let line = rows
+        .sequence_values::<Table>()
+        .map(|r| r.unwrap())
+        .find(|r| r.get::<String>(5).unwrap() == menu.message)
+        .unwrap();
+    assert!(menu.message.len() * 8 <= line.get::<usize>(3).unwrap());
     menu.click("1", None);
     assert!(!menu.shows("not saved"));
 }
@@ -1251,7 +1261,7 @@ fn peer_schema_message() {
         }
     }
     fs::remove_dir_all(dir).unwrap();
-    assert!(peer_message(&crate::Failure::host("peer_io", "peer")).contains("Disconnected"));
+    assert!(peer_message(&crate::Failure::host("peer_io", "peer")).contains("Connection error"));
     assert!(peer_message(&crate::Failure::host("device_error", "display")).contains("display"));
 }
 
