@@ -73,8 +73,8 @@ impl<'a> Opus<'a> {
     }
 }
 
-#[derive(Default)]
-struct Level {
+#[derive(Clone, Copy, Default)]
+pub(super) struct Level {
     from: f32,
     to: f32,
     duration: u32,
@@ -82,7 +82,23 @@ struct Level {
 }
 
 impl Level {
-    fn value(&self) -> f32 {
+    pub(super) fn unity() -> Self {
+        Self {
+            from: 1.,
+            to: 1.,
+            duration: 0,
+            left: 0,
+        }
+    }
+    pub(super) fn set(&mut self, value: f32, fade: u32) {
+        if self.to != value {
+            self.ramp(value, fade);
+        }
+    }
+    pub(super) fn is_unity(&self) -> bool {
+        self.left == 0 && self.to == 1.
+    }
+    pub(super) fn value(&self) -> f32 {
         if self.left == 0 {
             return self.to;
         }
@@ -93,6 +109,11 @@ impl Level {
         self.to = to;
         self.duration = duration;
         self.left = duration;
+    }
+    pub(super) fn advance(&mut self, frames: usize) {
+        self.left = self
+            .left
+            .saturating_sub(frames.min(u32::MAX as usize) as u32);
     }
 }
 
@@ -137,6 +158,7 @@ impl Player<'_> {
         mut out: &mut [Stereo],
         modules: &mut [Module],
         stats: &mut Stats,
+        mut music_gain: Level,
     ) -> Option<bool> {
         while !out.is_empty() {
             let (pcm, channels, done) = match &mut self.reader {
@@ -172,10 +194,11 @@ impl Player<'_> {
             };
             let count = pcm.len() / channels;
             for (dest, sample) in out[..count].iter_mut().zip(pcm.chunks_exact(channels)) {
-                let gain = self.gain.value() / 32768.;
+                let gain = self.gain.value() / 32768. * music_gain.value();
                 dest[0] += f32::from(sample[0]) * gain;
                 dest[1] += f32::from(sample[channels - 1]) * gain;
-                self.gain.left = self.gain.left.saturating_sub(1);
+                self.gain.advance(1);
+                music_gain.advance(1);
                 if self.ending && self.gain.left == 0 {
                     return Some(false);
                 }
@@ -425,9 +448,9 @@ impl<'a> Music<'a> {
         Some(name)
     }
 
-    pub fn pull(&mut self, out: &mut [Stereo]) {
+    pub(super) fn pull(&mut self, out: &mut [Stereo], music_gain: Level) {
         self.players.retain_mut(|p| {
-            p.mix(out, &mut self.modules, &mut self.stats)
+            p.mix(out, &mut self.modules, &mut self.stats, music_gain)
                 .unwrap_or_else(|| {
                     self.stats.errors += 1;
                     false

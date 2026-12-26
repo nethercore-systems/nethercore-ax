@@ -62,6 +62,15 @@ impl Library {
         self.write_preferences(&self.0.join("console.display"), settings)
     }
 
+    pub(super) fn audio(&self) -> Option<crate::audio::Levels> {
+        self.read(&self.0.join("console.audio"))
+            .filter(crate::audio::Levels::valid)
+    }
+
+    pub(super) fn save_audio(&self, levels: &crate::audio::Levels) -> io::Result<()> {
+        self.write_preferences(&self.0.join("console.audio"), levels)
+    }
+
     fn read<T: serde::de::DeserializeOwned>(&self, path: &Path) -> Option<T> {
         let f = file(path, path.extension()?.to_str()?).ok()?;
         let bytes = files::bounded(f, "preferences", RECORD_BYTES).ok()?;

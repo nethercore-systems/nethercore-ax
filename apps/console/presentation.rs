@@ -2488,7 +2488,7 @@ struct Host<'a> {
     #[cfg(windows)]
     live: Option<crate::video::Live>,
     playback: bool,
-    mute: Option<crate::audio::Mute>,
+    sound: Option<crate::audio::Playback>,
     #[cfg(windows)]
     peer: Option<Peer<'a>>,
     #[cfg(windows)]
@@ -2526,7 +2526,7 @@ impl<'a> Host<'a> {
             #[cfg(windows)]
             live: None,
             playback: false,
-            mute: None,
+            sound: None,
             #[cfg(windows)]
             peer: None,
             #[cfg(windows)]
@@ -2783,12 +2783,7 @@ impl<'a> Host<'a> {
                 let now = origin.elapsed().as_nanos() as u64;
                 if open {
                     seats.open_menu(now)?;
-                    menu.open(
-                        seats,
-                        self.peer.as_ref().map(|p| p.slots),
-                        self.mute.is_some(),
-                        scene.art,
-                    )?;
+                    menu.open(seats, self.peer.as_ref().map(|p| p.slots), scene.art)?;
                 }
                 if open
                     || menu.event(
@@ -2857,9 +2852,9 @@ impl<'a> Host<'a> {
                 return Ok(());
             }
             if event.physical_key == KeyCode::F9
-                && let Some(mute) = &self.mute
+                && let Some(sound) = &self.sound
             {
-                mute.toggle();
+                sound.toggle();
                 return Ok(());
             }
             if event.physical_key == KeyCode::F11 {
@@ -3187,7 +3182,7 @@ impl<'a> Desktop<'a> {
     }
 
     pub fn set_audio(&mut self, sound: Option<&crate::audio::Output<'_>>) {
-        self.host.mute = sound.and_then(crate::audio::Output::mute);
+        self.host.sound = sound.and_then(crate::audio::Output::playback);
     }
 
     fn poll(&mut self, timeout: Duration) -> Result<()> {

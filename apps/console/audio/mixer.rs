@@ -1,5 +1,5 @@
 //! One stereo mix for every output. Only confirmed tick records reach here.
-use super::music::Music;
+use super::music::{Level, Music};
 use ax_core::{
     cartridge::{Sample, SoundBank},
     game::{AudioTick, Sound},
@@ -137,6 +137,9 @@ pub struct Mixer<'a> {
     voices: Vec<Voice<'a>>,
     pub music: Music<'a>,
     pub stats: Stats,
+    music_gain: Level,
+    sfx_gain: Level,
+    started: bool,
 }
 
 impl<'a> Mixer<'a> {
@@ -153,7 +156,17 @@ impl<'a> Mixer<'a> {
             voices: Vec::with_capacity(VOICES),
             music: Music::new(rom, budgets)?,
             stats: Stats::default(),
+            music_gain: Level::unity(),
+            sfx_gain: Level::unity(),
+            started: false,
         })
+    }
+
+    // Player volume belongs to the confirmed mix. It never changes a Game cue.
+    pub fn set_levels(&mut self, music: f32, sfx: f32) {
+        let fade = if self.started { FRAMES as u32 } else { 0 };
+        self.music_gain.set(music, fade);
+        self.sfx_gain.set(sfx, fade);
     }
 
     pub fn begin(&mut self, tick: &AudioTick<'_>, mut started: impl FnMut(u32, &'a str, bool)) {
@@ -227,9 +240,19 @@ impl<'a> Mixer<'a> {
     }
 
     pub fn pull(&mut self, out: &mut [Stereo]) {
+        self.started |= !out.is_empty();
         out.fill([0.; 2]);
         self.voices.retain_mut(|v| v.mix(out));
-        self.music.pull(out);
+        if !self.sfx_gain.is_unity() {
+            for frame in out.iter_mut() {
+                let gain = self.sfx_gain.value();
+                frame[0] *= gain;
+                frame[1] *= gain;
+                self.sfx_gain.advance(1);
+            }
+        }
+        self.music.pull(out, self.music_gain);
+        self.music_gain.advance(out.len());
     }
 }
 

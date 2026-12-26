@@ -1123,7 +1123,7 @@ fn play<'a>(
         let (desktop, route) = (false, audio::Route::Silent);
         let mut sound = crate::audio::Output::new(&bank, budgets, Some(wire.slot), route)?;
         #[cfg(windows)]
-        let mute = sound.as_ref().and_then(crate::audio::Output::mute);
+        let playback = sound.as_ref().and_then(crate::audio::Output::playback);
         // Ready agrees on the session before init. Wait for every owner to
         // finish loading as well, or a faster Console can spend the whole
         // round at the prediction limit waiting for the last one to start.
@@ -1412,7 +1412,7 @@ fn play<'a>(
                     realign: &realign,
                     step: Box::new(&mut step),
                 },
-                mute,
+                playback,
                 controls,
             )?;
         }

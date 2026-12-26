@@ -8,9 +8,35 @@ use crate::{Budgets, Failure, Pool, Reservation, Result, Run};
 use ax_core::{cartridge::SoundBank, game::AudioTick};
 pub use capture::Plan;
 use device::Device;
-pub(crate) use device::Mute;
+pub(crate) use device::Playback;
 use mixer::{FRAMES, Mixer, RATE};
 use std::path::Path;
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Levels {
+    pub music: u8,
+    pub sfx: u8,
+    pub music_muted: bool,
+    pub sfx_muted: bool,
+}
+
+#[cfg(windows)]
+impl Levels {
+    pub fn valid(&self) -> bool {
+        self.music <= 100 && self.sfx <= 100
+    }
+}
+
+impl Default for Levels {
+    fn default() -> Self {
+        Self {
+            music: 100,
+            sfx: 100,
+            music_muted: false,
+            sfx_muted: false,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Route {
@@ -61,7 +87,7 @@ impl<'a> Output<'a> {
             ))
         })?;
         let mixer = Mixer::new(rom, slot, budgets)?;
-        let device = lead.and_then(|ticks| Device::open(ticks, route == Route::Playback));
+        let device = lead.map(|ticks| Device::open(ticks, route == Route::Playback));
         Ok(Some(Self {
             budgets,
             mixer,
@@ -82,8 +108,8 @@ impl<'a> Output<'a> {
         Ok(())
     }
 
-    pub fn mute(&self) -> Option<Mute> {
-        self.device.as_ref().map(Device::mute)
+    pub fn playback(&self) -> Option<Playback> {
+        self.device.as_ref().map(|device| device.controls.clone())
     }
 
     pub fn tick(&mut self, tick: AudioTick<'_>) {
@@ -93,6 +119,13 @@ impl<'a> Output<'a> {
                 c.cue(tick.tick, id, sample, looping)
             }
         });
+        if let Some(levels) = self.device.as_ref().and_then(|d| d.controls.levels()) {
+            let gain = |level: u8, muted| if muted { 0. } else { f32::from(level) / 100. };
+            self.mixer.set_levels(
+                gain(levels.music, levels.music_muted),
+                gain(levels.sfx, levels.sfx_muted),
+            );
+        }
         let mut block = [[0.; 2]; FRAMES];
         self.mixer.pull(&mut block);
         if let Some(c) = capture {
@@ -104,14 +137,14 @@ impl<'a> Output<'a> {
     }
 
     pub fn start_playback(&self) {
-        if let Some(device) = &self.device {
-            device.start_playback();
+        if let Some(stream) = self.device.as_ref().and_then(|d| d.stream.as_ref()) {
+            stream.start_playback();
         }
     }
 
     pub fn drain(&self) {
-        if let Some(device) = &self.device {
-            device.drain()
+        if let Some(stream) = self.device.as_ref().and_then(|d| d.stream.as_ref()) {
+            stream.drain()
         }
     }
 
@@ -124,15 +157,16 @@ impl<'a> Output<'a> {
         info["sample_rate"] = RATE.into();
         info["frames_per_tick"] = FRAMES.into();
         info["listener_slot"] = self.slot.into();
+        let stream = self.device.and_then(|d| d.stream);
         info["route"] = serde_json::json!(match self.route {
             Route::Muted => "muted",
-            Route::Live | Route::Network(_) | Route::Playback if self.device.is_some() => "device",
+            Route::Live | Route::Network(_) | Route::Playback if stream.is_some() => "device",
             Route::Live | Route::Network(_) | Route::Playback => "device_unavailable",
             Route::Silent if self.capture.is_some() => "capture",
             Route::Silent => "silent",
         });
-        if let Some(device) = self.device {
-            info["device"] = device.receipt()
+        if let Some(stream) = stream {
+            info["device"] = stream.receipt()
         }
         if self.capture.is_some() && self.mixer.music.stats.errors != 0 {
             return Err(Failure::host("music_decode", "audio"));
@@ -231,6 +265,69 @@ fn cue_desk_can_unload_mid_crossfade_and_play_again() {
             assert!(reference == song);
         }
         drop(output);
+        // Start the coin and a song together. Each player control should
+        // isolate its own bus, then rejoin at the same sample after one ramp.
+        if chunk == FRAMES {
+            for stream in [0, 2] {
+                let audition = |music, sfx| {
+                    let mut output = open().unwrap().unwrap();
+                    let mix = &mut output.mixer;
+                    let sounds = [
+                        Sound::Voice {
+                            id: 2,
+                            sample: 0,
+                            looping: true,
+                            gain: 0.5,
+                            listener_gain: [1.; ax_core::input::MAX_SLOTS],
+                            pitch: 1.,
+                            pan: 0.,
+                            source: None,
+                        },
+                        Sound::Music {
+                            id: 1,
+                            stream: Some(stream),
+                            gain: 0.5,
+                            looping: true,
+                            seek: None,
+                            fade: 0,
+                        },
+                    ];
+                    mix.set_levels(music, sfx);
+                    mix.begin(
+                        &AudioTick {
+                            tick: 0,
+                            lag: 0,
+                            sounds: &sounds,
+                            pending: 1,
+                        },
+                        |_, _, _| {},
+                    );
+                    let mut samples = [[0.; 2]; 3 * FRAMES];
+                    mix.pull(&mut samples[..FRAMES]);
+                    mix.set_levels(1., 1.);
+                    for part in samples[FRAMES..].chunks_mut(31) {
+                        mix.pull(part);
+                    }
+                    assert_eq!(mix.music.stats.errors, 0);
+                    samples
+                };
+                let song = audition(1., 0.);
+                let coin = audition(0., 1.);
+                let both = audition(0.5, 0.25);
+                let steady = audition(1., 1.);
+                assert!(song[..FRAMES].iter().any(|s| *s != [0.; 2]));
+                assert!(coin[..FRAMES].iter().any(|s| *s != [0.; 2]));
+                for i in 0..FRAMES {
+                    assert_eq!(
+                        both[i],
+                        std::array::from_fn(|c| song[i][c] * 0.5 + coin[i][c] * 0.25)
+                    );
+                }
+                for sample in [&song, &coin, &both] {
+                    assert!(sample[2 * FRAMES..] == steady[2 * FRAMES..]);
+                }
+            }
+        }
         slot.unload();
         assert!(
             slot.read_rom(&cart.bytes()[..cart.bytes().len() - 1], None)

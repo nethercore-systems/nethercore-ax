@@ -14,7 +14,7 @@ use mlua::{Function, Table};
 use std::rc::Rc;
 use winit::{
     event::{MouseButton, WindowEvent},
-    keyboard::KeyCode,
+    keyboard::{KeyCode, PhysicalKey},
 };
 
 pub(crate) struct Playing {
@@ -26,7 +26,8 @@ pub(crate) struct Playing {
     digest: [u8; 32],
     players: Vec<u8>,
     online: bool,
-    sound: bool,
+    sound: Option<crate::audio::Playback>,
+    device: Option<&'static str>,
     shared: bool,
     pointer: [f64; 2],
     message: &'static str,
@@ -65,7 +66,8 @@ impl Launcher<'_> {
                 online,
                 players: vec![],
                 shared: false,
-                sound: false,
+                sound: None,
+                device: None,
                 pointer: [-1.; 2],
                 message: "",
             }));
@@ -79,15 +81,24 @@ impl Playing {
         self.bindings.guide.is_some()
     }
 
+    pub fn attach_audio(&mut self, sound: crate::audio::Playback) {
+        let levels = self
+            .library
+            .as_ref()
+            .and_then(Library::audio)
+            .unwrap_or_default();
+        sound.set_levels(levels);
+        self.device = Some(sound.status());
+        self.sound = Some(sound);
+    }
+
     pub fn open<Id: Copy + Eq>(
         &mut self,
         seats: &Seats<Id>,
         slots: Option<&[u8]>,
-        sound: bool,
         art: &Artwork,
     ) -> Result<()> {
         self.players = seats.players(slots);
-        self.sound = sound;
         self.shared = seats.shared_mouse();
         self.pointer = [-1.; 2];
         self.message = "";
@@ -126,7 +137,18 @@ impl Playing {
                     self.warning.as_ref().and_then(|w| w.get().copied()),
                 )?;
                 p.set("online", self.online)?;
-                p.set("sound", self.sound)?;
+                if let Some(sound) = &self.sound
+                    && let Some(levels) = sound.levels()
+                {
+                    let audio = lua.create_table()?;
+                    audio.set("music", levels.music)?;
+                    audio.set("sfx", levels.sfx)?;
+                    audio.set("musicMuted", levels.music_muted)?;
+                    audio.set("sfxMuted", levels.sfx_muted)?;
+                    audio.set("muted", sound.muted())?;
+                    audio.set("device", sound.status())?;
+                    p.set("sound", audio)?;
+                }
                 p.set("x", x)?;
                 p.set("y", y)?;
                 let layout = &self.bindings.guide.as_ref().unwrap().layout;
@@ -170,14 +192,14 @@ impl Playing {
         let Some(g) = &mut self.bindings.guide else {
             return false;
         };
-        let Some(c) = &mut g.listening else {
-            return false;
-        };
-        let Some(button) = seats.capture_pad(g.seat, &mut c.pad) else {
-            return false;
-        };
-        self.message = self.bindings.bind_button(Some(button));
-        true
+        if let Some(c) = &mut g.listening
+            && let Some(button) = seats.capture_pad(g.seat, &mut c.pad)
+        {
+            self.message = self.bindings.bind_button(Some(button));
+            return true;
+        }
+        let state = self.sound.as_ref().map(|sound| sound.status());
+        std::mem::replace(&mut self.device, state) != state
     }
 
     // Return whether the System surface changed. Window lifecycle events
@@ -218,14 +240,25 @@ impl Playing {
                 event,
                 is_synthetic: false,
                 ..
-            } if focused && event.state.is_pressed() && !event.repeat => {
-                let Some(action) =
-                    crate::desktop::navigation(&event.logical_key, event.physical_key)
-                else {
+            } if focused && event.state.is_pressed() && !event.repeat => match event.physical_key {
+                PhysicalKey::Code(KeyCode::ArrowLeft) => "Left",
+                PhysicalKey::Code(KeyCode::ArrowRight) => "Right",
+                PhysicalKey::Code(KeyCode::F9) if !self.bindings.listening() => {
+                    if let Some(sound) = &self.sound {
+                        sound.toggle();
+                        return Ok(true);
+                    }
                     return Ok(false);
-                };
-                action
-            }
+                }
+                _ => {
+                    let Some(action) =
+                        crate::desktop::navigation(&event.logical_key, event.physical_key)
+                    else {
+                        return Ok(false);
+                    };
+                    action
+                }
+            },
             _ => return Ok(false),
         };
         let point = crate::desktop::canvas(size)
@@ -242,6 +275,11 @@ impl Playing {
         };
         let invalid = |_| Failure::host("system", "controls");
         let op: String = request.get("binding").map_err(invalid)?;
+        let audio = || {
+            self.sound
+                .as_ref()
+                .ok_or_else(|| Failure::host("system", "controls"))
+        };
         self.message = "";
         match op.as_str() {
             "close" => self.bindings.guide = None,
@@ -250,6 +288,31 @@ impl Playing {
                 let seat: usize = request.get("seat").map_err(invalid)?;
                 g.seat = seat - 1;
                 g.help = (0, 0);
+            }
+            "master" => audio()?.toggle(),
+            "reconnect" => audio()?.reconnect(),
+            "levels" => {
+                let sound = audio()?;
+                let data: Table = request.get("levels").map_err(invalid)?;
+                let levels = crate::audio::Levels {
+                    music: data.get("music").map_err(invalid)?,
+                    sfx: data.get("sfx").map_err(invalid)?,
+                    music_muted: data.get("musicMuted").map_err(invalid)?,
+                    sfx_muted: data.get("sfxMuted").map_err(invalid)?,
+                };
+                if !levels.valid() {
+                    return Err(Failure::host("system", "controls"));
+                }
+                if sound.levels() != Some(levels) {
+                    sound.set_levels(levels);
+                    if !self
+                        .library
+                        .as_ref()
+                        .is_some_and(|lib| lib.save_audio(&levels).is_ok())
+                    {
+                        self.message = "Could not save audio levels.";
+                    }
+                }
             }
             _ => {
                 self.message = self
@@ -261,6 +324,7 @@ impl Playing {
         }
         Ok(())
     }
+
     pub fn profile(&self) -> &crate::local::Profile {
         &self.bindings.profile
     }
@@ -306,7 +370,7 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
         .unwrap();
     let mut seats = Seats::<u8>::new(&schema, 2, 0).unwrap();
     seats.assign(&[2, 4], &[4, 2]);
-    panel.open(&seats, Some(&[2, 4]), false, &art).unwrap();
+    panel.open(&seats, Some(&[2, 4]), &art).unwrap();
     let shows = |p: &Playing, text: &str| {
         p.dispatch("paint", [-1.; 2], &art)
             .unwrap()
@@ -359,4 +423,41 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     assert!(panel.profile().changed(1));
     assert_eq!(panel.profile(), &app.load_profile(&digest, &schema));
     assert!(!app.load_profile(&app.digest, &schema).changed(1));
+
+    let sound = crate::audio::Playback::default();
+    panel.attach_audio(sound.clone());
+    panel.open(&seats, Some(&[2, 4]), &art).unwrap();
+    for key in ["Down", "Enter", "Left", "Left", "Right"] {
+        press(&mut panel, key);
+    }
+    assert!(shows(&panel, "Music    90%"));
+    assert!(!panel.paint(&budgets, &art).unwrap().0.is_empty());
+    let click = |p: &mut Playing, x, y| {
+        for event in ["down", "up"] {
+            p.action(event, [x, y], &art).unwrap();
+        }
+    };
+    click(&mut panel, 370., 110.);
+    assert!(shows(&panel, "SFX    100%    Muted"));
+    click(&mut panel, 40., 144.);
+    assert!(sound.muted());
+    sound.toggle();
+    assert!(!sound.muted() && sound.levels().unwrap().sfx_muted);
+    click(&mut panel, 40., 163.);
+    assert!(shows(&panel, "Sound connecting"));
+    press(&mut panel, "Escape");
+    assert!(panel.active() && shows(&panel, "Resume play"));
+    press(&mut panel, "Escape");
+    assert!(!panel.active());
+
+    let mut next = Launcher::new(&budgets).unwrap();
+    next.open_library(root);
+    let mut other = next
+        .player(Controls::default(), Some([2; 32]), false)
+        .live
+        .menu
+        .unwrap();
+    let reopened = crate::audio::Playback::default();
+    other.attach_audio(reopened.clone());
+    assert!(!reopened.muted() && reopened.levels() == sound.levels());
 }

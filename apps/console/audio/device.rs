@@ -5,6 +5,8 @@ use cpal::{
     FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -20,7 +22,7 @@ pub const BUFFER_BYTES: usize = (BLOCKS + 1) * size_of::<Block>();
 struct Counters {
     queued: AtomicU64,
     initial_lead: AtomicU64,
-    muted: AtomicBool,
+    muted: Arc<AtomicBool>,
     waiting_for_video: AtomicBool,
     ending: AtomicBool,
     drained: AtomicBool,
@@ -32,14 +34,162 @@ struct Counters {
     first_gap: AtomicU64,
     failed: AtomicBool,
 }
-pub(crate) struct Mute(Arc<Counters>);
-impl Mute {
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum State {
+    #[default]
+    Unavailable,
+    Connecting,
+    Ready,
+}
+
+// The menu cannot hold a stream, the old Game or any queued audio alive.
+// Only master mute needs to cross into the device callback.
+#[derive(Clone, Default)]
+pub(crate) struct Playback {
+    // Only launcher play attaches preferences. CLI listening and recordings
+    // retain their own stream and its original diagnostic counters.
+    levels: Rc<Cell<Option<super::Levels>>>,
+    muted: Arc<AtomicBool>,
+    #[cfg(windows)]
+    state: Rc<Cell<State>>,
+}
+
+impl Playback {
     pub fn toggle(&self) {
-        self.0.muted.fetch_xor(true, Relaxed);
+        self.muted.fetch_xor(true, Relaxed);
+    }
+
+    pub fn levels(&self) -> Option<super::Levels> {
+        self.levels.get()
+    }
+
+    #[cfg(windows)]
+    pub fn set_levels(&self, levels: super::Levels) {
+        self.levels.set(Some(levels));
+    }
+
+    #[cfg(windows)]
+    pub fn muted(&self) -> bool {
+        self.muted.load(Relaxed)
+    }
+
+    #[cfg(windows)]
+    pub fn status(&self) -> &'static str {
+        match self.state.get() {
+            State::Ready => "ready",
+            State::Unavailable => "unavailable",
+            State::Connecting => "connecting",
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn reconnect(&self) {
+        if self.state.get() == State::Unavailable {
+            self.state.set(State::Connecting);
+        }
     }
 }
 
 pub struct Device {
+    pub controls: Playback,
+    pub stream: Option<OutputStream>,
+    #[cfg(windows)]
+    reconnect: Reconnect,
+}
+
+#[cfg(windows)]
+struct Reconnect {
+    window: usize,
+    worker: Option<Receiver<Option<OutputStream>>>,
+    automatic: bool,
+}
+
+impl Device {
+    pub fn open(window: usize, waiting_for_video: bool) -> Self {
+        let controls = Playback::default();
+        let stream = OutputStream::open(window, waiting_for_video, controls.muted.clone());
+        #[cfg(windows)]
+        if stream.is_some() {
+            controls.state.set(State::Ready);
+        }
+        Self {
+            controls,
+            stream,
+            #[cfg(windows)]
+            reconnect: Reconnect {
+                window,
+                worker: None,
+                automatic: true,
+            },
+        }
+    }
+
+    pub fn push(&mut self, block: Block) {
+        #[cfg(windows)]
+        if self.controls.levels().is_some() {
+            self.reconnect.poll(&self.controls, &mut self.stream);
+        }
+        if let Some(stream) = &mut self.stream {
+            stream.push(block);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Reconnect {
+    fn poll(&mut self, controls: &Playback, stream: &mut Option<OutputStream>) {
+        if let Some(rx) = &self.worker {
+            use std::sync::mpsc::TryRecvError;
+            *stream = match rx.try_recv() {
+                Ok(output) => output,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            self.worker = None;
+            controls.state.set(if stream.is_some() {
+                State::Ready
+            } else {
+                State::Unavailable
+            });
+        }
+        if let Some(active) = stream {
+            if !active.counters.failed.load(Relaxed) {
+                return;
+            }
+            // Never loop opening a broken default device. A player can explicitly
+            // reconnect after plugging it back in.
+            *stream = None;
+            controls.state.set(if self.automatic {
+                State::Connecting
+            } else {
+                State::Unavailable
+            });
+            self.automatic = false;
+        } else if controls.state.get() == State::Connecting {
+            self.automatic = true;
+        }
+        if controls.state.get() != State::Connecting {
+            return;
+        }
+        let (tx, rx) = sync_channel(1);
+        let window = self.window;
+        let muted = controls.muted.clone();
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let _ = tx.send(OutputStream::open(window, false, muted));
+            })
+            .is_ok()
+        {
+            self.worker = Some(rx);
+        } else {
+            controls.state.set(State::Unavailable);
+        }
+    }
+}
+
+pub struct OutputStream {
     _stream: Stream,
     tx: SyncSender<Block>,
     counters: Arc<Counters>,
@@ -169,12 +319,8 @@ impl Reader {
     }
 }
 
-impl Device {
-    pub fn mute(&self) -> Mute {
-        Mute(self.counters.clone())
-    }
-
-    pub fn open(window: usize, waiting_for_video: bool) -> Option<Self> {
+impl OutputStream {
+    fn open(window: usize, waiting_for_video: bool, muted: Arc<AtomicBool>) -> Option<Self> {
         #[cfg(test)]
         crate::compile_tests::device_boundary();
         let output = cpal::default_host().default_output_device()?;
@@ -185,6 +331,7 @@ impl Device {
         }
         let (tx, rx) = sync_channel(BLOCKS);
         let counters = Arc::new(Counters {
+            muted,
             waiting_for_video: AtomicBool::new(waiting_for_video),
             ..Counters::default()
         });
@@ -207,7 +354,16 @@ impl Device {
                             .fetch_max(delay.as_micros() as u64, Relaxed);
                         reader.render(out, config)
                     },
-                    move |_| errors.failed.store(true, Relaxed),
+                    // cpal handles a successful default-device reroute itself.
+                    move |error| {
+                        use cpal::ErrorKind;
+                        if !matches!(
+                            error.kind(),
+                            ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied
+                        ) {
+                            errors.failed.store(true, Relaxed);
+                        }
+                    },
                     None,
                 )
                 .ok()?;

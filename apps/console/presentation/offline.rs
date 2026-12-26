@@ -91,7 +91,10 @@ pub fn play(
         offline.locals.first().copied().flatten(),
         crate::audio::Route::Live,
     )?;
-    let mute = offline.sound.as_ref().and_then(crate::audio::Output::mute);
+    let playback = offline
+        .sound
+        .as_ref()
+        .and_then(crate::audio::Output::playback);
     install(
         events,
         &mut art,
@@ -99,7 +102,7 @@ pub fn play(
         (seats, player.live),
         Some(offline),
         None,
-        mute,
+        playback,
     )
 }
 
@@ -195,20 +198,20 @@ pub(crate) fn peer(
     asset: &mut Artwork,
     budgets: &Budgets,
     peer: Peer<'_>,
-    mute: Option<crate::audio::Mute>,
+    playback: Option<crate::audio::Playback>,
     controls: (Seats, crate::video::Live),
 ) -> Result<()> {
-    install(events, asset, budgets, controls, None, Some(peer), mute).map(|_| ())
+    install(events, asset, budgets, controls, None, Some(peer), playback).map(|_| ())
 }
 
 fn install<'a>(
     events: &mut EventLoop<()>,
     asset: &'a mut Artwork,
     budgets: &'a Budgets,
-    (mut seats, live): (Seats, crate::video::Live),
+    (mut seats, mut live): (Seats, crate::video::Live),
     offline: Option<Offline<'a>>,
     peer: Option<Peer<'_>>,
-    mute: Option<crate::audio::Mute>,
+    playback: Option<crate::audio::Playback>,
 ) -> Result<bool> {
     let mut artifacts = Vec::new();
     let generation = Generation::default();
@@ -224,11 +227,14 @@ fn install<'a>(
             artifacts: &mut artifacts,
         },
     );
-    if live.menu.is_some() {
+    if let Some(menu) = &mut live.menu {
         seats.enable_menu();
+        if let Some(sound) = &playback {
+            menu.attach_audio(sound.clone());
+        }
     }
     host.live = Some(live);
-    host.mute = mute;
+    host.sound = playback;
     host.offline = offline;
     host.display.required = peer.is_some();
     host.peer = peer;
