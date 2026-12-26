@@ -323,6 +323,7 @@ impl<'a> Run<'a> {
         if spectator && preview.is_some() {
             return Err(usage("Choose either --spectator or --local-slots."));
         }
+        let explicit_pacing = (run || replay.is_none()) && options.flag("--paced")?;
         let (session, ticks) = if let Some(file) = replay {
             let inspect = if run {
                 options.pair("--inspect", "--watch")?
@@ -331,6 +332,9 @@ impl<'a> Run<'a> {
             };
             options.finish()?;
             let rec = replay::Recording::read(file, inspect)?;
+            if explicit_pacing && !rec.paced() {
+                return Err(usage("This recording runs at full speed. Omit --paced."));
+            }
             let ticks = rec.ticks();
             recording = Some(rec);
             ("", ticks)
@@ -364,7 +368,6 @@ impl<'a> Run<'a> {
         };
         let neutral = options.flag("--neutral")?;
         let (schema_file, sample_file) = options.pair("--input-schema", "--inputs")?.unzip();
-        let explicit_pacing = options.flag("--paced")?;
         options.finish()?;
         let sources = [split, neutral, schema_file.is_some(), recording.is_some()];
         if sources.into_iter().filter(|&chosen| chosen).count() != 1 {
@@ -653,10 +656,10 @@ impl<'a> Run<'a> {
                     .ok_or_else(|| Failure::input("no_samples", "audio"))?
                     .record(plan, self)?;
             }
-            // Export replay pictures offline, even for a paced recording.
-            // An explicit listener still needs the live clock.
-            let offline =
-                audio_arg.is_some() || (replay.is_some() && frames_file.is_some() && !listen);
+            // A recording's clock needn't slow down media export. An explicit
+            // --paced request or live listener still needs the real clock.
+            let offline = !explicit_pacing
+                && (audio_arg.is_some() || (replay.is_some() && frames_file.is_some() && !listen));
             self.drive(
                 &mut game,
                 ticks,
@@ -1318,11 +1321,12 @@ const USAGE: launch::Usage = launch::Usage {
     commands: &[
         ("run", &[
             " ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] [--check-draw | --frames FILE] [AUDIO] --out NEW_DIR",
-            " ROM --replay FILE.axr [--inspect AT --watch NAME] [--check-draw | --frames FILE] [AUDIO] --out NEW_DIR",
+            " ROM --replay FILE.axr [--paced] [--inspect AT --watch NAME] [--check-draw | --frames FILE] [AUDIO] --out NEW_DIR",
         ], "INPUT is --neutral or --input-schema FILE --inputs FILE. Recording needs scripted inputs.
 Use --check-draw to check the first confirmed screen without a GPU, or --frames FILE for Vulkan pictures.
 AT is initial or confirmed:T.
-AUDIO is --audio START..END, --audio PLAN.toml, --mute or --listen with paced playback."),
+AUDIO is --audio START..END, --audio PLAN.toml, --mute or --listen with paced playback.
+For --replay, add --paced to export media on the recorded clock of a paced run."),
         ("draw", &[VIEW_ARGS], VIEW_HELP),
         ("window", &[
             " ROM --session FILE --ticks N INPUT [--paced] [--mute] --out NEW_DIR",
