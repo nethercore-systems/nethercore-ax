@@ -305,10 +305,10 @@ impl Playing {
                 }
                 if sound.levels() != Some(levels) {
                     sound.set_levels(levels);
-                    if !self
+                    if self
                         .library
                         .as_ref()
-                        .is_some_and(|lib| lib.save_audio(&levels).is_ok())
+                        .is_none_or(|lib| lib.save_audio(&levels).is_err())
                     {
                         self.message = "Could not save audio levels.";
                     }
