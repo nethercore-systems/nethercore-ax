@@ -19,7 +19,8 @@ The [development profile](https://github.com/nethercore-systems/nethercore-ax/is
 | Resource | Target |
 |---|---|
 | Mutable Game memory | 8 MiB per Luau VM |
-| Load, init and observation | 10,000 work units each |
+| Native setup, linked module execution and init | 32,000 work units each |
+| Observation | 10,000 work units |
 | Update | 25,000 work units per tick, including each resimulated tick |
 | Draw | 40,000 work units per view |
 | Collision scratch | 1 MiB of reusable native storage. Result tables use the Game heap. |

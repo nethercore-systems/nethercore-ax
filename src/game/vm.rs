@@ -241,14 +241,14 @@ impl Vm {
         // catalog grant bounds total clip keys before allocation. Scans
         // of admitted nodes and channels are bounded by resident bytes.
         let scene_work = scene.map_or(0, |s| s.work as usize);
-        let load_work =
+        let setup_work =
             context.teams.len() * 2 + context.params.len() + scene_work + catalog_work + 1;
         let report_load = |fault: &Fault, heap| {
             if let Some(capture) = &diagnostics {
-                capture.load_failure(fault, load_work, catalog_work, nodes, scene_work, heap);
+                capture.load_failure(fault, setup_work, catalog_work, nodes, scene_work, heap);
             }
         };
-        if load_work > Game::BASE_WORK as usize {
+        if setup_work > Game::STARTUP_WORK as usize {
             let fault = Fault::Guest("load", Some(Stop::Work));
             report_load(&fault, None);
             return Err(fault);
@@ -308,7 +308,9 @@ impl Vm {
         let hierarchies =
             models::prepare(&mut vm, groups(), skins(), nodes, &reads).inspect_err(report_load)?;
         let mut missing = None;
-        vm.run("load", load_work as u32, |l| unsafe {
+        // The native setup charge was checked before constructing the VM.
+        // A larger catalog must not consume the linked module's allowance.
+        vm.run("load", 0, |l| unsafe {
             ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
             diagnostic::install(l);
             for open in [
@@ -469,12 +471,18 @@ impl Vm {
             return Err(Fault::Callback(name));
         }
         if let Some(capture) = &diagnostics {
-            unsafe { capture.loaded(l, nodes, &vm.meter, arena.loading.take().unwrap()) };
+            let heap = arena.loading.get().unwrap();
+            unsafe { capture.loaded(l, setup_work, nodes, &vm.meter, heap) };
+            arena.loading.set(Some(heap.for_init()));
         }
-        vm.run("init", 1, |l| unsafe {
+        let init = vm.run("init", 1, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.init".as_ptr());
             guest_call(l, 0, 0);
-        })?;
+        });
+        if let Some(capture) = &diagnostics {
+            capture.initialized(&vm.meter, arena.loading.take().unwrap());
+        }
+        init?;
         Ok(vm)
     }
 
@@ -511,6 +519,7 @@ impl Vm {
             0
         }
         let allowance = match phase {
+            "load" | "init" => Game::STARTUP_WORK,
             "update" => Game::UPDATE_WORK,
             "draw" => Game::DRAW_WORK,
             _ => Game::BASE_WORK,
@@ -1382,8 +1391,8 @@ return {
             &[],
         )?;
         for (phase, units) in [
-            ("load", 10_000),
-            ("init", 10_000),
+            ("load", 32_000),
+            ("init", 32_000),
             ("observe", 10_000),
             ("update", Game::UPDATE_WORK),
             ("draw", Game::DRAW_WORK),

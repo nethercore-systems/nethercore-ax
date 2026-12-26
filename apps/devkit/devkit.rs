@@ -113,7 +113,10 @@ fn game_diagnostic(
         }
     }
     let cause = detail?;
-    if phase == "load" && report["game_line"].is_null() && report["reason"] != "guest_error" {
+    if matches!(phase, "load" | "init")
+        && report["game_line"].is_null()
+        && report["reason"] != "guest_error"
+    {
         return Some(cause.to_owned());
     }
     let (file, line) = map.location(report["game_line"].as_u64()?.try_into().ok()?)?;

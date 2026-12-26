@@ -20,13 +20,37 @@ struct DrawWork {
     complete: bool,
 }
 
+// Report only phases we reached. Setup can fail before the arena exists.
+#[derive(Clone, Copy, Default, serde::Serialize)]
+struct Load {
+    setup_work: usize,
+    #[serde(flatten)]
+    heap: Option<LoadHeap>,
+    #[serde(flatten)]
+    module: Option<Module>,
+    #[serde(flatten)]
+    init: Option<Init>,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct Module {
+    model_nodes: usize,
+    module_work: u32,
+    luau_bytes: usize,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct Init {
+    init_work: u32,
+    init_heap_peak_bytes: usize,
+}
+
 #[derive(Default)]
 struct Capture {
     limits_only: bool,
     update_peaks: Cell<(u32, usize)>,
     draws: RefCell<Vec<DrawWork>>,
-    loaded: Cell<Option<(usize, u32, usize)>>,
-    load_heap: Cell<Option<LoadHeap>>,
+    load: Cell<Option<Load>>,
     work: Cell<Option<Charge>>,
     draw_fault: Cell<Option<String>>,
     line: Cell<Option<u32>>,
@@ -305,28 +329,43 @@ impl Diagnostics {
         }))
     }
 
-    pub(super) unsafe fn loaded(&self, l: State, nodes: usize, meter: &Meter, heap: LoadHeap) {
-        self.0.load_heap.set(Some(heap));
+    pub(super) unsafe fn loaded(
+        &self,
+        l: State,
+        setup_work: usize,
+        model_nodes: usize,
+        meter: &Meter,
+        heap: LoadHeap,
+    ) {
         // Called only after the successful module-load collection.
-        let bytes = unsafe {
+        let luau_bytes = unsafe {
             1024 * ffi::lua_gc(l, ffi::LUA_GCCOUNT, 0) as usize
                 + ffi::lua_gc(l, ffi::LUA_GCCOUNTB, 0) as usize
         };
-        self.0
-            .loaded
-            .set(Some((nodes, Game::BASE_WORK - meter.remaining(), bytes)));
+        self.0.load.set(Some(Load {
+            setup_work,
+            heap: Some(heap),
+            module: Some(Module {
+                model_nodes,
+                module_work: Game::STARTUP_WORK - meter.remaining(),
+                luau_bytes,
+            }),
+            init: None,
+        }));
     }
 
-    /// Prepared nodes, charged module work and Luau bytes before init.
-    /// Excludes allocator overhead and transient peaks.
-    pub fn load_usage(&self) -> Option<(usize, u32, usize)> {
-        self.0.loaded.get()
+    pub(super) fn initialized(&self, meter: &Meter, heap: LoadHeap) {
+        let mut load = self.0.load.get().expect("init follows module load");
+        load.init = Some(Init {
+            init_work: Game::STARTUP_WORK - meter.remaining(),
+            init_heap_peak_bytes: heap.heap_peak_bytes,
+        });
+        self.0.load.set(Some(load));
     }
 
-    /// Peak arena occupancy before init, including allocator overhead and
-    /// transient blocks. Also available when load fails before collection.
-    pub fn load_heap(&self) -> Option<impl serde::Serialize> {
-        self.0.load_heap.get()
+    /// Startup work by phase and peak arena occupancy including transient blocks.
+    pub fn load_usage(&self) -> Option<impl serde::Serialize> {
+        self.0.load.get()
     }
 
     pub(super) fn begin_view(&self, index: usize, fixed: u32) {
@@ -380,15 +419,18 @@ impl Diagnostics {
         scene: usize,
         heap: Option<LoadHeap>,
     ) {
-        self.0.loaded.set(None);
-        self.0.load_heap.set(heap);
-        let max = Game::BASE_WORK;
+        self.0.load.set(Some(Load {
+            setup_work: setup,
+            heap,
+            ..Load::default()
+        }));
+        let max = Game::STARTUP_WORK;
         let cause = match fault {
             Fault::Guest("load", Some(Stop::Work)) if setup > max as usize => format!(
                 "load needs {setup} setup units before Game code, including {catalog} for assets and {scene} for scene records. Budget {max}"
             ),
             Fault::Guest("load", Some(Stop::Work)) => format!(
-                "load exhausted {max} work units. Setup used {setup}, including {catalog} for assets and {scene} for scene records"
+                "Game module exhausted {max} work units. Separate setup used {setup}, including {catalog} for assets and {scene} for scene records"
             ),
             Fault::Guest("load", Some(Stop::Memory)) => {
                 let mut detail = String::from("Game heap full during load.");
@@ -491,7 +533,14 @@ impl Diagnostics {
             return;
         }
         if stop == Some(Stop::Work) {
-            self.0.last.set(work.map(|charge| (line, charge.message())));
+            self.0.last.set(match work {
+                Some(charge) => Some((line, charge.message())),
+                None if phase == "init" => Some((
+                    None,
+                    format!("Game init exhausted {} work units", Game::STARTUP_WORK),
+                )),
+                None => None,
+            });
             return;
         }
         self.0.last.set(None);

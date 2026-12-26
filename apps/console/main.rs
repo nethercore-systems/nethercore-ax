@@ -1236,6 +1236,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
         },
         limits: json!({"ticks": LIVE_TICKS,
             "vm_heap_bytes": Game::HEAP_BYTES, "base_work": Game::BASE_WORK,
+            "startup_work": Game::STARTUP_WORK,
             "work_per_update": Game::UPDATE_WORK, "work_per_view": Game::DRAW_WORK,
             "call_timeout_seconds": Game::WATCHDOG.as_secs(), "gpu_wait_seconds": surface::GPU_WAIT.as_secs(),
             "rom_bytes": MAX_PACKAGED_BYTES, "compiler_input_bytes": Game::COMPILER_INPUT,
@@ -1265,14 +1266,8 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
         failure.game_line = line;
         failure.detail.get_or_insert(cause);
     }
-    if let Some(heap) = run.diagnostics.load_heap() {
-        let mut load = json!(heap);
-        if let Some((nodes, work, bytes)) = run.diagnostics.load_usage() {
-            load["model_nodes"] = json!(nodes);
-            load["module_work"] = json!(work);
-            load["luau_bytes"] = json!(bytes);
-        }
-        run.limits["load"] = load;
+    if let Some(load) = run.diagnostics.load_usage() {
+        run.limits["load"] = json!(load);
     }
     if let Some(costs) = run.diagnostics.draw_usage() {
         run.limits["draw_breakdown"] = json!(costs);

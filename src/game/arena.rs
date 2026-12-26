@@ -56,6 +56,17 @@ pub(super) struct LoadHeap {
     pub refusal: Option<Allocation>,
 }
 
+impl LoadHeap {
+    /// Start the next measurement with the blocks still live after collection.
+    pub(super) fn for_init(self) -> Self {
+        Self {
+            heap_peak_bytes: self.live,
+            refusal: None,
+            ..self
+        }
+    }
+}
+
 #[derive(Clone, Copy, serde::Serialize)]
 pub(super) struct Allocation {
     pub used_bytes: usize,
