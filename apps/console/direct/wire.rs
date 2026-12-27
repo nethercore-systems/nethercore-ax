@@ -304,10 +304,20 @@ impl Wire {
         }
     }
 
-    pub fn traffic(&self) -> (usize, usize, Option<usize>) {
+    pub fn report_traffic(&self, receipt: &mut super::Receipt) {
         match &self.links {
-            Links::Hosted(group) => (group.sent, group.received, Some(group.peak)),
-            Links::Direct(_) => (self.sent, self.received, None),
+            Links::Hosted(group) => {
+                receipt.sent_bytes = group.sent;
+                receipt.received_bytes = group.received;
+                receipt.room_peak_bytes = Some(group.peak);
+                if group.channels.len() > 1 {
+                    receipt.relay_inputs = Some(group.relay.inputs);
+                }
+            }
+            Links::Direct(_) => {
+                receipt.sent_bytes = self.sent;
+                receipt.received_bytes = self.received;
+            }
         }
     }
 
@@ -433,6 +443,13 @@ impl Wire {
         let deadline = wait.map(|start| self.deadline(Some(start))).transpose()?;
         if let Links::Hosted(group) = &mut self.links {
             group.forward(len, deadline)?;
+        }
+        Ok(())
+    }
+
+    pub fn flush_inputs(&mut self) -> Result<()> {
+        if let Links::Hosted(group) = &mut self.links {
+            group.flush_inputs()?;
         }
         Ok(())
     }

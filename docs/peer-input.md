@@ -81,7 +81,9 @@ The route stays fixed during a match. Every Console runs the simulation and chec
 
 Console accounts for compressed packages separately from decoded assets and reader scratch. One room can retain the previous game and one replacement (up to 32 MiB together). Reoffering the same stored game shares its bytes. A cancelled transfer stays charged until its worker releases the buffer.
 
-Receipts name the route in `identity.transport` (`direct_tls`, `direct_tcp` or `player_relay_tls`). Wire byte counts cover agreement through completion, including forwarding. They exclude setup probes, ROM transfer, TLS and network overhead. TLS rooms report the peak number of plaintext bytes in the current record and any deferred records in `peer.room_peak_bytes`. The host keeps one record. A receiving guest in a group can defer at most one prediction window of records, each at most 947 bytes, while it waits for other owners. OS and TLS buffers are separate.
+Receipts name the route in `identity.transport` (`direct_tls`, `direct_tcp` or `player_relay_tls`). Wire byte counts cover agreement through completion, including forwarding. They exclude setup probes, ROM transfer, TLS and network overhead. The forwarding host also reports `peer.relay_inputs`. It counts input broadcasts, the records and plaintext bytes addressed to guests, and application writes. One write can carry several records. System calls and network packets can differ from both counts.
+
+In a paced room the host sends all available inputs before it waits for a missing guest or starts another catch-up tick. It combines at most one row per destination, up to 975 bytes for 15 other seats. Blocking exchanges send each record immediately. `peer.room_peak_bytes` tracks peak plaintext held across the current incoming record, deferred records and queued output. A receiving guest can defer up to one prediction window of records, each at most 947 bytes. OS and TLS buffers are separate.
 
 ### Scripted invite checks
 

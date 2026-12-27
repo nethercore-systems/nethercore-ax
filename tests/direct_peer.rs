@@ -354,14 +354,15 @@ fn two_local_seats_correct_together_and_must_cover_the_roster() {
     for stream in [false, true] {
         three_owners(root, stream);
     }
-    invited_owners(root);
+    assert_eq!(invited_owners(root, false), invited_owners(root, true));
 }
 
-fn invited_owners(root: &Path) {
+fn invited_owners(root: &Path, paced: bool) -> (Value, Value) {
     let hash = format!(
         "{:x}",
         Sha256::digest(fs::read(root.join("pickup.axrom")).unwrap())
     );
+    let mode = if paced { "paced" } else { "late" };
     let mut invite = Vec::new();
     let mut players = [0, 1, 2].map(|id| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ax-console"));
@@ -388,10 +389,13 @@ fn invited_owners(root: &Path) {
             ["release", "move", "wait"][id],
             "--ticks",
             "4",
-            "--late",
-            "1",
         ]);
-        let mut player = Console::spawn(root, &format!("invite-{id}"), &mut cmd);
+        if paced {
+            cmd.arg("--paced");
+        } else {
+            cmd.args(["--late", "1"]);
+        }
+        let mut player = Console::spawn(root, &format!("invite-{mode}-{id}"), &mut cmd);
         if id == 0 {
             let pipe = player.child.stdout.as_mut().unwrap();
             let mut header = [0; 2];
@@ -413,7 +417,7 @@ fn invited_owners(root: &Path) {
         player
     });
     let results = players.each_mut().map(|player| player.finish(0));
-    for r in &results {
+    for (id, r) in results.iter().enumerate() {
         assert_eq!(r["identity"]["transport"], "player_relay_tls");
         assert_eq!(r["last_confirmed"], 3);
         assert_eq!(r["result"]["outcome"]["values"], json!({"1":1,"2":3,"3":2}));
@@ -422,8 +426,30 @@ fn invited_owners(root: &Path) {
             results[0]["peer"]["confirmed_inputs_sha256"]
         );
         assert_eq!(r["peer"]["publications"], 1);
+        if id == 0 {
+            let relay = &r["peer"]["relay_inputs"];
+            // Each tick the host sends to two guests and forwards
+            // each guest's record to just the other guest.
+            assert_eq!(relay["broadcasts"], 4 * 3);
+            assert_eq!(relay["records"], 4 * 4);
+            assert_eq!(relay["bytes"], 4 * 4 * 65);
+            let writes = relay["writes"].as_u64().unwrap();
+            if paced {
+                assert!((8..=16).contains(&writes));
+            } else {
+                assert_eq!(writes, 16);
+            }
+        } else {
+            assert!(r["peer"].get("relay_inputs").is_none());
+        }
     }
-    assert_eq!(results[1]["restores"], 1);
+    if !paced {
+        assert_eq!(results[1]["restores"], 1);
+    }
+    (
+        results[0]["peer"]["confirmed_inputs_sha256"].clone(),
+        results[0]["result"].clone(),
+    )
 }
 
 fn three_owners(root: &Path, stream: bool) {

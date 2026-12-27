@@ -31,6 +31,14 @@ enum Sink {
     Texture,
 }
 
+#[derive(Clone, Copy, Default, Serialize)]
+struct RelayInputs {
+    broadcasts: usize,
+    records: usize,
+    bytes: usize,
+    writes: usize,
+}
+
 #[derive(Default, Serialize)]
 pub(super) struct Receipt {
     slot: u8,
@@ -40,6 +48,8 @@ pub(super) struct Receipt {
     queue_peak: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     room_peak_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay_inputs: Option<RelayInputs>,
     #[cfg(windows)]
     #[serde(skip_serializing_if = "Option::is_none")]
     window: Option<presentation::WindowWork>,
@@ -517,6 +527,9 @@ impl Inputs<'_> {
             wire.forward_input(len, wait)?;
             self.next_source += 1;
         }
+        // Give guests a complete row before advancing our producer, even
+        // when we're catching up on several ticks in this poll.
+        wire.flush_inputs()?;
         self.next_source = 0;
         let width = self.producer.local_slots().len();
         let (requests, _) = self
@@ -567,6 +580,8 @@ impl Inputs<'_> {
                 return Err(wire::timeout());
             }
             if !self.receive_row(wire, tick, None)? {
+                // A missing owner must never delay other owners' records.
+                wire.flush_inputs()?;
                 self.missing.get_or_insert_with(Instant::now);
                 // Wait for the last real row before ending the round. On any
                 // other retry, wake GGRS only if there is new input to apply.
@@ -574,6 +589,8 @@ impl Inputs<'_> {
             }
             self.missing = None;
         }
+        // A fresh local packet can also arrive with no remote tick due.
+        wire.flush_inputs()?;
         Ok(true)
     }
 }
@@ -1511,11 +1528,7 @@ fn play<'a>(
     if let Some(graphics) = &mut run.graphics {
         graphics["unloaded"] = presentation::usage(budgets);
     }
-    (
-        receipt.sent_bytes,
-        receipt.received_bytes,
-        receipt.room_peak_bytes,
-    ) = wire.traffic();
+    wire.report_traffic(&mut receipt);
     receipt.elapsed_us = wire.started.elapsed().as_micros();
     receipt.queue_peak = link.peak();
     run.peer = Some(receipt);
