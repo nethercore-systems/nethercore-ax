@@ -86,10 +86,12 @@ fn admission_and_recovery() {
             assert(hits[1] == nil)
         end
     "#;
+    // Two prepaid input slots and four interrupts for the empty update.
+    let available = Game::UPDATE_WORK - (2 * 36 + 4);
     // The four masked rays pay 128 each plus 10 for each decoded box and
     // one for its filter. Dropping one box per call buys 4 * 11 loop edges.
-    // The other 457 units cover the two seats and Luau interrupts.
-    let at = Game::UPDATE_WORK - 457 - 4 * (128 + 16 * 11);
+    // The remaining 36 units cover the Luau setup and loop interrupts.
+    let at = available - 36 - 4 * (128 + 16 * 11);
     let smaller = at + 4 * 11;
     let fewer = full.replace("for i=1,4", "t[16]=nil; for i=1,4");
     // Two simultaneous bank shots and both remaining segments. All 25
@@ -253,8 +255,8 @@ fn admission_and_recovery() {
         for i=1,16 do t[i] = {"ball",i,1,{1,0},1} end
         assert(ax.query({"contact",2,{0,0},1,{0,0},t,0,{},0})[1] == nil)
     "#;
-    let salvo_at = Game::UPDATE_WORK - 2_182;
-    let before_balls = Game::UPDATE_WORK - 760;
+    let salvo_at = available - 1_761;
+    let before_balls = available - (340 - 1); // One short for the masked batch.
     for (name, body, exit) in [
         ("control", "for i=1,4000 do end", 0),
         ("wrong-type", "for i=1,200 do ax.query(false) end", 4),
