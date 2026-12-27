@@ -60,7 +60,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         elseif room.mode == 'review' then
             state.focus = 'lan_accept'
         elseif not room.mode and not selected then
-            state.focus = 'open'
+            state.focus = if #report > 0 then 'back' else 'open'
         end
     end
     if state.graphics then
@@ -214,7 +214,10 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             line(nil, report[i], (i-first)*21+3)
         end
         if #report > 10 then line('page', if first==1 then 'More results' else 'First page', 194) end
-        line('back', 'Return to cartridges', 218)
+        if event == 'F4' then return 'copy_report' end
+        widgets.row(rows, 'back', 'Back to My games', 12, 218, 224, 20, 468, 270)
+        local copy = if message == '' then 'Copy details    F4' else message
+        widgets.row(rows, 'copy_report', copy, 244, 218, 224, 20, 468, 270)
     elseif room.mode == 'host' then
         if room.internet then
             line(nil, 'Host over the Internet    Trusted friends only', 4)
@@ -524,7 +527,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         end
     end
     local bottom = rows.bottom or 270
-    if message ~= '' then line(nil, message, bottom-45) end
+    if message ~= '' and #report == 0 then line(nil, message, bottom-45) end
     if room.libraryWarning then
         line(nil, room.libraryWarning, bottom-24)
     elseif room.checking and not selected and not room.mode and not state.remove then

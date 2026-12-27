@@ -47,24 +47,28 @@ impl Offline<'_> {
             return Ok(wait);
         }
         seats.poll_pads(elapsed.as_nanos() as u64)?;
-        self.game.dispatch_effects(
-            elapsed,
-            8,
-            |frame| self.history.step(frame, &self.schema, seats.row(frame)?),
-            |_| {},
-            |tick| {
-                if let Some(output) = self.sound.as_mut() {
-                    output.tick(tick)
-                }
-            },
-            |effect| {
-                if let Some(progress) = &self.progress {
-                    progress.submit(effect);
-                }
-            },
-        )?;
+        self.game
+            .dispatch_effects(
+                elapsed,
+                8,
+                |frame| self.history.step(frame, &self.schema, seats.row(frame)?),
+                |_| {},
+                |tick| {
+                    if let Some(output) = self.sound.as_mut() {
+                        output.tick(tick)
+                    }
+                },
+                |effect| {
+                    if let Some(progress) = &self.progress {
+                        progress.submit(effect);
+                    }
+                },
+            )
+            .map_err(|fault| Failure::from(fault).phase("update").at(self.game.frame()))?;
         if self.game.work().stalls >= MAX_STALLS {
-            return Err(Failure::host("stall_limit", "game"));
+            return Err(Failure::host("stall_limit", "game")
+                .phase("update")
+                .at(self.game.frame()));
         }
         Ok(crate::tick_wait(self.game.frame(), elapsed))
     }

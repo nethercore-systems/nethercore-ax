@@ -19,6 +19,26 @@ type Result<T, E = &'static str> = std::result::Result<T, E>;
 #[derive(Debug)]
 pub struct SystemFailure;
 
+/// Keep a game fault intact until the launcher has both the diagnostic
+/// and the cartridge identity. Setup prompts need only one line.
+#[derive(Debug)]
+pub(super) enum PlayError {
+    Setup(&'static str),
+    Stopped(super::Failure),
+}
+
+impl From<&'static str> for PlayError {
+    fn from(message: &'static str) -> Self {
+        Self::Setup(message)
+    }
+}
+
+impl From<super::Failure> for PlayError {
+    fn from(failure: super::Failure) -> Self {
+        Self::Stopped(failure)
+    }
+}
+
 #[cfg(windows)]
 mod controls;
 #[cfg(windows)]
@@ -739,6 +759,16 @@ impl<'a> Launcher<'a> {
             }
             Value::String(s) => match s.as_bytes().as_ref() {
                 #[cfg(windows)]
+                b"copy_report" if !self.report.is_empty() => {
+                    self.message =
+                        if clipboard_win::set_clipboard_string(&self.report.join("\r\n")).is_ok() {
+                            "Details copied"
+                        } else {
+                            "Clipboard busy. Retry."
+                        };
+                    return Ok(false);
+                }
+                #[cfg(windows)]
                 b"manage" if self.selected.is_none() => {
                     self.managing = !self.managing;
                     let problem = self.listing().position(|(_, c)| c.failure().is_some());
@@ -994,35 +1024,40 @@ impl<'a> Launcher<'a> {
             order: &self.controls,
             profile,
         };
-        let player = self.player(
-            controls,
-            round.live_layout().map(|(digest, _, _)| *digest),
-            true,
-        );
+        let digest = round.live_layout().map(|(digest, _, _)| *digest);
+        let player = self.player(controls, digest, true);
         let (confirmed, result) = super::direct::window(events, self.budgets, wire, round, player);
-        let result = result.map_err(|e| {
-            if private && let Some(message) = playtest_disconnect(peer, confirmed, e.reason) {
-                return message;
+        let (message, lines) = match result {
+            Ok(lines) => ("", lines),
+            Err(e) if e.status == "guest_fault" || e.reason == "watchdog" => {
+                ("", stop_report(&e, digest.as_ref()))
             }
-            retry = !private && matches!(e.reason, "incompatible_setup" | "incompatible_context");
-            peer_message(&e)
-        });
+            Err(e) => {
+                retry =
+                    !private && matches!(e.reason, "incompatible_setup" | "incompatible_context");
+                let message = if private {
+                    playtest_disconnect(peer, confirmed, e.reason)
+                        .unwrap_or_else(|| peer_message(&e))
+                } else {
+                    peer_message(&e)
+                };
+                (message, Vec::new())
+            }
+        };
         self.played(confirmed.is_some());
-        self.back(result.as_ref().err().copied().unwrap_or(""));
+        self.back(message);
         if !retry {
-            self.cancel(self.message);
+            self.cancel(message);
         }
-        if let Ok(lines) = result {
-            self.report = lines;
-        }
+        self.report = lines;
     }
 
     // Only the selected identity and session survive a host reset. Read
     // fresh media after the old window, seats and history have dropped.
     pub fn play(
         &mut self,
-        mut run: impl FnMut(&mut Self, Game, super::ActionSchema) -> Result<bool>,
-    ) -> Result<()> {
+        mut run: impl FnMut(&mut Self, Game, super::ActionSchema) -> Result<bool, PlayError>,
+    ) -> Result<(), PlayError> {
         #[cfg(windows)]
         let mut save_warning = None;
         loop {
@@ -1048,6 +1083,19 @@ impl<'a> Launcher<'a> {
             }
         }
     }
+
+    pub(super) fn finish_play(&mut self, result: Result<(), PlayError>) {
+        match result {
+            Ok(()) => self.back(""),
+            Err(PlayError::Setup(message)) => self.back(message),
+            Err(PlayError::Stopped(e)) => {
+                let report = stop_report(&e, Some(&self.digest));
+                self.back("");
+                self.report = report;
+            }
+        }
+    }
+
     fn schema(&mut self) -> Result<super::ActionSchema> {
         // A local upload or a peer attempt consumes the inspection slot.
         // Reopen only at setup and require the exact selection.
@@ -1069,7 +1117,7 @@ impl<'a> Launcher<'a> {
             .map_err(|_| "Cannot load controls.")?
             .ok_or(Problem::Unsupported.message())
     }
-    fn start(&mut self) -> Result<(Game, super::ActionSchema)> {
+    fn start(&mut self) -> Result<(Game, super::ActionSchema), PlayError> {
         let schema = self.schema()?;
         #[cfg(windows)]
         if self.slots() > input::GAMEPADS {
@@ -1095,10 +1143,7 @@ impl<'a> Launcher<'a> {
         };
         #[cfg(not(windows))]
         let game = launch();
-        let game = game.map_err(|e| match e {
-            ax_core::game::Fault::Invalid(_) => "Check the session, mode and cartridge source.",
-            _ => "Game failed to start. Check cartridge and session.",
-        })?;
+        let game = game.map_err(super::Failure::from)?;
         self.remember_selection(None);
         Ok((game, schema))
     }
@@ -1142,9 +1187,48 @@ impl<'a> Launcher<'a> {
         self.inspection.take().unwrap().into_media()
     }
 }
-#[cfg(windows)]
-pub(super) fn play_message(e: &super::Failure) -> &'static str {
+
+pub(crate) fn identity(digest: Option<&[u8; 32]>) -> String {
+    let console = launch::current_hash()
+        .map(|v| super::files::hex(&v[..6]))
+        .unwrap_or_else(|_| "unknown".into());
+    let Some(digest) = digest else {
+        return format!("AX Console {console}");
+    };
+    format!(
+        "AX Console {console}   ROM {}",
+        super::files::hex(&digest[..6])
+    )
+}
+
+// Release players see only AX's own codes and short fingerprints. Guest
+// text, file names and source locations belong to the matching DevKit.
+fn stop_report(e: &super::Failure, digest: Option<&[u8; 32]>) -> Vec<String> {
+    let phase = match e.failed_tick {
+        Some(tick) if tick >= 0 => format!("{}   tick {tick}", e.phase),
+        _ if e.phase == "draw" => "draw   initial frame".into(),
+        _ => e.phase.into(),
+    };
+    vec![
+        "Game stopped".into(),
+        play_message(e).into(),
+        format!("Stage    {phase}"),
+        format!("Reason   {}", e.reason),
+        identity(digest),
+        "Share these details with the game author.".into(),
+        "Return to My games to retry or open another game.".into(),
+    ]
+}
+
+fn play_message(e: &super::Failure) -> &'static str {
     match e.reason {
+        "guest_error" => "A game script failed.",
+        "work_budget" => "The game exceeded its work limit.",
+        "memory_budget" => "The game ran out of script memory.",
+        "watchdog" => "The game took too long to respond.",
+        "stall_limit" => "The game could not keep up with the clock.",
+        "missing_callback" => "The game is missing a required function.",
+        "invalid_source" => "Check the session, mode and cartridge source.",
         "local_controls" => "Check Controls. Reset missing keys or pad bindings.",
         "local_capacity" => "Too many players here. Try more Consoles.",
         "frame_memory" => "Scene exceeds the game's graphics memory limit.",

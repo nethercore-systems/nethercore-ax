@@ -100,7 +100,7 @@ pub(super) struct Monitor {
     level: Level,
     adapter: String,
     fallback: bool,
-    build: String,
+    identity: String,
     timer: Option<Timer>,
     sampled: bool,
     gpu_ms: Option<f64>,
@@ -119,15 +119,13 @@ impl Monitor {
             .preferred
             .as_ref()
             .is_some_and(|p| *p != crate::video::key(info));
-        let build = crate::launch::current_hash()
-            .map(|v| crate::files::hex(&v[..6]))
-            .unwrap_or_else(|_| "unknown".into());
+        let identity = crate::launcher::identity(live.menu.as_deref().map(|menu| menu.digest()));
         Self {
             counters: live.counters.clone(),
             level: live.settings.monitor,
             adapter: crate::video::label(info),
             fallback,
-            build,
+            identity,
             timer: Timer::new(device, queue),
             message: fallback.then(|| {
                 (
@@ -154,7 +152,7 @@ impl Monitor {
     fn summary(&self) -> Option<String> {
         (self.level != Level::Off
             && (!self.recent.is_empty() || self.counters.connection.is_some()))
-        .then(|| format!("AX Console {}\n{}", self.build, self.lines(true).join("\n")))
+        .then(|| self.lines(true).join("\n"))
     }
 
     pub fn copy(&mut self) {
@@ -291,6 +289,9 @@ impl Monitor {
 
     fn lines(&self, detailed: bool) -> Vec<String> {
         let mut lines = self.performance(detailed);
+        if detailed {
+            lines.insert(0, self.identity.clone());
+        }
         if let Some(link) = &self.counters.connection {
             let c = link.get();
             let state = if c.waiting {
@@ -416,7 +417,11 @@ impl Monitor {
 #[test]
 fn peer_monitor_distinguishes_prediction_correction_and_wait() {
     use crate::video::Connection;
-    let mut stats = Monitor::default();
+    let console = crate::launcher::identity(None);
+    let mut stats = Monitor {
+        identity: crate::launcher::identity(Some(&[0xab; 32])),
+        ..Default::default()
+    };
     let link = stats.counters.connection.insert(Default::default()).clone();
     link.set(Connection {
         confirmed: 120,
@@ -429,6 +434,9 @@ fn peer_monitor_distinguishes_prediction_correction_and_wait() {
     stats.prepare(now, None);
     let before = stats.quads.clone();
     let summary = stats.summary().unwrap();
+    assert_eq!(stats.identity, format!("{console}   ROM abababababab"));
+    assert_eq!(summary.lines().next(), Some(stats.identity.as_str()));
+    assert_eq!(summary.matches("AX Console").count(), 1);
     assert!(summary.contains("Connected   120 ticks confirmed"));
     assert!(summary.contains("Deepest rollback 0"));
     assert!(summary.contains("Predicted ticks now 17   Peak 17"));
@@ -462,6 +470,8 @@ fn peer_monitor_distinguishes_prediction_correction_and_wait() {
     });
     assert!(stats.wait_changed(true));
     let compact = stats.lines(false);
+    assert!(!compact.contains(&stats.identity));
+    assert_eq!(stats.lines(true)[0], stats.identity);
     assert!(
         compact
             .iter()
@@ -483,7 +493,7 @@ fn monitor_distinguishes_frame_pacing_from_game_work() {
     let mut stats = Monitor {
         level: Level::Details,
         adapter: "Vulkan   Test GPU".into(),
-        build: "0123456789ab".into(),
+        identity: "AX Console 0123456789ab".into(),
         ..Default::default()
     };
     let mut now = Instant::now();

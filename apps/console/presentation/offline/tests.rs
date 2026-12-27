@@ -7,6 +7,79 @@ use crate::{
 use ax_core::cartridge::export::build;
 use std::fs;
 
+fn copy_pickup(root: &Path) -> String {
+    let pickup = Path::new("examples/pickup");
+    for name in ["ax.toml", "mesh.json"] {
+        fs::copy(pickup.join(name), root.join(name)).unwrap();
+    }
+    fs::read_to_string(pickup.join("round.luau")).unwrap()
+}
+
+#[test]
+fn explain_stopped_pickup_and_play_again() {
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = copy_pickup(root);
+    let rom = root.join("pickup.axrom");
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    let button = |m: &mut Launcher<'_>, key| m.event(key, [-1.; 2], |_| unreachable!()).unwrap();
+    for (anchor, phase, ticks) in [
+        ("local duel = {}", "load", 0),
+        ("local function reset()", "init", 0),
+        ("local function update()", "update   tick 6", 7),
+        ("local function draw()", "draw   initial frame", 0),
+        ("local function draw()", "draw   tick 0", 1),
+        ("", "", 1),
+    ] {
+        let mut entry = source.clone();
+        if !anchor.is_empty() {
+            let stop = if ticks == 7 {
+                "duel.n = (duel.n or 0) + 1 assert(duel.n < 7, 'PRIVATE')"
+            } else {
+                "assert(false, 'PRIVATE')"
+            };
+            entry = entry.replacen(anchor, &format!("{anchor}\n{stop}"), 1);
+        }
+        fs::write(root.join("main.luau"), entry).unwrap();
+        let built = build(root).unwrap();
+        fs::write(&rom, built.bytes()).unwrap();
+        menu.select(rom.clone()).unwrap();
+        button(&mut menu, "reset");
+        assert!(button(&mut menu, "Enter"));
+        let result = menu.play(|_, game, schema| {
+            let mut seats = Seats::<u8>::new(&schema, 2, 0)?;
+            let mut live = Offline::new(game, schema, 2)?;
+            if ticks > 0 {
+                live.advance(
+                    Duration::from_nanos(crate::tick_deadline_ns(ticks - 1)),
+                    &mut seats,
+                )?;
+            }
+            Generation::default().draw(&mut live.game, &live.locals, Screen::HEADLESS, &budgets)?;
+            Ok(false)
+        });
+        assert_eq!(result.is_ok(), phase.is_empty());
+        menu.finish_play(result);
+        button(&mut menu, "reset");
+        if !phase.is_empty() {
+            menu.check_report_keys();
+            assert!(menu.button("copy_report").is_some());
+            let lines = menu.report.join("\n");
+            assert!(menu.shows(&format!("Stage    {phase}")), "{lines}");
+            assert!(menu.shows("Reason   guest_error") && lines.contains("ROM "));
+            assert!(!lines.contains("PRIVATE") && !lines.contains("pickup.axrom"));
+            assert!(menu.report.iter().all(|s| s.len() <= 56));
+            assert!(!button(
+                &mut menu,
+                if ticks == 0 { "Escape" } else { "Enter" }
+            ));
+        }
+        assert!(menu.report.is_empty() && menu.shows("My games"));
+    }
+}
+
 #[test]
 fn pickup_progress_follows_profiles_and_builds() {
     crate::ax_compile_worker();
@@ -15,11 +88,7 @@ fn pickup_progress_follows_profiles_and_builds() {
     let a = root.join("original.axrom");
     let moved = root.join("moved.axrom");
     let b = root.join("next.axrom");
-    let example = Path::new("examples/pickup");
-    for name in ["ax.toml", "mesh.json"] {
-        fs::copy(example.join(name), root.join(name)).unwrap();
-    }
-    fs::copy(example.join("round.luau"), root.join("main.luau")).unwrap();
+    fs::write(root.join("main.luau"), copy_pickup(root)).unwrap();
     build(root).unwrap().publish(&a).unwrap();
     let manifest = fs::read_to_string(root.join("ax.toml")).unwrap();
     fs::write(
@@ -92,7 +161,7 @@ fn pickup_progress_follows_profiles_and_builds() {
     assert!(preview.button("progress").is_none());
     play(&mut preview, &[[0, 0]], true);
     menu.click("advanced", None);
-    menu.click("session", Some(&example.join("session.json")));
+    menu.click("session", Some(Path::new("examples/pickup/session.json")));
     assert!(menu.button("progress").is_none());
     play(&mut menu, &[[0, 0]], true);
     let mut original = open(&moved, true);

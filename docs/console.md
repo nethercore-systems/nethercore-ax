@@ -64,6 +64,14 @@ stay visible. Other slash-containing messages are withheld and long
 messages marked `[truncated]`. The map stays in DevKit. Standalone Console
 keeps the fault code, phase and available tick without guest text.
 
+If a game stops in the Windows launcher, **Game stopped** shows the reason,
+where the game stopped and short fingerprints for Console and the cartridge.
+Ticks start at zero. **Initial frame** means the game was drawing before its
+first update. Choose **Copy details** or press **F4** to pass the report to
+the author. **Back to My games** or **Esc** lets you retry or pick a different
+cartridge. Authors can reproduce the stop on the matching project in DevKit
+to see the source location.
+
 Contributors: [verify a fresh installation](#check-the-distribution) without copying a release directory. For the independent score and pixel checks see [Race for one pickup](#race-for-one-pickup).
 
 ## Export from Workshop on Windows
@@ -623,7 +631,7 @@ if ($replay.ExitCode -ne 0) { throw 'Playback failed. Check replay/report.json.'
 
 Choose **Graphics** in **My games** or on a game's setup screen. **Automatic** prefers a compatible high-performance GPU. You can select a GPU and backend for the next game window. Console remembers your preference on this PC. If that option is unavailable, it tries another compatible adapter. The monitor shows which one opened.
 
-Set **Performance monitor** here or press **F3** during play to cycle between compact, detailed and off for this window. **F4** with the monitor visible copies the details and a short Console build fingerprint. No player names, addresses or invitations are included. If a game button uses **F3** or **F4**, hold **Ctrl** with that key for the monitor.
+Set **Performance monitor** here or press **F3** during play to cycle between compact, detailed and off for this window. The detailed view identifies the Console and, for games launched from My games, the ROM by the first 12 hex digits of their SHA-256 hashes. **F4** with the monitor visible copies the details. No player names, addresses or invitations are included. If a game button uses **F3** or **F4**, hold **Ctrl** with that key for the monitor.
 
 FPS and p95/p99 measure the last 120 intervals between returns from presenting a frame. Simulation runs at 120 Hz. **Update** includes repeated ticks, **Game draw** records views and **Render** prepares GPU commands. Detailed timings are averages per presented frame. **GPU** samples GPU work when supported and reads **n/a** otherwise. **GPU wait** is time the CPU spent waiting for completion. Catch-up counts extra forward ticks beyond one per frame. Rollbacks and repeated ticks are separate. Compare the same scene windowed and fullscreen with **F11** and note both output and render sizes.
 

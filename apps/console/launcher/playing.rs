@@ -77,6 +77,10 @@ impl Launcher<'_> {
 }
 
 impl Playing {
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+
     pub fn active(&self) -> bool {
         self.bindings.guide.is_some()
     }

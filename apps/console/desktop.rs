@@ -332,6 +332,7 @@ impl ApplicationHandler for Desktop<'_> {
                 } else if let PhysicalKey::Code(code) = event.physical_key {
                     match code {
                         KeyCode::Backspace => "Backspace",
+                        KeyCode::F4 if !self.menu.report.is_empty() => "F4",
                         _ if event.text_with_all_modifiers() == Some("\x16") => "Paste",
                         _ if event
                             .text
@@ -551,15 +552,15 @@ fn run(path: Option<PathBuf>, _standalone: bool) -> Result<()> {
                     menu.slots(),
                     menu.local_player(),
                 )
-                .map_err(|e| crate::launcher::play_message(&e))
+                .map_err(Into::into)
             }
             #[cfg(not(windows))]
             {
                 let _ = (menu, game, schema);
-                Err("Offline play requires Windows.")
+                Err("Offline play requires Windows.".into())
             }
         });
-        desktop.menu.back(result.err().unwrap_or(""));
+        desktop.menu.finish_play(result);
         desktop
             .menu
             .event("reset", [-1.; 2], |_| unreachable!())
