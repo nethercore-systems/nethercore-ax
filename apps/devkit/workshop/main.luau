@@ -1,4 +1,4 @@
-return function(ui, s, preview, replace, quote, number, projectPoint, examples, projects)
+return function(ui, s, preview, replace, quote, number, projectPoint, examples, projects, catalog)
     local function refreshAssets()
         if s.costs then s.costs[3]=true end
         s.request='refresh'
@@ -43,8 +43,6 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
     end
     local meshes, index, sources = {}, {}, {}
     if project then
-        local catalog, issue = project.list()
-        if not catalog then return nil, issue.detail end
         meshes, sources = catalog.meshes or {}, catalog.assets
         for i,id in meshes do index[id] = i end
         s.mesh = meshes[1]
@@ -134,7 +132,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         if s.opening then
             if drag then s.world,drag = drag.original,nil end
             if event=='blur' or event=='resize' then s.capture=nil end
-            s.view = {0,0,0,0}
+            s.view,s.frameBox = nil,nil
             local left,top = (width-320)/2,height/2-44
             if s.opening == 'stopping' then
                 row(nil,'Cancelling...',left,top,320,32)

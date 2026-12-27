@@ -100,10 +100,25 @@ fn cancel_or_replace_during_open() -> Result<()> {
     let root = scratch.0.join("room");
     copy_room(&root)?;
     let manifest = root.join("ax.toml");
-    let saved = fs::read(&manifest)?;
+    let audio = root.join("song.mod");
+    let mut song = *include_bytes!("../../../tests/fixtures/trackers/lantern.mod");
+    fs::write(&audio, song)?;
+    let saved = format!(
+        "{}\n[trackers]\nintro='song.mod'\n",
+        fs::read_to_string(&manifest)?
+    )
+    .into_bytes();
+    fs::write(&manifest, &saved)?;
     let old = App::start(Some(&root))?;
     old.click("node:plinth")?;
-    for case in ["click", "escape", "placement", "manifest", "sidecar"] {
+    for case in [
+        "click",
+        "escape",
+        "placement",
+        "manifest",
+        "recording",
+        "sidecar",
+    ] {
         let (send, ready) = std::sync::mpsc::channel();
         let mut job = Opening::start(&root, SOURCES, 2 << 20, move || {
             let _ = send.send(());
@@ -112,8 +127,10 @@ fn cancel_or_replace_during_open() -> Result<()> {
         ready.recv_timeout(Duration::from_secs(10))?;
         // The reader must wait for the first placement, even when the
         // window has been idle. A cancel must also release this wait.
+        old.state.set("frameBox", [0, 0, 560, 540])?;
         old.state.set("opening", true)?;
         old.highlighted("cancelOpen", [560, 540])?;
+        assert!(!old.state.get::<bool>("frameBox")?);
         match case {
             "click" | "escape" => {
                 if case == "click" {
@@ -126,6 +143,10 @@ fn cancel_or_replace_during_open() -> Result<()> {
                 job.cancel();
             }
             "manifest" => fs::write(&manifest, [saved.as_slice(), b" "].concat())?,
+            "recording" => {
+                song[0] ^= 1; // Different, still valid MOD title, same file size.
+                fs::write(&audio, song)?;
+            }
             "sidecar" => {
                 let path = root.join("block/mesh.json");
                 let bytes = fs::read(&path)?;
@@ -928,7 +949,13 @@ fn moved_room() -> Result<()> {
     assert_eq!(app.state.get::<String>("request")?, "romMesh");
     let globe = app.preview(None, geometry)?.unwrap();
     assert_eq!((block.len(), globe.len()), (240, 384));
-    assert!(app.labels(small)?.contains("Mesh 2 / 2   globe"));
+    let preview = app.labels(small)?;
+    assert!(preview.contains("Mesh 2 / 2   globe"));
+    app.state.set("opening", true)?;
+    app.highlighted("cancelOpen", small)?;
+    assert!(!app.state.get::<bool>("view")? && app.state.get::<bool>("showMesh")?);
+    app.state.set("opening", mlua::Nil)?;
+    assert_eq!(app.labels(small)?, preview);
     app.click_at("orbit", small)?;
     app.click_at("nextMesh", small)?;
     assert_eq!(app.preview(None, geometry)?.unwrap(), block);

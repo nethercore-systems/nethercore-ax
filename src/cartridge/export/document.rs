@@ -416,7 +416,7 @@ fn project_root(path: &Path) -> Result<PathBuf, Diagnostic> {
 /// The worker owns file reads and conversion. Only the caller can place a
 /// mesh or bind the finished document. Neither a VM nor a GPU crosses threads.
 pub struct Opening<T> {
-    ready: Receiver<super::Prepared>,
+    ready: Receiver<Option<super::Prepared>>,
     resume: Option<SyncSender<()>>,
     stop: Arc<AtomicBool>,
     task: Option<JoinHandle<Result<Buffer, Diagnostic>>>,
@@ -437,19 +437,28 @@ impl<T> Opening<T> {
         let (resume, placed) = sync_channel(1);
         let task = std::thread::Builder::new()
             .spawn(move || {
-                Buffer::load(
+                let handoff = |mesh| -> Result<(), Diagnostic> {
+                    send.send(mesh).map_err(|_| "Open cancelled.")?;
+                    wake();
+                    // Let the display release this model's prepared bytes
+                    // before starting the next conversion.
+                    placed.recv().map_err(|_| "Open cancelled.".into())
+                };
+                let document = Buffer::load(
                     project_root(&path)?,
                     sources,
                     history_bytes,
-                    Some(cancel),
-                    |mesh| {
-                        send.send(mesh).map_err(|_| "Open cancelled.")?;
-                        wake();
-                        // Do not start the next conversion while this one's
-                        // prepared bytes are still live on the display thread.
-                        placed.recv().map_err(|_| "Open cancelled.".into())
-                    },
-                )
+                    Some(cancel.clone()),
+                    |mesh| handoff(Some(mesh)),
+                )?;
+                // Even an audio-only project may have waited for an inactive
+                // window. Start the last check on a fresh event-loop turn.
+                handoff(None)?;
+                document.recheck(Work {
+                    meter: None,
+                    cancel: Some(&cancel),
+                })?;
+                Ok(document)
             })
             .map_err(|e| Diagnostic::new("io", e.to_string()))?;
         Ok(Self {
@@ -476,8 +485,9 @@ impl<T> Opening<T> {
         if let Some(resume) = &self.resume
             && let Ok(mesh) = self.ready.try_recv()
         {
-            self.assets.push(mesh.visit(place)?);
-            drop(mesh);
+            if let Some(mesh) = mesh {
+                self.assets.push(mesh.visit(place)?);
+            }
             resume.send(()).map_err(|_| "Project reader stopped.")?;
         }
         if !task.is_finished() {
@@ -551,17 +561,7 @@ impl Grant {
                 // fresh poll before the final check. Even one changed file
                 // (or a filesystem without versions) can need a full reread.
                 active.recv().map_err(|_| "save cancelled")?;
-                check_root(&snapshot.root)?;
-                for (path, before) in &snapshot.dependencies.versions {
-                    if work.cancelled() {
-                        return Err("save cancelled".into());
-                    }
-                    let name = source_name(path)?;
-                    let now = source_version(&snapshot.root, &name)?;
-                    if before.is_none() || *before != now {
-                        snapshot.verify_dependency(path, &name, work)?;
-                    }
-                }
+                snapshot.recheck(work)?;
                 Ok(snapshot)
             })
             .map_err(|e| Diagnostic::new("io", e.to_string()))?;
@@ -761,6 +761,46 @@ impl Buffer {
         buffer.dependencies = inputs;
         buffer.opening_warning = warning;
         Ok(buffer)
+    }
+
+    // Run on the worker. Even one missing local version may need an
+    // entire file read. Reject any change to the checked catalog.
+    fn recheck(&self, work: Work<'_>) -> Result<(), Diagnostic> {
+        check_root(&self.root)?;
+        for (path, before) in &self.dependencies.versions {
+            if work.cancelled() {
+                return Err(Diagnostic::new("cancelled", "Check cancelled."));
+            }
+            let name = source_name(path)?;
+            let now = source_version(&self.root, &name)?;
+            if before.is_none() || *before != now {
+                self.verify_dependency(path, &name, work)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn catalog_table(&self, lua: &Lua) -> mlua::Result<Table> {
+        let t = lua.create_table()?;
+        t.set("documents", lua.create_sequence_from([NAME])?)?;
+        let assets = lua.create_table()?;
+        for mesh in &self.declarations.mesh {
+            assets.set(mesh.id.as_str(), mesh.name())?;
+        }
+        for (id, source) in &self.declarations.trackers {
+            assets.set(id.as_str(), source.as_str())?;
+        }
+        for (id, stream) in &self.declarations.streams {
+            assets.set(id.as_str(), stream.name.as_str())?;
+        }
+        t.set("assets", assets)?;
+        if !self.declarations.mesh.is_empty() {
+            t.set(
+                "meshes",
+                lua.create_sequence_from(self.declarations.mesh.iter().map(|m| m.id.as_str()))?,
+            )?;
+        }
+        Ok(t)
     }
 
     // Each list, edit and undo reopens the declared regular files. Reuse
@@ -1034,6 +1074,20 @@ impl Project {
         (value.span()? == (2..text.len())).then(|| super::scene::number(value))?
     }
 
+    /// Bind the editor to the same names as the already loaded preview.
+    /// Explicit list requests and edits still check live files.
+    pub fn initial_catalog(&self, lua: &Lua) -> mlua::Result<Table> {
+        let b = self.0.borrow();
+        charge_native(lua, b.limits.units())?;
+        charge_native(
+            lua,
+            (b.declarations.streams.len()
+                + b.declarations.trackers.len()
+                + b.dependencies.versions.len()) as u32,
+        )?;
+        b.catalog_table(lua)
+    }
+
     /// First notice from opening the document. Export reports list all affected materials.
     pub fn opening_warning(&self) -> Option<String> {
         self.0.borrow().opening_warning.clone()
@@ -1201,30 +1255,7 @@ impl Project {
                             }
                         }
                         let result = match op {
-                            "list" => {
-                                let t = lua.create_table()?;
-                                t.set("documents", lua.create_sequence_from([NAME])?)?;
-                                let assets = lua.create_table()?;
-                                for mesh in &b.declarations.mesh {
-                                    assets.set(mesh.id.as_str(), mesh.name())?;
-                                }
-                                for (id, source) in &b.declarations.trackers {
-                                    assets.set(id.as_str(), source.as_str())?;
-                                }
-                                for (id, stream) in &b.declarations.streams {
-                                    assets.set(id.as_str(), stream.name.as_str())?;
-                                }
-                                t.set("assets", assets)?;
-                                if !b.declarations.mesh.is_empty() {
-                                    t.set(
-                                        "meshes",
-                                        lua.create_sequence_from(
-                                            b.declarations.mesh.iter().map(|m| m.id.as_str()),
-                                        )?,
-                                    )?;
-                                }
-                                Value::Table(t)
-                            }
+                            "list" => Value::Table(b.catalog_table(lua)?),
                             "read" => {
                                 let source = &b.versions[b.cursor];
                                 let t = lua.create_table()?;

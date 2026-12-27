@@ -197,7 +197,7 @@ impl App {
                 .load(include_str!("main.luau"))
                 .set_environment(env)
                 .eval()?;
-            let (handler, issue): (Option<Function>, Option<String>) = factory.call((
+            let handler: Function = factory.call((
                 widgets,
                 state.clone(),
                 preview,
@@ -207,9 +207,11 @@ impl App {
                 project_point,
                 projects::catalog(lua)?,
                 projects,
+                project
+                    .as_ref()
+                    .map(|p| p.initial_catalog(lua))
+                    .transpose()?,
             ))?;
-            let handler =
-                handler.ok_or_else(|| mlua::Error::external(issue.unwrap_or_default()))?;
             Ok((handler, state))
         });
         let (handler, state) = binding.map_err(|error| {
@@ -890,7 +892,7 @@ impl<'a> Screen<'a> {
                 self.compare = Some((staging.install_bitmap(display.format(), atlases)?, memory));
             }
             image.draw(&mut ui, size, rect);
-        } else {
+        } else if self.opening.is_none() {
             self.compare = None;
         }
         let bytes = ui.planned_bytes();
@@ -924,7 +926,9 @@ impl<'a> Screen<'a> {
             ))],
             ..Default::default()
         }));
-        let scene_charge = if self.model.is_some() || !self.assets.is_empty() {
+        let show_scene = (self.model.is_some() || !self.assets.is_empty())
+            && self.app.state.get::<bool>("view")?;
+        let scene_charge = if show_scene {
             self.app.viewport(
                 &display.device,
                 &mut encoder,
@@ -936,7 +940,8 @@ impl<'a> Screen<'a> {
         } else {
             None
         };
-        if scene_charge.is_none()
+        if show_scene
+            && scene_charge.is_none()
             && self.model.is_some()
             && self.app.play.is_none()
             && self.app.state.get::<bool>("showMesh")?
