@@ -869,9 +869,8 @@ impl<'a> Launcher<'a> {
         };
         if let Err(message) = selection {
             self.back(message);
-        } else {
-            self.dispatch("reset", [-1.; 2])?;
         }
+        self.dispatch("reset", [-1.; 2])?;
         Ok(false)
     }
     #[cfg(windows)]

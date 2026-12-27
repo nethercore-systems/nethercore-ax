@@ -67,9 +67,16 @@ fn menu_cadence() {
                     panic!("expected a single menu")
                 };
                 assert!(view.shared && view.slot.is_none());
-                assert_eq!(view.hud[0].rgba == 0x116699ff, tick < 3);
-                assert_eq!(view.hud[1].rgba == 0xffcc33ff, tick == 0);
-                assert_eq!(view.hud[2].rgba == 0x116699ff, tick >= 3);
+                let tiles = |color| {
+                    view.hud
+                        .iter()
+                        .filter(move |q| q.rgba == color)
+                        .map(|q| q.dst)
+                };
+                let selected_y = if tick < 3 { 25 } else { 65 };
+                let focus_y = if tick == 0 { 34 } else { 74 };
+                assert!(tiles(0x116699ff).eq([[33, selected_y, 94, 30]]));
+                assert!(tiles(0xffcc33ff).eq([[42, focus_y, 6, 10]]));
             }
             println!(
                 "menu {pair:?} draws={draws} {:?} VM requested={} resident={} temporary peak={}",

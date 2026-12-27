@@ -418,11 +418,12 @@ fn controls_follow_the_same_game_and_local_player_across_launches() {
     menu.click("1", None);
     menu.bind_button(Control::keyboard(KeyCode::KeyE));
     assert!(menu.shows("bound to guard"));
-    menu.click("cancel", None);
-    assert!(menu.shows("Space"));
+    assert!(!key(&mut menu, "Enter")); // The safe default on a conflict is Cancel.
+    assert!(!menu.shows("bound to guard") && menu.shows("Space"));
     menu.click("1", None);
     menu.bind_button(Control::keyboard(KeyCode::KeyE));
-    menu.click("swap", None);
+    assert!(!key(&mut menu, "Up"));
+    assert!(!key(&mut menu, "Enter"));
     menu.click("add", None);
     menu.bind_button(Control::keyboard(KeyCode::Semicolon));
     menu.click("return", None);
@@ -469,6 +470,13 @@ fn controls_follow_the_same_game_and_local_player_across_launches() {
     assert!(menu.shows("Space/Left mouse/Pad South"));
     menu.click("seat", None);
     assert!(menu.shows("fire    Pad East"));
+    menu.click("2", None);
+    menu.click("1", None);
+    menu.bind_button(None);
+    assert!(menu.button("1").is_none());
+    assert!(!key(&mut menu, "Enter") && menu.listening()); // Add is the only remaining binding action.
+    menu.bindings.cancel_binding();
+    menu.click("return", None);
     menu.click("defaults", None);
     menu.click("reset", None);
     assert!(!file.exists());
@@ -559,6 +567,18 @@ fn unavailable_files_are_repairable_outside_the_playable_list() {
     app.back("");
     let moved = dir.path().join("Renamed.axrom");
     fs::rename(&path, &moved).unwrap();
+    app.click("1", None);
+    assert!(app.button("1").is_none());
+    assert_eq!(
+        app.dispatch("Enter", [-1.; 2])
+            .unwrap()
+            .0
+            .as_string()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "open"
+    );
     let reopen = || {
         let mut app = Launcher::new(&budget).unwrap();
         app.open_library(dir.path());
@@ -767,6 +787,13 @@ fn same_named_downloads_are_distinct_across_pages() {
             Value::Integer(1)
         ));
     });
+    // Escape from a focused game in Manage returns to the button, not
+    // the list. The next blur or wheel event must treat it as a button.
+    menu.click("manage", None);
+    for input in ["Up", "Escape", "blur", "WheelDown", "WheelUp"] {
+        assert!(!key(&mut menu, input));
+    }
+    assert!(!menu.managing && menu.first == 0);
     // The same pixels show another build after a scroll. Resize can
     // also move that target between press and release. Both cancel capture.
     menu.dispatch("reset", [-1.; 2]).unwrap();

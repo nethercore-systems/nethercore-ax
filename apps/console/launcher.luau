@@ -551,8 +551,11 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         return nil
     end
     if event == 'Escape' then
-        if state.remove then state.remove, state.focus = nil, 'manage' return nil end
-        if room.managing then state.focus = 'manage' return 'manage' end
+        if room.managing then
+            local confirm = state.remove
+            state = {focus='manage'}
+            return if confirm then nil else 'manage'
+        end
         if state.build then state.build = false return nil end
         if room.mode then return if waiting then 'lan_stop' else 'lan_leave' end
         if waiting then return if invited then 'close' else 'cancel' end

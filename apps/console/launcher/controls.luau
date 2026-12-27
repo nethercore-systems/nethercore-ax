@@ -99,14 +99,18 @@ return function(s, guide, players, switch, line, rows, event, x, y)
         if guide.changed or guide.reclaims then half('defaults', 'Reset '..player..' controls...', 203+extra, false) end
         half('return', 'Back', 203+extra, true)
     end
+    -- The binding being edited may disappear or give way to a conflict.
+    -- Both painting and navigation must resolve its new parent.
+    local parent = if guide.conflict or s.reset then 'cancel'
+        elseif s.focus and action and action.button then 'add' else nil
     if event == 'paint' then
-        local focus = widgets.resolve(rows, s)
+        local focus = widgets.resolve(rows, s, nil, nil, parent)
         if rows.width then rows.focus = focus
         elseif focus then rows[focus][6] = 0x154283ff end
         return nil
     end
     if guide.listening then return if event == 'Escape' then {binding='cancel'} else nil end
-    local id = if event == 'Escape' then 'return' else widgets.update(rows, s, event, x, y)
+    local id = if event == 'Escape' then 'return' else widgets.update(rows, s, event, x, y, parent)
     if not id then return nil end
     s.capture = nil
     if guide.conflict then
