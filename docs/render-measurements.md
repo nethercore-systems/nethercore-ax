@@ -18,6 +18,21 @@ The matrix below separates the internal [sphere calibration fixture](../fixtures
 
 Only `sphere-v1` has results in this matrix. The other rows are proposed tests. See the individual Console checks below for implemented features. Pin the resolution, mask, numeric tolerance and a negative control that can fail before collecting a new capture. Record the human visual verdict separately.
 
+### Canvas workload protocol v1
+
+Use the [fixed Bitmap check](canvas-shaders.md#renderer-regression), the exported Frames project and the Pickup atlas. Keep the tick at 59 (half a second), one sample, BGRA8 sRGB and a Vulkan CPU adapter. Pin this protocol before collecting the numbers. These are host experiments. Games still cannot attach shaders to draws.
+
+| Case | Control and change | Expected result |
+| --- | --- | --- |
+| Admission | Compare identity with bounded helpers and loops, fixed value and texture declarations, and independent vertex or fragment hooks. Exercise each candidate allowance at its boundary and one unit over. | DevKit and an independent ROM load agree. The first excess names the affected limit before compilation. A failed replacement leaves the good ROM usable. |
+| Installation | Prepare A, B, A. Alternate the same two effects for 100 frames. Then fill the available pipeline slots, request one more, and repeat with failed integer targets. | Stable keys compile once. No waiting jobs accumulate. A refused attempt leaves the previous valid pipeline usable. Unload, reload and check the first miss. |
+| Overlap | Draw one fog layer, then two identical spark layers. Hold the left, top and bottom clips at 16, 10 and 170. Move the right edge from 290 to 291 and then 304. | With an experimental allowance of four logical canvases, each group fits alone. At 290 both fit. At 291 and 304 the next custom group must stop before submission. Keep the original ordinary sprites available. Compare the confirmed play with the same inputs. |
+| Native size | Repeat the same logical scene at 320x180, 1280x720, 1920x1080 and 3840x2160. | Resizing must preserve the decisions and content. Report the actual target pixels and timing separately. |
+
+Use a 320x180 logical canvas. Fog has ten columns and six rows of 48x48 sprites at `(32i - 8, 30j - 12)`. Sparks have sixteen columns and nine rows of 24x24 sprites at `(20i - 2, 20j - 4)`. Indices start at zero. Include overlap in the sum. The 348 sprites cover 229,720, 230,604 and 241,632 logical pixels respectively. At the widest clip, fog contributes 108,000 and each spark layer 66,816. For identity geometry at 4K the corresponding multiplier is 144. Check a fully clipped draw and an untouched neighbor as well.
+
+Use release builds. Separate first preparation, warm reuse and changes of key. Exclude five warmups from each set of 100 timed submissions. Keep raw samples and report nearest-rank p50, p95 and p99. CPU submission ends at queue return. Device timestamps bracket the Bitmap pass. Drain outside both intervals. Record host ledger usage before load, peak, live and after teardown, and identify any unobserved allocations. A missing timestamp is **NOT RUN**. These measurements do not qualify hardware or live pacing.
+
 ## Frame costs and reuse (#759)
 
 In a temporary directory with the release pair on PATH, compare the same cartridge, seats, inputs, size and ticks across builds. For an animated shared view, use the packaged Winch game.
