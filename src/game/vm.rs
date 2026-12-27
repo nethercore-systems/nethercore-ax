@@ -9,6 +9,7 @@ mod diagnostic;
 mod hud;
 mod models;
 mod scalar;
+mod shader;
 
 use super::{
     ConfirmedSave, Context, Fault, Game, MeshDraw, Motion, Outcome, OutcomeKind, SaveRow, Screen,
@@ -135,6 +136,7 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
                 }
                 (DrawCall::Light, fields + usize::from(shadows != 0))
             }
+            b"shader" => return shader::record(l, list.shaders.as_deref(), meter),
             b"binding" => return hud::record(l, &list.hud, meter, "binding"),
             b"mouse" => return hud::record(l, &list.hud, meter, "mouse"),
             b"project" => return hud::record(l, &list.hud, meter, "project"),
@@ -178,6 +180,7 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
 
 #[derive(Default)]
 struct Paint {
+    shaders: Option<Rc<crate::cartridge::AssetBytes>>,
     hud: hud::List,
     meshes: std::cell::RefCell<Vec<MeshDraw>>,
 }
@@ -360,6 +363,7 @@ impl Vm {
             arena: arena.clone(),
             meter: Box::default(),
             paint: Box::new(Paint {
+                shaders: rom.and_then(|r| r.shaders.clone()),
                 hud: hud::List::new(rom.and_then(|r| r.fonts.clone())),
                 ..Paint::default()
             }),

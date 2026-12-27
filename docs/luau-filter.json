@@ -71,6 +71,7 @@
       "ax.sample_pose",
       "ax.save",
       "ax.session",
+      "ax.shader",
       "ax.sound",
       "ax.sprite",
       "ax.stop_music",
@@ -149,7 +150,7 @@
       "error"
     ]
   },
-  "membership_sha256": "5f6900c95752c14394cbc87b3466a5d691797e6dc130ab46ef1d53255427149b",
+  "membership_sha256": "8df65b9b9216a0ab39155650191c8da04a92f1e2b3ba436714224471e08558c1",
   "packages": {
     "libm": {
       "checksum": "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981",

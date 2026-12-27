@@ -171,6 +171,8 @@ pub struct Report {
     pub atlas_bytes: usize,
     pub atlas_stored: usize,
     pub atlas_pixels: usize,
+    pub shader_bytes: usize,
+    pub shader_stored: usize,
     pub font_bytes: usize,
     pub font_stored: usize,
     pub skies: SkyReport,
@@ -249,6 +251,7 @@ impl Report {
             + self.scene_bytes
             + self.atlas_bytes
             + self.font_bytes
+            + self.shader_bytes
             + self.skies.directory
             + self.skies.pixels
             + self.trackers.resident
@@ -310,6 +313,13 @@ impl Report {
                 f,
                 "scene ax.toml compiled={0} stored={1} resident={0}",
                 self.scene_bytes, self.scene_stored
+            )?;
+        }
+        if self.shader_bytes != 0 {
+            writeln!(
+                f,
+                "shaders (source, interface, defaults and metadata) stored={} resident={}",
+                self.shader_stored, self.shader_bytes
             )?;
         }
         if self.font_bytes != 0 {
@@ -410,7 +420,9 @@ impl Report {
             - self.atlas_stored
             + self.atlas_bytes
             - self.font_stored
-            + self.font_bytes;
+            + self.font_bytes
+            - self.shader_stored
+            + self.shader_bytes;
         for m in &self.meshes {
             packed = packed - m.stored + m.packed;
         }
@@ -450,6 +462,7 @@ impl Report {
                 - self.scene_stored
                 - self.atlas_stored
                 - self.font_stored
+                - self.shader_stored
                 - self.skies.stored
                 - self.model_stored
                 - mesh_bytes,
@@ -474,6 +487,7 @@ impl Report {
             .max(mesh_bytes)
             .max(self.skies.stored)
             .max(self.atlas_stored)
+            .max(self.shader_stored)
             .max(self.font_stored);
         if size > MAX_PACKAGED_BYTES && self.model_stored == largest {
             write!(
@@ -489,6 +503,8 @@ impl Report {
                 "\nax.toml [skies.{}]: reduce face dimensions of the largest compiled sky or remove unused skies",
                 sky.id
             )?;
+        } else if size > MAX_PACKAGED_BYTES && self.shader_stored == largest {
+            write!(f, "\nax.toml [shaders]: remove unused shader assets")?;
         } else if size > MAX_PACKAGED_BYTES && self.font_stored == largest {
             write!(f, "\nax.toml [fonts]: remove unused glyphs or faces")?;
         } else if size > MAX_PACKAGED_BYTES && self.atlas_stored == largest {
@@ -646,7 +662,7 @@ fn filename(name: &str, extensions: &[&str]) -> bool {
 }
 
 // Check the authored spelling before Path normalizes separators and dot segments.
-fn asset_path(name: &str, extensions: &[&str]) -> bool {
+pub(super) fn asset_path(name: &str, extensions: &[&str]) -> bool {
     let mut parts = name.rsplit('/');
     filename(parts.next().unwrap(), extensions) && parts.all(file_stem)
 }
@@ -837,6 +853,24 @@ struct Sheet {
     extent: [u32; 2],
 }
 
+fn pack_shaders(
+    project: &Path,
+    files: &std::collections::BTreeMap<String, String>,
+    atlases: &[Sheet],
+    limit: usize,
+) -> Result<Vec<u8>, Diagnostic> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    super::shader::encode(
+        files,
+        |path| limited_input(project, path, limit).map_err(|e| e.detail),
+        atlases.iter().map(|s| s.id),
+        workspace().min(RESIDENT_BYTES),
+    )
+    .map_err(|e| Diagnostic::new("shaders", format!("ax.toml [shaders]: {e}")))
+}
+
 fn pack_atlases(
     project: &Path,
     inputs: &[Sheet],
@@ -957,6 +991,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         trackers,
         streams,
         atlases,
+        shaders,
         fonts,
         skies,
         mesh,
@@ -1014,7 +1049,10 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     }
 
     let mut bytes = codec::MAGIC.to_vec();
-    let envelope: u16 = if !fonts.is_empty() {
+    let shader_data = pack_shaders(project, &shaders, &atlases, limit).map_err(|e| e.detail)?;
+    let envelope: u16 = if !shader_data.is_empty() {
+        13
+    } else if !fonts.is_empty() {
         12
     } else if !environments.is_empty() {
         11
@@ -1046,6 +1084,11 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     bytes.extend(expanded);
     bytes.extend_from_slice(&compressed);
 
+    let shader_stored = if envelope >= 13 {
+        codec::section(&mut bytes, &shader_data)?
+    } else {
+        0
+    };
     let font_stored = if envelope >= 12 {
         codec::section(&mut bytes, &fonts)?
     } else {
@@ -1100,6 +1143,8 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         skies,
         atlas_bytes,
         atlas_stored,
+        shader_stored,
+        shader_bytes: shader_data.len(),
         font_stored,
         font_bytes: fonts.len(),
         scene_stored,
@@ -1344,6 +1389,7 @@ struct Declarations {
     preview: Context,
     skies: skies::Inputs,
     atlases: Vec<Sheet>,
+    shaders: std::collections::BTreeMap<String, String>,
     fonts: Vec<u8>,
     trackers: trackers::Inputs,
     streams: streams::Inputs,
@@ -1372,7 +1418,7 @@ fn check_asset_ids(
     mesh: Option<&str>,
 ) -> Result<(), Diagnostic> {
     let tables = [
-        "meshes", "models", "trackers", "streams", "samples", "skies",
+        "meshes", "models", "trackers", "streams", "samples", "skies", "shaders",
     ]
     .map(|kind| (kind, root.get(kind).and_then(Item::as_table)));
     for (i, &(kind, table)) in tables.iter().enumerate() {
@@ -1430,6 +1476,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 | "meshes"
                 | "models"
                 | "atlases"
+                | "shaders"
                 | "fonts"
                 | "skies"
                 | "mesh_source"
@@ -1544,6 +1591,25 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         .transpose()
         .map_err(|e| field("skies", &e))?
         .unwrap_or_default();
+    let mut shaders = std::collections::BTreeMap::new();
+    if let Some(item) = root.get("shaders") {
+        let bad = || {
+            field(
+                "shaders",
+                "use [shaders.<id>] with file = 'effects/example.toml'",
+            )
+        };
+        for (id, item) in item.as_table().filter(|t| !t.is_empty()).ok_or_else(bad)? {
+            let file = item
+                .as_table_like()
+                .filter(|t| t.len() == 1)
+                .and_then(|t| t.get("file"))
+                .and_then(Item::as_str)
+                .filter(|p| asset_path(p, &["toml"]))
+                .ok_or_else(bad)?;
+            shaders.insert(id.to_owned(), file.to_owned());
+        }
+    }
     let mut atlases = Vec::new();
     if let Some(item) = root.get("atlases") {
         let invalid = || {
@@ -1891,6 +1957,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         preview: preview.expect("every validated mode has a layout"),
         skies,
         atlases,
+        shaders,
         fonts,
         actions,
         titled: title.is_some(),

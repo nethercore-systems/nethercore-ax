@@ -20,7 +20,7 @@ The [owner chose Option A](https://github.com/nethercore-systems/nethercore-ax/i
 
 ### Release framing (#242)
 
-The [writer](../../src/cartridge/export.rs) emits `AXZ1` at offset zero. The envelope number (2–12) selects the sections and the schema number selects the manifest. Re-export development `AXCR` envelopes 2–12. The raw envelope 1 above remains a reader control.
+The [writer](../../src/cartridge/export.rs) emits `AXZ1` at offset zero. The envelope number (2–13) selects the sections and the schema number selects the manifest. Re-export development `AXCR` envelopes 2–13. The raw envelope 1 above remains a reader control.
 
 After asset packing and deduplication, use [one Zstd frame](../../src/cartridge/codec.rs) per independently loaded payload. Keep lengths, manifest and the directories specified below readable for admission. Pin `zstd` 0.14.5 and bundled Zstandard 1.6.0 via Cargo.lock, level 9, single thread, 2 MiB window, pledged content size, checksum on, no dictionary. Include the [BSD notices](../zstd-LICENSE.txt) with binaries. An absent optional section has length zero. Reject extra frames, trailing data, missing sizes, checksum failures and length mismatches. The 16 MiB gate covers the entire file including framing.
 
@@ -320,7 +320,7 @@ Run `cargo test --locked --release --test console opus::wav:: -- --include-ignor
 
 ### Envelope 11 for baked skies
 
-A nonempty [sky declaration](../luau-reference.md#light-a-scene-with-a-sky) adds a positive little-endian `u32` block length and the block immediately after the compressed script. Continue with the envelope 10 sample length (zero when absent) and remaining fields. Projects without skies or bitmap fonts keep the earlier framing.
+A nonempty [sky declaration](../luau-reference.md#light-a-scene-with-a-sky) adds a positive little-endian `u32` block length and the block immediately after the compressed script. Continue with the envelope 10 sample length (zero when absent) and remaining fields. Projects without skies, bitmap fonts or shaders keep the earlier framing.
 
 Each block has a positive `u32` directory byte length, the directory, one Zstd frame and SHA-256 over the preceding block bytes. In ascending asset ID order store one byte of ID length, the ID and a little-endian `u16` face side per sky. All names share the mesh and audio namespace. From each power-of-two side derive the [complete mip chain](../render-measurements.md#sky-lighting-44). Store tight RGBA8 sRGB rows by sky, then level from largest to 4 × 4, then face in +X, −X, +Y, −Y, +Z, −Z order. Alpha is unused.
 
@@ -330,11 +330,19 @@ Check the digest, directory, aggregate resident and planned graphics bytes befor
 
 ### Envelope 12 for bitmap fonts
 
-With [authored bitmap fonts](../luau-reference.md#draw-a-bitmap-font-or-inline-icons), write a positive little-endian `u32` length followed by one Zstd frame immediately after the entry. Then write the envelope 11 sky length (zero if absent) and the remaining sections. Without fonts use the earlier framing.
+With [authored bitmap fonts](../luau-reference.md#draw-a-bitmap-font-or-inline-icons), write a positive little-endian `u32` length followed by one Zstd frame immediately after the entry. Then write the envelope 11 sky length (zero if absent) and the remaining sections. Without fonts or shaders use the earlier framing.
 
 The decoded frame uses little-endian 32-bit words. A positive font count precedes five words per face in ascending ID order. These give the font ID (at least 3), atlas ID, line height, baseline and cumulative number of glyphs through this face. Each nonempty run follows the directory in the same face order. Store eight words per glyph in ascending Unicode scalar order. These give the scalar, advance, atlas x, y, width, height and signed x and y offsets from the pen and baseline. Line height is positive and baseline is in 0..=height. Both and the nonnegative advances fit signed 32-bit integers.
 
 Require unique IDs and scalars within each directory or run. Exclude CR and LF. A blank has six zero rectangle and offset words. Every other rectangle must have positive size and fit its declared atlas. Require a nonblank `?` in every run and consume the entire frame. Retain one immutable, resident directory and its runs for the installation and any live Game. Only the shared atlas pixels incur graphics charges.
+
+### Envelope 13 for shader declarations
+
+For [shader assets](../luau-reference.md#inspect-shader-parameters-in-draw), insert a positive little-endian `u32` length and one Zstd frame after the compressed entry, before the envelope 12 font length (zero if absent). Without shaders preserve the existing envelope. Count the entire stored frame and charge its decoded bytes to the resident ledger until the last Game or ROM releases them. The shader block contains no GPU layout, driver cache or execution grant.
+
+Use little-endian words (`u32`), with byte lengths for UTF-8 strings. Start with the count and ascending IDs of all packaged atlases for validating texture changes after upload. Require an exact match. Then store a nonempty shader directory. Each directory starts with its count and a word offset per record from that directory's start. Records immediately follow the offsets in strictly increasing AX ID order. Each starts with its length-prefixed ID and runs to the next offset or the directory end.
+
+A shader stores its interface version (1), one domain byte (0 Surface, 1 Canvas, 2 Screen), the project-relative TOML filename and WGSL source as length-prefixed strings, then a parameter directory. Each parameter stores minimum and maximum in order, each a presence byte (0 or 1) followed by a little-endian f64 if present. The default starts with a byte tag. Tags 0–4 encode scalar, vec2, vec3, vec4 and linear RGBA as little-endian f32 components. Tags 5–7 encode i32, boolean byte (0 or 1) and atlas ID. Remaining UTF-8 bytes are the optional label. Validate the complete declaration at export and load. WGSL compilation and execution are separate gates.
 
 ## Export a script project
 
@@ -357,6 +365,7 @@ For custom layouts set `contract = 1`, `entry = "main.luau"`, `actions` and opti
 | Optional `default_params` table | Add 4 to the schema number when nonempty. After any actions and control hints, store a `u8` count and that many records sorted by key. Each key is a bitcode `&str` followed by a little-endian `i32`. | 1–32 distinct parameter IDs in strictly increasing order. A supplied session overrides matching keys. Enforce the 32-key maximum after merging. | Exact keys and values |
 | Optional `title` before any table | From envelope 2, append the title directly after the counted declarations. A title adds 2 to the schema number. The title follows the optional default parameters. | `Rom::title` reads the remaining manifest bytes as one nonblank UTF-8 line without control characters or line separators. The original record limits still apply. | Exact display text |
 | `main.luau` | From envelope 2, one Zstd frame containing verbatim UTF-8 source without imports or [linked source](0014-offline-modules.md) with imports | Same reader, `Rom::source`; positive S, subject to aggregate resident reservation | Byte exact entry |
+| `[shaders.<id>]` | [Envelope 13](#envelope-13-for-shader-declarations), Zstd source and typed defaults | Draw-local material and instance values | Reflection and validation only |
 | `[fonts]` | [Envelope 12](#envelope-12-for-bitmap-fonts), Zstd directory and metric rows | Game HUD, retained after atlas upload | Integer metrics and atlas regions |
 | `[skies]` [cube faces](#envelope-11-for-baked-skies) | From envelope 11, filtered sRGB mips | `Artwork::skies()` before upload, `sky_names()` after | Sharp RGB preserved, filtered levels quantized |
 | `[samples]` [short effects](#envelope-10-for-resident-samples) | From envelope 10, QOA | `Rom::sample(id)` borrows PCM16, shared across aliases | Lossy |

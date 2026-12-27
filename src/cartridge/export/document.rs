@@ -768,6 +768,12 @@ impl Buffer {
         let (warning, inputs) = Inputs::record(&buffer.root, cancel.clone(), || {
             let limit = sources.artwork_bytes;
             super::skies::pack(&buffer.root, &buffer.declarations.skies, limit, None)?;
+            super::pack_shaders(
+                &buffer.root,
+                &buffer.declarations.shaders,
+                &buffer.declarations.atlases,
+                sources.input_bytes,
+            )?;
             super::pack_atlases(&buffer.root, &buffer.declarations.atlases, limit, None)?;
             buffer.recordings(Work {
                 cancel: cancel.as_deref(),
@@ -940,6 +946,7 @@ impl Buffer {
             || candidate.mesh != base.mesh
             || candidate.skies != base.skies
             || candidate.atlases != base.atlases
+            || candidate.shaders != base.shaders
             || candidate.fonts != base.fonts
             || candidate.trackers != base.trackers
             || candidate.streams != base.streams

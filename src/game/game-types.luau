@@ -1,3 +1,13 @@
+export type AXShaderValue = number | boolean | {number}
+export type AXShaderParameter = {name: string, kind: string, default: AXShaderValue}
+export type AXShaderInstance = {
+    set: (AXShaderParameter, AXShaderValue?) -> (),
+    get: (AXShaderParameter) -> AXShaderValue,
+}
+export type AXShader = AXShaderInstance & {
+    parameter: (string) -> AXShaderParameter,
+    instance: () -> AXShaderInstance,
+}
 export type AXSession = {
     version: number, mode: string, seed: number, player_count: number,
     slots: {number}, teams: {number?}, params: {[string]: number},

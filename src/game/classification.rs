@@ -524,7 +524,7 @@ fn insert(rows: &mut Surface, path: &str, row: Value) -> Result<(), String> {
 
 pub(super) const RESERVED: [&str; 5] = ["require", "loadstring", "loadfile", "dofile", "class"];
 pub(super) const MEMBERSHIP: &str =
-    "5f6900c95752c14394cbc87b3466a5d691797e6dc130ab46ef1d53255427149b";
+    "8df65b9b9216a0ab39155650191c8da04a92f1e2b3ba436714224471e08558c1";
 pub(super) const PROFILES: [&str; 8] = [
     "Game",
     "Editor.off",

@@ -171,6 +171,12 @@ pub(super) const GAME: &[Call] = &[
         help: "Record a positive-size opaque RGB24 rectangle. `ax.rect(4, 8, 24, 3, 0xff6600)`",
     },
     Call {
+        path: "ax.shader",
+        phase: DRAW,
+        forms: &["(id: string) -> AXShader"],
+        help: "Resolve a draw-local material and its typed parameters. Source is inert. `local m = ax.shader(\"pulse\"); local gain = m.parameter(\"gain\")`",
+    },
+    Call {
         path: "ax.sprite",
         phase: DRAW,
         forms: &[

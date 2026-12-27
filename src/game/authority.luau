@@ -525,6 +525,42 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             assert(view, "mouse_mode requires draw")
             record("mouse", mode)
         end,
+        shader = function(id)
+            assert(view and type(id) == "string", "shader requires draw and a shader ID")
+            record("shader", id)
+            -- Only the trusted draw closure can mint a handle. Cloning the
+            -- visible descriptor cannot give it another material's identity.
+            local handles, names, shared = {}, {}, {}
+            local function parameter(name)
+                assert(type(name) == "string", "expected shader parameter name")
+                if names[name] then return names[name] end
+                local default, kind = record("shader", id, name)
+                local handle = table.freeze({name=name, kind=kind, default=default})
+                handles[handle], names[name] = name, handle
+                return handle
+            end
+            local function layer(overrides)
+                return {
+                    set = function(handle, value)
+                        local name = handles[handle]
+                        assert(name, "foreign shader parameter")
+                        if value == nil then overrides[name] = nil
+                        else overrides[name] = record("shader", id, name, value) end
+                    end,
+                    get = function(handle)
+                        local name = handles[handle]
+                        assert(name, "foreign shader parameter")
+                        if overrides[name] ~= nil then return overrides[name] end
+                        if shared[name] ~= nil then return shared[name] end
+                        return handle.default
+                    end,
+                }
+            end
+            local material = layer(shared)
+            material.parameter = parameter
+            material.instance = function() return table.freeze(layer({})) end
+            return table.freeze(material)
+        end,
         canvas = function(w, h, sizing)
             assert(hud and not canvasWidth, "choose a canvas once during draw")
             assert(integer(w, 1, 2147483647) and integer(h, 1, 2147483647))

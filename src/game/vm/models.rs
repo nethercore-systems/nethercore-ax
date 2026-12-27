@@ -16,7 +16,7 @@ unsafe fn text(l: State, value: &str) {
     }
 }
 
-unsafe fn vector(l: State, values: &[f32], frozen: bool) {
+pub(super) unsafe fn vector(l: State, values: &[f32], frozen: bool) {
     unsafe {
         ffi::lua_createtable(l, values.len() as _, 0);
         for (i, &n) in values.iter().enumerate() {

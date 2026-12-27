@@ -115,6 +115,47 @@ Use `ax.sprite(id, sx, sy, sw, sh, x, y, w, h, rgba[, clip])` and `ax.text(font,
 
 Round projected positions after converting to canvas coordinates. Sprite and text positions and clip edges must be signed 32-bit integers. Sprite source coordinates must be nonnegative integers. Source and destination widths and heights must be positive integers.
 
+### Inspect shader parameters in draw
+
+This build exports, loads and reflects version 1 shader assets. **Shader source is inert.** Changing a value affects what `get` returns. It does not run WGSL or change a sprite by itself. To see a change now, use the value in an ordinary draw call.
+
+Add a project-relative file to `ax.toml`.
+
+```toml
+[shaders.pulse]
+file = "pulse.toml"
+```
+
+Create `pulse.toml` beside the manifest. Keep the multiline source and its declarations together.
+
+```toml
+domain = "canvas"
+version = 1
+source = """
+fn pulse(x: f32) -> f32 { return x; }
+"""
+[parameters]
+gain = { default = { scalar = 0.25 }, min = 0, max = 1, label = "Intensity" }
+tint = { default = { color = [1.0, 0.5, 0.0, 1.0] } }
+```
+
+Inside `draw()`, compare the default with a local override. Change `0.25` to `0.5` and export again. The first orange bar doubles in width. The second stays at 75 pixels.
+
+```luau
+local m = ax.shader("pulse")
+local gain = m.parameter("gain")
+local a, b = m.instance(), m.instance()
+b.set(gain, 0.75)
+local first, second = a.get(gain), b.get(gain)
+assert(type(first) == "number" and type(second) == "number")
+ax.rect(10, 10, math.max(1, math.floor(first * 100)), 8, 0xff8020)
+ax.rect(10, 22, math.max(1, math.floor(second * 100)), 8, 0xff8020)
+```
+
+Each `ax.shader` call creates a separate material. Use its parameter handles only with that material and its instances. Each handle exposes `name`, `kind` and `default`. An instance uses its override first, then the current shared value from `m.set(gain, value)`, then the default. Pass `nil` to clear an override. Vectors and colors are copied and frozen. All handles and changes disappear with the draw. Resolve them again after reload. Simulation has no access.
+
+Use ordinary AX asset IDs for shader and parameter names. The declaration domains are `canvas`, `surface` and `screen`. In `default`, specify one of `scalar` (finite f32), `vec2`, `vec3`, `vec4` (arrays of finite f32), `integer` (signed 32-bit), `bool`, `color` (linear RGBA from 0 to 1) or `texture2d` (an ID from `[atlases]`). Optional inclusive `min` and `max` constrain scalars and integers. Use `label` for a control caption. Run `ax-devkit inspect rom game.axrom` and read `shader_block.assets` to see the validated types, defaults and control metadata.
+
 ### Draw a bitmap font or inline icons
 
 Use a sprite atlas for letters, score digits or icons. The same sheet can supply sprites and several fonts. Try `ax-devkit copy riders race`. The copy already declares atlas 17. Append this to `race/ax.toml`.

@@ -186,6 +186,22 @@ pub fn inspect_mesh(
             "resident":rom.sky_directory.len()+rom.sky_pixels.len(),
             "planned_gpu":rom.sky_pixels.len(),"assets":assets});
     }
+    if let Some(shaders) = &rom.shaders {
+        let assets: Vec<_> = rom
+            .shaders()
+            .map(|shader| {
+                json!({
+                    "id": shader.id, "file": shader.file, "domain": shader.domain,
+                    "version": shader.version, "source_bytes": shader.source.len(),
+                    "parameters": shader.parameters().collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        report["shader_block"] = json!({
+            "stored": rom.shader_stored, "decoded": shaders.bytes.len(),
+            "compression": "zstd", "assets": assets
+        });
+    }
     if let Some(fonts) = &rom.fonts {
         report["font_block"] =
             json!({"stored":rom.font_stored,"decoded":fonts.bytes.len(),"compression":"zstd"});

@@ -47,7 +47,7 @@ enum Cause {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct RomError(usize, &'static str, &'static str, Cause);
+pub struct RomError(usize, std::borrow::Cow<'static, str>, &'static str, Cause);
 
 impl fmt::Display for RomError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -75,12 +75,12 @@ impl codec::DecodeError {
 }
 
 fn invalid(at: usize, cause: &'static str) -> RomError {
-    RomError(at, cause, "re-export", Cause::Rom)
+    RomError(at, cause.into(), "re-export", Cause::Rom)
 }
 fn resident_error(_: Pool) -> RomError {
     RomError(
         HEADER,
-        "resident budget exceeded",
+        std::borrow::Cow::Borrowed("resident budget exceeded"),
         "free assets and retry",
         Cause::Rom,
     )
@@ -89,12 +89,17 @@ fn resident_error(_: Pool) -> RomError {
 fn temporary(_: Pool) -> RomError {
     RomError(
         0,
-        "temporary budget exceeded",
+        std::borrow::Cow::Borrowed("temporary budget exceeded"),
         "free scratch and retry",
         Cause::Host,
     )
 }
-const ALLOCATION: RomError = RomError(0, "allocation failed", "free memory and retry", Cause::Host);
+const ALLOCATION: RomError = RomError(
+    0,
+    std::borrow::Cow::Borrowed("allocation failed"),
+    "free memory and retry",
+    Cause::Host,
+);
 
 // A Game can outlive its installation. Its immutable clip bindings point
 // into these allocations, so retain the payload and its charge together.
@@ -206,6 +211,8 @@ pub struct Rom<'a> {
     scene: Vec<u8>,
     scene_stored: usize,
     atlas_stored: usize,
+    shader_stored: usize,
+    pub(crate) shaders: Option<std::rc::Rc<AssetBytes>>,
     font_stored: usize,
     pub(crate) fonts: Option<std::rc::Rc<AssetBytes>>,
     scene_work: u32,
@@ -358,6 +365,11 @@ impl<'a> Rom<'a> {
     }
     pub fn tracker(&self, id: &str) -> Option<&[u8]> {
         self.audio.tracker(id)
+    }
+    pub fn shaders(&self) -> impl Iterator<Item = super::shader::Shader<'_>> {
+        self.shaders
+            .iter()
+            .flat_map(|s| super::shader::iter(s.data()))
     }
     pub fn envelope_version(&self) -> u16 {
         self.envelope
@@ -853,6 +865,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 streams,
                 samples,
                 skies,
+                shaders,
                 fonts,
                 atlases,
                 scene,
@@ -869,7 +882,10 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 title_start,
             } = check_manifest(manifest, schema, session, budgets)?;
             let start = HEADER + manifest.len() + if expanded.is_some() { 4 } else { 0 };
-            let font_at = start + entry.len() + 4;
+            let shader_at = start + entry.len() + 4;
+            let shader_stored = shaders.len();
+            let shader_len = section_size(shaders, shader_at)?;
+            let font_at = shader_at + shader_stored + 4 * usize::from(envelope >= 13);
             let font_stored = fonts.len();
             let font_len = section_size(fonts, font_at)?;
             let sky_at = font_at + font_stored + 4 * usize::from(envelope >= 12);
@@ -1063,7 +1079,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 budgets.hold_graphics(bytes).map_err(|_| {
                     RomError(
                         mesh_at,
-                        "planned graphics budget exceeded",
+                        std::borrow::Cow::Borrowed("planned graphics budget exceeded"),
                         "free assets and retry",
                         Cause::Rom,
                     )
@@ -1092,6 +1108,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 .and_then(|n| n.checked_add(mesh_len))
                 .and_then(|n| n.checked_add(model_len))
                 .and_then(|n| n.checked_add(atlas_len))
+                .and_then(|n| n.checked_add(shader_len))
                 .and_then(|n| n.checked_add(font_len))
                 .and_then(|n| n.checked_add(sky.directory.len()))
                 .and_then(|n| n.checked_add(sky.pixels))
@@ -1131,11 +1148,9 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 atlas_count += 1;
                 material_upload += image.pixels.len();
             }
-            let fonts = if fonts.is_empty() {
-                None
+            let (fonts, shaders) = if fonts.is_empty() && shaders.is_empty() {
+                (None, None)
             } else {
-                let _resident = budgets.hold_resident(font_len).map_err(resident_error)?;
-                let bytes = decode_section(fonts, font_len, font_at)?;
                 // Only admission needs the sheet dimensions. Reuse the validated
                 // ID order, so many faces on one atlas never rescan its pixels.
                 let _index = budgets
@@ -1150,13 +1165,30 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     let image = atlas(&mut images).expect("validated atlas");
                     sizes.push([image.id, image.size[0], image.size[1]]);
                 }
-                super::font::check(&bytes, |id, [w, h]| {
-                    sizes
-                        .binary_search_by_key(&id, |s| s[0])
-                        .is_ok_and(|i| w <= sizes[i][1] && h <= sizes[i][2])
-                })
-                .map_err(|e| invalid(font_at, e))?;
-                Some(std::rc::Rc::new(AssetBytes { bytes, _resident }))
+                let shaders = if shaders.is_empty() {
+                    None
+                } else {
+                    let _resident = budgets.hold_resident(shader_len).map_err(resident_error)?;
+                    let bytes = decode_section(shaders, shader_len, shader_at)?;
+                    super::shader::validate(&bytes, sizes.iter().map(|s| s[0])).map_err(|e| {
+                        RomError(shader_at, e.into(), "re-export shaders", Cause::Rom)
+                    })?;
+                    Some(std::rc::Rc::new(AssetBytes { bytes, _resident }))
+                };
+                let fonts = if fonts.is_empty() {
+                    None
+                } else {
+                    let _resident = budgets.hold_resident(font_len).map_err(resident_error)?;
+                    let bytes = decode_section(fonts, font_len, font_at)?;
+                    super::font::check(&bytes, |id, [w, h]| {
+                        sizes
+                            .binary_search_by_key(&id, |s| s[0])
+                            .is_ok_and(|i| w <= sizes[i][1] && h <= sizes[i][2])
+                    })
+                    .map_err(|e| invalid(font_at, e))?;
+                    Some(std::rc::Rc::new(AssetBytes { bytes, _resident }))
+                };
+                (fonts, shaders)
             };
             bank.decode(samples, pcm_bytes)
                 .map_err(|e| e.in_rom(sample_at))?;
@@ -1321,6 +1353,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     + mesh.capacity()
                     + models.as_ref().map_or(0, |m| m.bytes.capacity())
                     + atlases.capacity()
+                    + shaders.as_ref().map_or(0, |s| s.bytes.capacity())
                     + fonts.as_ref().map_or(0, |f| f.bytes.capacity())
                     + sky_directory.capacity()
                     + sky_pixels.capacity()
@@ -1343,7 +1376,9 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 scene,
                 scene_stored,
                 atlas_stored,
+                shader_stored,
                 font_stored,
+                shaders,
                 fonts,
                 scene_work,
                 _scene_charge: scene_charge,
@@ -1427,7 +1462,7 @@ fn acquire(mut input: impl Read) -> Result<Vec<u8>, RomError> {
             Err(_) => {
                 return Err(RomError(
                     used,
-                    "read failed",
+                    std::borrow::Cow::Borrowed("read failed"),
                     "retry with a complete file",
                     Cause::Host,
                 ));
@@ -1467,6 +1502,7 @@ fn atlas<'a>(bytes: &mut &'a [u8]) -> Option<ax_graphics::canvas::Atlas<'a>> {
 }
 
 struct Sections<'a> {
+    shaders: &'a [u8],
     fonts: &'a [u8],
     skies: &'a [u8],
     atlases: &'a [u8],
@@ -1508,7 +1544,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     check_packaged_size(bytes).map_err(|_| {
         RomError(
             MAX_PACKAGED_BYTES,
-            "exceeds 16777216 bytes",
+            std::borrow::Cow::Borrowed("exceeds 16777216 bytes"),
             "reduce the package",
             Cause::Rom,
         )
@@ -1523,8 +1559,8 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let envelope = u16::from_le_bytes(header[4..6].try_into().unwrap());
     let compressed = match envelope {
         1 if !release => false,
-        2..=12 if release => true,
-        2..=12 => return Err(invalid(4, "development ROM. Re-export with this DevKit")),
+        2..=13 if release => true,
+        2..=13 => return Err(invalid(4, "development ROM. Re-export with this DevKit")),
         _ => return Err(invalid(4, "unsupported envelope")),
     };
     let schema = u16::from_le_bytes(header[6..8].try_into().unwrap());
@@ -1563,6 +1599,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let mut scene = &[][..];
     let mut trackers = &[][..];
     let mut streams = &[][..];
+    let mut shaders = &[][..];
     let mut fonts = &[][..];
     let mut skies = &[][..];
     let mut samples = &[][..];
@@ -1588,6 +1625,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
             section = tail;
             Ok::<_, RomError>(block)
         };
+        shaders = take(13, "missing shader length", "invalid shader length")?;
         fonts = take(12, "missing font length", "invalid font length")?;
         skies = take(11, "missing sky length", "invalid sky length")?;
         samples = take(10, "missing sample length", "invalid sample length")?;
@@ -1606,6 +1644,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         return Err(invalid(12, "source length must fill the remaining file"));
     }
     Ok(Sections {
+        shaders,
         fonts,
         skies,
         atlases,
@@ -1737,7 +1776,12 @@ pub(super) fn check_manifest(
                     .ok_or("too many session parameters after applying defaults")
             })
             .map_err(|cause| {
-                RomError(HEADER, cause, "choose a supported session", Cause::Session)
+                RomError(
+                    HEADER,
+                    cause.into(),
+                    "choose a supported session",
+                    Cause::Session,
+                )
             })?;
     }
     Ok(ManifestIndex {

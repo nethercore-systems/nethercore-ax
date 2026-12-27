@@ -1,5 +1,15 @@
 -- Generated for external Game tooling by baseline::reference::regenerate.
 -- Do not import or execute this file.
+export type AXShaderValue = number | boolean | {number}
+export type AXShaderParameter = {name: string, kind: string, default: AXShaderValue}
+export type AXShaderInstance = {
+    set: (AXShaderParameter, AXShaderValue?) -> (),
+    get: (AXShaderParameter) -> AXShaderValue,
+}
+export type AXShader = AXShaderInstance & {
+    parameter: (string) -> AXShaderParameter,
+    instance: () -> AXShaderInstance,
+}
 export type AXSession = {
     version: number, mode: string, seed: number, player_count: number,
     slots: {number}, teams: {number?}, params: {[string]: number},
@@ -128,6 +138,8 @@ declare ax: {
     canvas: (width: number, height: number, sizing: "uniform"?) -> AXCanvas,
     --- Draw only. Record a positive-size opaque RGB24 rectangle. `ax.rect(4, 8, 24, 3, 0xff6600)`
     rect: (x: number, y: number, width: number, height: number, rgb: number) -> (),
+    --- Draw only. Resolve a draw-local material and its typed parameters. Source is inert. `local m = ax.shader("pulse"); local gain = m.parameter("gain")`
+    shader: (id: string) -> AXShader,
     --- Draw only. Draw an atlas region with linear RGBA tint. Clip edges are left, top, right, bottom. `ax.sprite(1, 0, 0, 8, 8, 4, 4, 16, 16, 0xffffffff)`
     sprite: (id: number, sx: number, sy: number, sw: number, sh: number, x: number, y: number, width: number, height: number, rgba: number, clip: {number}?) -> (),
     --- Draw only. Return the longest line advance and total line height. `local w, h = ax.text_size(2, "Ready")`

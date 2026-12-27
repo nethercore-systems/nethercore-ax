@@ -12,6 +12,8 @@ struct DrawWork {
     mesh: u32,
     rect: u32,
     light: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    shader: u32,
     binding: u32,
     project: u32,
     sprite: u32,
@@ -65,6 +67,7 @@ pub(super) enum DrawCall {
     Mesh,
     Rect,
     Light,
+    Shader,
     Binding,
     Project,
     Sprite,
@@ -73,6 +76,9 @@ pub(super) enum DrawCall {
     TextSize,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
 enum Operation {
     Draw(DrawCall, i64),
     Query {
@@ -99,6 +105,7 @@ unsafe fn record(l: State, operation: Operation, cost: u32, remaining: u32) {
                 DrawCall::Mesh => &mut view.mesh,
                 DrawCall::Rect => &mut view.rect,
                 DrawCall::Light => &mut view.light,
+                DrawCall::Shader => &mut view.shader,
                 DrawCall::Binding => &mut view.binding,
                 DrawCall::Project => &mut view.project,
                 DrawCall::Sprite => &mut view.sprite,
@@ -282,6 +289,7 @@ impl Charge {
                     DrawCall::Mesh => ("mesh", "mesh"),
                     DrawCall::Rect => ("rect", "rect"),
                     DrawCall::Light => ("light", "light"),
+                    DrawCall::Shader => ("shader", "parameter"),
                     DrawCall::Binding => ("binding", "control"),
                     DrawCall::Project => ("project", "point"),
                     DrawCall::Sprite => ("sprite", "HUD quad"),
@@ -398,6 +406,7 @@ impl Diagnostics {
             + v.mesh
             + v.rect
             + v.light
+            + v.shader
             + v.binding
             + v.project
             + v.sprite

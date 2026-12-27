@@ -13,6 +13,7 @@ pub use samples::Sample;
 mod reader;
 pub(crate) use reader::{Animations, AssetBytes, ModelData, Tracks, check_text};
 pub(crate) mod scene;
+pub mod shader;
 pub(crate) mod skin;
 mod sky;
 mod tracker;
@@ -74,7 +75,7 @@ pub struct Layout<'a> {
 pub const MATCH_CONTRACT_VERSION: u16 = 1;
 const MAX_MODES: usize = 256;
 const MAX_LAYOUTS: usize = 64;
-const MAX_ID_BYTES: usize = 32;
+pub(crate) const MAX_ID_BYTES: usize = 32;
 pub const MAX_PARAMS: usize = 32;
 
 /// Multiplayer declarations after decoding, independent of the launcher.

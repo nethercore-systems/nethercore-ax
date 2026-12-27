@@ -239,10 +239,13 @@ fn records_survive_failed_alias_writes_and_input_correction() -> Result<(), Stri
     Ok(())
 }
 
+#[path = "support/frame.rs"]
+mod frame;
+#[path = "support/shaders.rs"]
+mod shaders;
+
 #[test]
 fn bitmap_fonts_share_the_uploaded_atlas_and_survive_rom_release() {
-    #[path = "support/frame.rs"]
-    mod frame;
     use ax_core::cartridge::{
         budget::{Budgets, CartridgeSlot, Pool},
         export,
