@@ -224,6 +224,14 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
 
     local inputs, samples, first, view, layout, rects, meshes, rectLimit, record
     local hud, canvasWidth, canvasHeight, screenWidth, screenHeight, gridWidth, gridHeight
+    -- Only handles minted in this paint can supply effective values. Keep
+    -- the private tables in the arena and snapshot each changed value once.
+    local materials
+    local function shade(material, first)
+        local send = materials and materials[material]
+        assert(send, "expected a draw-local shader material or instance")
+        if first ~= hud then send(first) end
+    end
     local function random_u16() return math.random(0, 65535) end
     local function check_slot(slot)
         assert(inputs and integer(slot, 1, players), "input requires update and a valid slot")
@@ -540,7 +548,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                 return handle
             end
             local function layer(overrides)
-                return {
+                local result = {
                     set = function(handle, value)
                         local name = handles[handle]
                         assert(name, "foreign shader parameter")
@@ -555,6 +563,17 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                         return handle.default
                     end,
                 }
+                if not materials then materials = {} end
+                materials[result] = function(first)
+                    record("effect", id, first)
+                    if overrides ~= shared then
+                        for key, value in shared do
+                            if overrides[key] == nil then record("effect", id, key, value) end
+                        end
+                    end
+                    for key, value in overrides do record("effect", id, key, value) end
+                end
+                return result
             end
             local material = layer(shared)
             material.parameter = parameter
@@ -571,13 +590,17 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                 count, layout == "grid", screenWidth, screenHeight)
             return table.freeze({x=x, y=y, scale=scale, width=w*scale, height=h*scale})
         end,
-        sprite = function(id, sx, sy, sw, sh, x, y, w, h, rgba, clip)
+        sprite = function(id, sx, sy, sw, sh, x, y, w, h, rgba, clip, material)
             assert(hud, "HUD requires draw")
+            local first = hud
             hud = record("sprite", id, sx, sy, sw, sh, x, y, w, h, rgba, clip)
+            if material ~= nil then shade(material, first) end
         end,
-        text = function(font, s, x, y, rgba, clip, align)
+        text = function(font, s, x, y, rgba, clip, align, material)
             assert(hud and type(s) == "string", "text requires draw and a string")
+            local first = hud
             if #s > 0 then hud = record("text", font, s, x, y, rgba, clip, align) end
+            if material ~= nil then shade(material, first) end
         end,
         text_size = function(font, s)
             assert(hud and type(s) == "string", "text_size requires draw and a string")
@@ -958,6 +981,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
         }
         freeze_tree(view)
         -- Each model occupies one list entry but may emit many primitives.
+        materials = nil
         rects, meshes, hud, rectLimit, record = {}, {[0]=0, [-1]=0}, 0, capacity, charge
         draw()
         local mode = if view.shared then 1 elseif slot and layout == "grid" then 2 else 0

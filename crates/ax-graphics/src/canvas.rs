@@ -64,6 +64,7 @@ pub enum Scale {
     Fit,
 }
 
+#[derive(Clone, Copy)]
 pub struct Canvas {
     // Target coordinate = (origin + logical coordinate * step) / denominator.
     // Keep the centered fit exact, including half pixels and fractional texel edges.
@@ -312,6 +313,28 @@ struct Batch {
     texture: usize,
     clip: [u32; 4],
     end: u32,
+    // Zero is the stock pipeline. A nonzero key indexes only active runs.
+    effect: u32,
+}
+
+#[derive(Clone)]
+struct State {
+    pipeline: w::RenderPipeline,
+    textures: std::ops::Range<usize>,
+}
+
+#[derive(Default, Clone)]
+struct Effects {
+    states: Vec<State>,
+    textures: Vec<(u32, u32)>,
+}
+
+/// A specialized Bitmap pipeline and its used texture bindings. Numeric
+/// values travel with the instances and are deliberately absent from the key.
+pub struct Hook<'a> {
+    pub pipeline: &'a w::RenderPipeline,
+    pub textures: &'a [(u32, u32)],
+    pub words: &'a [u32],
 }
 
 pub struct Frame {
@@ -319,6 +342,7 @@ pub struct Frame {
     planned: usize,
     texels: Vec<u32>,
     batches: Vec<Batch>,
+    effects: Effects,
     pub missing_sprite: usize,
     pub missing_font: usize,
     pub invalid_region: usize,
@@ -327,6 +351,7 @@ pub struct Frame {
 /// A single upload for both lookup indices and quad instances.
 pub struct Uploaded<'a> {
     batches: Cow<'a, [Batch]>,
+    effects: Cow<'a, Effects>,
     cut: u64,
     data: Option<w::Buffer>,
 }
@@ -360,6 +385,7 @@ impl Frame {
             planned: 0,
             texels: Vec::new(),
             batches: Vec::new(),
+            effects: Effects::default(),
             missing_sprite: 0,
             missing_font: 0,
             invalid_region: 0,
@@ -380,6 +406,29 @@ impl Frame {
         self.instances.len() * size_of::<Instance>()
     }
 
+    /// Source per batch, lookup per state change, plus referenced texture groups.
+    pub fn bind_groups(&self) -> usize {
+        if self.effects.states.is_empty() {
+            return self.batches.len() + usize::from(!self.batches.is_empty());
+        }
+        let mut n = self.batches.len();
+        let mut previous = None;
+        for b in &self.batches {
+            if previous != Some(b.effect) {
+                previous = Some(b.effect);
+                n += 1;
+                if b.effect != 0
+                    && !self.effects.states[b.effect as usize - 1]
+                        .textures
+                        .is_empty()
+                {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     pub fn texel_bytes(&self) -> usize {
         size_of_val(self.texels.as_slice())
     }
@@ -392,6 +441,7 @@ impl Frame {
     ) -> Result<Uploaded<'_>, &'static str> {
         let mut upload = Uploaded {
             batches: Cow::Borrowed(&self.batches),
+            effects: Cow::Borrowed(&self.effects),
             cut: self.texel_bytes() as u64,
             data: None,
         };
@@ -432,6 +482,7 @@ impl Frame {
         let Uploaded { data, cut, .. } = upload(&self)?;
         Ok(Uploaded {
             batches: Cow::Owned(self.batches),
+            effects: Cow::Owned(self.effects),
             cut,
             data,
         })
@@ -455,17 +506,44 @@ impl Frame {
     /// inverse projection. Account for these words alongside the cut lists.
     pub const HOOK_WORDS: usize = 8;
 
+    pub fn effect_bytes(runs: usize, textures: usize) -> usize {
+        runs * size_of::<State>() + textures * size_of::<(u32, u32)>()
+    }
+
+    pub fn reserve_effects(&mut self, runs: usize, textures: usize) -> Option<()> {
+        self.effects.states.try_reserve_exact(runs).ok()?;
+        self.effects.textures.try_reserve_exact(textures).ok()
+    }
+
     pub fn view_with_hooks(
         &mut self,
         size: [u32; 2],
         canvas: Canvas,
         draws: &[Quad],
         atlases: &[AtlasInfo],
-        words: &[u32],
+        hook: Hook<'_>,
     ) -> u64 {
         let base = self.texels.len() as u32;
-        self.texels.extend_from_slice(words);
-        self.record(size, canvas, draws, atlases, Some(base))
+        self.texels.extend_from_slice(hook.words);
+        let states = &self.effects.states;
+        let same = states.last().is_some_and(|last| {
+            last.pipeline == *hook.pipeline
+                && &self.effects.textures[last.textures.clone()] == hook.textures
+        });
+        let key = states.len() as u32 + u32::from(!same);
+        let pixels = self.record(size, canvas, draws, atlases, Some((base, key)));
+        if pixels == 0 {
+            // A fully clipped submission cannot split two visible batches.
+            self.texels.truncate(base as usize);
+        } else if !same {
+            let start = self.effects.textures.len();
+            self.effects.textures.extend_from_slice(hook.textures);
+            self.effects.states.push(State {
+                pipeline: hook.pipeline.clone(),
+                textures: start..self.effects.textures.len(),
+            });
+        }
+        pixels
     }
 
     fn record(
@@ -474,7 +552,7 @@ impl Frame {
         canvas: Canvas,
         draws: &[Quad],
         atlases: &[AtlasInfo],
-        material: Option<u32>,
+        material: Option<(u32, u32)>,
     ) -> u64 {
         let mut pixels = 0u64;
         let mut previous_clip = None;
@@ -565,7 +643,7 @@ impl Frame {
             cuts(0, x, w, sw, x0.max(l), x1.min(r), &mut columns);
             cuts(1, y, h, sh, y0.max(t), y1.min(b), &mut rows);
             let mut source = sx | (sy << 16);
-            if let Some(base) = material {
+            if let Some((base, _)) = material {
                 // Native coverage is measured separately from admission.
                 let area = u64::from(x1.min(r) - x0.max(l)) * u64::from(y1.min(b) - y0.max(t));
                 pixels = pixels.saturating_add(area);
@@ -583,9 +661,19 @@ impl Frame {
                 rgba: q.rgba,
             });
             let end = self.instances.len() as u32;
+            let effect = material.map_or(0, |(_, key)| key);
             match self.batches.last_mut() {
-                Some(last) if last.texture == texture && last.clip == clip => last.end = end,
-                _ => self.batches.push(Batch { texture, clip, end }),
+                Some(last)
+                    if last.texture == texture && last.clip == clip && last.effect == effect =>
+                {
+                    last.end = end
+                }
+                _ => self.batches.push(Batch {
+                    texture,
+                    clip,
+                    end,
+                    effect,
+                }),
             }
         }
         pixels
@@ -595,7 +683,7 @@ impl Frame {
 pub struct Bitmap {
     pipeline: w::RenderPipeline,
     textures: Vec<w::BindGroup>,
-    parameters: Option<w::BindGroup>,
+    views: Vec<(u32, w::TextureView)>,
 }
 
 impl Bitmap {
@@ -604,6 +692,22 @@ impl Bitmap {
         format: w::TextureFormat,
         atlases: impl IntoIterator<Item = Atlas<'a>, IntoIter: ExactSizeIterator>,
         write: impl FnMut(&w::Texture, &[u8]) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        Self::upload_with_effects(device, format, atlases, false, write)
+    }
+
+    pub fn view_bytes(atlases: usize) -> usize {
+        (3 + atlases) * size_of::<(u32, w::TextureView)>()
+    }
+
+    /// Retain one handle per uploaded image only when custom pipelines
+    /// need a bind group with their own inferred layout.
+    pub fn upload_with_effects<'a, E>(
+        device: &w::Device,
+        format: w::TextureFormat,
+        atlases: impl IntoIterator<Item = Atlas<'a>, IntoIter: ExactSizeIterator>,
+        effects: bool,
+        mut write: impl FnMut(&w::Texture, &[u8]) -> Result<(), E>,
     ) -> Result<Self, E> {
         let shader = device.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("canvas.wgsl"),
@@ -616,13 +720,41 @@ impl Bitmap {
                 .into(),
             ),
         });
-        Self::with_pipeline(
-            device,
-            Self::pipeline(device, format, &shader),
-            &[],
-            atlases,
-            write,
-        )
+        let pipeline = Self::pipeline(device, format, &shader);
+        let atlases = atlases.into_iter();
+        let mut textures = Vec::with_capacity(3 + atlases.len());
+        let mut views = Vec::with_capacity(if effects { 3 + atlases.len() } else { 0 });
+        let mut upload = |id, size: [u32; 2], pixels: &[u8]| -> Result<(), E> {
+            let image = texture(
+                device,
+                size,
+                w::TextureFormat::Rgba8UnormSrgb,
+                w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+            );
+            write(&image, pixels)?;
+            let view = image.create_view(&Default::default());
+            textures.push(bind(
+                device,
+                &pipeline,
+                0,
+                w::BindingResource::TextureView(&view),
+            ));
+            if effects {
+                views.push((id, view));
+            }
+            Ok(())
+        };
+        upload(0, [4, 3], SOLID.as_flattened())?;
+        upload(0, [4, 3], FADE.as_flattened())?;
+        upload(0, FONT_SIZE, FONT.as_flattened())?;
+        for atlas in atlases {
+            upload(atlas.id, atlas.size, atlas.pixels)?;
+        }
+        Ok(Self {
+            pipeline,
+            textures,
+            views,
+        })
     }
 
     /// Ordinary and specialized draws share the instance layout, target and blend state.
@@ -649,65 +781,6 @@ impl Bitmap {
         )
     }
 
-    pub fn with_pipeline<'a, E>(
-        device: &w::Device,
-        pipeline: w::RenderPipeline,
-        bindings: &[(u32, u32)],
-        atlases: impl IntoIterator<Item = Atlas<'a>, IntoIter: ExactSizeIterator>,
-        mut write: impl FnMut(&w::Texture, &[u8]) -> Result<(), E>,
-    ) -> Result<Self, E> {
-        let atlases = atlases.into_iter();
-        let mut textures = Vec::with_capacity(3 + atlases.len());
-        let mut samples = Vec::with_capacity(bindings.len());
-        let mut upload = |size: [u32; 2], pixels: &[u8]| -> Result<w::TextureView, E> {
-            let image = texture(
-                device,
-                size,
-                w::TextureFormat::Rgba8UnormSrgb,
-                w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
-            );
-            write(&image, pixels)?;
-            let view = image.create_view(&Default::default());
-            textures.push(bind(
-                device,
-                &pipeline,
-                0,
-                w::BindingResource::TextureView(&view),
-            ));
-            Ok(view)
-        };
-        upload([4, 3], SOLID.as_flattened())?;
-        upload([4, 3], FADE.as_flattened())?;
-        upload(FONT_SIZE, FONT.as_flattened())?;
-        for atlas in atlases {
-            let view = upload(atlas.size, atlas.pixels)?;
-            for &(binding, id) in bindings {
-                if id == atlas.id {
-                    samples.push((binding, view.clone()));
-                }
-            }
-        }
-        let parameters = (!bindings.is_empty()).then(|| {
-            let entries = samples
-                .iter()
-                .map(|(binding, view)| w::BindGroupEntry {
-                    binding: *binding,
-                    resource: w::BindingResource::TextureView(view),
-                })
-                .collect::<Vec<_>>();
-            device.create_bind_group(&w::BindGroupDescriptor {
-                label: Some("AX Canvas texture parameters"),
-                layout: &pipeline.get_bind_group_layout(2),
-                entries: &entries,
-            })
-        });
-        Ok(Self {
-            pipeline,
-            textures,
-            parameters,
-        })
-    }
-
     /// One pass after all scene blits. Returns actual instanced draws, not commands received.
     pub fn draw(
         &self,
@@ -720,17 +793,6 @@ impl Bitmap {
             return 0;
         };
         let cut = upload.cut;
-        // Inline-only frames never read the lookup. Bind the same buffer.
-        let lookup = bind(
-            device,
-            &self.pipeline,
-            1,
-            w::BindingResource::Buffer(w::BufferBinding {
-                buffer: data,
-                offset: 0,
-                size: w::BufferSize::new(cut),
-            }),
-        );
         let mut color = attachment(output, w::Color::BLACK);
         color.ops.load = w::LoadOp::Load;
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
@@ -738,17 +800,74 @@ impl Bitmap {
             color_attachments: &[Some(color)],
             ..Default::default()
         });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(1, &lookup, &[]);
-        if let Some(group) = &self.parameters {
-            pass.set_bind_group(2, group, &[]);
-        }
         pass.set_vertex_buffer(0, data.slice(cut..));
         let mut start = 0;
+        let mut previous = None;
+        let mut entries = Vec::new();
+        let mut atlas = None;
         for batch in upload.batches.iter() {
+            let state = batch
+                .effect
+                .checked_sub(1)
+                .map(|i| &upload.effects.states[i as usize]);
+            let pipeline = state.map_or(&self.pipeline, |s| &s.pipeline);
+            if previous != Some(batch.effect) {
+                previous = Some(batch.effect);
+                pass.set_pipeline(pipeline);
+                // Inline-only frames never read the lookup. Bind the same buffer.
+                let lookup = bind(
+                    device,
+                    pipeline,
+                    1,
+                    w::BindingResource::Buffer(w::BufferBinding {
+                        buffer: data,
+                        offset: 0,
+                        size: w::BufferSize::new(cut),
+                    }),
+                );
+                pass.set_bind_group(1, &lookup, &[]);
+                if let Some(state) = state
+                    && !state.textures.is_empty()
+                {
+                    entries.clear();
+                    for &(binding, id) in &upload.effects.textures[state.textures.clone()] {
+                        let i = self.views[3..]
+                            .binary_search_by_key(&id, |&(id, _)| id)
+                            .expect("validated shader atlas");
+                        entries.push(w::BindGroupEntry {
+                            binding,
+                            resource: w::BindingResource::TextureView(&self.views[i + 3].1),
+                        });
+                    }
+                    let parameters = device.create_bind_group(&w::BindGroupDescriptor {
+                        label: Some("AX Canvas texture parameters"),
+                        layout: &pipeline.get_bind_group_layout(2),
+                        entries: &entries,
+                    });
+                    pass.set_bind_group(2, &parameters, &[]);
+                }
+            }
             let [l, t, r, b] = batch.clip;
             pass.set_scissor_rect(l, t, r - l, b - t);
-            pass.set_bind_group(0, &self.textures[batch.texture], &[]);
+            if state.is_some() {
+                // Clip changes can split thousands of batches without
+                // changing the inferred layout or the source atlas.
+                let key = (batch.effect, batch.texture);
+                if atlas.as_ref().is_none_or(|(last, _)| *last != key) {
+                    atlas = Some((
+                        key,
+                        bind(
+                            device,
+                            pipeline,
+                            0,
+                            w::BindingResource::TextureView(&self.views[batch.texture].1),
+                        ),
+                    ));
+                }
+                pass.set_bind_group(0, &atlas.as_ref().unwrap().1, &[]);
+            } else {
+                pass.set_bind_group(0, &self.textures[batch.texture], &[]);
+            }
             pass.draw(0..6, start..batch.end);
             start = batch.end;
         }

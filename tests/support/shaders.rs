@@ -251,12 +251,75 @@ fn replacement_uses_its_own_declarations() {
 }
 
 #[test]
+fn attach_typed_changes_to_ordered_hud_ranges() {
+    let ctx = context(7);
+    let root = project();
+    script(
+        root.path(),
+        r#"
+        local m = ax.shader("pulse")
+        local a = m.instance()
+        local lit, gain = m.parameter("lit"), m.parameter("gain")
+        local function stamp(effect)
+            ax.sprite(1,1,1,1,1,1,1,8,8,0xffffffff,nil,effect)
+        end
+        stamp(nil)
+        m.set(lit, true)
+        m.set(gain, 0.25)
+        a.set(lit, false)
+        stamp(a)
+        ax.canvas(320,180)
+        m.set(gain, 0.75)
+        ax.text(2, "AB", 0,0,0xffffffff,nil,"left",a)
+        ax.text(2, "", 0,0,0xffffffff,nil,nil,m)
+        a.set(lit, nil)
+        stamp(a)
+        m.set(lit, nil)
+        m.set(gain, nil)
+        stamp(m)
+        stamp(nil)
+    "#,
+    );
+    let cart = export::build(root.path()).unwrap();
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(cart.bytes(), None).unwrap();
+    let mut game = Game::from_rom(slot.installed().unwrap(), &ctx, Delivery::Live).unwrap();
+    let views = game.draw(&[Some(1), Some(2)]).unwrap();
+    assert_eq!(views.len(), 2);
+    for view in &views {
+        assert_eq!((view.canvas_start, view.hud.len()), (2, 7));
+        let effects = &view.effects;
+        let ranges: Vec<_> = effects
+            .runs
+            .iter()
+            .map(|r| (r.shader, r.quads.clone(), r.edits.clone()))
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                (0, 1..2, 0..2),
+                (0, 2..4, 2..4),
+                (0, 4..5, 4..6),
+                (0, 5..6, 6..6)
+            ]
+        );
+        assert_eq!(effects.edits.len(), 6);
+        assert_ne!(effects.edits[0..2], effects.edits[2..4]);
+        assert_ne!(effects.edits[2..4], effects.edits[4..6]);
+    }
+    assert_eq!(game.draw(&[Some(1), Some(2)]).unwrap(), views);
+}
+
+#[test]
 fn invalid_draw_inputs() {
     let ctx = context(7);
     let root = project();
     let b = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&b);
     for line in [
+        "ax.sprite(1,1,1,1,1,0,0,1,1,0xffffffff,nil,table.clone(a))",
+        "ax.text(2,'A',1,1,0xffffffff,nil,nil,{})",
         "a.set(table.clone(gain),0.5)",
         "a.set(gain,false)",
         "a.set(gain,2)",
@@ -271,6 +334,26 @@ fn invalid_draw_inputs() {
         slot.read_rom(cart.bytes(), None).unwrap();
         let mut game = Game::from_rom(slot.installed().unwrap(), &ctx, Delivery::Live).unwrap();
         assert!(game.draw(&[Some(1)]).is_err(), "{line}");
+    }
+    // Non-Canvas assets can still be reflected, but cannot shade a HUD.
+    script(
+        root.path(),
+        "ax.text(2, 'A', 0, 0, 0xffffffff, nil, nil, ax.shader('pulse'))",
+    );
+    for domain in ["surface", "screen", "canvas"] {
+        fs::write(
+            root.path().join("pulse.toml"),
+            DEFINITION.replace("canvas", domain),
+        )
+        .unwrap();
+        let cart = export::build(root.path()).unwrap();
+        slot.read_rom(cart.bytes(), None).unwrap();
+        let mut game = Game::from_rom(slot.installed().unwrap(), &ctx, Delivery::Live).unwrap();
+        assert_eq!(
+            game.draw(&[Some(1)]).is_ok(),
+            domain == "canvas",
+            "{domain}"
+        );
     }
 }
 

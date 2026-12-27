@@ -13,7 +13,7 @@ mod cost;
 mod gpu;
 mod policy;
 pub use cost::ShaderLimit;
-pub use gpu::{CacheStatus, CanvasCache, CanvasFrame, CanvasMaterial};
+pub use gpu::{CacheStatus, CanvasCache, CanvasFrame, CanvasMaterial, CanvasRun};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShaderIssue {
@@ -127,6 +127,38 @@ pub(in crate::cartridge) fn admit(bytes: &[u8], manifest: &[u8], budgets: &Budge
     Ok(())
 }
 
+// Defaults and per-instance replacements must use the exact same layout.
+// The slot map addresses either packed words (after time) or a texture binding.
+fn pack(value: Value, write: impl FnOnce(&[u32])) -> &'static str {
+    match value {
+        Value::Scalar(v) => {
+            write(&[v.to_bits()]);
+            "f32"
+        }
+        Value::Vec2(v) => {
+            write(&v.map(f32::to_bits));
+            "vec2<f32>"
+        }
+        Value::Vec3(v) => {
+            write(&v.map(f32::to_bits));
+            "vec3<f32>"
+        }
+        Value::Vec4(v) | Value::Color(v) => {
+            write(&v.map(f32::to_bits));
+            "vec4<f32>"
+        }
+        Value::Integer(v) => {
+            write(&[v as u32]);
+            "i32"
+        }
+        Value::Bool(v) => {
+            write(&[u32::from(v)]);
+            "bool"
+        }
+        Value::Texture2d(_) => unreachable!("textures use bind groups"),
+    }
+}
+
 struct Source<'a> {
     shader: Shader<'a>,
     manifest: &'a [u8],
@@ -135,6 +167,7 @@ struct Source<'a> {
     text: String,
     start: usize,
     words: Vec<u32>,
+    offsets: Vec<u32>,
     bindings: Vec<(u32, u32)>,
 }
 
@@ -151,6 +184,7 @@ impl<'a> Source<'a> {
             text: String::new(),
             start: 0,
             words: vec![0],
+            offsets: Vec::new(),
             bindings: Vec::new(),
             charge: budgets.hold_temporary(0).expect("empty reservation"),
         };
@@ -173,7 +207,10 @@ fn ax_time() -> f32 { return bitcast<f32>(ax_data[ax_base]); }
         for p in shader.parameters() {
             getter.clear();
             let before = source.material_bytes();
-            if source.words.try_reserve(4).is_err() || source.bindings.try_reserve(1).is_err() {
+            if source.offsets.try_reserve(1).is_err()
+                || source.words.try_reserve(4).is_err()
+                || source.bindings.try_reserve(1).is_err()
+            {
                 return Err(source.memory_error());
             }
             source.accessor(p, &mut getter);
@@ -185,7 +222,9 @@ fn ax_time() -> f32 { return bitcast<f32>(ax_data[ax_base]); }
     }
 
     fn material_bytes(&self) -> usize {
-        size_of_val(self.words.as_slice()) + size_of_val(self.bindings.as_slice())
+        size_of_val(self.words.as_slice())
+            + size_of_val(self.bindings.as_slice())
+            + size_of_val(self.offsets.as_slice())
     }
 
     fn memory_error(&self) -> Box<ShaderIssue> {
@@ -215,46 +254,23 @@ fn ax_time() -> f32 { return bitcast<f32>(ax_data[ax_base]); }
     fn accessor(&mut self, p: super::Parameter<'_>, text: &mut String) {
         let name = p.name.replace('_', "_u").replace('-', "_h");
         let word = self.words.len();
-        let ty = match p.default {
-            Value::Scalar(v) => {
-                self.words.push(v.to_bits());
-                "f32"
-            }
-            Value::Vec2(v) => {
-                self.words.extend(v.map(f32::to_bits));
-                "vec2<f32>"
-            }
-            Value::Vec3(v) => {
-                self.words.extend(v.map(f32::to_bits));
-                "vec3<f32>"
-            }
-            Value::Vec4(v) | Value::Color(v) => {
-                self.words.extend(v.map(f32::to_bits));
-                "vec4<f32>"
-            }
-            Value::Integer(v) => {
-                self.words.push(v as u32);
-                "i32"
-            }
-            Value::Bool(v) => {
-                self.words.push(u32::from(v));
-                "bool"
-            }
-            Value::Texture2d(id) => {
-                let texture = self.bindings.len() as u32;
-                self.bindings.push((texture, id));
-                writeln!(
-                    text,
-                    "@group(2) @binding({texture}) var ax_image_{name}: texture_2d<f32>;
+        if let Value::Texture2d(id) = p.default {
+            let texture = self.bindings.len() as u32;
+            self.offsets.push(texture);
+            self.bindings.push((texture, id));
+            writeln!(
+                text,
+                "@group(2) @binding({texture}) var ax_image_{name}: texture_2d<f32>;
 fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
     let size = vec2<f32>(textureDimensions(ax_image_{name}));
     return textureLoad(ax_image_{name}, vec2<u32>(clamp(uv*size,vec2<f32>(0),size-1.0)), 0);
 }}"
-                )
-                .unwrap();
-                return;
-            }
-        };
+            )
+            .unwrap();
+            return;
+        }
+        self.offsets.push(word as u32);
+        let ty = pack(p.default, |bits| self.words.extend_from_slice(bits));
         write!(text, "fn ax_param_{name}() -> {ty} {{ return ").unwrap();
         match p.default {
             Value::Bool(_) => write!(text, "ax_data[ax_base + {word}u] != 0u").unwrap(),

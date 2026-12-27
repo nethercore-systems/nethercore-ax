@@ -233,6 +233,28 @@ impl MouseMode {
     }
 }
 
+/// A text call and a sprite both name a range in the original HUD. Values
+/// are copied at submission so changing a material cannot alter earlier runs.
+#[derive(Debug, PartialEq)]
+pub struct ShaderRun {
+    pub quads: std::ops::Range<usize>,
+    pub shader: usize,
+    pub edits: std::ops::Range<usize>,
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub struct ShaderRuns {
+    pub runs: Vec<ShaderRun>,
+    pub edits: Vec<crate::cartridge::shader::Edit>,
+}
+
+impl ShaderRuns {
+    fn bytes(&self) -> usize {
+        self.runs.capacity() * size_of::<ShaderRun>()
+            + self.edits.capacity() * size_of::<crate::cartridge::shader::Edit>()
+    }
+}
+
 /// One frame-local recording. Spectators and shared screens have no seat.
 #[derive(Debug, PartialEq, serde::Serialize)]
 pub struct View {
@@ -274,6 +296,8 @@ pub struct View {
     pub uniform_canvas: bool,
     #[serde(skip)]
     pub hud: Vec<ax_graphics::canvas::Quad>,
+    #[serde(skip)]
+    pub effects: ShaderRuns,
 }
 
 impl View {
@@ -347,6 +371,7 @@ impl View {
             + self.meshes.capacity() * size_of::<MeshDraw>()
             + self.joints.capacity() * size_of::<[f32; 16]>()
             + self.hud.capacity() * size_of::<ax_graphics::canvas::Quad>()
+            + self.effects.bytes()
     }
 
     /// Reserve for the densest possible mix at the work limit, even
@@ -362,6 +387,8 @@ impl View {
             (size_of::<MeshDraw>(), Self::REST_PART as usize),
             (size_of::<[f32; 16]>(), 6),
             (size_of::<ax_graphics::canvas::Quad>(), Self::HUD_QUAD),
+            (size_of::<ShaderRun>(), Self::HUD_QUAD),
+            (size_of::<crate::cartridge::shader::Edit>(), Self::HUD_QUAD),
         ];
         let mut maximum = 0;
         let mut i = 0;

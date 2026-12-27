@@ -2,7 +2,9 @@
 //! so name resolution borrows validated records without rebuilding a heap index.
 mod wgsl;
 pub(super) use wgsl::admit;
-pub use wgsl::{CacheStatus, CanvasCache, CanvasFrame, CanvasMaterial, ShaderIssue, ShaderLimit};
+pub use wgsl::{
+    CacheStatus, CanvasCache, CanvasFrame, CanvasMaterial, CanvasRun, ShaderIssue, ShaderLimit,
+};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,6 +28,13 @@ pub enum Value {
     Bool(bool),
     Color(#[serde(deserialize_with = "components")] [f32; 4]),
     Texture2d(u32),
+}
+
+/// One validated, draw-local replacement indexed by the asset directory.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Edit {
+    pub(crate) slot: usize,
+    pub(crate) value: Value,
 }
 
 // toml_edit's fixed-array deserializer stops at N. Consume the entire
@@ -305,7 +314,7 @@ impl<'a> Directory<'a> {
             Ok((name, row))
         })
     }
-    fn find(self, name: &str) -> Option<(&'a str, &'a [u8])> {
+    fn find(self, name: &str) -> Option<(usize, &'a str, &'a [u8])> {
         let (mut lo, mut hi) = (0, self.count);
         while lo < hi {
             let i = lo + (hi - lo) / 2;
@@ -313,7 +322,7 @@ impl<'a> Directory<'a> {
             match key.cmp(name) {
                 std::cmp::Ordering::Less => lo = i + 1,
                 std::cmp::Ordering::Greater => hi = i,
-                std::cmp::Ordering::Equal => return Some((key, row)),
+                std::cmp::Ordering::Equal => return Some((i, key, row)),
             }
         }
         None
@@ -330,15 +339,19 @@ pub struct Shader<'a> {
     parameters: Directory<'a>,
 }
 
+fn domain(row: &mut &[u8]) -> ResultStr<Domain> {
+    match row.split_off_first() {
+        Some(0) => Ok(Domain::Surface),
+        Some(1) => Ok(Domain::Canvas),
+        Some(2) => Ok(Domain::Screen),
+        _ => Err("unknown shader domain"),
+    }
+}
+
 impl<'a> Shader<'a> {
     fn read(id: &'a str, mut row: &'a [u8]) -> ResultStr<Self> {
         let version = word(&mut row)?;
-        let domain = match row.split_off_first() {
-            Some(0) => Domain::Surface,
-            Some(1) => Domain::Canvas,
-            Some(2) => Domain::Screen,
-            _ => return Err("unknown shader domain"),
-        };
+        let domain = domain(&mut row)?;
         let file = text(&mut row)?;
         let source = text(&mut row)?;
         Ok(Self {
@@ -357,7 +370,7 @@ impl<'a> Shader<'a> {
         })
     }
     pub fn parameter(self, name: &str) -> Option<Parameter<'a>> {
-        let (key, row) = self.parameters.find(name)?;
+        let (_, key, row) = self.parameters.find(name)?;
         parameter(key, row, true).ok()
     }
 }
@@ -457,31 +470,49 @@ pub(super) fn check_ids<'a>(
     Ok(())
 }
 
+// The immutable directory order is shared with the renderer at install.
+// Draws retain only ordinals and copied values, never a guest reference.
+pub(crate) fn canvas_index(bytes: &[u8], id: &str) -> ResultStr<usize> {
+    let (_, dir) = section(bytes)?;
+    let (index, _, mut row) = dir.find(id).ok_or("unknown shader")?;
+    word(&mut row)?;
+    if domain(&mut row)? != Domain::Canvas {
+        return Err("sprites and text require a Canvas shader");
+    }
+    Ok(index)
+}
+
 // Lookup never scans source or control labels during draw.
 pub(crate) fn resolve<'a>(
     bytes: &'a [u8],
     id: &str,
     name: Option<&str>,
-) -> ResultStr<Option<Parameter<'a>>> {
+) -> ResultStr<Option<(usize, Parameter<'a>)>> {
     let (_, dir) = section(bytes)?;
-    let (_, mut row) = dir.find(id).ok_or("unknown shader")?;
+    let (_, _, mut row) = dir.find(id).ok_or("unknown shader")?;
     let Some(name) = name else { return Ok(None) };
     row = row.get(5..).ok_or("short shader")?;
     for _ in 0..2 {
         let n = word(&mut row)?;
         row = row.get(n..).ok_or("short shader")?;
     }
-    let (key, data) = Directory::read(row)?
+    let (slot, key, data) = Directory::read(row)?
         .find(name)
         .ok_or("unknown shader parameter")?;
     let p = parameter(key, data, false)?;
 
-    Ok(Some(p))
+    Ok(Some((slot, p)))
 }
 
 pub(crate) fn has_texture(bytes: &[u8], id: u32) -> bool {
     section(bytes).is_ok_and(|(ids, _)| texture(ids, id))
 }
+pub(super) fn lookup<'a>(bytes: &'a [u8], id: &str) -> Option<Shader<'a>> {
+    let (_, dir) = section(bytes).ok()?;
+    let (_, name, row) = dir.find(id)?;
+    Shader::read(name, row).ok()
+}
+
 pub(crate) fn iter(bytes: &[u8]) -> impl Iterator<Item = Shader<'_>> {
     section(bytes).into_iter().flat_map(|(_, dir)| {
         (0..dir.count).map(move |i| {

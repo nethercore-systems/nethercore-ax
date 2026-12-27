@@ -1,12 +1,16 @@
 //! Host-only specialization. A cache belongs to one installation. No module,
 //! pipeline or driver identity is part of the cartridge.
 use super::{
-    Result, Source, bounded,
+    Result, Source, Value, bounded,
     cost::{self, FrameCost, ShaderLimit, Stages},
-    n,
+    n, pack,
 };
-use crate::cartridge::{Rom, budget::OwnedReservation};
-use ax_graphics::canvas::{AtlasInfo, Bitmap, Canvas, Frame, Quad};
+use crate::cartridge::{
+    Artwork,
+    budget::{Budgets, OwnedReservation},
+    shader::{self, Edit},
+};
+use ax_graphics::canvas::{AtlasInfo, Bitmap, Canvas, Frame, Hook, Quad};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use wgpu as w;
@@ -31,10 +35,11 @@ pub enum CacheStatus {
 const VARIANTS: usize = 8;
 const ATTEMPTS: u64 = 16;
 
-/// Install once per cartridge. A borrow of the installed ROM keeps both
+/// Install once per cartridge. A borrow of the installed artwork keeps both
 /// material lookup and cache reuse within this installation.
 pub struct CanvasCache<'a> {
-    rom: &'a Rom<'a>,
+    art: &'a Artwork,
+    budgets: &'a Budgets,
     entries: [Option<Pipeline>; VARIANTS],
     attempts: u64,
 }
@@ -46,33 +51,20 @@ struct Pipeline {
     pipeline: w::RenderPipeline,
 }
 
-pub struct CanvasMaterial<'a> {
+pub struct CanvasMaterial {
+    pub id: Box<str>,
     pub status: CacheStatus,
-    rom: &'a Rom<'a>,
     stages: Stages,
     pipeline: w::RenderPipeline,
     _charge: OwnedReservation,
     words: Box<[u32]>,
+    offsets: Box<[u32]>,
     bindings: Box<[(u32, u32)]>,
 }
 
-impl CanvasMaterial<'_> {
+impl CanvasMaterial {
     pub fn word_count(&self) -> usize {
         self.words.len()
-    }
-
-    pub fn upload<E>(
-        &self,
-        device: &w::Device,
-        write: impl FnMut(&w::Texture, &[u8]) -> std::result::Result<(), E>,
-    ) -> std::result::Result<Bitmap, E> {
-        Bitmap::with_pipeline(
-            device,
-            self.pipeline.clone(),
-            &self.bindings,
-            self.rom.atlases(),
-            write,
-        )
     }
 }
 
@@ -81,6 +73,15 @@ pub struct CanvasFrame {
     size: [u32; 2],
     seconds: u32,
     cost: FrameCost,
+}
+
+/// Only admitted work gets scratch storage or selects a custom pipeline.
+pub struct CanvasRun<'a> {
+    material: &'a CanvasMaterial,
+    size: [u32; 2],
+    seconds: u32,
+    canvas: &'a Canvas,
+    draws: &'a [Quad],
 }
 
 impl CanvasFrame {
@@ -93,28 +94,84 @@ impl CanvasFrame {
         }
     }
 
-    /// On refusal no material or geometry is appended. The caller can
-    /// record the original quads with the ordinary Bitmap instead.
-    pub fn record(
+    pub fn capacity(runs: usize) -> usize {
+        runs.min(cost::DRAWS as usize)
+    }
+
+    /// On refusal the caller records these quads with the ordinary Bitmap.
+    pub fn admit<'a>(
         &mut self,
-        material: &mut CanvasMaterial<'_>,
-        frame: &mut Frame,
-        canvas: Canvas,
-        draws: &[Quad],
-        atlases: &[AtlasInfo],
-    ) -> std::result::Result<u64, ShaderLimit> {
+        material: &'a CanvasMaterial,
+        canvas: &'a Canvas,
+        draws: &'a [Quad],
+    ) -> std::result::Result<CanvasRun<'a>, ShaderLimit> {
         let area = canvas.hook_coverage(draws, cost::CANVAS);
         self.cost
             .charge(material.stages, draws.len() as u64, area)?;
-        material.words[0] = self.seconds;
-        Ok(frame.view_with_hooks(self.size, canvas, draws, atlases, &material.words))
+        Ok(CanvasRun {
+            material,
+            size: self.size,
+            seconds: self.seconds,
+            canvas,
+            draws,
+        })
+    }
+}
+
+impl CanvasRun<'_> {
+    pub fn texels(&self) -> usize {
+        self.material.word_count() + self.draws.len() * Frame::HOOK_WORDS
+    }
+
+    pub fn textures(&self) -> usize {
+        self.material.bindings.len()
+    }
+
+    pub fn record(self, frame: &mut Frame, atlases: &[AtlasInfo], edits: &[Edit]) -> u64 {
+        let material = self.material;
+        // These bounds have already been checked at export, load and install.
+        // Work on one stack copy so neither a previous draw nor the mutable
+        // state of a Game can leak into the next instance.
+        let mut words = [0; 1 + cost::VALUE_BYTES as usize / 4];
+        let words = &mut words[..material.words.len()];
+        words.copy_from_slice(&material.words);
+        words[0] = self.seconds;
+        let mut textures = [(0, 0); cost::TEXTURES as usize];
+        let textures = &mut textures[..material.bindings.len()];
+        textures.copy_from_slice(&material.bindings);
+        for edit in edits {
+            let offset = material.offsets[edit.slot];
+            if let Value::Texture2d(id) = edit.value {
+                // Naga omits unused textures, including holes in the layout.
+                if let Some((_, target)) = textures.iter_mut().find(|(slot, _)| *slot == offset) {
+                    *target = id;
+                }
+            } else {
+                let at = offset as usize;
+                pack(edit.value, |bits| {
+                    words[at..at + bits.len()].copy_from_slice(bits)
+                });
+            }
+        }
+        frame.view_with_hooks(
+            self.size,
+            *self.canvas,
+            self.draws,
+            atlases,
+            Hook {
+                pipeline: &material.pipeline,
+                textures,
+                words,
+            },
+        )
     }
 }
 
 impl<'a> CanvasCache<'a> {
-    pub fn new(rom: &'a Rom<'a>) -> Self {
+    pub fn new(art: &'a Artwork, budgets: &'a Budgets) -> Self {
         Self {
-            rom,
+            art,
+            budgets,
             entries: std::array::from_fn(|_| None),
             attempts: 0,
         }
@@ -133,18 +190,35 @@ impl<'a> CanvasCache<'a> {
         device: &w::Device,
         adapter: &w::AdapterInfo,
         format: w::TextureFormat,
-    ) -> Result<Option<CanvasMaterial<'a>>> {
-        let rom = self.rom;
-        let Some(shader) = rom.shaders().find(|s| s.id == id) else {
+    ) -> Result<Option<CanvasMaterial>> {
+        let Some(shader) = self
+            .art
+            .shaders
+            .as_ref()
+            .and_then(|s| shader::lookup(s.data(), id))
+        else {
             return Ok(None);
         };
         // A hit skips backend compilation only. Recheck the current source,
         // regenerate bindings and never cache the previous material's values.
-        let Some((mut source, stages)) =
-            Source::new(shader, rom.shader_manifest(), rom.budgets)?.check()?
+        let Some((source, stages)) =
+            Source::new(shader, self.art.shader_manifest(), self.budgets)?.check()?
         else {
             return Ok(None);
         };
+        // Keep only the charged payload. Unused bindings and growth
+        // capacity do not need to survive preparation.
+        let charge = self
+            .budgets
+            .hold_resident(source.material_bytes() + shader.id.len())
+            .map_err(|_| {
+                source.issue(
+                    "admission",
+                    n::Span::UNDEFINED,
+                    "unknown",
+                    "shader bindings exceed resident memory; reduce declarations",
+                )
+            })?;
         let key: [u8; 32] = Sha256::new()
             .chain_update(shader.version.to_le_bytes())
             .chain_update(source.text.as_bytes())
@@ -197,15 +271,13 @@ impl<'a> CanvasCache<'a> {
                 },
             )
         };
-        // Keep only the charged payload. Unused bindings and growth
-        // capacity do not need to survive preparation.
-        source.charge.shrink_to(source.material_bytes());
         Ok(Some(CanvasMaterial {
+            id: shader.id.into(),
             status,
-            rom,
             stages,
             pipeline,
-            _charge: source.charge,
+            _charge: charge,
+            offsets: source.offsets.into_boxed_slice(),
             words: source.words.into_boxed_slice(),
             bindings: source.bindings.into_boxed_slice(),
         }))

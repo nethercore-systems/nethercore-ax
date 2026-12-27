@@ -174,15 +174,15 @@ pub(super) const GAME: &[Call] = &[
         path: "ax.shader",
         phase: DRAW,
         forms: &["(id: string) -> AXShader"],
-        help: "Resolve a draw-local material and its typed parameters. Source is inert. `local m = ax.shader(\"pulse\"); local gain = m.parameter(\"gain\")`",
+        help: "Resolve a draw-local material and its typed parameters. Pass a Canvas material or instance to ax.sprite or ax.text. `local m = ax.shader(\"pulse\"); local gain = m.parameter(\"gain\")`",
     },
     Call {
         path: "ax.sprite",
         phase: DRAW,
         forms: &[
-            "(id: number, sx: number, sy: number, sw: number, sh: number, x: number, y: number, width: number, height: number, rgba: number, clip: {number}?) -> ()",
+            "(id: number, sx: number, sy: number, sw: number, sh: number, x: number, y: number, width: number, height: number, rgba: number, clip: {number}?, material: AXShaderInstance?) -> ()",
         ],
-        help: "Draw an atlas region with linear RGBA tint. Clip edges are left, top, right, bottom. `ax.sprite(1, 0, 0, 8, 8, 4, 4, 16, 16, 0xffffffff)`",
+        help: "Draw an atlas region with linear RGBA tint. Clip edges are left, top, right, bottom. Put an optional Canvas material after the clip. `ax.sprite(1, 1, 1, 1, 1, 4, 4, 16, 16, 0xffffffff)`",
     },
     Call {
         path: "ax.text_size",
@@ -194,9 +194,9 @@ pub(super) const GAME: &[Call] = &[
         path: "ax.text",
         phase: DRAW,
         forms: &[
-            "(font: number, text: string, x: number, y: number, rgba: number, clip: {number}?, align: (\"left\" | \"center\" | \"right\")?) -> ()",
+            "(font: number, text: string, x: number, y: number, rgba: number, clip: {number}?, align: (\"left\" | \"center\" | \"right\")?, material: AXShaderInstance?) -> ()",
         ],
-        help: "Draw bitmap text with linear RGBA tint. Align each line at x. `ax.text(2, \"Ready\", 6, 4, 0xffffffff)`",
+        help: "Draw bitmap text with linear RGBA tint. Align each line at x. Put an optional Canvas material after alignment. `ax.text(2, \"Ready\", 6, 4, 0xffffffff)`",
     },
     Call {
         path: "ax.camera",

@@ -111,13 +111,13 @@ Lay out against `w` and `h` in logical units. The fitted rectangle begins at `c.
 
 By default each view fits separately. With `ax.canvas(w, h, "uniform")`, use the same logical size in each view to get the same scale across this screen. AX fits to the smallest local cell and centers the result in each actual view. For example, four 240×240 canvases in a 1920×1439 grid all use 2× instead of the bottom pair jumping to 3×. At 1920×1440 all four use 3×. Fractional fit also uses the common size. Camera aspect, local seats and remote screens stay independent.
 
-Use `ax.sprite(id, sx, sy, sw, sh, x, y, w, h, rgba[, clip])` and `ax.text(font, string, x, y, rgba[, clip, align])` with a packed `0xRRGGBBAA` tint. Red, green and blue are **linear** multipliers on the decoded sprite or glyph. Alpha is straight opacity. Each byte runs from 0 to 255. Use `0xffffffff` to keep the source colors and opacity. On opaque white, `0xff766aff` gives about [255, 181, 173, 255] in an sRGB capture. See [check a HUD color](console.md#check-a-hud-color). The CPU rectangle recorder `ax.rect` takes opaque RGB24.
+Use `ax.sprite(id, sx, sy, sw, sh, x, y, w, h, rgba[, clip, material])` and `ax.text(font, string, x, y, rgba[, clip, align, material])` with a packed `0xRRGGBBAA` tint. Red, green and blue are **linear** multipliers on the decoded sprite or glyph. Alpha is straight opacity. Each byte runs from 0 to 255. Use `0xffffffff` to keep the source colors and opacity. On opaque white, `0xff766aff` gives about [255, 181, 173, 255] in an sRGB capture. See [check a HUD color](console.md#check-a-hud-color). The CPU rectangle recorder `ax.rect` takes opaque RGB24.
 
 Round projected positions after converting to canvas coordinates. Sprite and text positions and clip edges must be signed 32-bit integers. Sprite source coordinates must be nonnegative integers. Source and destination widths and heights must be positive integers.
 
 ### Inspect shader parameters in draw
 
-This build [checks shader source](canvas-shaders.md) at export and load. **Games can read and change typed parameters, but cannot run WGSL yet.** Use a value in an ordinary draw call to see the change.
+[Change a sprite and text palette](canvas-shaders.md) with a Canvas material. You can also inspect and change typed parameters without attaching an effect. The following example uses those values in ordinary draw calls.
 
 Add a project-relative file to `ax.toml`.
 

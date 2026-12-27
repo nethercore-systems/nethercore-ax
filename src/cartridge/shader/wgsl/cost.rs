@@ -5,8 +5,8 @@ use serde::Serialize;
 use std::fmt;
 
 // Experimental limits for the Canvas workload protocol in render-measurements.md.
-const VALUE_BYTES: u64 = 1024;
-const TEXTURES: u64 = 15; // The ordinary atlas also occupies a sampled texture.
+pub(super) const VALUE_BYTES: u64 = 1024;
+pub(super) const TEXTURES: u64 = 15; // The ordinary atlas also occupies a sampled texture.
 const VARYINGS: u64 = 5;
 const OPERATIONS: u64 = 512;
 const SAMPLES: u64 = 8;
@@ -154,7 +154,7 @@ pub(super) fn varyings(source: &Source<'_>, linked: &n::Module) -> Result<()> {
 // One full authored canvas in fixed-point units. Pixel-space submissions
 // use this same reference regardless of the host's current window.
 pub(super) const CANVAS: u64 = 1280 * 720;
-const DRAWS: u64 = 4096;
+pub(super) const DRAWS: u64 = 4096;
 const COVERAGE: u64 = 4 * CANVAS;
 const FRAME_OPS: u64 = 128 * CANVAS;
 const FRAME_SAMPLES: u64 = 4 * CANVAS;

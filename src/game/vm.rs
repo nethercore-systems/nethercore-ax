@@ -137,7 +137,8 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
                 }
                 (DrawCall::Light, fields + usize::from(shadows != 0))
             }
-            b"shader" => return shader::record(l, list.shaders.as_deref(), meter),
+            b"shader" => return shader::record(l, list, meter, false),
+            b"effect" => return shader::record(l, list, meter, true),
             b"binding" => return hud::record(l, &list.hud, meter, "binding"),
             b"mouse" => return hud::record(l, &list.hud, meter, "mouse"),
             b"project" => return hud::record(l, &list.hud, meter, "project"),
@@ -183,6 +184,7 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
 struct Paint {
     shaders: Option<Rc<crate::cartridge::AssetBytes>>,
     hud: hud::List,
+    effects: std::cell::RefCell<super::ShaderRuns>,
     meshes: std::cell::RefCell<Vec<MeshDraw>>,
 }
 
@@ -880,6 +882,11 @@ impl Vm {
                 ffi::lua_error(l);
             }
             available -= capacity * size_of::<Quad>();
+            let effects = list.effects.borrow().bytes();
+            if effects > available {
+                ffi::lua_error(l);
+            }
+            available -= effects;
             // The wrapper preserves submission order across simple meshes,
             // placements and ax.model pose buffers.
             ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
@@ -1042,6 +1049,7 @@ impl Vm {
         });
         // A failed callback may have recorded rows before it stopped.
         self.paint.meshes.take();
+        let effects = self.paint.effects.take();
         let (hud, canvas_start, uniform_canvas, mouse_mode) = self.paint.hud.take();
         let layout = if tiled { grid } else { split };
         let painted = match painted {
@@ -1077,6 +1085,7 @@ impl Vm {
             canvas_start,
             uniform_canvas,
             hud,
+            effects,
         })
     }
 

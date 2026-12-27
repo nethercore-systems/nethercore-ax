@@ -141,7 +141,7 @@ impl Probe<'_> {
         &mut self,
         size: [u32; 2],
         label: &str,
-        draws: &[(&Bitmap, &canvas::Uploaded<'_>, usize)],
+        (bitmap, data, batches): (&Bitmap, &canvas::Uploaded<'_>, usize),
         timed: bool,
     ) -> w::Texture {
         let Self {
@@ -161,9 +161,7 @@ impl Probe<'_> {
                 ..Default::default()
             }));
             let measured = timer.as_ref().is_some_and(|t| t.begin(&mut encoder));
-            for &(bitmap, data, batches) in draws {
-                assert_eq!(bitmap.draw(device, &mut encoder, &view, data), batches);
-            }
+            assert_eq!(bitmap.draw(device, &mut encoder, &view, data), batches);
             if measured {
                 timer.as_ref().unwrap().resolve(&mut encoder);
             }
@@ -242,13 +240,7 @@ impl Probe<'_> {
         );
     }
 
-    fn scene(
-        &mut self,
-        scale: u32,
-        right: i32,
-        mut effects: [(&mut CanvasMaterial<'_>, &Bitmap); 2],
-        ordinary: &Bitmap,
-    ) {
+    fn scene(&mut self, scale: u32, right: i32, effects: [&CanvasMaterial; 2], bitmap: &Bitmap) {
         let size = [320 * scale, 180 * scale];
         let grid = || Canvas::scaled([0, 0, size[0], size[1]], Some([320, 180]), Scale::Fit);
         let layers = layers(right);
@@ -260,95 +252,61 @@ impl Probe<'_> {
             _ => unreachable!(),
         };
         let target_pixels = expected.map(|n: u64| n * u64::from(scale).pow(2));
-        let mut frames = Vec::new();
         let mut refusal = None;
-        for (i, (material, _)) in effects.iter_mut().enumerate() {
-            let draws = &layers[i];
-            let extra = material.word_count() + draws.len() * canvas::Frame::HOOK_WORDS;
-            let make = || {
-                surface::hud_frame(
-                    self.device,
-                    self.budgets,
-                    draws.len(),
-                    grid().texels(draws) + extra,
-                )
-                .unwrap()
-            };
-            {
-                let (mut alone, _charges) = make();
-                assert_eq!(
-                    CanvasFrame::new(size, 59).record(material, &mut alone, grid(), draws, &[]),
-                    Ok(target_pixels[i])
-                );
-            }
-            let (mut frame, charges) = make();
-            match ledger.record(material, &mut frame, grid(), draws, &[]) {
-                Ok(pixels) => assert_eq!(pixels, target_pixels[i]),
+        let count = layers.iter().map(Vec::len).sum();
+        let texels = layers
+            .iter()
+            .zip(effects)
+            .map(|(draws, m)| {
+                grid().texels(draws) + m.word_count() + draws.len() * canvas::Frame::HOOK_WORDS
+            })
+            .sum();
+        let make = || surface::hud_frame(self.device, self.budgets, count, texels).unwrap();
+        let (mut frame, _charges) = make();
+        for (i, (draws, material)) in layers.iter().zip(effects).enumerate() {
+            let (mut alone, _charges) = make();
+            assert_eq!(
+                CanvasFrame::new(size, 59)
+                    .admit(material, &grid(), draws)
+                    .unwrap()
+                    .record(&mut alone, &[], &[]),
+                target_pixels[i]
+            );
+            let before = (frame.bytes(), frame.texel_bytes());
+            match ledger.admit(material, &grid(), draws) {
+                Ok(run) => assert_eq!(run.record(&mut frame, &[], &[]), target_pixels[i]),
                 Err(reason) => {
                     assert_eq!(i, 1);
                     assert_eq!(reason.quantity, "frame coverage");
                     assert_eq!(reason.requested, (expected[0] + expected[1]) * 16);
                     assert_eq!(reason.allowed, 4 * 1280 * 720);
-                    assert_eq!((frame.bytes(), frame.texel_bytes()), (0, 0));
+                    assert_eq!((frame.bytes(), frame.texel_bytes()), before);
                     frame.view(size, grid(), draws);
                     refusal = Some(reason);
                 }
             }
-            frames.push((frame, charges));
         }
         let fallback = refusal.is_some();
         assert_eq!(fallback, right != 290);
-        let [a, b] = [0, 1].map(|i| surface::hud_upload(self.device, &frames[i].0).unwrap());
-        let spark = if fallback { ordinary } else { effects[1].1 };
-        let output = self.run(
-            size,
-            "overlap",
-            &[(effects[0].1, &a, 1), (spark, &b, 1)],
-            !fallback,
-        );
+        let data = surface::hud_upload(self.device, &frame).unwrap();
+        let output = self.run(size, "overlap", (bitmap, &data, 2), !fallback);
         self.check(&output, scale, right as u32, !fallback);
         println!(
             "{}",
             json!({"size":size,"right":right,"pixel_boxes":target_pixels,"fallback":fallback,"refusal":refusal,"memory":usage(self.budgets)})
         );
         if scale == 1 && !fallback {
-            let [a, b] = layers.map(|draws| {
-                let (mut frame, charges) = surface::hud_frame(
-                    self.device,
-                    self.budgets,
-                    draws.len(),
-                    grid().texels(&draws),
-                )
-                .unwrap();
-                frame.view(size, grid(), &draws);
-                (frame, charges)
-            });
-            let [a, b] = [&a.0, &b.0].map(|f| surface::hud_upload(self.device, f).unwrap());
-            let output = self.run(
-                size,
-                "ordinary",
-                &[(ordinary, &a, 1), (ordinary, &b, 1)],
-                true,
-            );
+            let (mut normal, _charges) = make();
+            for draws in &layers {
+                normal.view(size, grid(), draws);
+            }
+            let data = surface::hud_upload(self.device, &normal).unwrap();
+            let output = self.run(size, "ordinary", (bitmap, &data, 1), true);
             self.check(&output, scale, right as u32, false);
         }
     }
 
-    fn install(&self, rom: &Rom<'_>, m: &CanvasMaterial<'_>) -> Bitmap {
-        let mut upload =
-            surface::Staging::for_bitmap(self.device, self.queue, self.budgets, rom.atlases())
-                .unwrap();
-        let bitmap = m
-            .upload(self.device, |image, pixels| {
-                upload.write_level(image, 0, pixels).map(drop)
-            })
-            .unwrap();
-        self.queue.submit([]);
-        surface::drain(self.device).unwrap();
-        bitmap
-    }
-
-    fn tiles(&mut self, material: &mut CanvasMaterial<'_>, bitmap: &Bitmap) {
+    fn tiles(&mut self, material: &CanvasMaterial, bitmap: &Bitmap) {
         let size = [320, 180];
         let grid = || Canvas::new([0, 0, 320, 180], Some(size));
         let mut tiles: Vec<_> = (0..4096)
@@ -365,7 +323,9 @@ impl Probe<'_> {
                 surface::hud_frame(self.device, self.budgets, tiles.len(), words).unwrap();
             let mut ledger = CanvasFrame::new(size, 59);
             assert_eq!(
-                ledger.record(material, &mut frame, grid(), &tiles, &[]),
+                ledger
+                    .admit(material, &grid(), &tiles)
+                    .map(|r| r.record(&mut frame, &[], &[])),
                 Ok(40960)
             );
             // Another view of the same frame shares this allowance. Refuse
@@ -379,7 +339,8 @@ impl Probe<'_> {
             .unwrap();
             let view = || Canvas::new([160, 0, 160, 180], None);
             let err = ledger
-                .record(material, &mut other, view(), &tiles[..1], &[])
+                .admit(material, &view(), &tiles[..1])
+                .map(|r| r.record(&mut other, &[], &[]))
                 .unwrap_err();
             assert_eq!(err.quantity, "frame shader draws");
             assert_eq!((err.requested, err.allowed), (4097, 4096));
@@ -392,17 +353,16 @@ impl Probe<'_> {
                 json!({"case":label,"batches":batches,"refusal":err,"memory":usage(self.budgets)})
             );
             let data = surface::hud_upload(self.device, &frame).unwrap();
-            self.run(size, label, &[(bitmap, &data, batches)], true);
+            self.run(size, label, (bitmap, &data, batches), true);
             for t in tiles.iter_mut().step_by(2) {
                 t.clip[3] = 179;
             }
         }
     }
 
-    fn pressure(&mut self, rom: &Rom<'_>, id: &str, m: &mut CanvasMaterial<'_>) {
+    fn pressure(&mut self, bitmap: &Bitmap, id: &str, m: &CanvasMaterial) {
         let size = [320, 180];
         let grid = || Canvas::scaled([0, 0, 320, 180], Some(size), Scale::Fit);
-        let bitmap = self.install(rom, m);
         let mut quad = canvas::Quad {
             image: canvas::Image::Sprite(1, [1, 1, 1, 1]),
             dst: [0, 0, 160, 90],
@@ -421,18 +381,21 @@ impl Probe<'_> {
             // Eight fragment samples over two possible triangles exhaust
             // the allowance. The six vertices also read seven times each.
             let error = ledger
-                .record(m, &mut frame, grid(), &[quad], &[])
+                .admit(m, &grid(), &[quad])
+                .map(|r| r.record(&mut frame, &[], &[]))
                 .unwrap_err();
             assert_eq!(error.quantity, "frame samples");
             assert_eq!(error.requested, error.allowed + 42);
             quad.dst[2] -= 1;
         }
         assert_eq!(
-            ledger.record(m, &mut frame, grid(), &[quad], &[]),
+            ledger
+                .admit(m, &grid(), &[quad])
+                .map(|r| r.record(&mut frame, &[], &[])),
             Ok(quad.dst[2] as u64 * 90)
         );
         let data = surface::hud_upload(self.device, &frame).unwrap();
-        self.run(size, id, &[(&bitmap, &data, 1)], true);
+        self.run(size, id, (bitmap, &data, 1), true);
     }
 }
 
@@ -466,7 +429,7 @@ fn canvas_work_v1() -> std::result::Result<(), String> {
     slot.read_rom(&bytes[..], None).unwrap();
     {
         let rom = slot.installed().unwrap();
-        let mut cache = CanvasCache::new(rom);
+        let mut cache = CanvasCache::new(rom, &budgets);
         let mut prepare = |id: &str, expected| {
             let start = Instant::now();
             let m = cache.prepare(id, &device, &info, FORMAT).unwrap().unwrap();
@@ -480,8 +443,8 @@ fn canvas_work_v1() -> std::result::Result<(), String> {
             }
             (m, elapsed)
         };
-        let (mut a, _) = prepare("fog", CacheStatus::Miss);
-        let (mut b, _) = prepare("spark", CacheStatus::Miss);
+        let (a, _) = prepare("fog", CacheStatus::Miss);
+        let (b, _) = prepare("spark", CacheStatus::Miss);
         let mut warm = Vec::new();
         for i in 0..105 {
             let (_, ns) = prepare(if i % 2 == 0 { "fog" } else { "spark" }, CacheStatus::Hit);
@@ -490,34 +453,32 @@ fn canvas_work_v1() -> std::result::Result<(), String> {
             }
         }
         println!("{}", json!({"hit_ns":warm}));
-        let fog = probe.install(rom, &a);
-        let spark = probe.install(rom, &b);
-        let ordinary = surface::Staging::for_bitmap(&device, &queue, &budgets, rom.atlases())
+        let bitmap = surface::Staging::for_bitmap(&device, &queue, &budgets, rom.atlases())
             .unwrap()
-            .install_bitmap(FORMAT, rom.atlases())
+            .install_canvas(FORMAT, rom.atlases(), true)
             .unwrap();
         let control = play(rom, || {});
         let observed = play(rom, || {
             for scale in [1, 4, 6, 12] {
                 for right in [291, 304, 290] {
-                    probe.scene(scale, right, [(&mut a, &fog), (&mut b, &spark)], &ordinary);
+                    probe.scene(scale, right, [&a, &b], &bitmap);
                 }
             }
         });
         assert_eq!(observed, control);
         println!("{}", json!({"confirmed":control.1.tick,"inputs":control.0}));
-        probe.tiles(&mut a, &fog);
+        probe.tiles(&a, &bitmap);
         assert_eq!((cache.variants(), cache.attempts()), (2, 2));
         for id in ["full", "heavy", "flip", "tint", "pulse", "fade"] {
             let start = Instant::now();
-            let mut m = cache.prepare(id, &device, &info, FORMAT).unwrap().unwrap();
+            let m = cache.prepare(id, &device, &info, FORMAT).unwrap().unwrap();
             assert_eq!(m.status, CacheStatus::Miss);
             println!(
                 "{}",
                 json!({"shader":id,"prepare_ns":start.elapsed().as_nanos(),"memory":usage(&budgets)})
             );
             if matches!(id, "full" | "heavy") {
-                probe.pressure(rom, id, &mut m);
+                probe.pressure(&bitmap, id, &m);
             }
         }
         let refuse = cache
@@ -544,7 +505,7 @@ fn canvas_work_v1() -> std::result::Result<(), String> {
     slot.read_rom(&bytes[..], None).unwrap();
     {
         let rom = slot.installed().unwrap();
-        let mut cache = CanvasCache::new(rom);
+        let mut cache = CanvasCache::new(rom, &budgets);
         assert_eq!(
             cache
                 .prepare("fog", &device, &info, FORMAT)
@@ -577,18 +538,22 @@ fn canvas_work_v1() -> std::result::Result<(), String> {
             "{}",
             json!({"failed_ns":failures,"refusal":error.reason,"memory":usage(&budgets)})
         );
-        let mut good = cache
+        let good = cache
             .prepare("fog", &device, &info, FORMAT)
             .unwrap()
             .unwrap();
         assert_eq!(good.status, CacheStatus::Hit);
-        probe.pressure(rom, "recovered", &mut good);
+        let bitmap = surface::Staging::for_bitmap(&device, &queue, &budgets, rom.atlases())
+            .unwrap()
+            .install_canvas(FORMAT, rom.atlases(), true)
+            .unwrap();
+        probe.pressure(&bitmap, "recovered", &good);
     }
     slot.unload();
     let next = cartridge(&[hook("fog", IDENTITY)], 1.0);
     slot.read_rom(&next[..], None).unwrap();
     {
-        let mut fresh = CanvasCache::new(slot.installed().unwrap());
+        let mut fresh = CanvasCache::new(slot.installed().unwrap(), &budgets);
         assert_eq!(
             fresh
                 .prepare("fog", &device, &info, FORMAT)

@@ -20,7 +20,7 @@ Only `sphere-v1` has results in this matrix. The other rows are proposed tests. 
 
 ### Canvas workload protocol v1
 
-Use the [fixed Bitmap check](canvas-shaders.md#renderer-regression), the exported Frames project and the Pickup atlas. Keep the tick at 59 (half a second), one sample, BGRA8 sRGB and a Vulkan CPU adapter. Pin this protocol before collecting the numbers. These are host experiments. Games still cannot attach shaders to draws.
+Use the [fixed Bitmap check](canvas-shaders.md#renderer-regression), the exported Frames project and the Pickup atlas. Keep the tick at 59 (half a second), one sample, BGRA8 sRGB and a Vulkan CPU adapter. Pin this protocol before collecting the numbers. The workload fixes the inputs for host measurements. Use the [palette walkthrough](canvas-shaders.md) to run an attached effect with a matching kit.
 
 | Case | Control and change | Expected result |
 | --- | --- | --- |
@@ -37,7 +37,7 @@ Use release builds. Separate first preparation, warm reuse and changes of key. E
 
 #### Reproduce the Canvas checks
 
-Use the Linux CPU Vulkan setup in [Renderer regression](canvas-shaders.md#renderer-regression). Run from the checkout and retain stdout with the revision. A missing software adapter fails the two ignored checks. No live window is needed.
+Use the Linux CPU Vulkan setup in [Renderer regression](canvas-shaders.md#renderer-regression). Run from the checkout and retain stdout with the revision. The three ignored checks require the software adapter. No live window is needed.
 
 ```sh
 git rev-parse HEAD
@@ -46,21 +46,29 @@ cargo test --locked --release -p ax-graphics --lib canvas::
 cargo test --locked --release -p ax-core --bin ax-console presentation::shaders:: -- --ignored --nocapture --test-threads=1
 ```
 
-Require two passing renderer tests. `software_vulkan` compares 14 draws, including unchanged clipped text, changed values and a different atlas on the same pipeline. It checks that a cached key still needs validation workspace. `canvas_work_v1` prints the ROM hash, installation times, clipped pixel counts, refusals, pool usage and raw `[CPU, device]` pairs in nanoseconds. Each timed case reuses the recorded, uploaded input. CPU time includes encoder creation, target clear, Bitmap passes, optional timestamp resolution and queue submission. Device timestamps surround only the Bitmap passes. Report nulls as **NOT RUN**. Sort each series independently and read samples 50, 95 and 99, counting from one.
+Require three passing renderer tests. `software_vulkan` compares 14 draws, including unchanged clipped text, changed values and a different atlas on the same pipeline. It checks that a cached key still needs validation workspace. `canvas_work_v1` prints the ROM hash, installation times, clipped pixel counts, refusals, pool usage and raw `[CPU, device]` pairs in nanoseconds. Each timed case reuses the recorded, uploaded input. CPU time includes encoder creation, target clear, Bitmap passes, optional timestamp resolution and queue submission. Device timestamps surround only the Bitmap passes. Report nulls as **NOT RUN**. Sort each series independently and read samples 50, 95 and 99, counting from one.
 
 #### What the host meters
 
-These are **revisable qualification settings** for the [Canvas hooks](canvas-shaders.md#workload-checks). Neither the ROM nor the Game chooses them. Revisit them with ordinary attached effects, a representative texture library and the named hardware profiles.
+These are **revisable qualification settings** for the [Canvas hooks](canvas-shaders.md#workload-checks). Neither the ROM nor the Game chooses them. Revisit them with a representative texture library and the named hardware profiles.
 
 * **Build and load.** Count the validated Naga functions in dependency order. Each non-emit statement costs one unit. Expressions in an emit range, inputs available at function entry and locals cost at least one unit each, rounded up per 16 bytes of result or storage. Include the called helper at each call, sum both branch bodies and all switch arms, multiply nested loops using the proven unsigned upper bounds and include the final guard. Unknown bounds fail. Arithmetic saturates. Each additional texture load also counts once against the sample allowance. The two stages have separate budgets. A future per-light hook must multiply both quantities by the full supported light count. The arithmetic control charges 512 operations and 128 samples for 128 calls at four units and one read each. Canvas has no per-light stage.
-* **Installation.** Permit eight simultaneous pipeline keys per installed cache, one synchronous compile, no queue and 16 attempts including failures. This leaves room for one complete device rebuild without repeated eviction. A hit still rechecks the source and the material. A failed candidate leaves the working keys installed. The cache borrows one ROM and stores no generated text. Unload drops it. The trusted caller prepares and uploads before submitting. Frame size, tick, parameter values and texture selections never select a pipeline.
+* **Installation.** Permit eight simultaneous pipeline keys per installed cache, one synchronous compile, no queue and 16 attempts including failures. This leaves room for one complete device rebuild without repeated eviction. A hit still rechecks the source and the material. A failed candidate leaves the working keys installed. Console prepares the installed artwork once in asset ID order. Each admitted material retains its pipeline and packed defaults. Unload drops them. One Bitmap upload supplies every atlas view. Frame size, tick, parameter values and texture selections never select a pipeline.
 * **One frame across views.** Charge only groups with an active hook. Count each submitted quad, including clipped ones, up to 4,096. The existing 40,000-unit Game meter applies separately per view. For example, 8,192 ordinary characters in a Frames draw spent 32,768 text units per view. Ordinary sprites and text never spend shader units.
 * **Coverage.** One logical canvas costs 921,600 units (1280 × 720). For each quad clip in logical coordinates and round its fraction of the area up to whole units. For view-local pixels before a canvas declaration, intersect with the clip and positive axes. Divide each span by the larger of the view extent and that span’s far edge. This includes some offscreen work so a larger window revealing an existing sprite cannot increase the charge. Scaling the entire scene and view together preserves the fraction. Count overlaps, and count both triangles if a vertex hook could fold them. Charge each vertex hook six times per quad. Scale fragment operations and samples by the coverage units. Allow four canvases of coverage. For work and samples, allow the equivalent of 128 operations and four additional reads per reference pixel across the whole frame.
-* **Refusal.** Check the combined totals before appending geometry or material data. Return the first crossed quantity, requested amount and allowance. The test caller uses the original Bitmap for that group and preserves order, clip, target size and gameplay. A shader estimate never rejects the game or changes its resolution.
+* **Refusal.** Check the combined totals before appending geometry or material data. Return the first crossed quantity, requested amount and allowance. Console draws that group normally, preserving order, clip, target size and gameplay. Later groups can still use the remaining allowance. A shader estimate never rejects the game or changes its resolution.
+
+#### Attached Game check
+
+`attached_game` exports a two-seat Game, records both views and renders through the Console presentation path. At 640x180, then 1280x360, then 640x180 again, expect five preparations, two atlas uploads, 22 visible quads and 14 batches in a single Bitmap pass. The first view checks palette changes, a vertex flip, a procedural disk, colored glyphs, an empty clip, translucent overlap and two texture selections. The second view's fourth full-screen effect exceeds the combined coverage allowance. Require ordinary white in its place and the next green effect and yellow neighbor intact. The first and last captures must match and all four pools must return to zero.
+
+A release run on Linux x86-64 with Mesa 21.2.6 llvmpipe (LLVM 12.0.0, Vulkan) reported 34.70, 1.86 and 1.27 ms of HUD device time respectively. These are individual checks, including first use, separate from the 100-sample workload. Both sizes refused the same 3,752,512-unit request against 3,686,400 allowed. The accepted native pixel counts were 176,820 and 707,280.
 
 #### Canvas v1 measurements
 
-Linux x86-64, Vulkan, Mesa 21.2.6 llvmpipe (LLVM 12.0.0, 256 bits). Release build of the implementation under test, [workload source](../apps/console/presentation/shaders/workload.rs) Git blob `b5a0bddc4a77`, exported ROM SHA-256 `8384e51fe3bbe12246d064f4a01328b8ce9c8ff66699776a134d3ff5c326bd14`. Each cell gives p50 / p95 / p99 in milliseconds. **Device** means real Vulkan timestamps on this software adapter. Both columns use the same CPU.
+The table records the original qualification run before attaching Game materials. The current workload keeps the same sprites and clips and submits both layers in one pass with one atlas upload.
+
+Linux x86-64, Vulkan, Mesa 21.2.6 llvmpipe (LLVM 12.0.0, 256 bits). Release build of the [original workload](https://github.com/nethercore-systems/nethercore-ax/blob/c837bea57814229f5bebe8103d062b78277b76e8/apps/console/presentation/shaders/workload.rs) at Git blob `b5a0bddc4a77`, exported ROM SHA-256 `8384e51fe3bbe12246d064f4a01328b8ce9c8ff66699776a134d3ff5c326bd14`. Each cell gives p50 / p95 / p99 in milliseconds. **Device** means real Vulkan timestamps on this software adapter. Both columns use the same CPU.
 
 | Workload | CPU submission | Device |
 | --- | --- | --- |
@@ -83,7 +91,7 @@ The 512-unit setting fits a 44-iteration helper with arithmetic and the aggregat
 
 **Memory in bytes.** All four host pools started at zero and returned to zero on both unload checks. The installed ROM used 19,005 resident and 12,692 planned graphics bytes at peak. Temporary memory peaked at 16,932,063 during load. Live temporary and display estimates were 29,280 and 33,552 in the layer case, 344,112 and 393,288 with the tile field. The second view brought display peak to 393,456. The fixed host cache occupied 592 bytes outside those pools. These figures omit process overhead, test targets, repeated fixture atlas uploads, Naga internals and opaque driver allocations. Planned graphics bytes are estimates.
 
-**Remaining gaps.** Integrated, discrete and handheld hardware, live presentation, human visual acceptance and Game-attached hooks are **NOT RUN**. Submitting the same logical content at a larger native resolution still costs more. Rounding, helper lanes, divergence, filtering, caches, compiler transformations, resource contention and driver scheduling can all change actual time. This policy bounds estimated work and outstanding requests. It provides no GPU or driver time guarantee.
+**Remaining gaps.** Integrated, discrete and handheld hardware, live presentation and human visual acceptance are **NOT RUN**. Submitting the same logical content at a larger native resolution still costs more. Rounding, helper lanes, divergence, filtering, caches, compiler transformations, resource contention and driver scheduling can all change actual time. This policy bounds estimated work and outstanding requests. It provides no GPU or driver time guarantee.
 
 ## Frame costs and reuse (#759)
 

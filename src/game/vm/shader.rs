@@ -1,9 +1,9 @@
 //! The draw wrapper keeps per-instance values in the rollback arena.
-//! Only validated immutable declarations survive a draw.
-use super::{DrawCall, Meter, State, charge_draw, ffi, models};
-use crate::cartridge::{
-    AssetBytes,
-    shader::{self, Value},
+//! A submitted HUD run retains only copied, validated effective changes.
+use super::{DrawCall, Meter, Paint, State, View, charge_draw, ffi, models};
+use crate::{
+    cartridge::shader::{self, Value},
+    game::ShaderRun,
 };
 
 unsafe fn components<const N: usize>(l: State) -> [f32; N] {
@@ -53,11 +53,12 @@ unsafe fn replacement(l: State, default: Value) -> Value {
 
 // The caller holds Paint and the string arguments on the protected VM stack
 // throughout this call. Never borrow a guest table or keep a pointer in it.
-pub(super) unsafe fn record(l: State, assets: Option<&AssetBytes>, meter: &Meter) -> i32 {
+pub(super) unsafe fn record(l: State, list: &Paint, meter: &Meter, submit: bool) -> i32 {
     use Value::*;
     unsafe {
         let argc = ffi::lua_gettop(l);
-        charge_draw(l, meter, DrawCall::Shader, 1, 1);
+        let cost = if submit { View::HUD_QUAD as u32 } else { 1 };
+        charge_draw(l, meter, DrawCall::Shader, 1, cost);
         let name = |at| {
             let mut len = 0;
             let p = ffi::luaL_checklstring(l, at, &mut len);
@@ -66,16 +67,29 @@ pub(super) unsafe fn record(l: State, assets: Option<&AssetBytes>, meter: &Meter
             }
             std::str::from_utf8(std::slice::from_raw_parts(p.cast(), len)).unwrap_or("")
         };
-        let Some(assets) = assets else {
+        let Some(assets) = &list.shaders else {
             ffi::luaL_error(l, c"no shader assets".as_ptr())
         };
         let bytes = assets.data();
-        let resolved = shader::resolve(bytes, name(2), (argc >= 3).then(|| name(3)));
         let fail = |why: &str| -> ! {
             ffi::lua_pushlstring(l, why.as_ptr().cast(), why.len());
             ffi::lua_error(l)
         };
-        let Some(p) = resolved.unwrap_or_else(|e| fail(e)) else {
+        if submit && argc == 3 {
+            let shader = shader::canvas_index(bytes, name(2)).unwrap_or_else(|e| fail(e));
+            let first = ffi::lua_tointeger(l, 3) as usize;
+            let end = list.hud.usage().0;
+            let mut out = list.effects.borrow_mut();
+            let at = out.edits.len();
+            out.runs.push(ShaderRun {
+                quads: first..end,
+                shader,
+                edits: at..at,
+            });
+            return 0;
+        }
+        let resolved = shader::resolve(bytes, name(2), (argc >= 3).then(|| name(3)));
+        let Some((slot, p)) = resolved.unwrap_or_else(|e| fail(e)) else {
             return 0;
         };
         let value = if argc == 4 {
@@ -87,6 +101,14 @@ pub(super) unsafe fn record(l: State, assets: Option<&AssetBytes>, meter: &Meter
         } else {
             p.default
         };
+        if submit {
+            // Only the private wrapper submits edits after their own run.
+            // Finish every fallible VM operation before borrowing the list.
+            let mut out = list.effects.borrow_mut();
+            out.edits.push(shader::Edit { slot, value });
+            out.runs.last_mut().expect("submitted shader").edits.end += 1;
+            return 0;
+        }
         let kind = match value {
             Scalar(x) => {
                 ffi::lua_pushnumber(l, x.into());

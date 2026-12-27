@@ -274,14 +274,37 @@ impl<'d, 'b> Staging<'d, 'b> {
 
     /// Standalone installations can outlive a skipped or deferred redraw.
     pub fn install_bitmap<'a>(
-        mut self,
+        self,
         format: w::TextureFormat,
         atlases: impl IntoIterator<Item = canvas::Atlas<'a>, IntoIter: ExactSizeIterator>,
     ) -> Result<Bitmap> {
-        let bitmap = self.bitmap(format, atlases)?;
+        self.install_canvas(format, atlases, false)
+    }
+
+    pub fn install_canvas<'a>(
+        mut self,
+        format: w::TextureFormat,
+        atlases: impl IntoIterator<Item = canvas::Atlas<'a>, IntoIter: ExactSizeIterator>,
+        effects: bool,
+    ) -> Result<Bitmap> {
+        let bitmap = self.stage_canvas(format, atlases, effects)?;
         self.queue.submit([]);
         drain(self.device)?;
         Ok(bitmap)
+    }
+
+    pub fn stage_canvas<'a>(
+        &mut self,
+        format: w::TextureFormat,
+        atlases: impl IntoIterator<Item = canvas::Atlas<'a>, IntoIter: ExactSizeIterator>,
+        effects: bool,
+    ) -> Result<Bitmap> {
+        if !effects {
+            return self.bitmap(format, atlases);
+        }
+        Bitmap::upload_with_effects(self.device, format, atlases, true, |image, pixels| {
+            self.write_level(image, 0, pixels).map(drop)
+        })
     }
 
     fn stage(&mut self, bytes: usize) -> Result<()> {

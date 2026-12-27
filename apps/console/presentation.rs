@@ -1,6 +1,7 @@
 //! The Console's mesh and bitmap sink. The VM has already returned value-only recordings;
 //! neither the window nor a readback owns a tick, a callback or a guest handle.
 mod capture;
+mod effects;
 #[cfg(windows)]
 mod monitor;
 mod shadows;
@@ -771,6 +772,7 @@ pub(super) struct Scene<'a> {
     device: w::Device,
     queue: w::Queue,
     bitmap: Option<(Bitmap, Reservation<'a>, Reservation<'a>)>,
+    effects: effects::Installed<'a>,
     blit: Blit,
     upscale: Option<Blit>,
     attachments: Option<Attachments<'a>>,
@@ -1058,6 +1060,8 @@ impl<'a> Scene<'a> {
         let staging = uploads.submit();
         surface::drain(&device).map_err(fault)?;
         drop(staging);
+        // Keep the ordinary bitmap's existing reservation ahead of optional
+        // bindings. Games without atlases still upload on their first HUD.
         let bitmap = if atlases.is_empty() {
             None
         } else {
@@ -1067,11 +1071,17 @@ impl<'a> Scene<'a> {
             let graphics = budgets
                 .reserve(Pool::PlannedGraphics, canvas::TEXTURE_BYTES)
                 .map_err(|_| unsupported("frame_memory"))?;
+            Some((resident, graphics))
+        };
+        let effects = effects::Installed::open(rom, budgets, &device, &info, format, &mut report);
+        let bitmap = if let Some((resident, graphics)) = bitmap {
             let bitmap = surface::Staging::for_bitmap(&device, &queue, budgets, rom.atlases())
                 .map_err(unsupported)?
-                .install_bitmap(format, rom.atlases())
+                .install_canvas(format, rom.atlases(), effects.active())
                 .map_err(fault)?;
             Some((bitmap, resident, graphics))
+        } else {
+            None
         };
         if generation.0.load(Ordering::Acquire) {
             return Err(fault("device_error"));
@@ -1116,6 +1126,7 @@ impl<'a> Scene<'a> {
             queue,
             generation,
             bitmap,
+            effects,
             capture,
             hdr_copy: uses(HDR).contains(U::COPY_SRC),
             display_only,
@@ -1700,36 +1711,13 @@ impl<'a> Scene<'a> {
                 }
             }
         }
-        // One ordered HUD. Plan and emit the same slices with their own clip bounds.
-        let scale = self.scale;
-        let layers = || {
-            views.iter().enumerate().flat_map(|(i, view)| {
-                let rect = layout.rect(display, i);
-                let target = layout.rect(size, i);
-                let available = if view.uniform_canvas {
-                    layout.minimum(display)
-                } else {
-                    [rect[2], rect[3]]
-                };
-                let (pixels, fitted) = view.hud.split_at(view.canvas_start as usize);
-                [(None, pixels), (view.canvas, fitted)]
-                    .into_iter()
-                    .filter(|(_, quads)| !quads.is_empty())
-                    .map(move |(logical, quads)| {
-                        let canvas = match logical {
-                            Some(size) => Canvas::fit_within(rect, size, scale, available),
-                            None => Canvas::new(rect, None),
-                        };
-                        (canvas.on_target(rect, target), quads)
-                    })
-            })
-        };
-        let texels = layers().map(|(canvas, quads)| canvas.texels(quads)).sum();
-        let (mut hud, _plan) =
-            surface::hud_frame(&self.device, self.budgets, quads, texels).map_err(unsupported)?;
-        for (canvas, quads) in layers() {
-            hud.view_with_atlases(size, canvas, quads, &self.atlases);
-        }
+        // One ordered HUD, including all views and both pixel and fitted ranges.
+        let effects::Hud {
+            frame: hud,
+            effects,
+            _plan,
+            _bindings,
+        } = self.hud(frame, display, size, layout, quads)?;
         let output = width as usize * height as usize * 4;
         let (standard, stride, padded, packing) = if proof.check {
             #[cfg(test)]
@@ -1979,7 +1967,9 @@ impl<'a> Scene<'a> {
         let mesh_encode_ns = begin.elapsed().as_nanos();
         if let (Some((resident, graphics)), Some(upload)) = (charges, &mut upload) {
             self.bitmap = Some((
-                upload.bitmap(self.format, []).map_err(fault)?,
+                upload
+                    .stage_canvas(self.format, [], self.effects.active())
+                    .map_err(fault)?,
                 resident,
                 graphics,
             ));
@@ -2181,7 +2171,7 @@ impl<'a> Scene<'a> {
             "mesh_upload":mesh_upload,"palette_bytes":stats.palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
             "uploaded_instances":stats.uploaded_instances,"shadow_draws":stats.shadow_draws,
             "mesh_batches":stats.batches, "instance_buffers":stats.instance_buffers, "palette_buffers":stats.palette_buffers,
-            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes+glass_views,"blended_instances":&plan.layers.map(|l|l.blended)[..count],"pipeline_binds":stats.pipeline_binds,"view_uploads":stats.view_uploads,"indexed_draws":stats.draws,"bind_groups":stats.bind_groups+count+batches+usize::from(batches != 0)+usize::from(divisor!=1),
+            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes+glass_views,"blended_instances":&plan.layers.map(|l|l.blended)[..count],"pipeline_binds":stats.pipeline_binds,"view_uploads":stats.view_uploads,"indexed_draws":stats.draws,"bind_groups":stats.bind_groups+count+hud.bind_groups()+usize::from(divisor!=1),
             "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":stats.upload_bytes+hud.bytes()+hud.texel_bytes(),"charges":usage(self.budgets)});
         if glass {
             metrics["transmission"] = json!({"instances":&plan.layers.map(|l|l.transmitting)[..count],"passes":glass_views,"backdrop_bytes":pixels*8});
@@ -2211,6 +2201,9 @@ impl<'a> Scene<'a> {
                 "texture_bytes":if self.bitmap.is_some() {canvas::TEXTURE_BYTES + self.atlases.iter().map(|a| a.size[0] as usize * a.size[1] as usize * 4).sum::<usize>()} else {0},
                 "missing_sprite":hud.missing_sprite,"missing_font":hud.missing_font,"invalid_region":hud.invalid_region,
                 "encode_ns":encode_ns,"gpu_ns":null});
+            if let Some(effects) = effects {
+                metrics["hud"]["effects"] = json!(effects);
+            }
         }
         if let Some((buffer, rx)) = pending {
             map_ready(rx)?;

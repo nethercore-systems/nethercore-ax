@@ -1,4 +1,5 @@
-//! Explicit, fixed-source hardware qualification. No path from a Game or CLI.
+//! Fixed-source production Bitmap qualification.
+mod game;
 mod workload;
 use super::*;
 use crate::CartridgeSlot;
@@ -45,6 +46,11 @@ fn hook<'a>(name: &'a str, source: &'a str) -> Hook<'a> {
 }
 
 fn cartridge(shaders: &[Hook<'_>], alpha: f32) -> Vec<u8> {
+    let root = project(shaders, alpha);
+    export::build(root.path()).unwrap().bytes().to_vec()
+}
+
+fn project(shaders: &[Hook<'_>], alpha: f32) -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     for name in ["main.luau", "mesh.json"] {
@@ -93,7 +99,7 @@ tint={{default={{color=[{tint},0.0,1.0]}}}}
         .unwrap();
     }
     fs::write(dir.join("ax.toml"), config).unwrap();
-    export::build(dir).unwrap().bytes().to_vec()
+    root
 }
 
 fn sample(
@@ -101,7 +107,7 @@ fn sample(
     queue: &w::Queue,
     budgets: &Budgets,
     bitmap: &Bitmap,
-    material: Option<&mut CanvasMaterial<'_>>,
+    material: Option<&CanvasMaterial>,
     reduced: bool,
     quad: canvas::Quad,
 ) -> Vec<[u8; 4]> {
@@ -117,8 +123,9 @@ fn sample(
         surface::hud_frame(device, budgets, 1, grid.texels(&draws) + extra).unwrap();
     if let Some(material) = material {
         CanvasFrame::new(size, i32::from(crate::TICK_HZ / 2) - 1)
-            .record(material, &mut frame, grid, &draws, &[])
-            .unwrap();
+            .admit(material, &grid, &draws)
+            .unwrap()
+            .record(&mut frame, &[], &[]);
     } else {
         frame.view(size, grid, &draws);
     }
@@ -190,28 +197,6 @@ fn software_vulkan() -> std::result::Result<(), String> {
         dst: [-3, -1, 20, 5],
         ..sprite
     };
-    let mut draws = 0;
-    let mut draw = |rom: &Rom<'_>, mut material: Option<CanvasMaterial<'_>>, reduced, quad| {
-        draws += 1;
-        let mut upload = surface::Staging::for_bitmap(&device, &queue, &b, rom.atlases()).unwrap();
-        let bitmap = match &material {
-            None => upload.bitmap(FORMAT, rom.atlases()).unwrap(),
-            Some(m) => m
-                .upload(&device, |image, pixels| {
-                    upload.write_level(image, 0, pixels).map(drop)
-                })
-                .unwrap(),
-        };
-        sample(
-            &device,
-            &queue,
-            &b,
-            &bitmap,
-            material.as_mut(),
-            reduced,
-            quad,
-        )
-    };
     let bytes = cartridge(&[hook("pulse", IDENTITY)], 0.0);
     slot.read_rom(&bytes[..], None).unwrap();
     let alpha = f32::from(slot.installed().unwrap().atlases().next().unwrap().pixels[3]) / 255.;
@@ -233,21 +218,38 @@ fn software_vulkan() -> std::result::Result<(), String> {
     );
     slot.read_rom(&bytes[..], None).unwrap();
     let rom = slot.installed().unwrap();
-    let mut cache = CanvasCache::new(rom);
+    let mut cache = CanvasCache::new(rom, &b);
+    let bitmap = surface::Staging::for_bitmap(&device, &queue, &b, rom.atlases())
+        .unwrap()
+        .install_canvas(FORMAT, rom.atlases(), true)
+        .unwrap();
+    let mut draws = 0;
+    let mut draw = |material: Option<CanvasMaterial>, reduced, quad| {
+        draws += 1;
+        sample(
+            &device,
+            &queue,
+            &b,
+            &bitmap,
+            material.as_ref(),
+            reduced,
+            quad,
+        )
+    };
     for (reduced, quad) in [
         (false, sprite),
         (true, sprite),
         (false, label),
         (true, label),
     ] {
-        let base = draw(rom, None, reduced, quad);
+        let base = draw(None, reduced, quad);
         assert!(base.iter().any(|p| p[3] == 255));
         let material = cache
             .prepare("pulse", &device, &info, FORMAT)
             .unwrap()
             .unwrap();
         statuses.push(material.status);
-        assert_eq!(draw(rom, Some(material), reduced, quad), base);
+        assert_eq!(draw(Some(material), reduced, quad), base);
     }
     // Installed code cannot bypass the current source and workspace
     // checks. A denied hit must neither submit nor spend a compile.
@@ -275,8 +277,8 @@ fn software_vulkan() -> std::result::Result<(), String> {
         .unwrap();
     assert_eq!(restored.status, CacheStatus::Hit);
     assert_eq!(
-        draw(rom, Some(restored), false, sprite),
-        draw(rom, None, false, sprite)
+        draw(Some(restored), false, sprite),
+        draw(None, false, sprite)
     );
     for (id, expected) in [
         ("red", [255, 0, 0, 255]),
@@ -286,7 +288,7 @@ fn software_vulkan() -> std::result::Result<(), String> {
     ] {
         let mat = cache.prepare(id, &device, &info, FORMAT).unwrap().unwrap();
         statuses.push(mat.status);
-        let pixels = draw(rom, Some(mat), true, sprite);
+        let pixels = draw(Some(mat), true, sprite);
         let row = &pixels[8 * 64..9 * 64];
         assert_eq!(row[20], expected);
         assert_eq!((row[0], row[63]), ([0; 4], [0; 4]));

@@ -192,6 +192,7 @@ pub struct Artwork {
     // The System guide borrows description ranges after the inspection
     // slot is consumed. Keep the single validated manifest with the display.
     manifest: Vec<u8>,
+    pub(crate) shaders: Option<std::rc::Rc<AssetBytes>>,
     descriptions: Descriptions,
     uploaded: bool,
     first: mesh::Entry,
@@ -226,7 +227,6 @@ pub struct Rom<'a> {
     scene_stored: usize,
     atlas_stored: usize,
     shader_stored: usize,
-    pub(crate) shaders: Option<std::rc::Rc<AssetBytes>>,
     font_stored: usize,
     pub(crate) fonts: Option<std::rc::Rc<AssetBytes>>,
     scene_work: u32,
@@ -371,6 +371,12 @@ impl<'a> Rom<'a> {
     pub fn tracker(&self, id: &str) -> Option<&[u8]> {
         self.audio.tracker(id)
     }
+    pub fn envelope_version(&self) -> u16 {
+        self.envelope
+    }
+}
+
+impl Artwork {
     pub(super) fn shader_manifest(&self) -> &[u8] {
         &self.manifest
     }
@@ -379,12 +385,7 @@ impl<'a> Rom<'a> {
             .iter()
             .flat_map(|s| super::shader::iter(s.data()))
     }
-    pub fn envelope_version(&self) -> u16 {
-        self.envelope
-    }
-}
 
-impl Artwork {
     /// Display help stays independent of session bindings and Game state.
     pub fn action_description(&self, row: usize) -> Option<&str> {
         let range = self.descriptions.get(row)?;
@@ -1457,7 +1458,6 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 atlas_stored,
                 shader_stored,
                 font_stored,
-                shaders,
                 fonts,
                 scene_work,
                 _scene_charge: scene_charge,
@@ -1480,6 +1480,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 },
                 art: Artwork {
                     manifest: declarations,
+                    shaders,
                     descriptions,
                     uploaded: false,
                     first,

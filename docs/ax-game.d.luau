@@ -139,14 +139,14 @@ declare ax: {
     canvas: (width: number, height: number, sizing: "uniform"?) -> AXCanvas,
     --- Draw only. Record a positive-size opaque RGB24 rectangle. `ax.rect(4, 8, 24, 3, 0xff6600)`
     rect: (x: number, y: number, width: number, height: number, rgb: number) -> (),
-    --- Draw only. Resolve a draw-local material and its typed parameters. Source is inert. `local m = ax.shader("pulse"); local gain = m.parameter("gain")`
+    --- Draw only. Resolve a draw-local material and its typed parameters. Pass a Canvas material or instance to ax.sprite or ax.text. `local m = ax.shader("pulse"); local gain = m.parameter("gain")`
     shader: (id: string) -> AXShader,
-    --- Draw only. Draw an atlas region with linear RGBA tint. Clip edges are left, top, right, bottom. `ax.sprite(1, 0, 0, 8, 8, 4, 4, 16, 16, 0xffffffff)`
-    sprite: (id: number, sx: number, sy: number, sw: number, sh: number, x: number, y: number, width: number, height: number, rgba: number, clip: {number}?) -> (),
+    --- Draw only. Draw an atlas region with linear RGBA tint. Clip edges are left, top, right, bottom. Put an optional Canvas material after the clip. `ax.sprite(1, 1, 1, 1, 1, 4, 4, 16, 16, 0xffffffff)`
+    sprite: (id: number, sx: number, sy: number, sw: number, sh: number, x: number, y: number, width: number, height: number, rgba: number, clip: {number}?, material: AXShaderInstance?) -> (),
     --- Draw only. Return the longest line advance and total line height. `local w, h = ax.text_size(2, "Ready")`
     text_size: (font: number, text: string) -> (number, number),
-    --- Draw only. Draw bitmap text with linear RGBA tint. Align each line at x. `ax.text(2, "Ready", 6, 4, 0xffffffff)`
-    text: (font: number, text: string, x: number, y: number, rgba: number, clip: {number}?, align: ("left" | "center" | "right")?) -> (),
+    --- Draw only. Draw bitmap text with linear RGBA tint. Align each line at x. Put an optional Canvas material after alignment. `ax.text(2, "Ready", 6, 4, 0xffffffff)`
+    text: (font: number, text: string, x: number, y: number, rgba: number, clip: {number}?, align: ("left" | "center" | "right")?, material: AXShaderInstance?) -> (),
     --- Draw only. Set one nonvertical camera. Give a vertical angle in radians or vertical span, then 0 < near < far. `ax.camera("perspective", {0,2,4}, {0,0,0}, 1, 0.1, 100)`
     camera: (mode: "perspective" | "orthographic", eye: {number}, target: {number}, vertical: number, near: number, far: number) -> (),
     --- Draw only. Project world XYZ to this view’s top-left pixels. Both coordinates are nil outside the camera. `local px, py = ax.project({0,1,0})`
