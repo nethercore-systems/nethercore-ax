@@ -2,9 +2,11 @@
 //! Keep the guard with the allocation; share that owner, not a second charge per ID.
 //! Stored packages have their own host ledger. VM memory and rollback history stay separate.
 
+use sha2::{Digest, Sha256};
 use std::{
     cell::Cell,
-    ops::{Deref, DerefMut},
+    io,
+    ops::Deref,
     rc::Rc,
     sync::{Arc, Mutex},
 };
@@ -35,6 +37,7 @@ pub struct Packages(Arc<Mutex<Usage>>);
 
 pub struct Package {
     bytes: Vec<u8>,
+    digest: [u8; 32],
     _hold: PackageCharge,
 }
 
@@ -48,24 +51,40 @@ impl Packages {
         *self.0.lock().unwrap()
     }
 
-    pub fn allocate(&self, size: usize) -> Option<Package> {
+    /// Reserve before reading. A completed package is immutable, so admission and
+    /// subsequent offers can use its digest without reading the contents again.
+    /// A missing package means the reservation or allocation did not fit.
+    pub fn read(&self, mut reader: impl io::Read, size: usize) -> io::Result<Option<Package>> {
         let mut usage = self.0.lock().unwrap();
         if size > super::MAX_PACKAGED_BYTES || size > 2 * super::MAX_PACKAGED_BYTES - usage.live {
-            return None;
+            return Ok(None);
         }
         usage.live += size;
         usage.peak = usage.peak.max(usage.live);
         drop(usage);
-        let mut package = Package {
-            bytes: Vec::new(),
-            _hold: PackageCharge {
-                ledger: self.0.clone(),
-                size,
-            },
+
+        let hold = PackageCharge {
+            ledger: self.0.clone(),
+            size,
         };
-        package.bytes.try_reserve_exact(size).ok()?;
-        package.bytes.resize(size, 0);
-        Some(package)
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(size).is_err() {
+            return Ok(None);
+        }
+        bytes.resize(size, 0);
+        reader.read_exact(&mut bytes)?;
+        let digest = Sha256::digest(&bytes).into();
+        Ok(Some(Package {
+            bytes,
+            digest,
+            _hold: hold,
+        }))
+    }
+}
+
+impl Package {
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
     }
 }
 
@@ -83,10 +102,19 @@ impl Deref for Package {
     }
 }
 
-impl DerefMut for Package {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.bytes
-    }
+#[test]
+fn only_complete_packages_keep_their_charge() {
+    let storage = Packages::default();
+    let error = storage.read(&b"ab"[..], 3).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert_eq!(storage.usage().live, 0);
+
+    let mut stream = &b"abcX"[..];
+    let package = storage.read(&mut stream, 3).unwrap().unwrap();
+    assert_eq!(stream, b"X");
+    assert_eq!(&*package, b"abc");
+    assert_eq!(package.digest()[..], Sha256::digest(b"abc")[..]);
+    assert_eq!(storage.usage(), Usage { live: 3, peak: 3 });
 }
 
 /// One set per host admission domain, including overlapping installations.

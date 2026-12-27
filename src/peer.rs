@@ -139,7 +139,7 @@ impl<'a> Installation<'a> {
         let mut cart = CartridgeSlot::new(budgets);
         cart.install(|_| Ok((&bytes[..], None)), Some(context))
             .map_err(|e| e.to_string())?;
-        Self::admitted(cart, context, Sha256::digest(&bytes[..]).into())
+        Self::admitted(cart, context, bytes.digest())
     }
 
     fn admitted(

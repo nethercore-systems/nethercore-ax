@@ -678,8 +678,9 @@ fn cancelled_worker_holds_the_candidate_until_it_exits() {
     use std::{sync::Arc, time::Duration};
 
     let storage = Packages::default();
-    let last = storage.allocate(MAX).unwrap();
-    let candidate = Arc::new(storage.allocate(MAX).unwrap());
+    let stage = |n| storage.read(std::io::repeat(0), n).unwrap();
+    let last = stage(MAX).unwrap();
+    let candidate = Arc::new(stage(MAX).unwrap());
     let worker = candidate.clone();
     let (release, wait) = mpsc::channel();
     let (done, drained) = mpsc::channel();
@@ -693,11 +694,11 @@ fn cancelled_worker_holds_the_candidate_until_it_exits() {
     drop(task);
     drop(candidate);
     assert_eq!(storage.usage().live, 2 * MAX);
-    assert!(storage.allocate(1).is_none());
+    assert!(stage(1).is_none());
     release.send(()).unwrap();
     drained.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(storage.usage().live, MAX);
-    drop(storage.allocate(MAX).unwrap());
+    drop(stage(MAX).unwrap());
     drop(last);
     assert_eq!(storage.usage().live, 0);
     assert_eq!(storage.usage().peak, 2 * MAX);

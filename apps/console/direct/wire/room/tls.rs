@@ -218,7 +218,7 @@ impl Host {
                 Ok(pair) => pair,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     present()?;
-                    std::thread::sleep(Duration::from_millis(50));
+                    lan::wait([listener], lan::READ, 50).map_err(lan::io_error)?;
                     continue;
                 }
                 Err(e) => return Err(lost(e)),
@@ -292,12 +292,13 @@ impl Socket {
     }
     fn attempt(
         &mut self,
+        events: i16,
         mut f: impl FnMut(&mut TcpStream) -> io::Result<usize>,
     ) -> io::Result<usize> {
         while !self.stop.cancelled() && Instant::now() < self.until {
             match f(&mut self.tcp) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(2));
+                    lan::wait([&self.tcp], events, 2)?;
                 }
                 result => return result,
             }
@@ -307,12 +308,12 @@ impl Socket {
 }
 impl Read for Socket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.attempt(|s| s.read(buf))
+        self.attempt(lan::READ, |s| s.read(buf))
     }
 }
 impl Write for Socket {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.attempt(|s| s.write(buf))
+        self.attempt(lan::WRITE, |s| s.write(buf))
     }
     fn flush(&mut self) -> io::Result<()> {
         self.tcp.flush()

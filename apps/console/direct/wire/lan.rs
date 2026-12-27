@@ -1,13 +1,66 @@
 //! One private TCP stream per provisioned pair. TCP owns ordering and retries.
 //! Gameplay listeners close before setup agreement. Tickets arrive separately
 //! through private parent pipes or the authenticated invitation channel.
-use super::{Failure, Instant, Result, Socket, WAIT, Wire, io, lost, thread, tickets, timeout};
+use super::{Failure, Instant, Result, Socket, WAIT, Wire, io, lost, tickets, timeout};
 use crate::usage;
 use std::{
     net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
     path::Path,
     time::Duration,
 };
+
+#[cfg(unix)]
+use libc::pollfd as Entry;
+#[cfg(unix)]
+pub(super) use libc::{POLLIN as READ, POLLOUT as WRITE};
+#[cfg(unix)]
+use std::os::fd::AsRawFd as Source;
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket as Source;
+#[cfg(windows)]
+pub(super) use windows_sys::Win32::Networking::WinSock::{POLLRDNORM as READ, POLLWRNORM as WRITE};
+#[cfg(windows)]
+use windows_sys::Win32::Networking::WinSock::{WSAGetLastError, WSAPOLLFD as Entry, WSAPoll};
+
+// Readiness is a wake-up hint. The original nonblocking operation still
+// owns EOF, errors, partial reads and the deadline. Limit idle waits so
+// the caller can also notice cancellation and disconnected room members.
+pub(super) fn wait<'a, T: Source + 'a>(
+    sockets: impl IntoIterator<Item = &'a T>,
+    events: i16,
+    millis: i32,
+) -> io::Result<()> {
+    let mut entries = [Entry {
+        fd: 0,
+        events,
+        revents: 0,
+    }; super::MAX_SLOTS];
+    let mut n = 0;
+    for (i, socket) in sockets.into_iter().enumerate() {
+        #[cfg(unix)]
+        let fd = socket.as_raw_fd();
+        #[cfg(windows)]
+        let fd = socket.as_raw_socket() as _;
+        entries[i].fd = fd;
+        n = i + 1;
+    }
+    // SAFETY: exactly n initialized slots, all sockets borrowed through
+    // the synchronous call. Neither platform retains the array.
+    #[cfg(unix)]
+    let result = unsafe { libc::poll(entries.as_mut_ptr(), n as _, millis) };
+    #[cfg(windows)]
+    let result = unsafe { WSAPoll(entries.as_mut_ptr(), n as _, millis) };
+    if result < 0 {
+        #[cfg(unix)]
+        let error = io::Error::last_os_error();
+        #[cfg(windows)]
+        let error = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn io_error(e: io::Error) -> Failure {
     use io::ErrorKind::*;
@@ -164,7 +217,7 @@ impl Route {
                         Ok((stream, addr)) if addr.ip() == guest => break stream,
                         Ok(_) => return Err(Failure::input("unexpected_guest", "peer")),
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(1))
+                            wait([&listener], READ, 1).map_err(io_error)?
                         }
                         Err(e) => return Err(lost(e)),
                     }

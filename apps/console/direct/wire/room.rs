@@ -18,7 +18,7 @@ use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, TcpListener},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 #[cfg(windows)]
 pub(crate) use tls::public;
@@ -96,9 +96,15 @@ fn title(installation: &Installation<'_>) -> Option<String> {
         .map(|s| s.trim().chars().take(48).collect())
 }
 
-fn allocate(storage: &Packages, size: usize) -> Result<Package> {
+fn stage(
+    storage: &Packages,
+    reader: impl Read,
+    size: usize,
+    failed: fn(io::Error) -> Failure,
+) -> Result<Package> {
     storage
-        .allocate(size)
+        .read(reader, size)
+        .map_err(failed)?
         .ok_or_else(|| Failure::host("memory_budget", "rom"))
 }
 
@@ -108,8 +114,7 @@ fn package(storage: &Packages, mut file: File) -> Result<Package> {
     if size > MAX_PACKAGED_BYTES as u64 {
         return Err(Failure::input("too_large", "rom"));
     }
-    let mut rom = allocate(storage, size as usize)?;
-    file.read_exact(&mut rom).map_err(failed)?;
+    let rom = stage(storage, &mut file, size as usize, failed)?;
     if file.read(&mut [0]).map_err(failed)? != 0 {
         return Err(Failure::input("changed_rom", "rom"));
     }
@@ -132,7 +137,7 @@ impl Game {
         }
         let rom = package(storage, file)?;
         let installation = match selected {
-            Some(selected) => direct::reuse(selected, &rom[..], context)?,
+            Some(selected) => direct::reuse_verified(selected, rom.digest(), context)?,
             None => Installation::staged(budgets, &rom, context).map_err(direct::admission)?,
         };
         direct::check_seats(owners, &installation)?;
@@ -171,9 +176,8 @@ impl Preview {
     // library label, digest filename or a second read of a changing export.
     #[cfg(any(test, windows))]
     pub fn local(&self, storage: &Packages, file: File) -> Option<Package> {
-        use sha2::{Digest, Sha256};
         let bytes = package(storage, file).ok()?;
-        (self.bytes == bytes.len() && Sha256::digest(&*bytes)[..] == self.digest).then_some(bytes)
+        (self.bytes == bytes.len() && bytes.digest() == self.digest).then_some(bytes)
     }
 
     pub fn admit<'a>(
@@ -293,7 +297,13 @@ fn probe(routes: Vec<lan::Route>, tickets: Vec<[u8; 44]>, stop: &Stop) -> Result
                 if record.is_some() {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                let super::Links::Direct(links) = &wire.links else {
+                    return Err(invalid());
+                };
+                let super::Socket::Lan(stream) = &links[i].socket else {
+                    return Err(invalid());
+                };
+                lan::wait([stream], lan::READ, 2).map_err(lan::io_error)?;
             }
         }
         wire.nonblocking(false)?;
@@ -473,7 +483,11 @@ impl Host {
             if !requests.contains(&0) {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            let pending = guests
+                .iter()
+                .zip(&requests)
+                .filter_map(|((_, _, stream), &r)| (r == 0).then_some(&stream.sock.tcp));
+            lan::wait(pending, lan::READ, 50).map_err(lan::io_error)?;
         }
         let players = roster(&seats)?;
         // A guest with a verified copy can admit it while others download.
@@ -597,9 +611,7 @@ impl Invite {
         let rom = if let Some(rom) = approval.local {
             rom
         } else {
-            let mut rom = allocate(storage, bytes)?;
-            read(&mut link, &mut rom)?;
-            rom
+            stage(storage, &mut link, bytes, lan::io_error)?
         };
         let peers = preview.peers.clone();
         let owners = preview.owners.clone();
@@ -651,7 +663,7 @@ fn slow_reader_can_finish_a_full_size_transfer() {
         let mut guest = host.invite.join(&stop).unwrap();
         assert!(agree(&mut guest).unwrap());
         // Hold the receive window shut past the former 200 ms write timeout.
-        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(std::time::Duration::from_millis(400));
         let mut bytes = vec![0; MAX_PACKAGED_BYTES];
         read(&mut guest, &mut bytes).unwrap();
         assert!(bytes.iter().all(|&b| b == 42));

@@ -919,6 +919,7 @@ fn admission(e: String) -> Failure {
 
 // The file can change after selection. Verify the exact bytes being offered
 // before moving the original, charged installation into the chosen session.
+#[cfg(windows)]
 pub(super) fn reuse<'a>(
     selected: Selection<'a>,
     file: impl std::io::Read,
@@ -926,7 +927,15 @@ pub(super) fn reuse<'a>(
 ) -> Result<Installation<'a>> {
     let digest = launch::file_hash(file.take(MAX_PACKAGED_BYTES as u64 + 1))
         .map_err(|_| Failure::host("read_failed", "rom"))?;
-    if digest[..] != selected.digest() {
+    reuse_verified(selected, digest.into(), context)
+}
+
+fn reuse_verified<'a>(
+    selected: Selection<'a>,
+    digest: [u8; 32],
+    context: &Context,
+) -> Result<Installation<'a>> {
+    if digest != selected.digest() {
         return Err(Failure::input("changed_rom", "rom"));
     }
     selected.admit(context).map_err(admission)
