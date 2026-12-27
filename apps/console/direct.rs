@@ -1598,13 +1598,15 @@ fn peer_report() {
                     menu.report,
                     q.dst
                 );
-                if matches!(q.image, ax_graphics::canvas::Image::Sprite(..)) {
-                    assert!(y >= bottom);
-                    bottom = y + h;
+                // A row may have no fill or several slices. Its ink and
+                // decoration must share a clip and never cover another row.
+                if end != bottom {
+                    assert!(top >= bottom && end > top);
+                    bottom = end;
                     rows += 1;
-                } else {
-                    assert_eq!([w, h], [8, 8]);
-                    assert_eq!(end, bottom);
+                }
+                if matches!(q.image, ax_graphics::canvas::Image::Glyph(..)) {
+                    assert!(matches!([w, h], [8, 8] | [16, 16]));
                 }
             }
             assert_eq!(rows, menu.report.len() + 2);

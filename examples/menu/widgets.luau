@@ -4,6 +4,11 @@ local function row(rows, id, label, x, y, w, h, right, bottom, selected, group)
     if x + w > right then w = right - x end
     if y + h > bottom then h = bottom - y end
     if w <= 0 or h <= 0 then return end
+    if rows.width then
+        w = (x+w)*rows.width//480 - x*rows.width//480
+        x = x*rows.width//480
+        y += rows.offset
+    end
     rows.n += 1
     rows[rows.n] = {x, y, w, h, label, 0x0b1524ff, id=id, selected=selected, group=group}
 end
@@ -49,4 +54,61 @@ local function update(rows, state, event, x, y, ancestor)
     if activate then return state.focus end
 end
 
-return {row=row, resolve=resolve, update=update}
+-- Expand the list area, leaving fixed-height screens centered.
+local function expand(rows)
+    local extra = ((rows.visible or 6)-6)*22
+    rows.bottom = 270+extra
+    rows.offset = (rows.offset or 0)-extra//2
+    return extra
+end
+
+-- A list uses one-based item IDs, independent of the visible window.
+-- Scrolling changes the viewport and focus, never the selected value.
+local function scroll(state, event, first, count, page)
+    local focus = if state.group == "list" then state.focus else nil
+    local last = first+page-1
+    local next = first
+    if event == 'WheelDown' or event == 'WheelUp' then
+        state.capture = nil
+        if event == 'WheelDown' and last < count then next += 1 end
+        if event == 'WheelUp' and first > 1 then next -= 1 end
+    elseif event == 'Down' and focus == last and last < count then
+        next += 1
+        focus += 1
+    elseif event == 'Up' and focus == first and first > 1 then
+        next -= 1
+        focus -= 1
+    elseif event == 'blur' then
+        state.capture = nil
+        if count <= page then next = 1
+        elseif focus and focus <= count then
+            if focus < first then next = focus end
+            if focus > last then next = focus-page+1 end
+        end
+    end
+    if next ~= first then
+        state.capture = nil
+        if focus then
+            state.focus = if focus < next then next elseif focus >= next+page then next+page-1 else focus
+        end
+        return next
+    end
+end
+
+-- Nine-slice a tiny color grid. The four corners stay fixed and only
+-- the edge strips and center stretch. Zero leaves a cell transparent.
+local function frame(r, skin, draw)
+    local x, y, w, h = r[1], r[2], r[3], r[4]
+    if w < 3 or h < 3 then draw(x, y, w, h, skin[5]) return end
+    for j = 0,2 do
+        local top = if j == 0 then y elseif j == 1 then y+1 else y+h-1
+        for i = 0,2 do
+            local color = skin[j*3+i+1]
+            if color == 0 then continue end
+            local left = if i == 0 then x elseif i == 1 then x+1 else x+w-1
+            draw(left, top, if i == 1 then w-2 else 1, if j == 1 then h-2 else 1, color)
+        end
+    end
+end
+
+return {row=row, resolve=resolve, update=update, scroll=scroll, frame=frame, expand=expand}

@@ -342,7 +342,25 @@ fn exported_hotbar_follows_local_controls_without_changing_actions() {
         menu
     };
     let mut menu = open();
-    assert!(menu.shows("skill1    1/Right mouse/Pad North  Fire bolt"));
+    assert!(menu.shows("skill1       1/Right mouse/Pad North  Fire bolt"));
+    // A keyboard or D-pad press across the bottom edge scrolls by one.
+    for _ in 0..6 {
+        assert!(!key(&mut menu, "Down"));
+    }
+    assert!(menu.button("1").is_none() && menu.button("7").is_some());
+    assert!(!key(&mut menu, "Enter"));
+    assert!(menu.shows("skill6") && menu.shows("Add another control"));
+    assert!(!key(&mut menu, "Escape"));
+    menu.reflow([1920, 1080], 1.);
+    assert!(!key(&mut menu, "blur"));
+    assert!(menu.button("13").is_some() && menu.button("more").is_none());
+    menu.reflow([1920, 1080], 1.5);
+    assert!(!key(&mut menu, "blur"));
+    assert!(menu.button("10").is_some() && menu.button("11").is_none());
+    menu.reflow([480, 270], 1.);
+    assert!(!key(&mut menu, "blur"));
+    assert!(menu.button("7").is_some() && menu.button("1").is_none());
+    assert!(!key(&mut menu, "WheelUp"));
     menu.click("1", None);
     assert!(menu.shows(&long[..55]) && menu.shows(&long[55..110]));
     menu.click("help", None);
@@ -353,7 +371,7 @@ fn exported_hotbar_follows_local_controls_without_changing_actions() {
     menu.bind_button(Control::keyboard(winit::keyboard::KeyCode::Digit9));
     drop(menu);
     let mut menu = open();
-    assert!(menu.shows("skill1    9/Right mouse/Pad North  Fire bolt"));
+    assert!(menu.shows("skill1       9/Right mouse/Pad North  Fire bolt"));
     let (mut game, schema) = menu.start().unwrap();
     let seats = Seats::<u8>::live(&schema, &[1], menu.local_controls(), true).unwrap();
     assert!(game.draw(&[Some(1)]).unwrap()[0].hud.is_empty());
@@ -727,11 +745,43 @@ fn same_named_downloads_are_distinct_across_pages() {
     drop(busy);
     menu.open_library(dir.path());
     inspect_library(&mut menu, |_| {});
+    // The same pixels show another build after a scroll. Resize can
+    // also move that target between press and release. Both cancel capture.
+    menu.dispatch("reset", [-1.; 2]).unwrap();
+    menu.action("down", point, |_| unreachable!()).unwrap();
+    assert!(!key(&mut menu, "WheelDown"));
+    assert_eq!(menu.first, 1);
+    menu.action("up", point, |_| unreachable!()).unwrap();
+    assert!(menu.selected.is_none() && menu.button("7").is_some());
+    menu.action("down", point, |_| unreachable!()).unwrap();
+    let grid = menu.reflow([960, 720], 2.);
+    assert!(!key(&mut menu, "blur"));
+    assert_eq!(menu.first, 0);
+    let row = menu.button("2").unwrap();
+    let right = row.get::<f64>(1).unwrap() + row.get::<f64>(3).unwrap();
+    let top = row.get::<f64>(2).unwrap();
+    let here = grid.pointer([right * 2. - 1., top * 2. + 1.]).unwrap();
+    menu.action("up", here, |_| unreachable!()).unwrap();
+    let outside = grid.pointer([right * 2., top * 2. + 1.]).unwrap();
+    for event in ["down", "up"] {
+        menu.action(event, outside, |_| unreachable!()).unwrap();
+    }
+    assert!(menu.selected.is_none());
+    menu.action("down", here, |_| unreachable!()).unwrap();
+    menu.action("up", here, |_| unreachable!()).unwrap();
+    assert_eq!(
+        menu.selected.as_ref().unwrap().digest,
+        menu.recent[1].digest
+    );
+    menu.back("");
+    menu.reflow([960, 540], 1.);
+    menu.dispatch("reset", [-1.; 2]).unwrap();
     for game in [&first, &last] {
         if game.digest == last.digest {
             menu.click("next_games", None);
         }
-        let row = menu.button("1").unwrap().get::<String>(5).unwrap();
+        let id = if game.digest == last.digest { "7" } else { "1" };
+        let row = menu.button(id).unwrap().get::<String>(5).unwrap();
         assert!(
             row.contains("Arcade") && row.contains(&crate::files::hex(&game.digest[..6])),
             "expected {}, got {row}",
@@ -748,11 +798,11 @@ fn same_named_downloads_are_distinct_across_pages() {
     menu.click("manage", None);
     assert!(menu.dispatch("Paste", [-1.; 2]).unwrap().0.is_nil());
     assert!(menu.shows("Changed"));
-    menu.click("1", None);
+    menu.click("7", None);
     assert!(!key(&mut menu, "Enter")); // Cancel gets focus first.
     assert!(last.path.exists());
     menu.click("manage", None);
-    menu.click("1", None);
+    menu.click("7", None);
     assert!(menu.dispatch("Paste", [-1.; 2]).unwrap().0.is_nil());
     assert!(menu.shows(&crate::files::hex(&last.digest[..6])));
     menu.click("remove_game", None);

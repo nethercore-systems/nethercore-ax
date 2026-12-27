@@ -84,6 +84,8 @@ The Console shows the title on selection and in **My games**, even after you ope
 
 ### My games on Windows
 
+Use the wheel or Up and Down to scroll through games and bindings. Enter selects and Esc goes back. On the first Windows gamepad, use the D-pad up or down, A to select and B to go back. Release held buttons before choosing a new binding. The launcher fits more rows as the window grows and respects display scaling.
+
 Start a local game or reach confirmed play as host to remember the file. Console stores its title, full digest and path under `%LOCALAPPDATA%\Nethercore\AX\Library`. Playing the same bytes under another name keeps one entry. Different builds with the same title show **Build** and the first 12 digits of their SHA-256. Console checks the full digest when reusing a download. Invitations, player names, session settings and saves stay out of this folder.
 
 **My games** shows remembered games immediately while Console checks their files in the background. Choose one at any time. Console validates the full cartridge when you open it and checks for a changed file before hosting. Choose **Fix or remove** to review missing, unreadable, unsupported, invalid or changed files. For an unreadable game, check file access or free memory and choose **Retry**. A legacy cartridge without a control layout needs a new export. Use **Open cartridge** and play a matching copy to repair a missing entry. If you replaced a local file with a newer export, choose **Retry** and play it to remember the new build.
@@ -819,5 +821,7 @@ CI also [compares the confirmed Pickup races](core-vm.md#replay-pickup-on-both-h
 When coverage transfers, remove redundant fixture targets, scripts, selectors and instructions together. Keep independent oracles. These migrations do not block distribution checks.
 
 ### Shared widgets
+
+The [Game menu](../examples/menu/main.luau) uses the same row layout and focus logic as the launcher. In `update`, call `ui.update` once with canonical actions. In `draw`, resolve focus and call `ui.frame(row, skin, drawTile)` with nine row-major colors. The corners stay one logical pixel wide and high. The edges and center stretch to the row, and zero skips a tile. Selection belongs to the game. Moving focus alone does not change it.
 
 After editing widgets, copy `apps/shared/widgets.luau` to `examples/menu/widgets.luau` and run `cargo test --locked --test console menu_widgets_match_shared_source`. This vendored module keeps the editable Game self-contained; neither application loads it from the example.

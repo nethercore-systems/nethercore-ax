@@ -97,7 +97,7 @@ impl Apartment {
     }
 }
 
-/// Listen only while the player is choosing a binding. An already-held
+/// Launcher navigation and rebinding use separate listeners. An already-held
 /// controller or a newly attached replacement must first report neutral.
 #[derive(Default)]
 pub(crate) struct ButtonCapture {
@@ -124,6 +124,29 @@ impl ButtonCapture {
         self.read(reading).map(super::Control::Pad)
     }
 
+    pub(crate) fn connected(&self) -> bool {
+        self.pad.is_some()
+    }
+
+    pub(crate) fn navigation(&mut self) -> Option<&'static str> {
+        let super::Control::Pad(i) = self.poll(0)? else {
+            return None;
+        };
+        self.navigate(i)
+    }
+
+    fn navigate(&mut self, i: u8) -> Option<&'static str> {
+        self.ready = false;
+        let button = *BUTTONS.get(usize::from(i))?;
+        match button {
+            Key::DPadUp => Some("Up"),
+            Key::DPadDown => Some("Down"),
+            Key::A => Some("Enter"),
+            Key::B => Some("Escape"),
+            _ => None,
+        }
+    }
+
     pub(super) fn read(&mut self, reading: GamepadReading) -> Option<u8> {
         let data = Reading::from(reading);
         if data.buttons.0 == 0 && data.axes.triggers == [0; 2] {
@@ -141,6 +164,30 @@ impl ButtonCapture {
             .position(|&t| t >= 32768)
             .map(|i| 14 + i as u8)
     }
+}
+
+#[test]
+fn navigation_waits_for_neutral_and_consumes_each_press() {
+    fn press(capture: &mut ButtonCapture, buttons: Key) -> Option<&'static str> {
+        let i = capture.read(GamepadReading {
+            Buttons: buttons,
+            ..Default::default()
+        })?;
+        capture.navigate(i)
+    }
+    let mut capture = ButtonCapture::default();
+    assert_eq!(press(&mut capture, Key::DPadUp), None);
+    assert_eq!(press(&mut capture, Key(0)), None);
+    assert_eq!(press(&mut capture, Key::DPadUp), Some("Up"));
+    assert_eq!(press(&mut capture, Key::DPadUp), None);
+    assert_eq!(press(&mut capture, Key::DPadDown), None);
+    assert_eq!(press(&mut capture, Key::A), None);
+    assert_eq!(press(&mut capture, Key(0)), None);
+    assert_eq!(press(&mut capture, Key::A), Some("Enter"));
+    assert_eq!(press(&mut capture, Key(0)), None);
+    assert_eq!(press(&mut capture, Key::B), Some("Escape"));
+    assert_eq!(press(&mut capture, Key(0)), None);
+    assert_eq!(press(&mut capture, Key::DPadDown), Some("Down"));
 }
 
 impl Drop for Apartment {

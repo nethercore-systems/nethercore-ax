@@ -6,7 +6,7 @@ use ax_core::{
     host::HostVm,
     peer::Selection,
 };
-use ax_graphics::canvas::Quad;
+use ax_graphics::canvas::{Canvas, Quad, Scale};
 use mlua::{Function, Table, Value};
 use std::{
     ffi::OsString,
@@ -226,6 +226,7 @@ pub struct Launcher<'a> {
     #[cfg(windows)]
     library_warning: Option<&'static str>,
     first: usize,
+    viewport: [u32; 2],
     selected: Option<Cartridge>,
     digest: [u8; 32],
     setup: Option<(Context, Table)>,
@@ -284,6 +285,7 @@ impl<'a> Launcher<'a> {
             #[cfg(windows)]
             library_warning: None,
             first: 0,
+            viewport: [480, 270],
             selected: None,
             digest: [0; 32],
             setup: None,
@@ -412,7 +414,7 @@ impl<'a> Launcher<'a> {
 
     fn row_index(&self, row: usize) -> Result<usize, SystemFailure> {
         self.listing()
-            .nth(self.first + row.checked_sub(1).ok_or(SystemFailure)?)
+            .nth(row.checked_sub(1).ok_or(SystemFailure)?)
             .map(|(i, _)| i)
             .ok_or(SystemFailure)
     }
@@ -480,6 +482,29 @@ impl<'a> Launcher<'a> {
     pub fn slots(&self) -> usize {
         self.setup.as_ref().map_or(0, |(ctx, _)| ctx.teams.len())
     }
+    /// Keep the compact layout readable. Spend extra height on rows before
+    /// magnifying the whole interface. Paint and hit testing share this fit.
+    pub fn reflow(&mut self, [w, h]: [u32; 2], dpi: f64) -> Canvas {
+        let scale = (2. * dpi)
+            .round()
+            .max(1.)
+            .min(f64::from(w.max(1)) / 480.)
+            .min(f64::from(h.max(1)) / 270.);
+        let prior = self.visible();
+        self.viewport = [
+            ((f64::from(w) / scale) as u32).clamp(480, 720),
+            ((f64::from(h) / scale) as u32).clamp(270, 540),
+        ];
+        if prior != self.visible() && self.first > 0 && self.listing().count() <= self.visible() {
+            self.first = 0;
+        }
+        Canvas::scaled([0, 0, w.max(1), h.max(1)], Some(self.viewport), Scale::Fit)
+    }
+
+    fn visible(&self) -> usize {
+        6 + (self.viewport[1] as usize - 270) / 22
+    }
+
     fn dispatch(
         &self,
         event: &str,
@@ -492,13 +517,18 @@ impl<'a> Launcher<'a> {
                 #[cfg(not(windows))]
                 let lobby = lua.create_table()?;
                 lobby.set("controls", self.controls.as_slice())?;
+                lobby.set("width", self.viewport[0])?;
+                lobby.set("height", self.viewport[1])?;
+                lobby.set("visible", self.visible())?;
                 lobby.set("first", self.first)?;
                 lobby.set("total", self.listing().count())?;
-                let page = self
-                    .listing()
-                    .map(|(_, c)| c)
-                    .skip(self.first)
-                    .take(if self.selected.is_none() { 6 } else { 0 });
+                let page = self.listing().map(|(_, c)| c).skip(self.first).take(
+                    if self.selected.is_none() {
+                        self.visible()
+                    } else {
+                        0
+                    },
+                );
                 #[cfg(windows)]
                 {
                     // A background result may hide a row between pointer down and up.
@@ -584,6 +614,14 @@ impl<'a> Launcher<'a> {
         }
         let selection = match request {
             Value::Nil => return Ok(false),
+            Value::Table(request)
+                if self.selected.is_none()
+                    && request.contains_key("scroll").map_err(|_| SystemFailure)? =>
+            {
+                let first: usize = request.get("scroll").map_err(|_| SystemFailure)?;
+                self.first = first.min(self.listing().count().saturating_sub(1));
+                return Ok(false);
+            }
             #[cfg(windows)]
             Value::Table(request)
                 if self.owner == 0
@@ -707,23 +745,10 @@ impl<'a> Launcher<'a> {
                     self.managing = !self.managing;
                     let problem = self.listing().position(|(_, c)| c.failure().is_some());
                     if let Some(row) = problem {
-                        self.first = row / 6 * 6;
+                        self.first = row / self.visible() * self.visible();
                     } else if !self.managing {
                         self.first = 0;
                     }
-                    self.message = "";
-                    return Ok(false);
-                }
-                b"next_games" | b"prev_games" if self.selected.is_none() => {
-                    self.first = if s.as_bytes().as_ref() == b"next_games" {
-                        if self.first + 6 < self.listing().count() {
-                            self.first + 6
-                        } else {
-                            0
-                        }
-                    } else {
-                        self.first.saturating_sub(6)
-                    };
                     self.message = "";
                     return Ok(false);
                 }

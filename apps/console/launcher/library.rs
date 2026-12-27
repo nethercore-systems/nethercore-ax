@@ -404,7 +404,7 @@ impl Launcher<'_> {
                 game.problem = problems.get(&game.digest).copied();
             }
         }
-        let last = self.listing().count().saturating_sub(1) / 6 * 6;
+        let last = self.listing().count().saturating_sub(1) / self.visible() * self.visible();
         self.first = self.first.min(last);
         true
     }

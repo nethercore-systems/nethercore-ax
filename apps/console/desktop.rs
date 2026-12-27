@@ -15,7 +15,7 @@ use wgpu as w;
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{MouseButton, WindowEvent},
+    event::{MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
     platform::{
@@ -69,6 +69,11 @@ struct Idle<'a> {
     window: Arc<Window>,
     bitmap: Bitmap,
     pointer: [f64; 2],
+    wheel: f64,
+    #[cfg(windows)]
+    pad: crate::local::ButtonCapture,
+    #[cfg(windows)]
+    next_pad: std::time::Instant,
     failed: Arc<std::sync::atomic::AtomicBool>,
     native: surface::Native<'a>,
     _label_charge: Reservation<'a>,
@@ -125,6 +130,11 @@ impl<'a> Idle<'a> {
             window,
             bitmap,
             pointer: [-1.; 2],
+            wheel: 0.,
+            #[cfg(windows)]
+            pad: Default::default(),
+            #[cfg(windows)]
+            next_pad: std::time::Instant::now(),
             failed,
             native: surface::Native::new(display),
             _label_charge: charge,
@@ -133,7 +143,7 @@ impl<'a> Idle<'a> {
         })
     }
 
-    fn redraw(&mut self, budgets: &'a Budgets, menu: &Launcher<'a>) -> Result<()> {
+    fn redraw(&mut self, budgets: &'a Budgets, menu: &mut Launcher<'a>) -> Result<()> {
         let size @ [w, h]: [u32; 2] = self.window.inner_size().into();
         if w == 0 || h == 0 || self.window.is_minimized() == Some(true) {
             return Ok(());
@@ -141,8 +151,8 @@ impl<'a> Idle<'a> {
         if w.max(h) > self.native.display.device.limits().max_texture_dimension_2d {
             return Err("surface_size");
         }
+        let grid = menu.reflow(size, self.window.scale_factor());
         let (quads, _charge) = menu.paint(budgets)?;
-        let grid = canvas(size);
         let texels = grid.texels(&quads);
         let (mut ui, _plan) =
             surface::hud_frame(&self.native.display.device, budgets, quads.len(), texels)?;
@@ -195,6 +205,44 @@ struct Desktop<'a> {
     result: Result<()>,
 }
 
+impl Desktop<'_> {
+    fn action(&mut self, events: &ActiveEventLoop, action: &str) {
+        let Some(idle) = &mut self.idle else { return };
+        if action == "blur" {
+            idle.wheel = 0.;
+        }
+        let grid = self
+            .menu
+            .reflow(idle.window.inner_size().into(), idle.window.scale_factor());
+        let point = grid.pointer(idle.pointer);
+        if point.is_none() && matches!(action, "WheelDown" | "WheelUp") {
+            return;
+        }
+        let point = point.unwrap_or([-1.; 2]);
+        let caption = (self.menu.owner, self.menu.report.is_empty());
+        match self
+            .menu
+            .event(action, point, |session| pick(&idle.window, session))
+        {
+            Ok(true) => {
+                self.play = true;
+                events.exit();
+            }
+            Err(_) => {
+                self.result = Err("system");
+                events.exit();
+            }
+            #[cfg(windows)]
+            Ok(false) if self.menu.close => return events.exit(),
+            Ok(false) => (),
+        }
+        if caption != (self.menu.owner, self.menu.report.is_empty()) {
+            idle.window.set_title(&title(&self.menu));
+        }
+        idle.window.request_redraw();
+    }
+}
+
 impl ApplicationHandler for Desktop<'_> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.idle.is_none() && !events.exiting() {
@@ -231,20 +279,36 @@ impl ApplicationHandler for Desktop<'_> {
         }
         let action = match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => return events.exit(),
-            WindowEvent::Resized(_) => {
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 idle.native.reconfigure = true;
                 "blur"
             }
-            WindowEvent::Occluded(false)
-            | WindowEvent::Focused(true)
-            | WindowEvent::ScaleFactorChanged { .. } => return idle.window.request_redraw(),
+            WindowEvent::Occluded(false) | WindowEvent::Focused(true) => {
+                return idle.window.request_redraw();
+            }
             WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+                #[cfg(windows)]
+                if matches!(event, WindowEvent::Focused(false)) {
+                    idle.pad = Default::default();
+                }
                 idle.pointer = [-1.; 2];
                 "blur"
             }
             WindowEvent::CursorMoved { position, .. } => {
                 idle.pointer = position.into();
                 return;
+            }
+            WindowEvent::MouseWheel { delta, .. } if idle.window.has_focus() => {
+                idle.wheel += match delta {
+                    MouseScrollDelta::LineDelta(_, lines) => f64::from(lines),
+                    MouseScrollDelta::PixelDelta(p) => p.y / (44. * idle.window.scale_factor()),
+                };
+                if idle.wheel.abs() < 1. {
+                    return;
+                }
+                let up = idle.wheel > 0.;
+                idle.wheel = idle.wheel.fract();
+                if up { "WheelUp" } else { "WheelDown" }
             }
             WindowEvent::MouseInput {
                 button: MouseButton::Left,
@@ -292,7 +356,7 @@ impl ApplicationHandler for Desktop<'_> {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.result = idle.redraw(self.budgets, &self.menu);
+                self.result = idle.redraw(self.budgets, &mut self.menu);
                 if self.result.is_err() {
                     events.exit();
                 }
@@ -300,30 +364,7 @@ impl ApplicationHandler for Desktop<'_> {
             }
             _ => return,
         };
-        let point = canvas(idle.window.inner_size().into())
-            .pointer(idle.pointer)
-            .unwrap_or([-1.; 2]);
-        let caption = (self.menu.owner, self.menu.report.is_empty());
-        match self
-            .menu
-            .event(action, point, |session| pick(&idle.window, session))
-        {
-            Ok(true) => {
-                self.play = true;
-                events.exit();
-            }
-            Err(_) => {
-                self.result = Err("system");
-                events.exit();
-            }
-            #[cfg(windows)]
-            Ok(false) if self.menu.close => return events.exit(),
-            Ok(false) => (),
-        }
-        if caption != (self.menu.owner, self.menu.report.is_empty()) {
-            idle.window.set_title(&title(&self.menu));
-        }
-        idle.window.request_redraw();
+        self.action(events, action);
     }
 
     #[cfg(windows)]
@@ -334,16 +375,33 @@ impl ApplicationHandler for Desktop<'_> {
         {
             idle.window.request_redraw();
         }
-        if self.menu.listening()
-            && let Some(idle) = &self.idle
-            && idle.window.has_focus()
-        {
+        let Some(idle) = &mut self.idle else { return };
+        let focused = idle.window.has_focus() && idle.window.is_minimized() != Some(true);
+        if self.menu.listening() || self.menu.waiting || !focused {
+            idle.pad = Default::default();
+        }
+        if self.menu.listening() && focused {
             if self.menu.poll_binding() {
                 idle.window.request_redraw();
             }
             events.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
                 std::time::Instant::now() + std::time::Duration::from_millis(8),
             ));
+        } else if !self.menu.waiting && focused && !events.exiting() {
+            use std::time::{Duration, Instant};
+            let now = Instant::now();
+            let mut action = None;
+            if now >= idle.next_pad {
+                action = idle.pad.navigation();
+                idle.next_pad =
+                    now + Duration::from_millis(if idle.pad.connected() { 16 } else { 500 });
+            }
+            events.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(idle.next_pad));
+            if let Some(action) = action {
+                self.action(events, action);
+                // This action can start a room or a binding listener.
+                events.set_control_flow(winit::event_loop::ControlFlow::Poll);
+            }
         } else if !self.menu.waiting {
             events.set_control_flow(winit::event_loop::ControlFlow::Wait);
         } else if !events.exiting() {
@@ -612,7 +670,7 @@ fn idle_surface() {
             let pressure = b
                 .reserve(Pool::PlannedGraphics, b.remaining(Pool::PlannedGraphics))
                 .unwrap();
-            assert_eq!(idle.redraw(b, &host.menu), Err("frame_memory"));
+            assert_eq!(idle.redraw(b, &mut host.menu), Err("frame_memory"));
             assert_eq!(idle.native.acquisitions, 0);
             assert!(idle.native.display.surface.get_configuration().is_none());
             drop(pressure);

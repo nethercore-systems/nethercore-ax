@@ -51,8 +51,7 @@ return function(s, room, slots, line, rows, event, x, y)
         line('done', 'Done', 192)
     end
     if event == 'paint' then
-        local focus = widgets.resolve(rows, s)
-        if focus then rows[focus][6] = 0x154283ff end
+        rows.focus = widgets.resolve(rows, s)
         return
     end
     local id = if event == 'Escape' then 'back' else widgets.update(rows, s, event, x, y)

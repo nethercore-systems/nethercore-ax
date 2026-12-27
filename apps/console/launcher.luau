@@ -1,12 +1,55 @@
 -- Bundled System application. Only the host resolves file and transport requests.
 local state = {}
+
+local function button(fill, light, dark, accent)
+    return {0,light,0, accent or light,fill,dark, 0,dark,0}
+end
+local quiet = button(0x0e192aff,0x1d3043ff,0x050911ff)
+local item = button(0x070d17ff,0x111e2eff,0x050911ff)
+local primary = button(0x043639ff,0x096160ff,0x021618ff,0x35dbc1ff)
+local danger = button(0x37121bff,0x61202aff,0x1e080dff,0xff544fff)
+local focus = button(0x062034ff,0x3bd9d5ff,0x3bd9d5ff,0xddffffff)
+local warning = button(0x61121cff,0xff6c61ff,0xff6c61ff,0xffdedaff)
+local important = {play=true, open=true, lan_offer=true, lan_connect=true, lan_accept=true, join=true, add=true}
+local destructive = {remove_game=true, remove=true, defaults=true, reset=true, clear=true}
+
+-- Layout and interaction are complete. Only the bundled System app knows
+-- which actions are primary or destructive. Games can supply their own skin.
+local function paint(rows)
+    for i = 1,rows.n do
+        local r = rows[i]
+        local id = r.id
+        if id then
+            local skin = if i == rows.focus then (if destructive[id] then warning else focus)
+                elseif destructive[id] then danger elseif important[id] then primary
+                elseif r.group == 'list' then item else quiet
+            local parts = {}
+            widgets.frame(r, skin, function(x,y,w,h,tint)
+                parts[#parts+1] = {x,y,w,h,tint}
+            end)
+            r[6], r.parts = skin[5], parts
+            if destructive[id] then r.ink = 0xffc4bfff end
+            if r.split then
+                r.detail = {r.split, if i == rows.focus then 0xbafff5ff else 0x63cfe1ff}
+            end
+        else
+            r[6] = 0
+            if r.title or i == 1 then
+                r.ink = 0x8bf5e1ff
+                if #r[5]*16+16 <= r[3] then r.size = 16 end
+            else
+                r.ink = 0x859bb3ff
+            end
+        end
+    end
+    return nil, rows
+end
 return function(event, x, y, names, selected, setup, slots, message, windows, owner, waiting, owners, input, late, report, room)
     if event == 'playing' then return playing(x, y) end
-    local rows = {n=0}
+    local rows = {n=0, width=room.width, offset=(room.height-270)//2, visible=room.visible}
     local lostFocus = false
     local function line(id, text, top)
-        widgets.row(rows, id, text, 12, top, 456, 20, 468, 270)
-        if id then rows[rows.n][6] = 0x182e45ff end
+        widgets.row(rows, id, text, 12, top, 456, 20, 468, rows.bottom or 270)
     end
     if event == 'reset' or state.room ~= room.mode then
         state = {room=room.mode}
@@ -42,10 +85,9 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         line(nil, 'In game    F3 Cycle monitor    F4 Copy stats', 183)
         line('return', 'Back', 204)
         if event == 'paint' then
-            local focus = widgets.resolve(rows, state)
-            if focus then rows[focus][6] = 0x154283ff end
+            rows.focus = widgets.resolve(rows, state)
             if message ~= '' then line(nil, message, 225) end
-            return nil, rows
+            return paint(rows)
         end
         local action = if event == 'Escape' then 'return' else widgets.update(rows, state, event, x, y)
         if not action then return nil end
@@ -65,7 +107,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         if event == 'paint' then
             if message ~= '' then line(nil, message, 225) end
             line(nil, 'Up / Down   Enter Select   Esc Back', 246)
-            return nil, rows
+            return paint(rows)
         end
         if request == 'done' then state = {focus='progress'} return nil end
         return request
@@ -76,7 +118,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         if event == 'paint' then
             if message ~= '' then line(nil, message, 225) end
             line(nil, 'Up / Down   Enter Select   Esc Back', 246)
-            return nil, rows
+            return paint(rows)
         end
         if request == 'done' then state.players, state.focus = nil, 'players' return nil end
         if request == 'assign' then state.assign, state.focus = true, nil return nil end
@@ -97,7 +139,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         if event == 'paint' then
             if message ~= '' then line(nil, message, 225) end
             line(nil, 'Up / Down   Enter Select   Esc Back', 246)
-            return nil, rows
+            return paint(rows)
         end
         return request
     end
@@ -130,9 +172,10 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         end
         local request = controls(state, room.bindings, here, slots>1 and localCount>0 and not networkOnly, line, rows, event, x, y)
         if event == 'paint' then
-            if message ~= '' then line(nil, message, 225) end
-            if not room.bindings.listening then line(nil, 'Up / Down   Enter Select   Esc Back', 246) end
-            return nil, rows
+            local bottom = rows.bottom or 270
+            if message ~= '' then line(nil, message, bottom-45) end
+            if not room.bindings.listening then line(nil, 'Up / Down   Enter Select   Esc Back', bottom-24) end
+            return paint(rows)
         end
         if request == 'switch' then return showControls(state.guide == 'local') end
         if request == 'assign' then state.assign, state.focus = true, nil return nil end
@@ -397,11 +440,10 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             line('back', 'Back to games', 201)
         end
     elseif state.remove then
-        local item = state.remove
-        local problem = room.problems[item]
-        local owned = room.owned[item]
+        local problem = state.remove.problem
+        local owned = state.remove.owned
         line(nil, if owned then 'Delete this downloaded game?' else 'Forget this game?', 12)
-        line(nil, names[item], 40)
+        line(nil, state.remove.name, 40)
         line(nil, if owned then 'This deletes the saved copy. Game saves stay.' else 'Your original file and game saves stay.', 68)
         if problem ~= '' then
             local hint = if problem == 'Missing' then 'Open and play a matching copy.'
@@ -415,28 +457,37 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         end
         line('cancel_remove', 'Cancel', 152)
         line('remove_game', if owned then 'Delete game' else 'Forget game', 180)
-        rows[rows.n][6] = 0x612835ff
     else
         -- A library check can move a game or remove the paging controls.
         -- Never apply an in-flight click or Enter to their replacement.
         local previous = state.checking
+        local page = room.visible
+        local builds = {}
+        if previous or room.checking then
+            for i=1,#names do builds[room.first+i] = room.builds[i] end
+        end
         if previous then
             local paging = state.focus == 'next_games' or state.focus == 'prev_games'
-            lostFocus = (paging and room.total <= 6) or previous[state.focus] ~= room.builds[state.focus]
+            lostFocus = (paging and room.total <= page) or previous[state.focus] ~= builds[state.focus]
         end
         if event ~= 'paint' then
-            state.checking = if room.checking then room.builds else nil
-            if previous and previous[state.capture] ~= room.builds[state.capture] then state.capture = nil end
-            if lostFocus then
-                state.focus = 'open'
+            state.checking = if room.checking then builds else nil
+            if previous and previous[state.capture] ~= builds[state.capture] then state.capture = nil end
+            if lostFocus or (room.total <= page and (state.focus == 'next_games' or state.focus == 'prev_games')) then
+                state.focus, state.group = 'open', nil
                 if event == 'Enter' then return nil end
             end
+            local first = widgets.scroll(state, event, room.first+1, room.total, page)
+            if first then return {scroll=first-1} end
         end
+        widgets.expand(rows)
         local unavail = room.unavailable or 0
-        if room.total > 6 then
-            widgets.row(rows, 'prev_games', 'Previous', 12, 12, 112, 20, 468, 270)
-            widgets.row(rows, 'next_games', 'Next', 356, 12, 112, 20, 468, 270)
-            widgets.row(rows, nil, 'My games    '..(room.first+1)..'-'..(room.first+#names)..' / '..room.total, 128, 12, 224, 20, 468, 270)
+        if room.total > page then
+            widgets.row(rows, 'prev_games', 'Previous', 280, 12, 92, 20, 468, 270)
+            widgets.row(rows, 'next_games', 'Next', 376, 12, 92, 20, 468, 270)
+            widgets.row(rows, nil, 'My games', 12, 12, 148, 20, 468, 270)
+            rows[rows.n].title = true
+            widgets.row(rows, nil, (room.first+1)..'-'..(room.first+#names)..' / '..room.total, 160, 12, 120, 20, 468, 270)
         else
             line(nil, if invited then 'Join as Console '..(owner+1)..' - Local cartridges' else 'My games', 12)
             if not invited and #names == 0 then
@@ -459,35 +510,36 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         for i = 1, #names do
             local title = names[i]
             if room.managing and room.problems[i] ~= '' then title = room.problems[i]..'   '..title end
-            line(i, title, 42 + i*21)
+            line(room.first+i, title, 63 + (i-1)*22)
+            rows[rows.n].group = 'list'
         end
         if canManage then
             local caption = if room.managing then 'Done' elseif unavail > 0 then 'Fix or remove ('..unavail..')' else 'Remove games...'
             widgets.row(rows, 'manage', caption, 234, 40, 234, 20, 468, 270)
         end
         if room.managing then
-            line(nil, 'Choose a game to remove or retry if unavailable.', 196)
+            line(nil, 'Choose a game to remove or retry if unavailable.', rows.bottom-74)
         elseif not invited then
-            widgets.row(rows, 'lan_find', if room.rejoin then 'Rejoin playtest...' else 'Join playtest...', 12, 196, 224, 20, 468, 270)
+            widgets.row(rows, 'lan_find', if room.rejoin then 'Rejoin playtest...' else 'Join playtest...', 12, rows.bottom-74, 224, 20, 468, rows.bottom)
             if room.resume then
-                widgets.row(rows, 'lan_resume', 'Resume your room...', 240, 196, 228, 20, 468, 270)
+                widgets.row(rows, 'lan_resume', 'Resume your room...', 240, rows.bottom-74, 228, 20, 468, rows.bottom)
             elseif windows then
-                widgets.row(rows, 'graphics', 'Graphics...', 240, 196, 228, 20, 468, 270)
+                widgets.row(rows, 'graphics', 'Graphics...', 240, rows.bottom-74, 228, 20, 468, rows.bottom)
             end
         end
     end
-    if message ~= '' then line(nil, message, 225) end
+    local bottom = rows.bottom or 270
+    if message ~= '' then line(nil, message, bottom-45) end
     if room.libraryWarning then
-        line(nil, room.libraryWarning, 246)
+        line(nil, room.libraryWarning, bottom-24)
     elseif room.checking and not selected and not room.mode and not state.remove then
-        line(nil, 'Checking saved games...  You can choose one now.', 246)
+        line(nil, 'Checking saved games...  You can choose one now.', bottom-24)
     elseif windows then
-        line(nil, if waiting and not room.mode then 'Enter / Esc Cancel' else 'Up / Down   Enter Select   Esc Back', 246)
+        line(nil, if waiting and not room.mode then 'Enter / Esc Cancel' else 'Up / Down   Enter Select   Esc Back', bottom-24)
     end
     if event == 'paint' then
-        local focus = widgets.resolve(rows, if lostFocus then {focus='open'} else state)
-        if focus then rows[focus][6] = 0x154283ff end
-        return nil, rows
+        rows.focus = widgets.resolve(rows, if lostFocus then {focus='open'} else state)
+        return paint(rows)
     end
     if state.assign then
         local action = widgets.update(rows, state, event, x, y)
@@ -521,12 +573,18 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     local action = widgets.update(rows, state, event, x, y)
     if action then state.capture = nil end
     if action == 'manage' then return 'manage' end
-    if room.managing and action and names[action] then
-        state.remove, state.focus = action, 'cancel_remove'
+    if action == 'next_games' or action == 'prev_games' then
+        local start = room.first + (if action == 'next_games' then room.visible else -room.visible)
+        return {scroll=if start < 0 or start >= room.total then 0 else start}
+    end
+    if room.managing and state.group == 'list' and action then
+        local i = action-room.first
+        state.remove = {row=action, name=names[i], problem=room.problems[i], owned=room.owned[i]}
+        state.focus, state.group = 'cancel_remove', nil
         return nil
     end
     if action == 'remove_game' or action == 'cancel_remove' or action == 'retry_game' then
-        local item = state.remove
+        local item = state.remove.row
         state.remove, state.focus = nil, 'manage'
         if action == 'retry_game' then return item end
         return if action == 'remove_game' then {remove=item} else 'manage'

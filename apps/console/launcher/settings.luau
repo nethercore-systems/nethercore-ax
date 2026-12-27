@@ -108,8 +108,7 @@ return function(s, game, choices, line, rows, event, x, y)
         line('return', 'Back', 201)
     end
     if event == 'paint' then
-        local focus = widgets.resolve(rows, s)
-        if focus then rows[focus][6] = 0x154283ff end
+        rows.focus = widgets.resolve(rows, s)
         return nil
     end
     if event == 'Escape' then return back() end
