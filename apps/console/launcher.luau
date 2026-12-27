@@ -3,6 +3,7 @@ local state = {}
 return function(event, x, y, names, selected, setup, slots, message, windows, owner, waiting, owners, input, late, report, room)
     if event == 'playing' then return playing(x, y) end
     local rows = {n=0}
+    local lostFocus = false
     local function line(id, text, top)
         widgets.row(rows, id, text, 12, top, 456, 20, 468, 270)
         if id then rows[rows.n][6] = 0x182e45ff end
@@ -416,16 +417,19 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         line('remove_game', if owned then 'Delete game' else 'Forget game', 180)
         rows[rows.n][6] = 0x612835ff
     else
-        -- A check may hide a row between pointer down and up, or before Enter.
+        -- A library check can move a game or remove the paging controls.
+        -- Never apply an in-flight click or Enter to their replacement.
+        local previous = state.checking
+        if previous then
+            local paging = state.focus == 'next_games' or state.focus == 'prev_games'
+            lostFocus = (paging and room.total <= 6) or previous[state.focus] ~= room.builds[state.focus]
+        end
         if event ~= 'paint' then
-            local previous = state.checking
             state.checking = if room.checking then room.builds else nil
-            if previous then
-                if previous[state.capture] ~= room.builds[state.capture] then state.capture = nil end
-                if previous[state.focus] ~= room.builds[state.focus] then
-                    state.focus = 'open'
-                    if event == 'Enter' then return nil end
-                end
+            if previous and previous[state.capture] ~= room.builds[state.capture] then state.capture = nil end
+            if lostFocus then
+                state.focus = 'open'
+                if event == 'Enter' then return nil end
             end
         end
         local unavail = room.unavailable or 0
@@ -481,7 +485,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         line(nil, if waiting and not room.mode then 'Enter / Esc Cancel' else 'Up / Down   Enter Select   Esc Back', 246)
     end
     if event == 'paint' then
-        local focus = widgets.resolve(rows, state)
+        local focus = widgets.resolve(rows, if lostFocus then {focus='open'} else state)
         if focus then rows[focus][6] = 0x154283ff end
         return nil, rows
     end
