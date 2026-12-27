@@ -296,7 +296,14 @@ fn validate_at_export_and_untrusted_load() {
     let good = export::build(root).unwrap();
     slot.read_rom(good.bytes(), None).unwrap();
     let live = b.usage(Pool::Resident).live;
+    // The name in a comment and the preceding helper must not affect the location.
+    let compute = "// fn run() {}\n// note\nfn gain()->f32{return 1.;}\n@compute @workgroup_size(1) fn run() {}";
+    let vertex = "// fn run() {}\nfn gain()->f32{return 1.;}\n@vertex fn run() {}";
+    let fragment = "// fn run() {}\n@fragment fn run() {\n    return;\n}";
     for (phase, source) in [
+        ("admission", compute),
+        ("ir", vertex),
+        ("admission", fragment),
         ("parse", "fn broken( {"),
         (
             "parse",
@@ -412,8 +419,24 @@ fn validate_at_export_and_untrusted_load() {
         let location = project.issues[0].shader.as_ref().unwrap();
         assert_eq!(location.phase, phase, "{source}");
         assert_eq!(location.coordinate_space, "file", "{source}");
-        let line = if source.starts_with("//") { 2 } else { 1 };
-        assert_eq!(location.line, 4 + line, "{source}");
+        let line = if let Some((_, stage, line, column)) = [
+            (compute, "compute", 4, 32),
+            (vertex, "vertex", 3, 12),
+            (fragment, "fragment", 2, 14),
+        ]
+        .into_iter()
+        .find(|v| v.0 == source)
+        {
+            assert_eq!(location.stage, stage);
+            assert_eq!(location.entry, "run");
+            assert_eq!(location.column, Some(column), "{source}");
+            line
+        } else if source.starts_with("//") {
+            2
+        } else {
+            1
+        };
+        assert_eq!(location.line, Some(4 + line), "{source}");
         assert_eq!(location.shader, "canvas_vertex");
         if source.contains("mix")
             || source.contains("clamp")
@@ -439,7 +462,7 @@ fn validate_at_export_and_untrusted_load() {
         assert!(err.to_string().contains(phase), "{source}: {err}");
         let issue = err.shader_issue().unwrap();
         assert_eq!(issue.coordinate_space, "source");
-        assert_eq!(issue.line, line);
+        assert_eq!(issue.line, Some(line));
         assert_eq!(issue.stage, location.stage);
         assert_eq!(issue.entry, location.entry);
         assert_eq!(issue.column, location.column);

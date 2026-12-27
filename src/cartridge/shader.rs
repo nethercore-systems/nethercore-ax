@@ -525,6 +525,10 @@ power={default={scalar=1.0},label="Power"}"#
     let held = exact.hold_temporary(1).unwrap();
     let issue = admit(&full, b"manifest", &exact).unwrap_err();
     assert_eq!(issue.phase, "workspace");
+    assert_eq!(issue.coordinate_space, "module");
+    assert_eq!(issue.location(), "a.toml#module");
+    let json = serde_json::to_value(&issue).unwrap();
+    assert!(json.get("line").is_none() && json.get("column").is_none());
     assert_eq!(exact.usage(Pool::Temporary).live, 1);
     drop(held);
     admit(&full, b"manifest", &exact).unwrap();

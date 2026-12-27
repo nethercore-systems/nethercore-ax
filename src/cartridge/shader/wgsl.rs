@@ -23,8 +23,10 @@ pub struct ShaderIssue {
     pub stage: &'static str,
     pub entry: String,
     pub coordinate_space: &'static str,
-    pub line: u32,
-    pub column: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<u32>,
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generated: Option<String>,
@@ -34,20 +36,25 @@ pub struct ShaderIssue {
 
 impl ShaderIssue {
     pub fn location(&self) -> String {
+        let (Some(line), Some(column)) = (self.line, self.column) else {
+            return format!("{}#module", self.file);
+        };
         let field = match self.coordinate_space {
             "file" => "",
             "source" => "#source",
             _ => "#generated",
         };
-        format!("{}{field}:{}:{}", self.file, self.line, self.column)
+        format!("{}{field}:{line}:{column}", self.file)
     }
 
     // The cartridge contains the decoded WGSL, not the TOML delimiters.
     // At export map verbatim strings through the original TOML item's span.
     pub(in crate::cartridge) fn locate(&mut self, file: &str) {
-        if self.coordinate_space != "source" {
+        let ("source", Some(line), Some(column)) =
+            (self.coordinate_space, &mut self.line, &mut self.column)
+        else {
             return;
-        }
+        };
         let normalized;
         let file = if file.contains("\r\n") {
             normalized = file.replace("\r\n", "\n");
@@ -69,10 +76,10 @@ impl ShaderIssue {
             return;
         };
         let prefix = &file[..span.start + start];
-        if self.line == 1 {
-            self.column += prefix.rsplit('\n').next().unwrap().chars().count() as u32;
+        if *line == 1 {
+            *column += prefix.rsplit('\n').next().unwrap().chars().count() as u32;
         }
-        self.line += prefix.matches('\n').count() as u32;
+        *line += prefix.matches('\n').count() as u32;
         self.coordinate_space = "file";
     }
 }
@@ -275,23 +282,12 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         entry: &str,
         reason: &str,
     ) -> Box<ShaderIssue> {
-        let at = span.to_range().map_or(self.start, |r| {
-            self.text.floor_char_boundary(r.start.min(self.text.len()))
-        });
-        let authored = (self.start..=self.start + self.shader.source.len()).contains(&at);
-        let input = if authored {
-            &self.text[self.start..at]
-        } else {
-            &self.text[..at]
-        };
-        let line = input.matches('\n').count() as u32 + 1;
-        let column = input.rsplit('\n').next().unwrap().chars().count() as u32 + 1;
         let stage = match entry {
             "canvas_vertex" => "vertex",
             "canvas_fragment" => "fragment",
             _ => "module",
         };
-        Box::new(ShaderIssue {
+        let mut issue = Box::new(ShaderIssue {
             phase,
             graphics: None,
             manifest_sha256: format!("{:x}", Sha256::digest(self.manifest)),
@@ -300,23 +296,63 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
             domain: self.shader.domain,
             stage,
             entry: bounded(entry, 96),
-            coordinate_space: if authored { "source" } else { "generated" },
-            line,
-            column,
+            coordinate_space: "module",
+            line: None,
+            column: None,
             reason: bounded(reason, 420),
-            generated: (!authored).then(|| {
-                bounded(
-                    self.text
-                        .lines()
-                        .nth(line as usize - 1)
-                        .unwrap_or("end of module"),
-                    160,
-                )
-            }),
-        })
+            generated: None,
+        });
+        // An absent span does not designate the first byte of the asset.
+        let Some(at) = span
+            .to_range()
+            .map(|r| r.start)
+            .filter(|&at| self.text.is_char_boundary(at))
+        else {
+            return issue;
+        };
+        let input = if (self.start..=self.start + self.shader.source.len()).contains(&at) {
+            issue.coordinate_space = "source";
+            &self.text[self.start..at]
+        } else {
+            issue.coordinate_space = "generated";
+            let start = self.text[..at].rfind('\n').map_or(0, |i| i + 1);
+            issue.generated = Some(bounded(
+                self.text[start..].lines().next().unwrap_or("end of module"),
+                160,
+            ));
+            &self.text[..at]
+        };
+        issue.line = Some(input.matches('\n').count() as u32 + 1);
+        issue.column = Some(input.rsplit('\n').next().unwrap().chars().count() as u32 + 1);
+        issue
     }
 
-    fn parse(&self) -> Result<(n::Module, n::valid::ModuleInfo)> {
+    fn entry_issue(
+        &mut self,
+        phase: &'static str,
+        span: n::Span,
+        name: &str,
+        stage: n::ShaderStage,
+        reason: &str,
+    ) -> Box<ShaderIssue> {
+        // Naga keeps the entry name and stage but no declaration span.
+        // Preserve a narrower validation span when one is available.
+        let at = if span.is_defined() {
+            span
+        } else {
+            self.declaration_span([name]).unwrap_or_default()
+        };
+        let mut issue = self.issue(phase, at, name, reason);
+        issue.stage = match stage {
+            n::ShaderStage::Vertex => "vertex",
+            n::ShaderStage::Fragment => "fragment",
+            n::ShaderStage::Compute => "compute",
+            _ => "module",
+        };
+        issue
+    }
+
+    fn parse(&mut self) -> Result<(n::Module, n::valid::ModuleInfo)> {
         let module = n::front::wgsl::parse_str(&self.text).map_err(|e| {
             // A duplicate name can put the primary label on a host entry
             // appended after the hook. Prefer the author's declaration.
@@ -365,9 +401,7 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
                         self.issue("ir", span, name, &why)
                     }
                     n::valid::ValidationError::EntryPoint { name, stage, .. } => {
-                        let mut issue = self.issue("ir", span, name, &why);
-                        issue.stage = policy::stage_name(*stage);
-                        issue
+                        self.entry_issue("ir", span, name, *stage, &why)
                     }
                     _ => self.issue("ir", span, "unknown", &why),
                 }
@@ -375,19 +409,17 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         Ok((module, info))
     }
 
-    // A declaration can shadow a built-in used in a generated accessor
-    // before Naga finishes lowering the module. Naga also omits some alias
-    // spans. On those failures only, use its duplicate-declaration labels
-    // to point at the author's identifier. Never submit this diagnostic text.
-    fn shadow_span(&mut self, generated: &str) -> Option<n::Span> {
+    // Only after rejection, recover missing declaration spans using Naga's
+    // duplicate-name labels. No diagnostic text is submitted for execution.
+    fn declaration_span<'n>(
+        &mut self,
+        names: impl IntoIterator<Item = &'n str>,
+    ) -> Option<n::Span> {
         let end = self.text.len();
-        // Only diagnostic context from the host or a name supplied by Naga.
-        // The decision to reject has already been made on WGSL or IR.
-        let words = generated.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-        for &name in n::keywords::wgsl::BUILTIN_IDENTIFIERS {
-            if words.clone().any(|word| word == name) {
-                self.extend(&format!("\nconst {name}=0;"), 0).ok()?;
-            }
+        for name in names {
+            self.extend("\nconst ", 0).ok()?;
+            self.extend(name, 0).ok()?;
+            self.extend("=0;", 0).ok()?;
         }
         if end == self.text.len() {
             return None;
@@ -412,8 +444,16 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
     }
 
     fn explain(&mut self, issue: Box<ShaderIssue>) -> Box<ShaderIssue> {
-        if let Some(generated) = issue.generated.as_deref()
-            && let Some(at) = self.shadow_span(generated)
+        // A shadowed built-in can stop lowering in a generated accessor.
+        let Some(generated) = issue.generated.as_deref() else {
+            return issue;
+        };
+        let words = generated.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        let names = n::keywords::wgsl::BUILTIN_IDENTIFIERS
+            .iter()
+            .copied()
+            .filter(|name| words.clone().any(|word| word == *name));
+        if let Some(at) = self.declaration_span(names)
             && let Some(range) = at.to_range()
         {
             return self.shadow(&self.text[range], at);
@@ -423,7 +463,7 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
 
     fn check(mut self) -> Result<Option<Self>> {
         let (module, info) = self.parse().map_err(|issue| self.explain(issue))?;
-        policy::check(&self, &module, &info)?;
+        policy::check(&mut self, &module, &info)?;
         let hook = |name| {
             module
                 .functions

@@ -5,15 +5,6 @@ use n::{
     valid::ShaderStages,
 };
 
-pub(super) fn stage_name(stage: n::ShaderStage) -> &'static str {
-    match stage {
-        n::ShaderStage::Vertex => "vertex",
-        n::ShaderStage::Fragment => "fragment",
-        n::ShaderStage::Compute => "compute",
-        _ => "module",
-    }
-}
-
 // A type alias or constructor can change host data without a function call.
 // Keep WGSL's built-in namespace intact for types in linked modules.
 pub(super) fn check_types(source: &mut Source<'_>, m: &n::Module) -> Result<()> {
@@ -25,7 +16,7 @@ pub(super) fn check_types(source: &mut Source<'_>, m: &n::Module) -> Result<()> 
             let at = if source.owned(span) {
                 span
             } else {
-                source.shadow_span(name).unwrap_or(span)
+                source.declaration_span([name.as_str()]).unwrap_or(span)
             };
             return Err(source.shadow(name, at));
         }
@@ -57,23 +48,21 @@ pub(super) fn check_linkage(source: &Source<'_>, m: &n::Module) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn check(source: &Source<'_>, m: &n::Module, info: &n::valid::ModuleInfo) -> Result<()> {
-    let problem = |span, name, why| source.issue("admission", span, name, why);
+pub(super) fn check(
+    source: &mut Source<'_>,
+    m: &n::Module,
+    info: &n::valid::ModuleInfo,
+) -> Result<()> {
     if let Some(ep) = m.entry_points.first() {
-        let span = ep
-            .function
-            .body
-            .span_iter()
-            .next()
-            .map_or(n::Span::default(), |(_, s)| *s);
-        let mut issue = problem(
-            span,
+        return Err(source.entry_issue(
+            "admission",
+            n::Span::UNDEFINED,
             &ep.name,
+            ep.stage,
             "remove the entry point and target attributes; AX supplies the stages",
-        );
-        issue.stage = stage_name(ep.stage);
-        return Err(issue);
+        ));
     }
+    let problem = |span, name, why| source.issue("admission", span, name, why);
     for (h, _) in m.global_variables.iter() {
         let span = m.global_variables.get_span(h);
         if source.owned(span) {

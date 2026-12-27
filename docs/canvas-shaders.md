@@ -44,7 +44,7 @@ Use local values, math, helpers, branches and bounded loops. A supported loop ha
 
 ## Read a failure
 
-Use `ax-devkit validate PROJECT --json` and inspect `errors[].shader`. For a refused ROM, inspect `shader` in the Console report. `manifest_sha256` identifies the manifest and `shader` names the asset. When parsing stops before a function can be identified, the report gives `stage = "module"` and `entry = "unknown"`. Lines and columns start at 1. DevKit maps a verbatim source string to its TOML file. A ROM holds only the decoded string, so `#source` counts within that string. Escaped strings can use this form too.
+Use `ax-devkit validate PROJECT --json` and inspect `errors[].shader`. For a refused ROM, inspect `shader` in the Console report. `manifest_sha256` identifies the manifest and `shader` names the asset. When parsing stops before a function can be identified, the report gives `stage = "module"` and `entry = "unknown"`. Lines and columns start at 1. If no location is available, the report uses `#module` and omits the line and column. DevKit maps a verbatim source string to its TOML file. A ROM holds only the decoded string, so `#source` counts within that string. Escaped strings can use this form too.
 
 | Phase | What to check |
 | --- | --- |
