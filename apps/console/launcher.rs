@@ -585,6 +585,7 @@ impl<'a> Launcher<'a> {
                         progress.view(&lobby)?;
                     }
                     lobby.set("save", self.library.is_some())?;
+                    lobby.set("roomProgress", self.progress.is_some())?;
                     lobby.set("libraryWarning", self.library_warning)?;
                     lobby.set("managing", self.managing)?;
                     lobby.set("checking", self.checks.is_some())?;
@@ -1034,7 +1035,7 @@ impl<'a> Launcher<'a> {
     ) {
         let Pending {
             round,
-            mut progress,
+            progress,
             profile,
             _charge,
         } = self.pending.take().unwrap();
@@ -1048,9 +1049,6 @@ impl<'a> Launcher<'a> {
         let digest = *round.digest();
         let player = self.peer_player(controls, &round, progress.as_ref());
         let (confirmed, result) = super::direct::window(events, self.budgets, wire, round, player);
-        if let Some(progress) = &mut progress {
-            self.library_warning = progress.finish().or(self.library_warning);
-        }
         let (message, lines) = match result {
             Ok(lines) => ("", lines),
             Err(e)
@@ -1071,7 +1069,7 @@ impl<'a> Launcher<'a> {
                 (message, Vec::new())
             }
         };
-        self.played(confirmed.is_some());
+        self.played(confirmed.is_some(), progress);
         self.back(message);
         if !retry {
             self.cancel(message);

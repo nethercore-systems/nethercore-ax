@@ -116,9 +116,9 @@ Scripted runs and previews leave local profiles alone. An `.axr` recording inclu
 
 Open the ROM in Console and choose **Play locally**. P1 starts with profile 1, P2 with profile 2, and so on. To change seats, open **Local progress**, choose a player, then **Change profile or swap players**. Console remembers the assignments for this build. Changing a controller or name leaves progress alone. **Restore default assignments** puts the profiles back in order.
 
-For a quick test, [export Pickup](first-duel.md#3-move-the-rom-and-replay-the-late-release), win a round and press F5. The score resets and the winner keeps a mark below it. Return to setup, swap profiles and play again. The mark should follow the winner. Only the game can request a save or clear during play. F5 and return finish pending writes. Explicit test sessions, previews and replay leave local saves alone.
+For a quick test, [export Pickup](first-duel.md#3-move-the-rom-and-replay-the-late-release), win a round and press F5. The score resets and the winner keeps a mark below it. Return to setup, swap profiles and play again. The mark should follow the winner. Only the game can request a save or clear during play. F5 and return finish pending writes. Playing a custom session locally, running a preview or watching a replay leaves local saves alone.
 
-**Play with friends** shares each local player’s entire save for this game with everyone in the room. Only accept invites from people you trust. **Play once** skips adding the game to your library. It still loads and saves progress.
+**Play with friends** in the standalone Console shares each local player’s entire save for this game with everyone in the room, even when the host uses custom match settings. Only accept invites from people you trust. **Play once** skips adding the game to your library. It still loads and saves progress.
 
 Console assigns your local profiles to your seats in ascending order. If your seats are P2 and P4, they use the first and second profiles in your local order. A friend can take P1 on another PC without touching either profile. After a correction, only confirmed requests reach the owning PC. Rejoining starts a fresh match with the latest saved progress.
 

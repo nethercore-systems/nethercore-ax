@@ -353,7 +353,7 @@ impl Lobby {
 }
 
 impl<'a> Launcher<'a> {
-    pub(super) fn played(&mut self, confirmed: bool) {
+    pub(super) fn played(&mut self, confirmed: bool, progress: Option<Progress>) {
         if let Some(game) = self.lobby.offering.take()
             && confirmed
         {
@@ -362,6 +362,11 @@ impl<'a> Launcher<'a> {
                 self.remember_selection(Some(game.bytes()));
             }
             self.lobby.last = Some(game);
+        }
+        // Remembering a cartridge can replace the library message. Always
+        // show a failed save, including one detected during the final flush.
+        if let Some(mut progress) = progress {
+            self.library_warning = progress.finish().or(self.library_warning);
         }
     }
 
@@ -1025,12 +1030,19 @@ fn invite_again_after_decline_and_file_replacement() {
                     .unwrap();
                 std::fs::write(&copy.path, b"partial").unwrap();
                 std::fs::write(&path, b"re-exporting").unwrap();
-                host.played(true);
+                host.played(true, None);
                 assert!(std::fs::read(&copy.path).unwrap() == build.bytes());
                 assert_eq!(host.lobby.storage.usage().peak, host_peak);
                 std::fs::write(&path, build.bytes()).unwrap();
+            } else if !again {
+                // Saving failed while the library can still remember the game.
+                let mut failed = Progress::open(None);
+                failed.launch(1);
+                let warning = *failed.warning.get().unwrap();
+                host.played(true, Some(failed));
+                assert_eq!(host.library_warning, Some(warning));
             } else {
-                host.played(true);
+                host.played(true, None);
             }
             kept = offered;
         } else {
