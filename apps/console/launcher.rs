@@ -285,6 +285,7 @@ pub struct Launcher<'a> {
 #[cfg(windows)]
 struct Pending<'a> {
     round: super::direct::Round<'a>,
+    progress: Option<progress::Progress>,
     profile: crate::local::Profile,
     _charge: Option<Reservation<'a>>,
 }
@@ -1033,6 +1034,7 @@ impl<'a> Launcher<'a> {
     ) {
         let Pending {
             round,
+            mut progress,
             profile,
             _charge,
         } = self.pending.take().unwrap();
@@ -1044,8 +1046,11 @@ impl<'a> Launcher<'a> {
             profile,
         };
         let digest = *round.digest();
-        let player = self.peer_player(controls, &round);
+        let player = self.peer_player(controls, &round, progress.as_ref());
         let (confirmed, result) = super::direct::window(events, self.budgets, wire, round, player);
+        if let Some(progress) = &mut progress {
+            self.library_warning = progress.finish().or(self.library_warning);
+        }
         let (message, lines) = match result {
             Ok(lines) => ("", lines),
             Err(e)

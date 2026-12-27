@@ -1,4 +1,4 @@
-//! Standalone local play only. System picks profiles and requests operations.
+//! System picks local profiles for standalone play and private rooms.
 //! Game receives ordered values, never this mapping, path or writer.
 use super::{Cartridge, Result, library};
 use ax_core::{input::MAX_SLOTS, save_slot::LocalSaveBindings};
@@ -214,32 +214,72 @@ impl Progress {
         Ok(message)
     }
 
+    pub(super) fn for_room(&self) -> Self {
+        Self {
+            store: self.store.clone(),
+            order: self.order,
+            mapping_error: self.mapping_error,
+            ..Default::default()
+        }
+    }
+
     pub fn launch(&mut self, slots: usize) -> Vec<Option<Vec<u8>>> {
+        let ids = self.order[..slots]
+            .iter()
+            .map(|&id| Some(usize::from(id - 1)))
+            .collect::<Vec<_>>();
+        self.launch_slots(ids)
+    }
+
+    pub(super) fn launch_room(
+        &mut self,
+        digest: &[u8; 32],
+        owners: &[u8],
+        owner: u8,
+    ) -> ax_core::save_slot::Saves {
+        let build = crate::files::hex(digest);
+        if self.store.as_ref().map(|store| store.build.as_str()) != Some(build.as_str()) {
+            self.select(digest);
+        }
+        let mut local = 0;
+        let ids = owners
+            .iter()
+            .map(|&seat_owner| {
+                if seat_owner != owner {
+                    return None;
+                }
+                let id = self.order[local];
+                local += 1;
+                Some(usize::from(id - 1))
+            })
+            .collect::<Vec<_>>();
+        self.launch_slots(ids)
+    }
+
+    fn launch_slots(&mut self, ids: Vec<Option<usize>>) -> ax_core::save_slot::Saves {
+        let mut values = vec![None; ids.len()];
         self.warning = Default::default();
-        let mut values = vec![None; slots];
-        if let Err(reason) = self.prepare(&mut values) {
+        if let Err(reason) = self.prepare(ids, &mut values) {
             self.warning.set(reason).unwrap();
         }
         values
     }
 
-    fn prepare(&mut self, values: &mut [Option<Vec<u8>>]) -> Result<()> {
+    fn prepare(&mut self, ids: Vec<Option<usize>>, values: &mut [Option<Vec<u8>>]) -> Result<()> {
         // A second window can edit its own assignments. Use the profiles
         // the player saw in this setup, including on F5. Reload their data.
         if let Some(reason) = self.mapping_error {
             return Err(reason);
         }
         let store = self.store.as_ref().ok_or(UNAVAILABLE)?;
-        let ids = self.order[..values.len()]
-            .iter()
-            .map(|&id| Some(usize::from(id - 1)))
-            .collect::<Vec<_>>();
         let mut revisions = vec![None; MAX_SLOTS];
         let bindings =
             LocalSaveBindings::new(values.len(), &ids, revisions.len()).map_err(|_| DAMAGED)?;
         let mut issue = None;
         for (i, value) in values.iter_mut().enumerate() {
-            let id = bindings.local_store(i).unwrap();
+            let Some(id) = bindings.local_store(i) else {
+                continue;
+            };
             match store.read((id + 1) as u8) {
                 Ok(record) => {
                     revisions[id] = record.revision;
@@ -308,4 +348,50 @@ fn progress_worker_drains_in_order_and_rejects_stale_saves() {
     assert_eq!(unavailable.launch(2), [None, None]);
     assert!(unavailable.sink().is_none());
     assert_eq!(unavailable.finish(), Some(UNAVAILABLE));
+}
+
+#[test]
+fn room_launch_maps_sparse_local_profiles_and_ignores_remote_saves() {
+    use ax_core::game::ConfirmedSave;
+    let home = tempfile::tempdir().unwrap();
+    let digest = [0x44; 32];
+    let mut progress = Progress::open(Some(home.path()));
+    progress.select(&digest);
+    let store = progress.store.as_ref().unwrap().clone();
+    let mut order = defaults();
+    order.swap(0, 1);
+    store.write(0, None, Some(&order)).unwrap();
+    store.write(1, None, Some(b"profile one")).unwrap();
+    store.write(2, None, Some(b"profile two")).unwrap();
+    progress.select(&digest);
+    let mut room = progress.for_room();
+    let owners = [0, 1, 0, 1];
+    assert_eq!(
+        room.launch_room(&digest, &owners, 1),
+        [
+            None,
+            Some(b"profile two".to_vec()),
+            None,
+            Some(b"profile one".to_vec()),
+        ]
+    );
+    let sink = room.sink().unwrap();
+    for (slot, bytes) in [
+        (1, Some(vec![10])),
+        (2, Some(vec![20])),
+        (3, Some(vec![30])),
+        (4, None),
+    ] {
+        sink.submit(ConfirmedSave {
+            slot,
+            tick: 1,
+            bytes,
+        });
+    }
+    drop(sink);
+    assert_eq!(room.finish(), None);
+    assert_eq!(store.read(1).unwrap().bytes, None);
+    assert_eq!(store.read(2).unwrap().bytes, Some(vec![20]));
+    assert_eq!(store.read(0).unwrap().bytes, Some(order.to_vec()));
+    assert_eq!(store.read(3).unwrap().bytes, None);
 }

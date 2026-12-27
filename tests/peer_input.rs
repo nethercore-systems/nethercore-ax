@@ -99,8 +99,30 @@ fn agreement_precedes_launch_and_unwinds_refused_setups() {
     assert_eq!(good[75..107], Sha256::digest(RULES)[..]);
     let actions = r#"[["fire","button"],["move","vector"],["brake","scalar"],["look","delta"]]"#;
     assert_eq!(good[107..139], Sha256::digest(actions)[..]);
-    let agreed = r#"[1,"arena",2,[[1,0],[2,1]],[8,9],123,{"goal":5,"time":30}]"#;
+    let agreed = r#"[1,"arena",2,[[1,0],[2,1]],[8,9],123,{"goal":5,"time":30},[null,null]]"#;
     assert_eq!(good[139..], Sha256::digest(agreed)[..]);
+    let saved = |endpoint, values| {
+        let mut game = stage();
+        game.set_starting_saves(values).unwrap();
+        game.bind(SEATS, endpoint, BUILD).unwrap()
+    };
+    let values = vec![Some(vec![]), Some(vec![0, 255])];
+    let player = saved(B, values.clone());
+    let reply = [(B, player.offer())];
+    assert!(local().agree(&reply).is_err());
+    assert!(
+        saved(A, vec![None, values[1].clone()])
+            .agree(&reply)
+            .is_err()
+    );
+    assert!(
+        saved(A, vec![values[1].clone(), values[0].clone()])
+            .agree(&reply)
+            .is_err()
+    );
+    assert!(saved(A, values).agree(&reply).is_ok());
+    assert!(stage().set_starting_saves(vec![None]).is_err());
+    drop(player);
     let live = b.usage(Pool::Resident).live;
     let refuse = |from, bytes: &[u8]| {
         assert!(local().agree(&[(from, bytes)]).is_err());

@@ -7,6 +7,7 @@ use crate::{
     },
     game::{Checkpoint, Context, Delivery, Fault, Game},
     input::{ActionSample, ActionSchema, MAX_SLOTS},
+    save_slot::{self, Saves},
 };
 use ggrs::{Frame, NonBlockingSocket, PlayerType};
 use sha2::{Digest, Sha256};
@@ -47,6 +48,7 @@ pub struct Setup<'a> {
     local: Endpoint,
     schema: ActionSchema,
     offer: [u8; 171],
+    saves: Saves,
 }
 
 fn identity(value: &impl serde::Serialize) -> [u8; 32] {
@@ -122,6 +124,7 @@ pub struct Installation<'a> {
     context: Context,
     digest: [u8; 32],
     schema: ActionSchema,
+    saves: Saves,
 }
 
 impl<'a> Installation<'a> {
@@ -155,6 +158,7 @@ impl<'a> Installation<'a> {
         let context = rom.resolve_params(context).into_owned();
         Ok(Self {
             cart,
+            saves: vec![None; context.teams.len()],
             context,
             schema,
             digest,
@@ -176,6 +180,20 @@ impl<'a> Installation<'a> {
     pub fn slot_count(&self) -> usize {
         self.context.teams.len()
     }
+    /// Bind opaque values in match order before the offer is frozen.
+    pub fn set_starting_saves(&mut self, saves: Saves) -> Result<(), String> {
+        save_slot::check_starting_saves(
+            self.slot_count(),
+            &save_slot::starting_values(&saves),
+            save_slot::VERSION,
+            save_slot::SLOT_BYTES,
+            save_slot::SESSION_BYTES,
+        )
+        .map_err(|error| format!("invalid starting saves: {error:?}"))?;
+        self.saves = saves;
+        Ok(())
+    }
+
     pub fn bind(
         self,
         seats: &'a [(u8, u8)],
@@ -191,6 +209,7 @@ impl<'a> Installation<'a> {
             context,
             digest,
             schema,
+            saves,
         } = self;
         let rom = cart.installed().unwrap();
         // Compare one exact record. No peer-controlled lengths or deserialization.
@@ -202,6 +221,12 @@ impl<'a> Installation<'a> {
         offer[ROM_SHA256].copy_from_slice(&digest);
         offer[75..107].copy_from_slice(&Sha256::digest(rom.source()));
         offer[107..139].copy_from_slice(&identity(&schema.declarations()));
+        // Keep the offer fixed-size even with 16 full saves. A present
+        // empty value has a digest, unlike an absent one.
+        let progress: Vec<Option<[u8; 32]>> = saves
+            .iter()
+            .map(|v| v.as_ref().map(|bytes| Sha256::digest(bytes).into()))
+            .collect();
         offer[139..].copy_from_slice(&identity(&(
             context.version,
             &context.mode,
@@ -210,6 +235,7 @@ impl<'a> Installation<'a> {
             &context.teams,
             context.seed,
             &context.params,
+            progress,
         )));
         Setup {
             cart: Rc::new(cart),
@@ -218,6 +244,7 @@ impl<'a> Installation<'a> {
             local,
             schema,
             offer,
+            saves,
         }
     }
 }
@@ -344,7 +371,9 @@ impl<'a> Peers<'a> {
     /// After Game startup a single presenter may take the media. Packet
     /// agreement, ordinals and retransmission cursors are independent of it.
     pub fn take_media(&mut self) -> Option<(SoundBank<'a>, Artwork)> {
-        Rc::get_mut(&mut self.setup.cart)?.take_media()
+        let media = Rc::get_mut(&mut self.setup.cart)?.take_media()?;
+        self.setup.saves.clear();
+        Some(media)
     }
 
     /// Only the agreed setup can launch. GGRS receives complete remote rows
@@ -373,7 +402,13 @@ impl<'a> Peers<'a> {
             .cart
             .installed()
             .ok_or_else(|| Fault::Host("peer media already taken".into()))?;
-        let mut game = Game::from_rom(rom, &s.context, Delivery::Live)?;
+        let mut game = Game::from_rom_with_saves(
+            rom,
+            &s.context,
+            Delivery::Live,
+            &save_slot::starting_values(&s.saves),
+            None,
+        )?;
         game.trace_inputs()?;
         Ok((game, history))
     }

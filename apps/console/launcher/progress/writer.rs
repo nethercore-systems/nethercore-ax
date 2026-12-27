@@ -3,7 +3,7 @@ use super::{
     Result,
     store::{Revision, Store, UNAVAILABLE},
 };
-use ax_core::{game::ConfirmedSave, save_slot::LocalSaveBindings};
+use ax_core::game::ConfirmedSave;
 use std::{
     sync::{Arc, OnceLock, mpsc},
     thread::{self, JoinHandle},
@@ -13,14 +13,23 @@ pub(crate) type Warning = Arc<OnceLock<&'static str>>;
 
 #[derive(Clone)]
 pub(crate) struct Sink {
-    ready: mpsc::SyncSender<ConfirmedSave>,
+    ready: mpsc::SyncSender<(usize, Option<Vec<u8>>)>,
     warning: Warning,
+    ids: Vec<Option<usize>>,
 }
 
 impl Sink {
     pub(crate) fn submit(&self, effect: ConfirmedSave) {
+        // A remote slot never competes for a place in the local disk queue.
+        let Some(&Some(id)) = effect
+            .slot
+            .checked_sub(1)
+            .and_then(|i| self.ids.get(usize::from(i)))
+        else {
+            return;
+        };
         // Stop after a gap. The worker drains prior requests in order.
-        if self.warning.get().is_none() && self.ready.try_send(effect).is_err() {
+        if self.warning.get().is_none() && self.ready.try_send((id, effect.bytes)).is_err() {
             self.warning
                 .get_or_init(|| "Saving stopped. Disk busy or unavailable.");
         }
@@ -39,21 +48,18 @@ impl Worker {
         mut revisions: Vec<Revision>,
         warning: Warning,
     ) -> Result<Self> {
-        // Room for an entire prediction window of confirmations.
-        let (ready, receive) = mpsc::sync_channel(ids.len() * ax_core::MAX_PREDICTION);
+        let players = ids.iter().flatten().count();
+        // Room for an entire prediction window of local confirmations.
+        let (ready, receive) = mpsc::sync_channel(players * ax_core::MAX_PREDICTION);
         let sink = Sink {
             ready,
             warning: warning.clone(),
+            ids,
         };
         let thread = thread::Builder::new()
             .spawn(move || {
-                // Validated before Game initialization. Only local owners have a store.
-                let bindings = LocalSaveBindings::new(ids.len(), &ids, revisions.len()).unwrap();
-                for effect in receive {
-                    let Some(id) = bindings.local_store(usize::from(effect.slot - 1)) else {
-                        continue;
-                    };
-                    match store.write((id + 1) as u8, revisions[id], effect.bytes.as_deref()) {
+                for (id, bytes) in receive {
+                    match store.write((id + 1) as u8, revisions[id], bytes.as_deref()) {
                         Ok(next) => revisions[id] = next,
                         Err(reason) => {
                             warning.get_or_init(|| reason);

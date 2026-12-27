@@ -11,6 +11,7 @@ use crate::{
 use ax_core::{
     cartridge::budget::{Package, Packages},
     game::Context,
+    save_slot::{SLOT_BYTES, Saves},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -230,6 +231,62 @@ fn agree(stream: &mut impl Read) -> Result<bool> {
     }
 }
 
+// The accepted roster fixes the count and order. A peer sends no slot
+// numbers and cannot replace another owner's value. Zero means absent,
+// one means a present empty save. Reject oversize lengths before allocation.
+fn send_saves(
+    stream: &mut impl Write,
+    owners: &[u8],
+    saves: &[Option<Vec<u8>>],
+    include: impl Fn(u8) -> bool,
+) -> Result<()> {
+    if owners.len() != saves.len() {
+        return Err(invalid());
+    }
+    for (&owner, save) in owners.iter().zip(saves) {
+        if include(owner) {
+            match save {
+                None => send(stream, &0u32.to_le_bytes())?,
+                Some(bytes) if bytes.len() <= SLOT_BYTES => {
+                    stream
+                        .write_all(&(bytes.len() as u32 + 1).to_le_bytes())
+                        .map_err(lan::io_error)?;
+                    send(stream, bytes)?;
+                }
+                _ => return Err(invalid()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_saves(
+    stream: &mut impl Read,
+    owners: &[u8],
+    saves: &mut [Option<Vec<u8>>],
+    include: impl Fn(u8) -> bool,
+) -> Result<()> {
+    if owners.len() != saves.len() {
+        return Err(invalid());
+    }
+    for (&owner, save) in owners.iter().zip(saves) {
+        if include(owner) {
+            let mut header = [0; 4];
+            read(stream, &mut header)?;
+            *save = match (u32::from_le_bytes(header) as usize).checked_sub(1) {
+                None => None,
+                Some(len) if len <= SLOT_BYTES => {
+                    let mut bytes = vec![0; len];
+                    read(stream, &mut bytes)?;
+                    Some(bytes)
+                }
+                _ => return Err(invalid()),
+            };
+        }
+    }
+    Ok(())
+}
+
 // Two columns of eight seats fit the ready screen, including player numbers.
 // Only the host assigns seats. Each peer supplies names in local seat order.
 pub(crate) const NAME_BYTES: usize = 16;
@@ -393,6 +450,7 @@ impl Host {
         game: Game,
         stop: &Stop,
         names: &[String],
+        local_saves: Option<Saves>,
         mut joined: impl FnMut(usize),
     ) -> Result<Wire> {
         let remotes = usize::from(*game.owners.iter().max().unwrap());
@@ -500,7 +558,17 @@ impl Host {
             }
         }
 
+        // Collect complete saves only after everyone accepted the game.
+        // Use the same admission connection for mesh and forwarded rooms.
+        let mut saves = local_saves.unwrap_or_else(|| vec![None; offer.owners.len()]);
+        for (id, _, stream) in &mut guests {
+            read_saves(stream, &offer.owners, &mut saves, |owner| owner == *id)?;
+        }
+        for (id, _, stream) in &mut guests {
+            send_saves(stream, &offer.owners, &saves, |owner| owner != *id)?;
+        }
         let mut wire = pair(guests, &offer, stop)?;
+        wire.saves = Some(saves);
         wire.roster = players;
         Ok(wire)
     }
@@ -518,7 +586,7 @@ impl Invite {
         requested: u8,
         stop: &Stop,
         approve: impl FnOnce(&Preview, &dyn Fn() -> Result<()>) -> Result<Option<Approval>>,
-        admit: impl FnOnce(Preview, Package) -> Result<T>,
+        admit: impl FnOnce(Preview, Package) -> Result<(T, Option<Saves>)>,
     ) -> Result<(Wire, T)> {
         let build = Build::current()?;
         let mut link = self.join(stop)?;
@@ -615,7 +683,10 @@ impl Invite {
         };
         let peers = preview.peers.clone();
         let owners = preview.owners.clone();
-        let accepted = admit(preview, rom)?;
+        let (accepted, local_saves) = admit(preview, rom)?;
+        let mut saves = local_saves.unwrap_or_else(|| vec![None; owners.len()]);
+        send_saves(&mut link, &owners, &saves, |id| id == owner)?;
+        read_saves(&mut link, &owners, &mut saves, |id| id != owner)?;
         let route = plan(&peers, here)?;
         send(&mut link, &[u8::from(route.is_some())])?;
         if let Some((_, ports)) = &route {
@@ -632,6 +703,7 @@ impl Invite {
             send(&mut link, &[u8::from(direct.is_some())])?;
             if agree(&mut link)? {
                 let mut wire = direct.ok_or_else(invalid)?;
+                wire.saves = Some(saves);
                 wire.roster = players;
                 return Ok((wire, accepted));
             }
@@ -644,9 +716,32 @@ impl Invite {
             u64::from_le_bytes(session),
             vec![play(link)?],
         );
+        wire.saves = Some(saves);
         wire.roster = players;
         Ok((wire, accepted))
     }
+}
+
+#[test]
+fn saves_follow_the_roster_and_refuse_oversized_lengths_before_reading() {
+    let owners = [0, 1, 0, 1];
+    let mut saves = vec![None, Some(vec![2]), None, Some(vec![])];
+    let mut stream = Vec::new();
+    send_saves(&mut stream, &owners, &saves, |id| id == 1).unwrap();
+    let mut input = &stream[..];
+    read_saves(&mut input, &owners, &mut saves, |id| id == 0).unwrap();
+    assert_eq!(
+        saves,
+        [Some(vec![2]), Some(vec![2]), Some(vec![]), Some(vec![])]
+    );
+    assert!(input.is_empty());
+    let mut oversized = &((SLOT_BYTES + 2) as u32).to_le_bytes()[..];
+    assert_eq!(
+        read_saves(&mut oversized, &owners, &mut saves, |_| true)
+            .unwrap_err()
+            .reason,
+        invalid().reason,
+    );
 }
 
 #[test]
@@ -708,8 +803,15 @@ fn changed_offer_stops_before_pairing_and_allows_retry() {
         let bound = listener.take().unwrap_or_else(|| host.reopen().unwrap());
         let stop = Stop::default();
         thread::scope(|scope| {
-            let serve =
-                scope.spawn(|| host.share(bound, candidate, &stop, &["Rook".into()], |_| {}));
+            let rook = (!reuse).then(|| vec![0xA5; SLOT_BYTES]);
+            let nix = Some(if reuse {
+                vec![]
+            } else {
+                vec![0x5A; SLOT_BYTES]
+            });
+            let local = Some(vec![rook.clone(), None]);
+            let serve = scope
+                .spawn(|| host.share(bound, candidate, &stop, &["Rook".into()], local, |_| {}));
             let local = crate::Budgets::new(32 << 20);
             let storage = Packages::default();
             let received = invite.receive(
@@ -726,7 +828,7 @@ fn changed_offer_stops_before_pairing_and_allows_retry() {
                         names: vec!["Nix 2".into()],
                     }))
                 },
-                |p, bytes| p.admit(&local, &bytes),
+                |p, bytes| Ok((p.admit(&local, &bytes)?, Some(vec![None, nix.clone()]))),
             );
             assert_eq!(storage.usage().live, 0);
             assert!(storage.usage().peak > 0);
@@ -742,6 +844,8 @@ fn changed_offer_stops_before_pairing_and_allows_retry() {
                 let mut guest = received.unwrap().0;
                 assert_eq!(host.roster, ["Rook", "Nix 2"]);
                 assert_eq!(guest.roster, host.roster);
+                assert_eq!(host.saves, Some(vec![rook, nix]));
+                assert_eq!(guest.saves, host.saves);
                 // Even after a valid transfer, different Ready digests must
                 // stop both ends before the game starts. Reuse then succeeds.
                 let ready = scope.spawn(move || host.ready([1; 32]));

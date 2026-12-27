@@ -1685,7 +1685,7 @@ fn retry_before_publication() {
         click(&mut menu, start, None);
         assert!(menu.waiting && menu.pending.is_some() && (menu.owner != 0) == invited);
         let round = &menu.pending.as_ref().unwrap().round;
-        let player = menu.peer_player(Default::default(), round);
+        let player = menu.peer_player(Default::default(), round, None);
         assert!(player.live.menu.is_none());
         assert_eq!(player.live.rom, Some(menu.digest));
         assert!(budgets.usage(Pool::Temporary).live > 0 && menu.inspection.is_none());

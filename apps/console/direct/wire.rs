@@ -63,6 +63,7 @@ pub struct Wire {
     links: Links,
     // Ephemeral labels for the invited ready screen, outside the match context.
     pub(crate) roster: Vec<String>,
+    pub(crate) saves: Option<ax_core::save_slot::Saves>,
     pub local: Endpoint,
     pub slot: u8,
     sent: usize,
@@ -281,6 +282,7 @@ impl Wire {
         Self {
             links,
             roster: Vec::new(),
+            saves: None,
             local,
             slot,
             sent: 0,

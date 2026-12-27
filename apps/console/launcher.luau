@@ -530,7 +530,9 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     end
     local bottom = rows.bottom or 270
     if message ~= '' and #report == 0 then line(nil, message, bottom-45) end
-    if room.libraryWarning then
+    if room.mode == 'host' or room.mode == 'review' then
+        line(nil, "Everyone gets your full saves for this game.", bottom-24)
+    elseif room.libraryWarning then
         line(nil, room.libraryWarning, bottom-24)
     elseif room.checking and not selected and not room.mode and not state.remove then
         line(nil, 'Checking saved games...  You can choose one now.', bottom-24)

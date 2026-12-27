@@ -1,7 +1,7 @@
 //! The same trusted System VM and binding editor stay available during play.
 //! Only a launcher handoff brings a profile. Explicit CLI runs remain isolated.
 use super::{Bindings, Controls, Guide, Launcher, Library};
-use crate::{Failure, Result, local::Seats, video::Player};
+use crate::{Failure, Result, launcher::progress::Progress, local::Seats, video::Player};
 use ax_core::{
     cartridge::{
         Artwork,
@@ -35,33 +35,35 @@ pub(crate) struct Playing {
 
 impl Launcher<'_> {
     pub(crate) fn local_player(&self) -> Player<'_> {
-        let mut player = self.player(self.local_controls(), self.digest, false);
-        if self.preset.is_some()
-            && let Some(progress) = &self.progress
-        {
-            player.progress = progress.sink();
-            player.live.menu.as_mut().unwrap().warning = Some(progress.warning.clone());
-        }
-        player
+        let progress = self.preset.as_ref().and(self.progress.as_ref());
+        self.player(self.local_controls(), self.digest, false, progress)
     }
 
     pub(in crate::launcher) fn peer_player<'a>(
         &self,
         controls: Controls<'a>,
         round: &crate::direct::Round<'_>,
+        progress: Option<&Progress>,
     ) -> Player<'a> {
         // A recording has a cartridge identity but no live binding editor.
         if round.live_layout().is_none() {
             Player::new(controls, &self.video, *round.digest())
         } else {
-            self.player(controls, *round.digest(), true)
+            self.player(controls, *round.digest(), true, progress)
         }
     }
 
-    fn player<'a>(&self, controls: Controls<'a>, digest: [u8; 32], online: bool) -> Player<'a> {
+    fn player<'a>(
+        &self,
+        controls: Controls<'a>,
+        digest: [u8; 32],
+        online: bool,
+        progress: Option<&Progress>,
+    ) -> Player<'a> {
         let mut player = Player::new(controls, &self.video, digest);
+        player.progress = progress.and_then(Progress::sink);
         player.live.menu = Some(Box::new(Playing {
-            warning: None,
+            warning: progress.map(|p| p.warning.clone()),
             vm: self.vm.clone(),
             handler: self.handler.clone(),
             bindings: Bindings {
@@ -370,7 +372,7 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     std::fs::remove_file(path).unwrap();
     app.back("");
     let mut panel = app
-        .player(Controls::default(), digest, true)
+        .player(Controls::default(), digest, true, None)
         .live
         .menu
         .unwrap();
@@ -459,7 +461,7 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     let mut next = Launcher::new(&budgets).unwrap();
     next.open_library(root);
     let mut other = next
-        .player(Controls::default(), [2; 32], false)
+        .player(Controls::default(), [2; 32], false, None)
         .live
         .menu
         .unwrap();

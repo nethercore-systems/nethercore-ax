@@ -1,6 +1,6 @@
 //! Native services for the bundled launcher. Only the System UI can request
 //! clipboard access or network I/O. No socket or credential enters Luau.
-use super::{Cartridge, Launcher, Result, file, peer_message};
+use super::{Cartridge, Launcher, Result, file, peer_message, progress::Progress};
 use crate::{
     Failure,
     direct::{
@@ -72,14 +72,19 @@ pub(super) struct Lobby {
     pub(super) redraw: bool,
 }
 
-// The event thread owns the installation and its budget. The worker holds
-// only socket state, immutable host data and a single bounded transfer.
+// The event thread owns the installation and its budget. The room worker
+// loads local profiles and exchanges only the admitted cartridge's saves.
+struct Joined {
+    wire: Wire,
+    progress: Option<Progress>,
+}
+
 enum Notice {
     Joined(usize),
     Review(Box<Preview>, bool),
     Admit(Box<Preview>, Arc<Package>),
     Saved(Option<Cartridge>),
-    Done(crate::Result<Box<Wire>>),
+    Done(crate::Result<Box<Joined>>),
 }
 
 enum Reply {
@@ -100,7 +105,7 @@ impl Drop for Task {
 }
 impl Task {
     fn start(
-        work: impl FnOnce(&Stop, &Sender<Notice>, Receiver<Reply>) -> crate::Result<Wire>
+        work: impl FnOnce(&Stop, &Sender<Notice>, Receiver<Reply>) -> crate::Result<Joined>
         + Send
         + 'static,
     ) -> Result<Self> {
@@ -487,10 +492,15 @@ impl<'a> Launcher<'a> {
         let copy = game.clone();
         let serving = host.clone();
         let names = l.names.clone();
+        let mut progress = self.progress.as_ref().map(Progress::for_room);
         l.task = Some(Task::start(move |stop, tx, _| {
-            serving.share(listener, copy, stop, &names, |n| {
+            let values = progress
+                .as_mut()
+                .map(|p| p.launch_room(&copy.digest, &copy.owners, 0));
+            let wire = serving.share(listener, copy, stop, &names, values, |n| {
                 let _ = tx.send(Notice::Joined(n));
-            })
+            })?;
+            Ok(Joined { wire, progress })
         })?);
         l.host = Some(host);
         l.offering = Some(game);
@@ -504,6 +514,7 @@ impl<'a> Launcher<'a> {
         let invite = self.lobby.guest.clone().ok_or(PASTE)?;
         let storage = self.lobby.storage.clone();
         let library = self.library.clone();
+        let mut progress = self.progress.as_ref().map(Progress::for_room);
         self.lobby.task = Some(Task::start(move |stop, tx, rx| {
             let (wire, ()) = invite.receive(
                 &storage,
@@ -535,6 +546,8 @@ impl<'a> Launcher<'a> {
                     let rom = Arc::new(rom);
                     let digest = p.digest;
                     let label = p.title.clone();
+                    let owners = p.owners.clone();
+                    let owner = p.owner;
                     if tx
                         .send(Notice::Admit(Box::new(p), Arc::clone(&rom)))
                         .is_ok()
@@ -543,13 +556,16 @@ impl<'a> Launcher<'a> {
                         if save && let Some(lib) = &library {
                             let _ = tx.send(Notice::Saved(lib.save(digest, label, &rom)));
                         }
-                        Ok(())
+                        let values = progress
+                            .as_mut()
+                            .map(|p| p.launch_room(&digest, &owners, owner));
+                        Ok(((), values))
                     } else {
                         Err(Failure::input("peer_admission", "rom"))
                     }
                 },
             )?;
-            Ok(wire)
+            Ok(Joined { wire, progress })
         })?);
         self.lobby.page = Page::Connecting;
         self.waiting = true;
@@ -612,11 +628,12 @@ impl<'a> Launcher<'a> {
                 }
             }
             Notice::Done(Err(e)) => self.end_offer(message(&e)),
-            Notice::Done(Ok(wire)) => {
+            Notice::Done(Ok(joined)) => {
                 self.waiting = false;
                 self.lobby.task = None;
                 self.lobby.page = Page::Closed;
-                self.connection = Some(*wire);
+                self.pending.as_mut()?.progress = joined.progress;
+                self.connection = Some(joined.wire);
                 return Some(true);
             }
         }
@@ -811,7 +828,9 @@ fn invite_again_after_decline_and_file_replacement() {
     let mut guest = Launcher::new(&guest_budget).unwrap();
     let host_home = tempfile::tempdir().unwrap();
     host.open_library(host_home.path());
+    host.progress = Some(Progress::open(Some(host_home.path())));
     guest.open_library(dir.path());
+    guest.progress = Some(Progress::open(Some(dir.path())));
     let mut code = None;
     let mut first = None;
     let mut kept = 0;
@@ -827,6 +846,20 @@ fn invite_again_after_decline_and_file_replacement() {
         std::fs::write(&path, build.bytes()).unwrap();
         if first.is_none() {
             host.select(path.clone()).unwrap();
+            // Both players bring their first local profile, even with the
+            // host in seat two and the guest joining without a library copy.
+            let saved_game = host.digest;
+            for (menu, value) in [(&mut host, b"14"), (&mut guest, b"12")] {
+                let p = menu.progress.as_mut().unwrap();
+                p.select(&saved_game);
+                assert_eq!(p.launch(1), [None]);
+                p.sink().unwrap().submit(ax_core::game::ConfirmedSave {
+                    slot: 1,
+                    tick: 0,
+                    bytes: Some(value.to_vec()),
+                });
+                assert_eq!(p.finish(), None);
+            }
             // Preferences can precede a download. Only the guest customized
             // the original ROM, with no saved game or selection on joining.
             let mut earlier = Launcher::new(&guest_budget).unwrap();
@@ -875,6 +908,7 @@ fn invite_again_after_decline_and_file_replacement() {
         click(&mut host, 300., 117.); // Same network
         assert!(matches!(host.lobby.page, Page::Host));
         assert!(host.shows("Share as   export"));
+        assert!(host.shows("Everyone gets your full saves"));
         while host.lobby.addresses[0] != IpAddr::V4(Ipv4Addr::LOCALHOST) {
             click(&mut host, 32., 58.);
         }
@@ -899,6 +933,7 @@ fn invite_again_after_decline_and_file_replacement() {
             unreachable!()
         };
         assert!(guest.pending.is_none() && guest.connection.is_none());
+        assert!(guest.shows("Everyone gets your full saves"));
         assert_eq!(p.owner, 1);
         assert_eq!(p.owners, if yes { [1, 0] } else { [0, 1] });
         assert_eq!(p.bytes, offered);
@@ -962,7 +997,16 @@ fn invite_again_after_decline_and_file_replacement() {
             assert_eq!(m.connection.is_some(), yes, "{}", m.message);
             assert_eq!(m.pending.is_some(), yes);
             if yes {
-                assert_eq!(m.connection.as_ref().unwrap().roster, ["Rae", "Sky Pilot"]);
+                let wire = m.connection.as_ref().unwrap();
+                assert_eq!(wire.roster, ["Rae", "Sky Pilot"]);
+                let expected = if Some(digest) == first {
+                    vec![Some(b"12".to_vec()), Some(b"14".to_vec())]
+                } else {
+                    vec![None, None]
+                };
+                assert_eq!(wire.saves.as_ref(), Some(&expected));
+                let pending = m.pending.as_ref().unwrap();
+                assert!(pending.progress.as_ref().unwrap().sink().is_some());
                 m.cancel("");
             } else {
                 click(m, 32., 208.);
@@ -1001,6 +1045,7 @@ fn invite_again_after_decline_and_file_replacement() {
         // or playing it once must never put B in the library.
         guest = Launcher::new(&guest_budget).unwrap();
         guest.open_library(dir.path());
+        guest.progress = Some(Progress::open(Some(dir.path())));
         assert_eq!(guest.recent.len(), 1);
         assert_eq!(guest.recent[0].digest, first.unwrap());
         assert_eq!(guest.recent[0].label, "export");

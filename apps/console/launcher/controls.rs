@@ -168,6 +168,7 @@ impl<'a> Launcher<'a> {
         };
         Ok(super::Pending {
             round,
+            progress: None,
             profile,
             _charge: charge,
         })

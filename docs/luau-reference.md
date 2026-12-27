@@ -234,7 +234,7 @@ Read `ax.session().starting_saves[slot]` in `init()`. Each one-based slot has a 
 
 - Call either function only in `update()` for a valid player. The last request for that slot on that tick wins. AX discards wrong predictions and publishes only confirmed changes. Leaving a game never creates a request.
 - Version and validate your own bytes. Allow up to 65,536 bytes per slot, including your version. Binary zero is fine. Encode at milestones instead of on every tick. For frequent byte conversion you can prepare a table of `string.format("%c", i)` for 0 through 255 at module load.
-- Every player’s starting bytes are visible to the game. Keep personal data out. [Standalone local play on Windows](console.md#local-progress-on-windows) loads and stores progress. Load [test saves](console.md#testing-with-saves) in a project or replay without writing any profiles. Online play currently starts empty.
+- Every player’s starting bytes are visible to the game. Keep personal data out. The [Windows launcher](console.md#local-progress-on-windows) loads and stores progress. In a private room, all peers get every participating player’s full save for this cartridge. Only the owning Console writes that slot after confirmation. Load [test saves](console.md#testing-with-saves) in a project or replay without writing any profiles.
 
 For a small field, read one byte with `bytes:byte(i)`. To scan many item IDs, read short runs and reuse the returned values. This example counts occupied slots in a bag where zero means empty. Luau clips the last read at the end of the string.
 

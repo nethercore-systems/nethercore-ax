@@ -801,7 +801,7 @@ pub(super) fn execute<'a>(
             },
             |preview, rom| {
                 let installation = preview.admit(budgets, &rom)?;
-                Ok((installation, preview.owners))
+                Ok(((installation, preview.owners), None))
             },
         )?;
         (wire, installation, Some(owners))
@@ -834,7 +834,7 @@ pub(super) fn execute<'a>(
             };
             room::publish(&host.invite)?;
             (
-                host.share(listener, game, &room::Stop::default(), &[], |_| {})?,
+                host.share(listener, game, &room::Stop::default(), &[], None, |_| {})?,
                 installation,
             )
         } else {
@@ -863,7 +863,10 @@ pub(super) fn execute<'a>(
     if let Some(ids) = &owners {
         locals = Some(local_seats(ids, wire.local.peer));
     }
-    run.identity["context_sha256"] = json!(input::context_hash(installation.context(), &[]));
+    run.identity["context_sha256"] = json!(input::context_hash(
+        installation.context(),
+        wire.saves.as_deref().unwrap_or_default()
+    ));
     let samples = if let Some((schema, input, count)) = recording {
         let source = input::script_schema(schema, installation.schema())?;
         let width = locals.as_ref().map_or(1, Vec::len);
@@ -999,7 +1002,7 @@ fn play<'a>(
     #[cfg(windows)] window: Option<Window<'_>>,
 ) -> Result<()> {
     let Round {
-        installation,
+        mut installation,
         owners,
         locals,
         ticks,
@@ -1033,6 +1036,9 @@ fn play<'a>(
     });
     check_seats(&owners, &installation)?;
     let seats: Vec<_> = (1..=count as u8).zip(owners).collect();
+    if let Some(saves) = wire.saves.take() {
+        installation.set_starting_saves(saves).map_err(admission)?;
+    }
     let setup = installation
         .bind(&seats, wire.local, build.local)
         .map_err(admission)?;
@@ -1200,6 +1206,8 @@ fn play<'a>(
         #[cfg(windows)]
         let mut window = window;
         #[cfg(windows)]
+        let progress = window.as_mut().and_then(|w| w.player.progress.take());
+        #[cfg(windows)]
         let counters = window.as_mut().map(|w| {
             let counters = &mut w.player.live.counters;
             counters.connection = Some(Default::default());
@@ -1296,7 +1304,7 @@ fn play<'a>(
             let first = run.last_confirmed.map_or(0, |t| t + 1);
             run.attempts += 1;
             let restores = run.work.restores;
-            let dispatch = game.dispatch_audio(
+            let dispatch = game.dispatch_effects(
                 Duration::MAX,
                 1,
                 |f| {
@@ -1311,6 +1319,14 @@ fn play<'a>(
                     if let Some(output) = sound.as_mut() {
                         output.tick(tick)
                     }
+                },
+                |effect| {
+                    #[cfg(windows)]
+                    if let Some(sink) = &progress {
+                        sink.submit(effect);
+                    }
+                    #[cfg(not(windows))]
+                    let _ = effect;
                 },
             );
             // A restore can succeed before a replayed update faults. Its
