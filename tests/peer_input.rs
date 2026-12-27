@@ -468,9 +468,24 @@ fn arena16_encoded_cost() {
         teams: vec![None; 16],
         ..context()
     };
-    let seats: Vec<_> = (1..=16).map(|i| (i, i % 2)).collect();
-    let (mut a, mut b) = pair(&b, &ctx, &seats);
-    let schema = a.schema().clone();
+    let seats: Vec<_> = (1..=16).map(|slot| (slot, (slot - 1) % 4)).collect();
+    let endpoints = [A, B, C, Endpoint { peer: 3, ..A }];
+    let setups = endpoints.map(|local| Setup::new(&b, rom(), &ctx, &seats, local, BUILD).unwrap());
+    let offers = setups.each_ref().map(|s| s.offer().to_vec());
+    let mut peers: Vec<_> = setups
+        .into_iter()
+        .zip(endpoints)
+        .map(|(setup, local)| {
+            let replies: Vec<_> = endpoints
+                .iter()
+                .zip(&offers)
+                .filter(|(remote, _)| remote.peer != local.peer)
+                .map(|(&remote, offer)| (remote, offer.as_slice()))
+                .collect();
+            setup.agree(&replies).unwrap()
+        })
+        .collect();
+    let schema = peers[0].schema().clone();
     let sample = Sample {
         buttons: DigitalSample {
             held: 1,
@@ -485,16 +500,17 @@ fn arena16_encoded_cost() {
     let mut bytes = 0;
     for tick in 0..1024 {
         for &(slot, owner) in &seats {
-            let (tx, rx, from) = if owner == 0 {
-                (&mut a, &mut b, A)
-            } else {
-                (&mut b, &mut a, B)
-            };
-            let packet = tx.encode(slot, tick, &schema, &[sample]).unwrap();
+            // Count each original packet once, without fan-out.
+            let tx = usize::from(owner);
+            let rx = (tx + 1) % peers.len();
+            let packet = peers[tx].encode(slot, tick, &schema, &[sample]).unwrap();
             assert_eq!(packet.len(), 63);
             bytes += packet.len();
             assert_eq!(
-                rx.receive(from, tick, &packet).unwrap().samples(),
+                peers[rx]
+                    .receive(endpoints[tx], tick, &packet)
+                    .unwrap()
+                    .samples(),
                 &[sample]
             );
         }
