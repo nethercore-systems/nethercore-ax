@@ -1055,10 +1055,12 @@ fn invite_again_after_decline_and_file_replacement() {
     std::fs::rename(good, &moved).unwrap();
     guest.click("1", None);
     assert!(guest.selected.is_none() && guest.shows("rejoin"));
-    guest.select(moved.clone()).unwrap();
+    // Workshop's checked preview can also repair a managed download.
+    guest.select_startup(moved.clone(), false).unwrap();
     guest.start().unwrap();
     guest.back("");
     assert!(!guest.shows("repair"));
+    assert_eq!(guest.recent[0].path, cached);
     guest = Launcher::new(&guest_budget).unwrap();
     guest.open_library(dir.path());
     guest.click("1", None);

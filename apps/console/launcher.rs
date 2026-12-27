@@ -208,11 +208,16 @@ struct Cartridge {
 }
 
 impl Cartridge {
-    fn library_label(&self, games: &[Self], managing: bool) -> String {
+    fn library_label(&self, games: &[Self], managing: bool, preview: bool) -> String {
         let label = self.label.trim();
+        let label = if preview {
+            format!("Preview - {label:.36}")
+        } else {
+            label.to_owned()
+        };
         if managing
             || games.iter().any(|other| {
-                other.digest != self.digest && other.label.trim().eq_ignore_ascii_case(label)
+                other.digest != self.digest && other.label.trim().eq_ignore_ascii_case(&label)
             })
         {
             let build = super::files::hex(&self.digest[..6]);
@@ -222,7 +227,7 @@ impl Cartridge {
                 format!("{label:.28}   Build {build}")
             }
         } else {
-            label.to_owned()
+            label
         }
     }
 }
@@ -592,8 +597,14 @@ impl<'a> Launcher<'a> {
                     event,
                     x,
                     y,
-                    page.map(|p| p.library_label(&self.recent, self.managing))
-                        .collect::<Vec<_>>(),
+                    page.map(|p| {
+                        p.library_label(
+                            &self.recent,
+                            self.managing,
+                            self.staged_rom.as_ref() == Some(&p.path),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
                     self.selected.as_ref().map(|p| p.label.as_str()),
                     self.setup.as_ref().map(|s| &s.1),
                     self.slots(),
@@ -1163,18 +1174,6 @@ impl<'a> Launcher<'a> {
     }
     fn remember_selection(&mut self, _offered: Option<&[u8]>) {
         if let Some(selected) = self.selected.clone() {
-            if self.staged_rom.as_ref() == Some(&selected.path) {
-                // Keep rematches available in this window. A real library
-                // copy with the same identity always keeps its place.
-                if !self
-                    .recent
-                    .iter()
-                    .any(|game| game.digest == selected.digest)
-                {
-                    self.remember(selected);
-                }
-                return;
-            }
             #[cfg(windows)]
             let selected = if let Some(lib) = &self.library {
                 let Ok(saved) = lib.saved_copy(&selected, _offered, &self.recent) else {
@@ -1182,6 +1181,13 @@ impl<'a> Launcher<'a> {
                         Some("Cannot repair saved copy. Check access and retry.");
                     return;
                 };
+                // A preview can repair an existing download. Otherwise
+                // replay the checked stage in this window only, even if a
+                // stale shortcut with the same digest is still being checked.
+                if saved.is_none() && self.staged_rom.as_ref() == Some(&selected.path) {
+                    self.remember(selected);
+                    return;
+                }
                 let item = saved.as_ref().unwrap_or(&selected);
                 self.library_warning = lib
                     .remember(item, &selected.path, &self.recent)

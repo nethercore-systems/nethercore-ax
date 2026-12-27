@@ -507,6 +507,7 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     app.start().unwrap();
     app.back("");
     assert!(open().recent.is_empty());
+    assert!(app.shows("Preview - "));
     app.click("1", None);
     assert_eq!(app.selected.as_ref().unwrap().path, preview);
     app.start().unwrap();
@@ -527,10 +528,23 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     }
     // Reselecting the preview, including the host's confirmed offer,
     // must not displace the last durable path for the same game.
-    app.select(preview).unwrap();
+    app.select(preview.clone()).unwrap();
     app.remember_selection(Some(a.bytes()));
     assert_eq!(app.recent.len(), 1);
-    assert_eq!(app.recent[0].path, duplicate);
+    assert_eq!(open().recent[0].path, duplicate);
+    drop(app);
+
+    // The saved shortcut went stale before the next Workshop launch.
+    // Its pending check must not hide the playable copy after returning.
+    fs::remove_file(&duplicate).unwrap();
+    let mut app = open();
+    app.select_startup(preview.clone(), false).unwrap();
+    inspect_library(&mut app, |app| {
+        app.start().unwrap();
+        app.back("");
+    });
+    app.click("1", None);
+    assert_eq!(app.selected.as_ref().unwrap().path, preview);
     drop(app);
     drop(stage);
     let mut app = open();
