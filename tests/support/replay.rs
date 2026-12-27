@@ -83,6 +83,34 @@ fn playable_pickup_checks_the_seeded_target_even_when_scores_match() {
 }
 
 #[test]
+fn corrected_streaks_replay_without_the_session_file() {
+    let c = Case::with_project(
+        "streaks",
+        PROJECT,
+        include_str!("../../examples/pickup/round.luau"),
+    );
+    let mut session: Value = serde_json::from_str(SESSION).unwrap();
+    session["params"]["spawn_distance"] = json!(1);
+    // Pickup stores the version digit followed by the winner's streak.
+    session["starting_saves"] = json!(["MTQ=", "MTI="]);
+    c.put("session.json", session.to_string());
+    c.put("both.bin", script(b"PPHHRH.R"));
+    let plan = json!({"version":1,"remote":1,"arrivals":[0,1,3,3],
+        "watches":[["streak",1],["streak",2]],
+        "checks":[[0,[4,2]],[1,[4,2]],[2,[0,3]],[3,[0,3]]]});
+    c.put("plan.json", plan.to_string());
+    c.invoke("saved", "4", &format!("{BOTH} --record plan.json"), 0);
+    let run = receipt(&c, "saved");
+    assert_eq!(run["resimulated"], 1);
+    fs::rename(c.cwd.join("saved/run.axr"), c.cwd.join("run.axr")).unwrap();
+    fs::remove_file(c.cwd.join("session.json")).unwrap();
+    let again = replay(&c, "diskless", "--inspect initial --watch streak.1", 0);
+    assert_eq!(again["inspection"]["value"], 4);
+    assert_eq!(again["result"], run["result"]);
+    assert_eq!(again["identity"], run["identity"]);
+}
+
+#[test]
 fn scheduled_pickup() {
     let mut c = Case::new("scheduled");
     let mut plan = json!({"version":1,"watches":[["x",1],["x",2],["score",1],["score",2]],

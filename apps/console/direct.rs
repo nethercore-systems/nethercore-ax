@@ -863,7 +863,7 @@ pub(super) fn execute<'a>(
     if let Some(ids) = &owners {
         locals = Some(local_seats(ids, wire.local.peer));
     }
-    run.identity["context_sha256"] = json!(input::context_hash(installation.context()));
+    run.identity["context_sha256"] = json!(input::context_hash(installation.context(), &[]));
     let samples = if let Some((schema, input, count)) = recording {
         let source = input::script_schema(schema, installation.schema())?;
         let width = locals.as_ref().map_or(1, Vec::len);

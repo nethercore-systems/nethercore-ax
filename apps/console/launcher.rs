@@ -1155,11 +1155,8 @@ impl<'a> Launcher<'a> {
             && let Some(progress) = &mut self.progress
         {
             let values = progress.launch(context.teams.len());
-            let starts = values
-                .iter()
-                .map(|v| v.as_deref().map(|b| (ax_core::save_slot::VERSION, b)))
-                .collect::<Vec<_>>();
-            Game::from_rom_with_saves(rom, context, Delivery::Live, &starts)
+            let starts = ax_core::save_slot::starting_values(&values);
+            Game::from_rom_with_saves(rom, context, Delivery::Live, &starts, None)
         } else {
             launch()
         };

@@ -5,6 +5,16 @@ pub const VERSION: u32 = 1;
 pub const SLOT_BYTES: usize = 64 << 10;
 pub const SESSION_BYTES: usize = crate::input::MAX_SLOTS * SLOT_BYTES;
 
+/// One value per seat, in match order. No profile or storage identity crosses the boundary.
+pub type Saves = Vec<Option<Vec<u8>>>;
+
+pub fn starting_values(saves: &[Option<Vec<u8>>]) -> Vec<Option<(u32, &[u8])>> {
+    saves
+        .iter()
+        .map(|value| value.as_deref().map(|bytes| (VERSION, bytes)))
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionError {
     SlotCount,

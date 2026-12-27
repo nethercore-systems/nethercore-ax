@@ -83,16 +83,19 @@ fn exists(root: &Path, name: &str) -> bool {
 }
 
 fn session(root: &Path) -> Result<ax_core::game::Context> {
-    let data = input(root, "session.json", launch::JSON_LIMIT)?;
+    let data = input(root, "session.json", launch::SESSION_LIMIT)?;
     let launch::Object(session): launch::Object<launch::Session> = serde_json::from_slice(&data)?;
-    session.into_context().map_err(|error| {
-        format!(
-            "{}: {}",
-            error.field,
-            error.detail.as_deref().unwrap_or("invalid roster")
-        )
-        .into()
-    })
+    session
+        .into_start(data.len())
+        .map(|(context, _)| context)
+        .map_err(|error| {
+            format!(
+                "{}: {}",
+                error.field,
+                error.detail.as_deref().unwrap_or("invalid roster")
+            )
+            .into()
+        })
 }
 
 pub fn run(root: &Path, analyzer: Option<&Path>, json: bool, out: &mut impl Write) -> Result<()> {

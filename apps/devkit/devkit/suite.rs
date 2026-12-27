@@ -525,7 +525,7 @@ pub fn open(
         schema,
         spec,
         plans,
-        session: session(project, &build, launch::JSON_LIMIT)?,
+        session: session(project, &build, limits.input_bytes)?,
         build,
         sources,
         root,
@@ -604,7 +604,7 @@ impl Tests {
         if size != self.spec.0 as u64 || format!("{actual:x}") != self.spec.1 {
             return Err(Error::Stage("tests.json changed. Reload tests.".into()));
         }
-        if session(&self.root, &self.build, launch::JSON_LIMIT)? != self.session {
+        if session(&self.root, &self.build, self.limit.input_bytes)? != self.session {
             return Err(Error::Stage("session.json changed. Reload tests.".into()));
         }
         Ok(())
@@ -962,14 +962,17 @@ pub fn execute(
         run.summary.push_str(&format!("warning {warning}\n"));
     }
 
-    let session = serde_json::from_slice::<Value>(&tests.session).unwrap_or_default();
-    let seed = session["seed"].as_u64();
+    // Keep only the fields used by the runner. The staged session, including
+    // any starting saves, goes through Console admission for each case.
+    let session = serde_json::from_slice::<Object<launch::Session>>(&tests.session)
+        .ok()
+        .map(|Object(s)| (s.seed, u64::from(s.player_count)));
     for (index, Object(case)) in suite.scenarios.iter().enumerate() {
         let output = |e| Error::Output(case.name.clone(), e);
         if selected.is_some_and(|s| s != case.name) {
             continue;
         }
-        if let Some(slots) = session["player_count"].as_u64() {
+        if let Some((_, slots)) = session {
             case.check_players(slots)?;
         }
         let start_case = run.files.len();
@@ -1200,7 +1203,7 @@ pub fn execute(
                 && id["player_sha256"] == console
                 && id["inputs_sha256"] == hash(bytes)
                 && id["expect_sha256"] == hash(&expected)
-                && seed.is_some_and(|n| id["seed"] == n)
+                && session.is_some_and(|(seed, _)| id["seed"] == seed)
                 && case
                     .expect
                     .as_ref()

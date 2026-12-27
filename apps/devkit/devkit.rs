@@ -263,9 +263,9 @@ impl<'a> Job<'a> {
         // Workshop previews and exports use the same source grants.
         let (candidate, limit) = if let Some(grant) = workshop {
             let (candidate, _) = Inputs::compile(project, grant).map_err(Error::Build)?;
-            (candidate, grant.input_bytes.min(launch::JSON_LIMIT))
+            (candidate, grant.input_bytes)
         } else {
-            (build(project).map_err(Error::Build)?, launch::JSON_LIMIT)
+            (build(project).map_err(Error::Build)?, usize::MAX)
         };
         let bytes = session(project, &candidate, limit)?;
         Self::stage_session(dir, &bytes)?;
@@ -334,7 +334,7 @@ fn session(dir: &Path, build: &Build, cap: usize) -> Result<Vec<u8>, Error> {
         return Ok(serde_json::to_vec(&launch::Session::from(build.preview()))
             .expect("a declared layout serializes as a session"));
     }
-    input(dir, "session.json", cap)
+    input(dir, "session.json", cap.min(launch::SESSION_LIMIT))
 }
 
 // Only the logical name may reach Workshop, never the host directory.

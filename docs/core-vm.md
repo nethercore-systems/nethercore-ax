@@ -172,7 +172,7 @@ CI sets `AX_PICKUP_TRACE=pickup-races.trace` for `tools/console_check.py` and co
 
 The immovable arena includes the VM stack, globals, closure cells, tables (including the cyclic transform graph), engine RNG, allocator headers and GC state. The host seed and a retained instance identity must match before bytes are copied back. Capture happens with an empty host-call stack, first after `init`; restore does not call the cart. There is no separate mutable host simulation state in this fixture. It only compiles the bundled source: no borrowed `mlua` handles, host userdata, JIT, jobs, presentation, collision index or external resources are restored. The pointer-bearing image is neither a file nor a network format. The normal metered Game/Editor host is unchanged.
 
-The `matrix` and `bursts` options retain the [fixed two-player workload](../fixtures/duel/duel.luau) for raw arena measurements at capacities from 1 to 16 MiB. Its ordered loadout check covers the host experiment in #169. Scripted sessions still use null starting saves. [Standalone Console](console.md#local-progress-on-windows) binds profiles before Game initialization.
+The `matrix` and `bursts` options retain the [fixed two-player workload](../fixtures/duel/duel.luau) for raw arena measurements at capacities from 1 to 16 MiB. Its ordered loadout check covers the host experiment in #169. Scripted sessions and recordings can supply [one starting value per player](console.md#testing-with-saves). [Standalone Console](console.md#local-progress-on-windows) binds profiles before Game initialization.
 
 ## Benchmarks and regressions
 

@@ -8,7 +8,7 @@ mod session;
 pub use ax_core::INPUT_DELAY;
 use ax_core::scheduler::{RUN_TIMEOUT, TICK_HZ};
 use serde::Deserialize;
-pub use session::Session;
+pub use session::{SESSION_LIMIT, Session};
 use sha2::{Digest, Sha256};
 use std::{ffi::OsString, fs, io, io::Write, path::Path, time::Duration};
 

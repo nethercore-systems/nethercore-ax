@@ -239,7 +239,7 @@ party = [[16]]
         .each_ref()
         .map(|bytes| Some((VERSION, bytes.as_slice())));
     let launch = |values: &[Option<(u32, &[u8])>], delivery| {
-        Game::from_rom_with_saves(rom, &context, delivery, values)
+        Game::from_rom_with_saves(rom, &context, delivery, values, None)
     };
     assert!(matches!(
         launch(&starts[..15], Delivery::Live),

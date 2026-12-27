@@ -497,6 +497,7 @@ impl Game {
         context: &Context,
         delivery: Delivery,
         starts: &[Option<(u32, &[u8])>],
+        diagnostics: Option<Diagnostics>,
     ) -> Result<Self, Fault> {
         save_slot::check_starting_saves(
             context.teams.len(),
@@ -506,7 +507,7 @@ impl Game {
             save_slot::SESSION_BYTES,
         )
         .map_err(|e| Fault::Invalid(format!("invalid starting saves: {e:?}")))?;
-        Self::open(rom, context, delivery, None, starts)
+        Self::open(rom, context, delivery, diagnostics, starts)
     }
 
     fn open(

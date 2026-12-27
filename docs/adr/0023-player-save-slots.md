@@ -10,4 +10,6 @@ Every peer simulates identical staged changes. Rollback discards speculative cha
 
 Standalone Windows play binds a numbered local profile to the exact ROM digest. Carrying progress to another build requires the player to select and confirm the copy. Each replacement checks the displayed or loaded revision under a lock, including clears. A failed write leaves the previous record intact. The game never observes storage status.
 
-[Local setup and recovery](../console.md#local-progress-on-windows) cover #225. [Multi-host admission and replay](https://github.com/nethercore-systems/nethercore-ax/issues/163) remain open. Current online and recorded sessions start empty and never write profiles.
+[Local setup and recovery](../console.md#local-progress-on-windows) cover #225. [Scripted sessions and recordings](../console.md#testing-with-saves) carry the full ordered starting bytes and never access local profiles.
+
+[Owner clarification on #163](https://github.com/nethercore-systems/nethercore-ax/issues/163#issuecomment-8114064362) calls for sharing each player's entire save for the current cartridge with the room. AX has no character picker or inventory schema. Multi-host admission and persistence remain open. Current online sessions start empty and never write profiles.

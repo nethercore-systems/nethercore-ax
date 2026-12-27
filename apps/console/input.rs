@@ -3,6 +3,7 @@ use ax_core::{
     Sample,
     game::Context,
     input::{Action, ActionKind, ActionSchema},
+    save_slot::Saves,
 };
 use serde::{Deserialize, de};
 
@@ -45,7 +46,23 @@ pub fn session_bytes(bytes: &[u8]) -> Result<Context> {
 }
 
 pub(super) fn checked_session(s: Session) -> Result<Context> {
-    s.into_context().map_err(|error| Failure {
+    // Plain room settings and invitations cannot supply another player's data.
+    if s.starting_saves.iter().any(Option::is_some) {
+        return Err(
+            Failure::input("invalid_roster", "session.starting_saves").detail(
+                "Use null saves in room settings. Test saves belong in a scripted run.".into(),
+            ),
+        );
+    }
+    checked_start(s, 0).map(|(context, _)| context)
+}
+
+pub fn game_start(bytes: &[u8]) -> Result<(Context, Saves)> {
+    checked_start(parse(bytes, "session")?, bytes.len())
+}
+
+fn checked_start(s: Session, bytes: usize) -> Result<(Context, Saves)> {
+    s.into_start(bytes).map_err(|error| Failure {
         detail: error.detail,
         ..Failure::input("invalid_roster", error.field)
     })
@@ -53,8 +70,47 @@ pub(super) fn checked_session(s: Session) -> Result<Context> {
 
 // The original session bytes remain part of the replay. Compare the resolved
 // settings only after the cartridge has supplied any omitted parameters.
-pub fn context_hash(resolved: &Context) -> String {
-    files::hash(&serde_json::to_vec(&Session::from(resolved)).unwrap())
+pub fn context_hash(resolved: &Context, saves: &[Option<Vec<u8>>]) -> String {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut session = Session::from(resolved);
+    for (slot, value) in session.starting_saves.iter_mut().zip(saves) {
+        *slot = value.as_ref().map(|bytes| STANDARD.encode(bytes));
+    }
+    files::hash(&serde_json::to_vec(&session).unwrap())
+}
+
+#[test]
+fn player_saves_have_independent_allowances() {
+    use ax_core::save_slot::SLOT_BYTES;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut setup: serde_json::Value =
+        serde_json::from_str(include_str!("../../examples/pickup/session.json")).unwrap();
+    let encoded = |n| STANDARD.encode(vec![255; n]);
+    for bad in [
+        encoded(SLOT_BYTES + 1),
+        encoded(SLOT_BYTES + 2),
+        "MTR=".into(),
+    ] {
+        setup["starting_saves"] = serde_json::json!([bad, null]);
+        let error = game_start(&serde_json::to_vec(&setup).unwrap())
+            .err()
+            .unwrap();
+        assert_eq!(error.field, "session.starting_saves");
+    }
+    setup["starting_saves"] = serde_json::json!(["", null]);
+    let data = serde_json::to_vec(&setup).unwrap();
+    assert_eq!(game_start(&data).unwrap().1, [Some(vec![]), None]);
+    assert!(session_bytes(&data).is_err());
+
+    setup["starting_saves"] = serde_json::json!([encoded(SLOT_BYTES), null]);
+    let mut data = serde_json::to_vec(&setup).unwrap();
+    data.resize(JSON_LIMIT + encoded(SLOT_BYTES).len(), b' ');
+    assert_eq!(
+        game_start(&data).unwrap().1[0].as_ref().unwrap().len(),
+        SLOT_BYTES
+    );
+    data.push(b' ');
+    assert!(game_start(&data).is_err());
 }
 
 // Require named JSON fields. A derived struct also accepts a positional array.

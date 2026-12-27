@@ -428,14 +428,14 @@ impl<'a> Run<'a> {
         if *mode == "draw" {
             self.identity["required"] = json!(["cpu_game", "draw_rects"]);
         }
-        let context = match &recording {
-            Some(rec) => input::session_bytes(rec.session())?,
+        let (context, saves) = match &recording {
+            Some(rec) => input::game_start(rec.session())?,
             None => {
-                let bytes = files::bytes(session, "session", input::JSON_LIMIT)?;
+                let bytes = files::bytes(session, "session", launch::SESSION_LIMIT)?;
                 if *mode == "run" {
                     self.identity["session_file_sha256"] = json!(files::hash(&bytes));
                 }
-                input::session_bytes(&bytes)?
+                input::game_start(&bytes)?
             }
         };
         self.identity["effective"] = self.identity["required"].clone();
@@ -466,7 +466,7 @@ impl<'a> Run<'a> {
         })?;
         let rom = slot.installed().unwrap();
         let context = rom.resolve_params(&context);
-        self.identity["context_sha256"] = json!(input::context_hash(&context));
+        self.identity["context_sha256"] = json!(input::context_hash(&context, &saves));
         let cart = rom
             .actions()
             .map_err(|_| Failure::host("read_failed", "actions"))?
@@ -591,12 +591,14 @@ impl<'a> Run<'a> {
         } else {
             None
         };
-        let mut game = Game::from_rom_with_diagnostics(
+        let mut game = Game::from_rom_with_saves(
             rom,
             &context,
             delivery,
+            &ax_core::save_slot::starting_values(&saves),
             Some(self.diagnostics.clone()),
         )?;
+        drop(saves);
         self.initialized = true;
         if run || playback {
             game.trace_inputs()?;
@@ -1242,7 +1244,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
             "rom_bytes": MAX_PACKAGED_BYTES, "compiler_input_bytes": Game::COMPILER_INPUT,
             "compiler_process_bytes": Game::COMPILER_BYTES, "compiler_cpu_seconds": Game::COMPILER_SECONDS,
             "compiler_timeout_seconds": Game::COMPILER_TIMEOUT.as_secs(), "compiler_reply_bytes": Game::COMPILER_REPLY,
-            "json_bytes_each": input::JSON_LIMIT, "report_bytes": files::REPORT_LIMIT, "timeout_seconds": TIMEOUT.as_secs()}),
+            "json_bytes_each": input::JSON_LIMIT, "session_bytes_with_saves": launch::SESSION_LIMIT, "report_bytes": files::REPORT_LIMIT, "timeout_seconds": TIMEOUT.as_secs()}),
         ..Default::default()
     };
     let mut result = if *_output == launch::DEVKIT_OUT && args == ["open", "game.axrom"] {

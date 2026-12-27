@@ -1,10 +1,20 @@
 //! The same start data travels through preview, script, invitation and replay.
-use ax_core::game::Context;
+use ax_core::{
+    game::Context,
+    input::MAX_SLOTS,
+    save_slot::{SLOT_BYTES, Saves},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{
     Deserialize, Serialize,
     de::{self, MapAccess, Visitor},
 };
 use std::{collections::BTreeMap, fmt};
+
+// The read ceiling includes the maximum Base64 expansion. Only actual
+// payload characters are exempt from the usual setup budget below.
+const ENCODED_SLOT: usize = base64::encoded_len(SLOT_BYTES, true).unwrap();
+pub const SESSION_LIMIT: usize = super::JSON_LIMIT + MAX_SLOTS * ENCODED_SLOT;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -17,7 +27,8 @@ pub struct Session {
     pub seed: u16,
     #[serde(deserialize_with = "params")]
     pub params: BTreeMap<String, i32>,
-    pub starting_saves: Vec<()>,
+    #[serde(deserialize_with = "saves")]
+    pub starting_saves: Vec<Option<String>>,
 }
 
 pub struct RosterError {
@@ -26,10 +37,10 @@ pub struct RosterError {
 }
 
 impl Session {
-    pub fn into_context(self) -> Result<Context, RosterError> {
+    pub fn into_start(self, document_bytes: usize) -> Result<(Context, Saves), RosterError> {
         let n = usize::from(self.player_count);
         let invalid = |field, detail| RosterError { field, detail };
-        if !(1..=ax_core::input::MAX_SLOTS).contains(&n) {
+        if !(1..=MAX_SLOTS).contains(&n) {
             return Err(invalid("session.player_count", None));
         }
         if self.teams.len() != n {
@@ -45,7 +56,7 @@ impl Session {
             return Err(invalid(
                 "session.starting_saves",
                 Some(format!(
-                    "Supply one null save per seat. Expected {n}, got {}.",
+                    "Supply one save per seat (null if absent). Expected {n}, got {}.",
                     self.starting_saves.len()
                 )),
             ));
@@ -53,13 +64,36 @@ impl Session {
         if self.slots.iter().copied().ne(1..=self.player_count) {
             return Err(invalid("session.slots", None));
         }
-        Ok(Context {
-            version: self.version,
-            mode: self.mode,
-            teams: self.teams,
-            seed: self.seed,
-            params: self.params,
-        })
+        let payload: usize = self.starting_saves.iter().flatten().map(String::len).sum();
+        if document_bytes > super::JSON_LIMIT + payload {
+            return Err(invalid(
+                "session",
+                Some("Setup exceeds 16 KiB excluding save data.".into()),
+            ));
+        }
+        let mut values = Vec::with_capacity(n);
+        for (i, value) in self.starting_saves.into_iter().enumerate() {
+            let bytes = value.as_deref().map(decode).transpose().map_err(|_| {
+                invalid(
+                    "session.starting_saves",
+                    Some(format!(
+                        "Seat {} needs null or standard padded Base64 for up to 64 KiB.",
+                        i + 1
+                    )),
+                )
+            })?;
+            values.push(bytes);
+        }
+        Ok((
+            Context {
+                version: self.version,
+                mode: self.mode,
+                teams: self.teams,
+                seed: self.seed,
+                params: self.params,
+            },
+            values,
+        ))
     }
 }
 
@@ -74,9 +108,41 @@ impl From<&Context> for Session {
             teams: context.teams.clone(),
             seed: context.seed,
             params: context.params.clone(),
-            starting_saves: vec![(); context.teams.len()],
+            starting_saves: vec![None; context.teams.len()],
         }
     }
+}
+
+fn decode(text: &str) -> Result<Vec<u8>, ()> {
+    // Three decoded sizes can share an encoded length. Check the size
+    // without padding before allocating, then require canonical Base64.
+    if text.len() > ENCODED_SLOT || text.trim_end_matches('=').len() * 3 / 4 > SLOT_BYTES {
+        return Err(());
+    }
+    STANDARD.decode(text).map_err(|_| ())
+}
+
+// A large document can hold many tiny nulls. Stop at the roster boundary
+// instead of building a Vec of String-sized slots for all of them.
+fn saves<'de, D: de::Deserializer<'de>>(d: D) -> Result<Vec<Option<String>>, D::Error> {
+    struct Slots;
+    impl<'de> Visitor<'de> for Slots {
+        type Value = Vec<Option<String>>;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("one save per player")
+        }
+        fn visit_seq<S: de::SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+            let mut values = Vec::new();
+            while let Some(value) = seq.next_element()? {
+                if values.len() == MAX_SLOTS {
+                    return Err(de::Error::custom("too many player saves"));
+                }
+                values.push(value);
+            }
+            Ok(values)
+        }
+    }
+    d.deserialize_seq(Slots)
 }
 
 // Serde's default map accepts duplicate keys with last-write-wins semantics.

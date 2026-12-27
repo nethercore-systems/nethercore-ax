@@ -138,8 +138,8 @@ use crate::launch::frames::boundary;
 fn invalid() -> Failure {
     Failure::input("invalid_recording", "replay")
 }
-fn text(name: &str, field: &'static str) -> Result<String> {
-    String::from_utf8(files::bytes(name, field, input::JSON_LIMIT)?)
+fn text(name: &str, field: &'static str, cap: usize) -> Result<String> {
+    String::from_utf8(files::bytes(name, field, cap)?)
         .map_err(|_| Failure::input("invalid_json", field))
 }
 
@@ -193,7 +193,7 @@ impl Recording {
             || !h.result.is_null() && h.result["tick"].as_u64().is_none_or(|t| t >= n as u64)
             || !valid_work(&h.work, h.ticks)
             || !(1..=SCRIPT_TICKS).contains(&h.ticks)
-            || h.session.len() > input::JSON_LIMIT
+            || h.session.len() > launch::SESSION_LIMIT
             || h.schema.len() > input::JSON_LIMIT
             || h.expect
                 .as_ref()
@@ -255,9 +255,11 @@ impl Recording {
             version: 1,
             ticks,
             paced,
-            session: text(session, "session")?,
-            schema: text(schema, "input_schema")?,
-            expect: expect.map(|n| text(n, "expect")).transpose()?,
+            session: text(session, "session", launch::SESSION_LIMIT)?,
+            schema: text(schema, "input_schema", input::JSON_LIMIT)?,
+            expect: expect
+                .map(|n| text(n, "expect", input::JSON_LIMIT))
+                .transpose()?,
             plan: input::parse(
                 &files::bytes(plan, "schedule", launch::REPLAY_PLAN_BYTES)?,
                 "schedule",
