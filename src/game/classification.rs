@@ -265,12 +265,23 @@ fn decision(profile: &str, path: &str) -> Value {
             "protected call diagnostics",
             "src/host.rs; src/game/authority.luau; document.rs",
         ),
-        "select" | "math" | "math.isfinite" | "math.floor" | "buffer" if profile == "Texture" => (
-            "supported",
+        "math.pow" if profile == "Texture" => (
+            "modified",
             "texture",
-            "fixed work in a disposable texture invocation",
-            "src/cartridge/generation/guest.rs",
+            "use the same deterministic scalar power as Game",
+            "src/host/scalar.rs",
         ),
+        "select" | "type" | "math" | "math.isfinite" | "math.floor" | "math.sqrt" | "math.lerp"
+        | "buffer"
+            if profile == "Texture" =>
+        {
+            (
+                "supported",
+                "texture",
+                "fixed work in a disposable texture invocation",
+                "src/cartridge/generation/guest.rs",
+            )
+        }
         "buffer.writeu8" | "buffer.writeu32" if profile == "Texture" => (
             "modified",
             "texture",

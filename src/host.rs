@@ -1,3 +1,5 @@
+pub(crate) mod scalar;
+
 use mlua::{Error, Function, Lua, Result, StdLib, Table, VmState, chunk::ChunkMode, ffi};
 use std::{
     cell::Cell,

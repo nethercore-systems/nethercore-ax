@@ -393,3 +393,129 @@ fn pure_samples() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn paint_samples() -> Result<()> {
+    HostVm::new(HEAP, 50_000, FIXTURE_WATCHDOG)?.run(|lua| {
+        let env = generation::test_environment(lua)?;
+        let module = |name| lua.load(link(name)).set_environment(env.clone()).eval::<mlua::Value>();
+        let args = (module("solid")?, module("blend")?, module("paint")?, module("relief")?);
+        let run = |s: &str| lua.load(format!("local solid, blend, paint, relief = ...\n{s}"))
+            .set_environment(env.clone()).call::<()>(args.clone());
+        run(r#"
+            local mix, step, smooth = blend.mix, blend.step, blend.smooth
+            assert(mix(2,6,0.25)==3 and mix(2,6,-0.5)==2 and mix(2,6,2)==6)
+            assert(step(0,0)==1 and step(0,-1)==0 and step(0,1)==1)
+            assert(smooth(0,1,0.25)==0.15625 and smooth(0,1,0.5)==0.5)
+            assert(smooth(0,1,-1)==0 and smooth(0,1,2)==1)
+            local red, green, blue = solid(1,0,0,0), solid(0,1,0,0.5), solid(0,0,1,1)
+            local a,b,c,d = mix(red,green,0.25)
+            assert(a==0.75 and b==0.25 and c==0 and d==0.125)
+            local ramp = blend.ramp(2,red,4,green,8,blue)
+            local xs = {1,2,2.5,3,4,7,8,10}
+            local colors = {0xff,0xff,0x200089e1,0x4000bcbc,0x8000ff00,0xdfe18900,0xffff0000,0xffff0000}
+            for i=1,8 do assert(paint.color(ramp(xs[i]))==colors[i]) end
+            a,b,c,d = blend.ramp(2,solid(0,0,0,1),6,solid(1,1,1,1))(3)
+            assert(a==0.25 and b==a and c==a and d==1)
+            assert(paint.color(1,0,0,0.5)==0x800000ff and paint.color(0.5,0.5,0.5,1)==0xffbcbcbc)
+            assert(paint.orm(0.25,0.5,0.75)==0xffbf8040)
+            assert(paint.normal(0,0,1)==0xffff8080)
+            local function u(x,y) return x end
+            local function v(x,y) return y end
+            local function mirror(x,y) return 1-x end
+            local function skew(x,y) return (x+2*y)/3 end
+            local function normal(w,h,f,x,y,edge)
+                return paint.normal(relief(w,h,f,1,edge)(x,y))
+            end
+            assert(normal(4,3,u,0,0,"clamp")==0xfff28046 and normal(4,3,u,0,0,"wrap")==0xffda80da)
+            assert(normal(4,3,u,1,0,"clamp")==0xffda8025)
+            assert(normal(4,3,mirror,0,0,"clamp")==0xfff280b9 and normal(4,3,mirror,0,0,"wrap")==0xffda8025)
+            assert(normal(3,4,v,0,0,"clamp")==0xfff24680 and normal(3,4,v,0,0,"wrap")==0xffdada80)
+            assert(normal(1,4,v,0,1,"wrap")==0xffda2580 and normal(1,1,v,0,0,"wrap")==0xffff8080)
+            assert(normal(3,5,skew,1,2,"clamp")==0xffe63b5d)
+            local flat = relief(3,2,function() return 0.25 end,8,"clamp")
+            assert(paint.normal(flat(0,0))==0xffff8080)
+            local nx,ny,nz = paint.direction(relief(4,3,u,1,"wrap")(1,1))
+            assert(nx==-nz and ny==0 and nz>0.70710678118654 and nz<0.70710678118655)
+        "#)?;
+        for case in [
+            "blend.mix(1,solid(0,0,0,1),0.5)", "blend.mix(1,2,0/0)", "blend.mix(-1e308,1e308,0.5)",
+            "blend.mix(solid(1,1,1,1),function() return 1,1,1,1,0 end,0.5)",
+            "blend.mix(function() return 2,0,0,0 end,solid(0,0,0,0),0.5)",
+            "blend.smooth(1,1,0)", "blend.smooth(1,-1,0)", "blend.smooth(-1e308,1e308,0)",
+            "blend.step(0,1/0)", "blend.ramp(0,solid(0,0,0,1),0,solid(1,1,1,1))",
+            "blend.ramp(0,solid(1,1,1,1),1,function() return 1 end)",
+            "paint.color(0,0,0)", "paint.orm(0,1,2)", "paint.normal(0,0,0)",
+            "paint.normal(1e308,1,0)", "paint.normal(0/0,1,0)",
+            "relief(4,2,function() return 2 end,1,'wrap')(1,1)",
+            "relief(4,2,function() return 0 end,1,'clamp')(4,1)",
+            "relief(3,2,solid(0,0,0,1),1,'clamp')(0,0)",
+            "relief(2,2,solid(0,0,0,1),9,'wrap')",
+            "relief(2,2,solid(0,0,0,1),1,'other')",
+        ] {
+            assert!(matches!(run(case), Err(mlua::Error::RuntimeError(_))),"{case}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn plate() -> std::result::Result<(), Failure> {
+    crate::ax_compile_worker();
+    let source = link("plate");
+    let reverse = source
+        .replace("= 0, w - 1 do", "= w - 1, 0, -1 do")
+        .replace("= 0, h - 1 do", "= h - 1, 0, -1 do");
+    assert_ne!(source, reverse);
+    for src in [&source, &reverse] {
+        let pools = Budgets::new(32 << 20);
+        let mut load = Load::new(
+            &pools,
+            Limits {
+                records: 1,
+                work: WORK,
+                heap: HEAP,
+                watchdog: FIXTURE_WATCHDOG,
+            },
+            Default::default(),
+        );
+        let recipe = Recipe {
+            source: src,
+            seed: None,
+            size: [16, 16],
+            params: &[("strength", Param::Number(0.06))],
+            layers: &[Slot::Base, Slot::Orm, Slot::Normal, Slot::Emissive],
+        };
+        let output = load.generate(&[Record {
+            identity: [0; 32],
+            recipe,
+        }])?;
+        // Four texels per rib, heights 0, 25/27, 25/27, 0. At the edge
+        // the normal's red changes sign relative to neutral (128).
+        for i in 0..256 {
+            let (x, y) = (i % 16, i / 16);
+            let rgb = if matches!(x % 4, 1 | 2) { 247 } else { 39 };
+            let glow = if (6..10).contains(&x) && (6..10).contains(&y) {
+                255
+            } else {
+                0
+            };
+            for (slot, rgba) in [
+                (Slot::Base, [rgb, 0, 0, 255]),
+                (Slot::Orm, [255, 128, 64, 255]),
+                (
+                    Slot::Normal,
+                    [if x % 4 < 2 { 76 } else { 179 }, 128, 244, 255],
+                ),
+                (Slot::Emissive, [0, glow, 0, 255]),
+            ] {
+                assert_eq!(
+                    output.layer(0, slot).unwrap()[i * 4..i * 4 + 4],
+                    rgba,
+                    "{x},{y} {slot:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

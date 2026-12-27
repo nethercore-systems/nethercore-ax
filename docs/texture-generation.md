@@ -36,6 +36,29 @@ Use the same [glTF material meanings and defaults](adr/0003-rendering-and-shader
 
 Return **no values**. The host validates the entire declared set before publishing any immutable layer, then destroys the invocation. An omitted write keeps zero. An unknown slot, malformed input, write outside a buffer, extra return, error or exhausted budget discards the candidate. Report material, layer or parameter, module and line when known, and the failing phase. For a limit include contributor, used, request and available allowance. A fresh invocation starts clean. Keep the important part of an error near the start. AX retains up to 200 characters of a generator’s message and releases the compiler and VM storage even while a caller retains the error.
 
+## A painted panel with a glowing indicator
+
+[Plate](../authoring/textures/plate.luau) generates base color, ORM, normals and a separate emissive image. The ribs only vary along U, so it shades one row and copies it. The green light needs just two row patterns. In the [CPU check](../src/cartridge/export/textures.rs), use a 16×16 job with `strength = 0.06` and all four layers. At (7, 6) the RGBA bytes are `270000FF`, `FF8040FF`, `B380F4FF` and `00FF00FF`, respectively. Changing the red paint leaves the green light alone. Give the material a nonzero emissive factor to see the light.
+
+Use the helpers independently in your own texture modules.
+
+```luau
+--@module texture 1
+--@import blend blend
+--@import solid solid
+--@import paint paint
+local fade = blend.ramp(0, solid(1,0,0,0), 1, solid(0,1,0,1))
+return function(u)
+    return paint.color(fade(u))
+end
+```
+
+- [Blend](../authoring/textures/blend.luau) mixes two numbers or two solid colors. Construct the two colors outside your pixel loop and pass them directly to the mixer. `mix(a,b,t)` clamps the weight to [0,1]. `step(edge,x)` includes the edge. `smooth(lo,hi,x)` eases from zero to one with the cubic `t*t*(3-2*t)`. A ramp captures 2–8 strictly increasing position/color pairs and holds the endpoint colors outside their range. Construct it once, then sample in straight linear RGBA.
+- [Paint](../authoring/textures/paint.luau) returns words for `buffer.writeu32`. `color(r,g,b,a)` applies the sRGB transfer to RGB only. Half gray gives byte 188. Half alpha gives 128. `orm(o,r,m)` stores linear occlusion, roughness and metallic in that order. `normal(x,y,z)` normalizes and remaps a tangent vector to [0,1]. Each channel rounds to the nearest byte with ties up.
+- [Relief](../authoring/textures/relief.luau) takes width, height, a single height sample function of (u,v) in [0,1], strength in [0,8] and `"wrap"` or `"clamp"`. Call the result with zero-based texel indices. Pass its three components to `paint.normal` for pixels or `paint.direction` for a unit vector. Subtract the left neighbour from the right and multiply by half the width. Use down minus up and half the height for V. The vector is `(-strength*du, -strength*dv, 1)`. A singleton axis has zero slope. Leave handedness to the mesh tangent frame.
+
+The checks require exact bytes in both traversal orders. The interior unit-slope sample allows absolute error below 1e-14 per normalized component. Use finite numbers and nonzero normals. Overflowing intermediates, mixed shapes, invalid stops and out-of-range channels fail the job before publication.
+
 ## Chipped paint with a reusable noise sample
 
 [Speckle](../authoring/textures/speckle.luau) uses [white](../authoring/textures/white.luau) to decide which cells expose metal. One decision writes both the paint color and the matching roughness and metallic values. Keep the files together. The example uses these settings.
@@ -77,7 +100,7 @@ For Pickup this returns 0.25. To keep the recipe independent of the project, sav
 
 Use the same isolated AX Core call for explicit preview, headless generation, explicit bake and pre-Game load. Only the last runs automatically, once per distinct eligible job before **any** Game code. The game still has `init`, `update` and `draw`. No generation on first draw, resize or rollback. Opening, saving and exporting projects must not run their scripts.
 
-The [texture invocation](../src/cartridge/generation/guest.rs) installs only `assert`, `error`, `select`, `math.floor`, `math.isfinite`, `buffer.create`, `buffer.writeu8`, `buffer.writeu32`, `buffer.fill` and `buffer.copy`. Use nonnegative integer offsets and lengths. Word writes use Luau’s low bits, so filling with −1 writes 255. The [Luau guard](../src/cartridge/generation/call.luau) rejects nonfinite values and numbers outside the native conversion range. The [linked inventory](luau-profiles.md) and [access check](core-vm.md#check-installed-luau-access-340) distinguish available libraries from these grants. Game state, snapshots, RNG, player input, clock, files, network, project tools and dynamic loading are absent.
+The [texture invocation](../src/cartridge/generation/guest.rs) installs only `assert`, `error`, `select`, `type`, `math.floor`, `math.isfinite`, `math.lerp`, `math.sqrt`, the [same deterministic `math.pow` as Game](core-vm.md), `buffer.create`, `buffer.writeu8`, `buffer.writeu32`, `buffer.fill` and `buffer.copy`. Use nonnegative integer offsets and lengths. Word writes use Luau’s low bits, so filling with −1 writes 255. The [Luau guard](../src/cartridge/generation/call.luau) rejects nonfinite values and numbers outside the native conversion range. The [linked inventory](luau-profiles.md) and [access check](core-vm.md#check-installed-luau-access-340) distinguish available libraries from these grants. Game state, snapshots, RNG, player input, clock, files, network, project tools and dynamic loading are absent.
 
 A [load](../src/cartridge/generation.rs) shares one allowance across all requests. Each declaration and its inputs count before deduplication. Equal recipes with the same identity share a single set of output bytes within a batch. Different recipes cannot claim the same identity. AX reserves the candidate’s asset and graphics charges alongside any existing installation. Each distinct call uses the isolated compiler and a fresh, disposable VM. The caller receives the complete immutable batch only after every call succeeds. A rejected replacement leaves the previous one intact.
 

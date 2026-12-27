@@ -161,7 +161,11 @@
       "math",
       "math.floor",
       "math.isfinite",
-      "select"
+      "math.lerp",
+      "math.pow",
+      "math.sqrt",
+      "select",
+      "type"
     ]
   },
   "membership_sha256": "8df65b9b9216a0ab39155650191c8da04a92f1e2b3ba436714224471e08558c1",

@@ -788,7 +788,7 @@ fn texture(policy: &Value) -> Surface {
             let env = generation::test_environment(lua)?;
             let trusted = lua.globals();
             for (group, names) in [
-                ("math", &["floor", "isfinite"][..]),
+                ("math", &["floor", "isfinite", "lerp", "sqrt", "pow"][..]),
                 (
                     "buffer",
                     &["create", "fill", "copy", "writeu8", "writeu32"][..],
@@ -799,14 +799,16 @@ fn texture(policy: &Value) -> Surface {
                 for &key in names {
                     let handle: mlua::Function = guest.raw_get(key)?;
                     let original: mlua::Function = native.raw_get(key)?;
-                    let wrapped = group == "buffer";
+                    let wrapped = group == "buffer" || key == "pow";
                     assert_eq!(handle == original, !wrapped, "{group}.{key}");
                 }
             }
-            assert!(
-                env.raw_get::<mlua::Function>("select")?
-                    == trusted.raw_get::<mlua::Function>("select")?
-            );
+            for name in ["select", "type"] {
+                assert!(
+                    env.raw_get::<mlua::Function>(name)?
+                        == trusted.raw_get::<mlua::Function>(name)?
+                );
+            }
             Ok(env)
         })
         .unwrap();

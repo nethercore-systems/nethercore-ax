@@ -251,11 +251,13 @@ fn environment(
 ) -> mlua::Result<(Table, Function)> {
     lua.load_std_libs(StdLib::BUFFER)?;
     let env = Bindings::Game.environment(lua)?;
+    env.raw_set("type", lua.globals().raw_get::<Function>("type")?)?;
     let math: Table = lua.globals().raw_get("math")?;
     let selected = lua.create_table()?;
-    for name in ["floor", "isfinite"] {
+    for name in ["floor", "isfinite", "lerp", "sqrt"] {
         selected.raw_set(name, math.raw_get::<Function>(name)?)?;
     }
+    selected.raw_set("pow", crate::host::scalar::power(lua)?)?;
     selected.set_readonly(true);
     env.raw_set("math", selected)?;
     let upstream: Table = lua.globals().raw_get("buffer")?;

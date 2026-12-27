@@ -1,7 +1,8 @@
 //! Luau 748's lmathlib.cpp delegates these calls to the host C library.
 //! Even sin(-pi/4) and pow(x, 2) change branches between MSVC and GNU (#342). Keep
 //! Luau's argument checks and stack protocol, but share one scalar libm.
-use super::{State, ffi};
+use mlua::{Function, Lua, ffi};
+type State = *mut ffi::lua_State;
 
 macro_rules! scalar {
     ($name:ident, $($arg:literal),+) => {
@@ -24,8 +25,15 @@ scalar!(atan, 1);
 scalar!(atan2, 1, 2);
 scalar!(pow, 1, 2);
 
-// Only the private Game state, before authority selects and freezes grants.
-pub(super) unsafe fn install(l: State) {
+// Texture programs get only pow from this list. Use the same Luau argument
+// convention and the same deterministic implementation as Game.
+pub(crate) fn power(lua: &Lua) -> mlua::Result<Function> {
+    // SAFETY: pow above takes a live Luau state and returns a single number.
+    unsafe { lua.create_c_function(pow) }
+}
+
+// Install into the private Game state before authority selects its grants.
+pub(crate) unsafe fn install(l: State) {
     unsafe {
         ffi::lua_rawgetfield(l, ffi::LUA_GLOBALSINDEX, c"math".as_ptr());
         for (name, op) in [

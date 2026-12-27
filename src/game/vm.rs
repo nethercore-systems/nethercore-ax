@@ -8,7 +8,6 @@ mod baseline;
 mod diagnostic;
 mod hud;
 mod models;
-mod scalar;
 mod shader;
 
 use super::{
@@ -405,7 +404,7 @@ impl Vm {
                 ffi::lua_pushcfunction(l, open);
                 ffi::lua_call(l, 0, 0);
             }
-            scalar::install(l);
+            crate::host::scalar::install(l);
             load(l, c"authority", &wrapper, 0);
             ffi::lua_call(l, 0, 1);
             push_context(l, context, starts);
