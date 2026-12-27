@@ -7,7 +7,7 @@ use crate::{
 use ax_core::cartridge::budget::{Budgets, Pool, Reservation};
 use ax_graphics::{
     attachment,
-    canvas::{self, Bitmap, Canvas},
+    canvas::{self, Bitmap},
     display::Display,
 };
 use std::{path::PathBuf, process::ExitCode, sync::Arc};
@@ -26,8 +26,9 @@ use winit::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-pub(crate) fn canvas([w, h]: [u32; 2]) -> Canvas {
-    Canvas::new([0, 0, w.max(1), h.max(1)], Some([480, 270]))
+#[cfg(windows)]
+pub(crate) fn canvas([w, h]: [u32; 2]) -> canvas::Canvas {
+    canvas::Canvas::new([0, 0, w.max(1), h.max(1)], Some([480, 270]))
 }
 
 // Windows can report an arrow as a physical keypad key. Both System
