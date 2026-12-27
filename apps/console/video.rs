@@ -10,6 +10,21 @@ use winit::{
     window::{Window, WindowAttributes},
 };
 
+// Keep only the backend instance for this event loop. A new window needs its
+// own surface, adapter selection, device and failure callback.
+pub fn attach(
+    events: &ActiveEventLoop,
+    window: std::sync::Arc<Window>,
+    instance: Option<&w::Instance>,
+) -> Result<(w::Instance, w::Surface<'static>), &'static str> {
+    if let Some(instance) = instance
+        && let Ok(surface) = instance.create_surface(window.clone())
+    {
+        return Ok((instance.clone(), surface));
+    }
+    surface::create(events, window, false)
+}
+
 pub fn play_window(
     events: &ActiveEventLoop,
     attrs: WindowAttributes,
@@ -151,14 +166,18 @@ pub fn label(info: &w::AdapterInfo) -> String {
     format!("{:?}   {}", info.backend, name)
 }
 
-pub fn available(instance: &w::Instance, surface: &w::Surface<'_>) -> Vec<w::Adapter> {
+fn adapters(instance: &w::Instance, surface: &w::Surface<'_>) -> Vec<w::Adapter> {
     let mut devices = pollster::block_on(instance.enumerate_adapters(w::Backends::all()));
+    devices.retain(|a| a.is_surface_supported(surface));
+    devices
+}
+
+fn game_choices(mut devices: Vec<w::Adapter>, surface: &w::Surface<'_>) -> Vec<w::Adapter> {
     // Some Windows drivers list the same physical endpoint twice under
     // one backend. Keep other APIs and genuinely different boards distinct.
     let mut seen = std::collections::BTreeSet::new();
     devices.retain(|a| {
         a.get_info().device_type != w::DeviceType::Cpu
-            && a.is_surface_supported(surface)
             && surface::limits().check_limits(&a.limits())
             && ax_graphics::display::output_format(&surface.get_capabilities(a).formats).is_ok_and(
                 |output| {
@@ -184,7 +203,7 @@ pub fn open(
     choice: &Settings,
     failed: impl Fn() + Send + Sync + Clone + 'static,
 ) -> Result<(w::Adapter, w::Device, w::Queue), &'static str> {
-    let mut devices = available(instance, surface);
+    let mut devices = game_choices(adapters(instance, surface), surface);
     if let Some(preferred) = &choice.preferred
         && let Some(i) = devices
             .iter()
@@ -206,9 +225,35 @@ pub struct Menu {
     pub settings: Settings,
     pub adapters: Vec<(String, String)>,
     pub display: Option<MonitorHandle>,
+    pub instance: Option<w::Instance>,
 }
 
 impl Menu {
+    pub fn open(
+        &mut self,
+        instance: w::Instance,
+        surface: &w::Surface<'_>,
+        failed: impl Fn() + Send + Sync + Clone + 'static,
+    ) -> Result<(w::Adapter, w::Device, w::Queue), &'static str> {
+        let devices = adapters(&instance, surface);
+        // Preserve the platform order for System, including software. Only
+        // the choices for the next game need the stricter format checks.
+        let default = devices.first().cloned();
+        self.adapters = game_choices(devices, surface)
+            .into_iter()
+            .map(|a| {
+                let info = a.get_info();
+                (key(&info), label(&info))
+            })
+            .collect();
+        let output = match default {
+            Some(adapter) => surface::open_adapter(adapter, false, failed),
+            None => surface::device(&instance, Some(surface), false, failed),
+        }?;
+        self.instance = Some(instance);
+        Ok(output)
+    }
+
     pub fn view(&self, room: &mlua::Table) -> mlua::Result<()> {
         let selected = self.settings.preferred.as_ref().map_or(Some(0), |p| {
             self.adapters
@@ -309,6 +354,7 @@ pub struct Live {
     pub settings: Settings,
     pub counters: Counters,
     display: Option<MonitorHandle>,
+    pub instance: Option<w::Instance>,
 }
 
 #[derive(Default)]
@@ -326,6 +372,7 @@ impl<'a> Player<'a> {
             live: Live {
                 settings: menu.settings.clone(),
                 display: menu.display.clone(),
+                instance: menu.instance.clone(),
                 ..Default::default()
             },
         }

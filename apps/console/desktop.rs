@@ -88,26 +88,23 @@ impl<'a> Idle<'a> {
             .with_inner_size(LogicalSize::new(960, 540))
             .with_min_inner_size(LogicalSize::new(480, 270));
         let window = Arc::new(events.create_window(attrs).map_err(|_| "window")?);
-        let (instance, surface) = surface::create(events, window.clone(), false)?;
         #[cfg(windows)]
-        {
-            menu.video.adapters = crate::video::available(&instance, &surface)
-                .into_iter()
-                .map(|a| {
-                    let info = a.get_info();
-                    (crate::video::key(&info), crate::video::label(&info))
-                })
-                .collect();
-        }
+        let result = crate::video::attach(events, window.clone(), menu.video.instance.as_ref());
+        #[cfg(not(windows))]
+        let result = surface::create(events, window.clone(), false);
+        let (instance, surface) = result?;
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let owner = Arc::downgrade(&failed);
-        let (adapter, device, queue) =
-            surface::device(&instance, Some(&surface), false, move || {
-                if let Some(flag) = owner.upgrade() {
-                    flag.store(true, std::sync::atomic::Ordering::Release);
-                    let _ = errors.send_event(());
-                }
-            })?;
+        let notify = move || {
+            if let Some(flag) = owner.upgrade() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+                let _ = errors.send_event(());
+            }
+        };
+        #[cfg(windows)]
+        let (adapter, device, queue) = menu.video.open(instance, &surface, notify)?;
+        #[cfg(not(windows))]
+        let (adapter, device, queue) = surface::device(&instance, Some(&surface), false, notify)?;
         let display = Display::unconfigured(
             &adapter,
             device,
@@ -584,8 +581,13 @@ fn idle_surface() {
         fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
         fn resumed(&mut self, events: &ActiveEventLoop) {
             let host = &mut self.0;
+            let prior = host.menu.video.instance.clone();
             host.resumed(events);
             host.result.unwrap();
+            let active = host.menu.video.instance.as_ref().unwrap();
+            if let Some(prior) = &prior {
+                assert_eq!(prior, active);
+            }
             let mut seen = std::collections::BTreeSet::new();
             for (id, label) in &host.menu.video.adapters {
                 assert!(seen.insert(id), "duplicate graphics choice {label}");
@@ -632,6 +634,7 @@ fn idle_surface() {
             assert!(events.exiting());
             host.exiting(events);
             assert!(window.upgrade().is_none());
+            assert!(host.menu.video.instance.is_some());
             assert_eq!(b.usage(Pool::PlannedGraphics).live, 0);
             assert_eq!(b.usage(Pool::Display).live, 0);
             println!(

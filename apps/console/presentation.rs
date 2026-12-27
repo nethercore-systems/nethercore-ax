@@ -2593,8 +2593,17 @@ impl<'a> Host<'a> {
             self.frames[0].refresh(game, seats, Screen::new(size), self.budgets)?;
             check_mesh(asset, self.frames)?;
         }
-        let (instance, surface) =
-            surface::create(events, window.clone(), self.proof.check).map_err(unsupported)?;
+        #[cfg(windows)]
+        let result = if let Some(live) = &self.live
+            && !self.proof.check
+        {
+            crate::video::attach(events, window.clone(), live.instance.as_ref())
+        } else {
+            surface::create(events, window.clone(), self.proof.check)
+        };
+        #[cfg(not(windows))]
+        let result = surface::create(events, window.clone(), self.proof.check);
+        let (instance, surface) = result.map_err(unsupported)?;
         let target = Target::Standard;
         #[cfg(windows)]
         let target = self.live.take().map_or(target, Target::Live);
