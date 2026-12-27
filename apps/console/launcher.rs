@@ -1188,8 +1188,7 @@ impl<'a> Launcher<'a> {
                 let item = saved.as_ref().unwrap_or(&selected);
                 self.library_warning = lib
                     .remember(item, &selected.path, &self.recent, self.preview.as_ref())
-                    .is_err()
-                    .then_some(library::NOT_SAVED);
+                    .err();
                 if saved.is_some() {
                     self.recent.retain(|p| p.path != selected.path);
                 }

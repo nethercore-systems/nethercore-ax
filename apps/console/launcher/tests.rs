@@ -565,6 +565,24 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     app.select(duplicate.clone()).unwrap();
     app.start().unwrap();
     assert_eq!(open().recent.len(), 2);
+    // A locked old shortcut cannot turn a successful save into a failure.
+    use std::os::windows::fs::OpenOptionsExt;
+    let id = crate::files::hex(&app.preview.as_ref().unwrap().digest);
+    let index = dir
+        .path()
+        .join("Nethercore/AX/Library")
+        .join(format!("{id}.game"));
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(index)
+        .unwrap();
+    app.start().unwrap();
+    assert_eq!(
+        app.library_warning,
+        Some("Game saved. Check older shortcuts.")
+    );
+    drop(lock);
     fs::copy(&rom, &duplicate).unwrap();
     app.select(duplicate.clone()).unwrap();
     app.start().unwrap();

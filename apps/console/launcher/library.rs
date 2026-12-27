@@ -242,18 +242,20 @@ impl Library {
         source: &Path,
         entries: &[Cartridge],
         preview: Option<&Cartridge>,
-    ) -> io::Result<()> {
-        self.record(game)?;
+    ) -> Result<()> {
+        const CHECK_OLDER: &str = "Game saved. Check older shortcuts.";
+        self.record(game).map_err(|_| NOT_SAVED)?;
         // A preview may be showing in place of a shortcut. Recheck that
         // shortcut and any earlier match against the current on-disk path:
         // another Console may have saved the old build elsewhere.
         for old in entries.iter().filter(|p| p.path == source).chain(preview) {
             if old.digest != game.digest
                 && self
-                    .existing(old.digest)?
+                    .existing(old.digest)
+                    .map_err(|_| CHECK_OLDER)?
                     .is_some_and(|current| !current.downloaded && current.path == source)
             {
-                remove(&self.path(&old.digest, "game"))?;
+                remove(&self.path(&old.digest, "game")).map_err(|_| CHECK_OLDER)?;
             }
         }
         Ok(())
