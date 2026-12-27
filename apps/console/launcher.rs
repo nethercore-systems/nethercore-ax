@@ -216,6 +216,8 @@ pub struct Launcher<'a> {
     #[cfg(windows)]
     checks: Option<library::Checks>,
     #[cfg(windows)]
+    first_hidden: Option<usize>,
+    #[cfg(windows)]
     library: Option<library::Library>,
     #[cfg(windows)]
     pub(crate) progress: Option<progress::Progress>,
@@ -274,6 +276,8 @@ impl<'a> Launcher<'a> {
             managing: false,
             #[cfg(windows)]
             checks: None,
+            #[cfg(windows)]
+            first_hidden: None,
             #[cfg(windows)]
             library: None,
             #[cfg(windows)]
@@ -531,13 +535,7 @@ impl<'a> Launcher<'a> {
                 );
                 #[cfg(windows)]
                 {
-                    // A background result may hide a row between pointer down and up.
-                    lobby.set(
-                        "builds",
-                        page.clone()
-                            .map(|c| super::files::hex(&c.digest))
-                            .collect::<Vec<_>>(),
-                    )?;
+                    lobby.set("firstHidden", self.first_hidden)?;
                     self.bindings.view(lua, &lobby, self.rom().map(|r| &**r))?;
                     self.video.view(&lobby)?;
                     if self.owner == 0

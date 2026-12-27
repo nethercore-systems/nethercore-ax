@@ -744,7 +744,29 @@ fn same_named_downloads_are_distinct_across_pages() {
     menu.owner = 0;
     drop(busy);
     menu.open_library(dir.path());
-    inspect_library(&mut menu, |_| {});
+    inspect_library(&mut menu, |menu| {
+        // A pending scan has not changed any games. Crossing either end
+        // of the viewport must preserve focus, including through a resize.
+        menu.dispatch("reset", [-1.; 2]).unwrap();
+        let focus = menu.button("open").unwrap().get::<u32>(6).unwrap();
+        for _ in 0..7 {
+            assert!(!key(menu, "Down"));
+        }
+        assert_eq!(menu.button("7").unwrap().get::<u32>(6).unwrap(), focus);
+        menu.reflow([1920, 1080], 1.);
+        assert!(!key(menu, "blur"));
+        menu.reflow([960, 540], 1.);
+        assert!(!key(menu, "blur"));
+        assert_eq!(menu.button("7").unwrap().get::<u32>(6).unwrap(), focus);
+        for _ in 0..6 {
+            assert!(!key(menu, "Up"));
+        }
+        assert_eq!(menu.button("1").unwrap().get::<u32>(6).unwrap(), focus);
+        assert!(matches!(
+            menu.dispatch("Enter", [-1.; 2]).unwrap().0,
+            Value::Integer(1)
+        ));
+    });
     // The same pixels show another build after a scroll. Resize can
     // also move that target between press and release. Both cancel capture.
     menu.dispatch("reset", [-1.; 2]).unwrap();

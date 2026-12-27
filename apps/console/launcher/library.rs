@@ -376,6 +376,7 @@ impl Launcher<'_> {
                 wake();
             }
         });
+        self.first_hidden = None;
         self.checks = Some(receive);
         if worker.is_err() {
             self.poll_library();
@@ -398,6 +399,15 @@ impl Launcher<'_> {
             Ok(problems) => problems,
         };
         self.checks = None;
+        // The scan can only remove rows from the playable list. Report
+        // the first ordinal that will no longer name the same game.
+        let first_hidden = self
+            .listing()
+            .position(|(_, game)| {
+                game.problem == Some(Problem::Checking) && problems.contains_key(&game.digest)
+            })
+            .map(|index| index + 1);
+        self.first_hidden = first_hidden;
         for game in &mut self.recent {
             // Opening or repairing a file wins over any earlier library scan.
             if game.problem == Some(Problem::Checking) {

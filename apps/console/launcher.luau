@@ -460,20 +460,15 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     else
         -- A library check can move a game or remove the paging controls.
         -- Never apply an in-flight click or Enter to their replacement.
-        local previous = state.checking
         local page = room.visible
-        local builds = {}
-        if previous or room.checking then
-            for i=1,#names do builds[room.first+i] = room.builds[i] end
-        end
-        if previous then
-            local paging = state.focus == 'next_games' or state.focus == 'prev_games'
-            lostFocus = (paging and room.total <= page) or previous[state.focus] ~= builds[state.focus]
-        end
+        local hidden = state.checking and room.firstHidden
+        local paging = state.focus == 'next_games' or state.focus == 'prev_games'
+        lostFocus = (paging and room.total <= page)
+            or (hidden and state.group == 'list' and state.focus and state.focus >= hidden)
         if event ~= 'paint' then
-            state.checking = if room.checking then builds else nil
-            if previous and previous[state.capture] ~= builds[state.capture] then state.capture = nil end
-            if lostFocus or (room.total <= page and (state.focus == 'next_games' or state.focus == 'prev_games')) then
+            state.checking = room.checking
+            if hidden then state.capture = nil end
+            if lostFocus then
                 state.focus, state.group = 'open', nil
                 if event == 'Enter' then return nil end
             end

@@ -24,6 +24,7 @@ pub fn paint(rows: Table, budgets: &Budgets) -> mlua::Result<(Vec<Quad>, Reserva
         let label: LuaString = row.get(5)?;
         let rect = [x, y, w, h];
         let clip = [x, y, x + w, y + h];
+        let ink = row.get::<Option<u32>>("ink")?;
         if let Some(parts) = row.get::<Option<Table>>("parts")? {
             for part in parts.sequence_values::<Table>() {
                 let p = part?;
@@ -34,15 +35,16 @@ pub fn paint(rows: Table, budgets: &Budgets) -> mlua::Result<(Vec<Quad>, Reserva
                     p.get(5)?,
                 );
             }
-        } else {
-            panel(&mut out, rect, clip, row.get(6)?);
+        } else if ink.is_none() {
+            line(&mut out, &label.to_str()?, rect, row.get(6)?);
+            continue;
         }
         let size = if row.get::<Option<i32>>("size")? == Some(16) {
             16
         } else {
             8
         };
-        let ink = row.get::<Option<u32>>("ink")?.unwrap_or(0xe2eeffff);
+        let ink = ink.unwrap_or(0xe2eeffff);
         let detail = row.get::<Option<[u32; 2]>>("detail")?;
         text(&mut out, &label.to_str()?, rect, size, ink, detail);
     }
