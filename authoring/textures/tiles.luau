@@ -1,7 +1,7 @@
 --@module texture 1
 --@import checker sample
 
-local function pack(c)
+local function pack(c: {number}): number
     return c[1] + c[2] * 256 + c[3] * 65536 + c[4] * 16777216
 end
 

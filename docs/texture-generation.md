@@ -101,7 +101,7 @@ Windows x64 release probe, i9-12900K, 512×512 RGBA8, one warm-up and 11 fresh V
 | Implementation | Luau units | Whole call | Copy out | First fitting tested VM heap | Framed source | Framed pixels |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Two scanlines | 11,779 | 2.13 ms | 0.38 ms | 1,536 KiB | 422 B | 885 B |
-| Sampler | 2,359,828 | 108.69 ms | 0.45 ms | 1,600 KiB | 642 B | 885 B |
+| Sampler | 2,359,828 | 108.69 ms | 0.45 ms | 1,600 KiB | 654 B | 885 B |
 | Deck, seed 7 | 1,049,091 | 121.63 ms | 0.48 ms | 1,536 KiB | 726 B | 72,595 B |
 
-The next lower heap tested (64 KiB less) failed each time. Each VM held a 1 MiB output, with one extra 1 MiB host copy before teardown. These bounds exclude compiler scratch and driver allocations. The 5 s watchdog, 8 MiB heap and work allowances in this probe are test inputs. The fast checker gains little ROM space. The floor gains much more but costs real loading time. Measure a complete room before setting limits.
+The sampler timing predates a type annotation on its color parameter. Framed sizes include the annotation. The next lower heap tested (64 KiB less) failed each time. Each VM held a 1 MiB output, with one extra 1 MiB host copy before teardown. These bounds exclude compiler scratch and driver allocations. The 5 s watchdog, 8 MiB heap and work allowances in this probe are test inputs. The fast checker gains little ROM space. The floor gains much more but costs real loading time. Measure a complete room before setting limits.
