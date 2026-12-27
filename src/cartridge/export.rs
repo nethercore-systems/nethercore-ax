@@ -45,6 +45,7 @@ pub use validate::{DeclarationsCheck, ProjectCheck, validate};
 /// Keep the field address separate from the human-readable CLI message.
 #[derive(Debug)]
 pub struct Diagnostic {
+    pub shader: Option<Box<super::shader::ShaderIssue>>,
     pub code: &'static str,
     pub context: Option<&'static str>,
     pub record: Option<String>,
@@ -56,6 +57,7 @@ impl Diagnostic {
     fn new(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             code,
+            shader: None,
             context: None,
             record: None,
             field: None,
@@ -857,6 +859,7 @@ struct Sheet {
 
 fn pack_shaders(
     project: &Path,
+    manifest: &[u8],
     files: &std::collections::BTreeMap<String, String>,
     atlases: &[Sheet],
     limit: usize,
@@ -864,13 +867,25 @@ fn pack_shaders(
     if files.is_empty() {
         return Ok(Vec::new());
     }
-    super::shader::encode(
+    let bytes = super::shader::encode(
         files,
         |path| limited_input(project, path, limit).map_err(|e| e.detail),
         atlases.iter().map(|s| s.id),
         workspace().min(RESIDENT_BYTES),
     )
-    .map_err(|e| Diagnostic::new("shaders", format!("ax.toml [shaders]: {e}")))
+    .map_err(|e| Diagnostic::new("shaders", format!("ax.toml [shaders]: {e}")))?;
+    super::shader::admit(&bytes, manifest, &Budgets::new(workspace())).map_err(|mut error| {
+        if error.phase != "workspace"
+            && let Ok(file) = limited_input(project, &error.file, limit)
+        {
+            error.locate(&file);
+        }
+        Diagnostic {
+            shader: Some(error.clone()),
+            ..Diagnostic::located("shaders", Some(&error.shader), "source", error.to_string())
+        }
+    })?;
+    Ok(bytes)
 }
 
 fn pack_atlases(
@@ -1050,7 +1065,8 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     }
 
     let mut bytes = codec::MAGIC.to_vec();
-    let shader_data = pack_shaders(project, &shaders, &atlases, limit).map_err(|e| e.detail)?;
+    let shader_data =
+        pack_shaders(project, &manifest, &shaders, &atlases, limit).map_err(|e| e.detail)?;
     let envelope: u16 = if !shader_data.is_empty() {
         13
     } else if !fonts.is_empty() {

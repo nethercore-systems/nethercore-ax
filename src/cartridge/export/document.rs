@@ -770,6 +770,7 @@ impl Buffer {
             super::skies::pack(&buffer.root, &buffer.declarations.skies, limit, None)?;
             super::pack_shaders(
                 &buffer.root,
+                &buffer.declarations.manifest,
                 &buffer.declarations.shaders,
                 &buffer.declarations.atlases,
                 sources.input_bytes,

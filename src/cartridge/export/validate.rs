@@ -76,6 +76,15 @@ fn declarations(
             issues.push(issue);
         }
     }
+    if let Err(issue) = super::pack_shaders(
+        root,
+        &data.manifest,
+        &data.shaders,
+        &data.atlases,
+        limits.input_bytes,
+    ) {
+        issues.push(issue);
+    }
     let limit = limits.artwork_bytes;
     for sky in data.skies {
         if let Err(issue) = skies::pack(root, &BTreeMap::from([sky]), limit, None) {

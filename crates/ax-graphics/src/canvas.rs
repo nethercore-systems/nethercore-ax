@@ -4,6 +4,19 @@ use bytemuck::{Pod, Zeroable, cast_slice};
 use std::borrow::Cow;
 use wgpu as w;
 
+/// Use the same pixel-center cut lists for ordinary and programmable draws.
+pub fn append_stages(text: &mut String, vertex: bool, fragment: bool) {
+    text.push('\n');
+    if !vertex {
+        text.push_str("fn canvas_vertex(v: Canvas) -> Canvas { return v; }\n");
+    }
+    if !fragment {
+        text.push_str("fn canvas_fragment(v: Canvas) -> vec4f { return v.color; }\n");
+    }
+    text.push_str(include_str!("canvas/sampling.wgsl"));
+    text.push_str(include_str!("canvas/stages.wgsl"));
+}
+
 /// Frame planning needs just a sprite ID and the extent of the uploaded image.
 #[derive(Clone, Copy)]
 pub struct AtlasInfo {
@@ -152,6 +165,30 @@ impl Canvas {
 
     fn bounds(&self, edges: [i128; 4]) -> [u32; 4] {
         std::array::from_fn(|i| self.edge(i % 2, edges[i], 1))
+    }
+
+    // Invert the unrounded projection at the raster edges. Cutting a
+    // partially visible quad must not stretch its visible UV range.
+    fn local_axis(
+        &self,
+        axis: usize,
+        first: u32,
+        last: u32,
+        start: i128,
+        length: i128,
+    ) -> [u32; 2] {
+        let mut offset = self.origin[axis] + start * self.step;
+        let mut span = length * self.step;
+        let mut d = self.denominator;
+        if let Some((view, target)) = self.raster {
+            let scale = i128::from(target[axis + 2]);
+            offset -= d * i128::from(view[axis]);
+            d *= i128::from(view[axis + 2]);
+            offset = offset * scale + d * i128::from(target[axis]);
+            span *= scale;
+        }
+        [d * i128::from(first) - offset, d * i128::from(last - first)]
+            .map(|n| (n as f32 / span as f32).to_bits())
     }
 
     /// Count the visible rows and columns that need sample indices.
@@ -378,10 +415,38 @@ impl Frame {
 
     pub fn view_with_atlases(
         &mut self,
+        size: [u32; 2],
+        canvas: Canvas,
+        draws: &[Quad],
+        atlases: &[AtlasInfo],
+    ) {
+        self.record(size, canvas, draws, atlases, None);
+    }
+
+    /// Per visible quad: source origin, extent, material offset and the
+    /// inverse projection. Account for these words alongside the cut lists.
+    pub const HOOK_WORDS: usize = 8;
+
+    pub fn view_with_hooks(
+        &mut self,
+        size: [u32; 2],
+        canvas: Canvas,
+        draws: &[Quad],
+        atlases: &[AtlasInfo],
+        words: &[u32],
+    ) {
+        let base = self.texels.len() as u32;
+        self.texels.extend_from_slice(words);
+        self.record(size, canvas, draws, atlases, Some(base));
+    }
+
+    fn record(
+        &mut self,
         [width, height]: [u32; 2],
         canvas: Canvas,
         draws: &[Quad],
         atlases: &[AtlasInfo],
+        material: Option<u32>,
     ) {
         let mut previous_clip = None;
         for q in draws {
@@ -470,10 +535,18 @@ impl Frame {
             let mut rows = [u32::MAX; 4];
             cuts(0, x, w, sw, x0.max(l), x1.min(r), &mut columns);
             cuts(1, y, h, sh, y0.max(t), y1.min(b), &mut rows);
+            let mut source = sx | (sy << 16);
+            if let Some(base) = material {
+                let index = self.texels.len() as u32;
+                let [u, du] = canvas.local_axis(0, x0, x1, x, w);
+                let [v, dv] = canvas.local_axis(1, y0, y1, y, h);
+                self.texels.extend([source, sw, sh, base, u, v, du, dv]);
+                source = index;
+            }
             self.instances.push(Instance {
                 edges: [nx(x0), ny(y0), nx(x1), ny(y1)],
                 columns,
-                source: sx | (sy << 16),
+                source,
                 rows,
                 rgba: q.rgba,
             });
@@ -489,6 +562,7 @@ impl Frame {
 pub struct Bitmap {
     pipeline: w::RenderPipeline,
     textures: Vec<w::BindGroup>,
+    parameters: Option<w::BindGroup>,
 }
 
 impl Bitmap {
@@ -496,12 +570,37 @@ impl Bitmap {
         device: &w::Device,
         format: w::TextureFormat,
         atlases: impl IntoIterator<Item = Atlas<'a>, IntoIter: ExactSizeIterator>,
-        mut write: impl FnMut(&w::Texture, &[u8]) -> Result<(), E>,
+        write: impl FnMut(&w::Texture, &[u8]) -> Result<(), E>,
     ) -> Result<Self, E> {
-        let shader = device.create_shader_module(w::include_wgsl!("canvas.wgsl"));
-        let pipeline = pipeline(
+        let shader = device.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("canvas.wgsl"),
+            source: w::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("canvas.wgsl"),
+                    "\n",
+                    include_str!("canvas/sampling.wgsl")
+                )
+                .into(),
+            ),
+        });
+        Self::with_pipeline(
             device,
-            &shader,
+            Self::pipeline(device, format, &shader),
+            &[],
+            atlases,
+            write,
+        )
+    }
+
+    /// Ordinary and specialized draws share the instance layout, target and blend state.
+    pub fn pipeline(
+        device: &w::Device,
+        format: w::TextureFormat,
+        shader: &w::ShaderModule,
+    ) -> w::RenderPipeline {
+        pipeline(
+            device,
+            shader,
             ("vertex", "fragment"),
             w::ColorTargetState {
                 format,
@@ -514,10 +613,20 @@ impl Bitmap {
                 attributes: &w::vertex_attr_array![0=>Float32x4,1=>Uint32x4,2=>Uint32x4,3=>Uint32],
             })],
             None,
-        );
+        )
+    }
+
+    pub fn with_pipeline<'a, E>(
+        device: &w::Device,
+        pipeline: w::RenderPipeline,
+        bindings: &[(u32, u32)],
+        atlases: impl IntoIterator<Item = Atlas<'a>, IntoIter: ExactSizeIterator>,
+        mut write: impl FnMut(&w::Texture, &[u8]) -> Result<(), E>,
+    ) -> Result<Self, E> {
         let atlases = atlases.into_iter();
         let mut textures = Vec::with_capacity(3 + atlases.len());
-        let mut upload = |size: [u32; 2], pixels: &[u8]| -> Result<(), E> {
+        let mut samples = Vec::with_capacity(bindings.len());
+        let mut upload = |size: [u32; 2], pixels: &[u8]| -> Result<w::TextureView, E> {
             let image = texture(
                 device,
                 size,
@@ -532,15 +641,38 @@ impl Bitmap {
                 0,
                 w::BindingResource::TextureView(&view),
             ));
-            Ok(())
+            Ok(view)
         };
         upload([4, 3], SOLID.as_flattened())?;
         upload([4, 3], FADE.as_flattened())?;
         upload(FONT_SIZE, FONT.as_flattened())?;
         for atlas in atlases {
-            upload(atlas.size, atlas.pixels)?;
+            let view = upload(atlas.size, atlas.pixels)?;
+            for &(binding, id) in bindings {
+                if id == atlas.id {
+                    samples.push((binding, view.clone()));
+                }
+            }
         }
-        Ok(Self { pipeline, textures })
+        let parameters = (!bindings.is_empty()).then(|| {
+            let entries = samples
+                .iter()
+                .map(|(binding, view)| w::BindGroupEntry {
+                    binding: *binding,
+                    resource: w::BindingResource::TextureView(view),
+                })
+                .collect::<Vec<_>>();
+            device.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("AX Canvas texture parameters"),
+                layout: &pipeline.get_bind_group_layout(2),
+                entries: &entries,
+            })
+        });
+        Ok(Self {
+            pipeline,
+            textures,
+            parameters,
+        })
     }
 
     /// One pass after all scene blits. Returns actual instanced draws, not commands received.
@@ -575,6 +707,9 @@ impl Bitmap {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(1, &lookup, &[]);
+        if let Some(group) = &self.parameters {
+            pass.set_bind_group(2, group, &[]);
+        }
         pass.set_vertex_buffer(0, data.slice(cut..));
         let mut start = 0;
         for batch in upload.batches.iter() {

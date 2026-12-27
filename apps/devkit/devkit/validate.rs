@@ -16,6 +16,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Serialize)]
 struct Finding {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shader: Option<Box<ax_core::cartridge::shader::ShaderIssue>>,
     code: String,
     location: String,
     detail: String,
@@ -32,12 +34,22 @@ impl Report {
     fn error(&mut self, code: &str, at: &str, detail: impl ToString) {
         self.errors.push(Finding {
             code: code.into(),
+            shader: None,
             location: at.into(),
             detail: detail.to_string(),
         });
     }
 
     fn project(&mut self, problem: Diagnostic) {
+        if let Some(shader) = problem.shader {
+            self.errors.push(Finding {
+                code: format!("shader.{}", shader.phase),
+                location: shader.location(),
+                detail: problem.detail,
+                shader: Some(shader),
+            });
+            return;
+        }
         let location = match problem.context {
             Some("samples" | "streams" | "trackers") => problem.field.as_deref(),
             Some(context) => Some(context),
@@ -162,6 +174,7 @@ pub fn run(root: &Path, analyzer: Option<&Path>, json: bool, out: &mut impl Writ
             for detail in data.warnings {
                 report.warnings.push(Finding {
                     code: "import".into(),
+                    shader: None,
                     location: "ax.toml".into(),
                     detail,
                 });
@@ -272,6 +285,7 @@ fn analyze(path: &Path, files: Vec<AnalysisFile>, report: &mut Report) -> Result
             }
             let finding = Finding {
                 code: format!("luau.{kind}"),
+                shader: None,
                 location: format!("{}:{row}:{col}", file.name),
                 detail,
             };

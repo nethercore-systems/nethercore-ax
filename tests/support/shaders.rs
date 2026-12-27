@@ -273,3 +273,180 @@ fn invalid_draw_inputs() {
         assert!(game.draw(&[Some(1)]).is_err(), "{line}");
     }
 }
+
+fn definition(source: &str) -> String {
+    DEFINITION.replace("fn pulse(x: f32) -> f32 { return x; }", source)
+}
+
+#[test]
+fn validate_at_export_and_untrusted_load() {
+    let temp = project();
+    let root = temp.path();
+    let file = root.join("pulse.toml");
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    let placeholder = format!("{:256}", "fn pulse() {}");
+    fs::write(&file, definition(&placeholder)).unwrap();
+    let good = export::build(root).unwrap();
+    slot.read_rom(good.bytes(), None).unwrap();
+    let live = b.usage(Pool::Resident).live;
+    for (phase, source) in [
+        ("parse", "fn broken( {"),
+        ("ir", "fn wrong() -> f32 { return; }"),
+        (
+            "admission",
+            "@vertex fn main() -> @builtin(position) vec4f {return vec4f(0);}",
+        ),
+        ("admission", "fn global() -> u32 { return ax_data[0]; }"),
+        ("admission", "override strength: f32 = 1.;"),
+        ("admission", "fn write(i: ptr<function, u32>) {*i=1u;}"),
+        (
+            "admission",
+            "fn spin(n:u32) { for (var i=0u; i<n; i++) {} }",
+        ),
+        (
+            "admission",
+            "fn spin() { var i=0u; let old=i; for (; old<4u; i++) {} }",
+        ),
+        ("admission", "fn spin() { var i=0u; while i < 3u {} }"),
+        (
+            "admission",
+            "fn slope(p:vec2f)->vec2f{return dpdx(p);} fn canvas_vertex(v:Canvas)->Canvas{var o=v; o.uv=slope(o.uv); return o;}",
+        ),
+        (
+            "admission",
+            "@fragment fn other() -> @location(0) vec4f { return vec4f(1.0); }",
+        ),
+        ("admission", "@compute @workgroup_size(1) fn run() {}"),
+        (
+            "admission",
+            "@group(0) @binding(1) var tex: texture_2d<f32>;",
+        ),
+        ("admission", "@group(1) @binding(2) var<uniform> gain: f32;"),
+        (
+            "admission",
+            "@group(1) @binding(2) var<storage,read_write> a: array<f32>; fn put() { a[0]=1.0; }",
+        ),
+        (
+            "admission",
+            "@group(1) @binding(2) var<storage,read_write> a: atomic<u32>; fn add() { atomicAdd(&a,1u); }",
+        ),
+        ("admission", "fn spin() { loop {} }"),
+        (
+            "admission",
+            "fn spin() { for (var i=0u; i<8u; i++) { i=0u; } }",
+        ),
+        ("admission", "fn spin() { for (var i=0u; i<8u; i+=0u) {} }"),
+        (
+            "admission",
+            "fn spin() { for (var i=0u; i<8u; i++) { for (var j=0u; j<2u; j++) { i=0u; } } }",
+        ),
+        (
+            "admission",
+            "fn canvas_fragment(v: Canvas) -> vec4f { discard; }",
+        ),
+        (
+            "admission",
+            "fn canvas_vertex(v: Canvas) -> Canvas { var u = v; u.uv = dpdx(u.uv); return u; }",
+        ),
+        (
+            "admission",
+            "fn canvas_fragment(v: Canvas) -> vec2f { return v.uv; }",
+        ),
+    ] {
+        assert!(source.len() <= placeholder.len());
+        let replacement = format!("{source:256}");
+        fs::write(&file, definition(&replacement)).unwrap();
+        let err = export::build(root).err().expect(source);
+        assert!(
+            err.contains(phase) && err.contains("pulse.toml") && err.contains("canvas"),
+            "{source}: {err}"
+        );
+        let project = export::validate(root, None, false).project.unwrap();
+        let location = project.issues[0].shader.as_ref().unwrap();
+        assert_eq!(location.phase, phase);
+        assert_eq!(location.coordinate_space, "file");
+        assert_eq!(location.line, 5, "{source}");
+        let mut bad = good.bytes().to_vec();
+        let at = frame::script_end(&bad) + 4;
+        frame::edit(&mut bad, at, |raw| {
+            let pos = raw
+                .windows(placeholder.len())
+                .position(|s| s == placeholder.as_bytes())
+                .unwrap();
+            raw[pos..pos + placeholder.len()].copy_from_slice(replacement.as_bytes());
+        });
+        let err = slot.read_rom(&bad[..], None).unwrap_err();
+        assert!(err.to_string().contains(phase), "{source}: {err}");
+        let issue = err.shader_issue().unwrap();
+        assert_eq!(issue.coordinate_space, "source");
+        assert_eq!(issue.line, 1);
+        assert_eq!(issue.column, location.column);
+        assert_eq!(issue.manifest_sha256, location.manifest_sha256);
+        assert_eq!(issue.reason, location.reason);
+        assert_eq!(b.usage(Pool::Resident).live, live);
+        assert_eq!(
+            slot.installed()
+                .unwrap()
+                .shaders()
+                .next()
+                .unwrap()
+                .source
+                .trim(),
+            "fn pulse() {}"
+        );
+        slot.read_rom(good.bytes(), None).unwrap();
+    }
+}
+
+#[test]
+fn maps_the_bad_statement_inside_a_hook() {
+    let root = project();
+    let def = definition("fn canvas_fragment(v:Canvas) -> vec4f {\n    return;\n}");
+    for newline in ["\n", "\r\n"] {
+        fs::write(root.path().join("pulse.toml"), def.replace('\n', newline)).unwrap();
+        let result = export::validate(root.path(), None, false).project.unwrap();
+        let issue = result.issues[0].shader.as_ref().unwrap();
+        assert_eq!(issue.phase, "ir");
+        assert_eq!(issue.stage, "fragment");
+        assert_eq!(issue.entry, "canvas_fragment");
+        assert_eq!(issue.location(), "pulse.toml:6:5");
+    }
+}
+
+#[test]
+fn accept_independent_canvas_stages_and_helpers() {
+    let temp = project();
+    let root = temp.path();
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    let vertex = "fn canvas_vertex(v: Canvas) -> Canvas {
+        var o=v; o.uv.x=1.0-o.uv.x; return o;
+    }";
+    let fragment = "fn noise(p: vec2f) -> f32 {
+        var x=0.0;
+        for (var i=0u; i<3u; i++) {
+            x += fract(sin(dot(p,vec2f(1,2))+f32(i)));
+        }
+        return x/3.0;
+    }
+    fn canvas_fragment(v: Canvas) -> vec4f {
+        let t=ax_param_sheet(v.uv);
+        let d=fwidth(v.uv);
+        if ax_param_lit() && ax_param_steps()>0 {
+            return v.color * ax_param_tint() + t * noise(d + ax_param_origin()) * ax_param_gain();
+        }
+        return ax_param_bounds() + vec4f(ax_param_axis(), ax_time());
+    }";
+    for source in [
+        vertex.to_string(),
+        fragment.to_string(),
+        format!("{vertex}\n{fragment}"),
+    ] {
+        fs::write(root.join("pulse.toml"), definition(&source)).unwrap();
+        let cart = export::build(root).unwrap();
+        slot.read_rom(cart.bytes(), None).unwrap();
+        let shader = slot.installed().unwrap().shaders().next().unwrap();
+        assert_eq!(shader.source.trim(), source);
+    }
+}

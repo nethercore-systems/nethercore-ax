@@ -1,9 +1,13 @@
 //! Immutable shader declarations. Both directories use section-relative offsets
 //! so name resolution borrows validated records without rebuilding a heap index.
+mod wgsl;
+pub(super) use wgsl::admit;
+pub use wgsl::{CacheStatus, CanvasCache, CanvasMaterial, ShaderIssue};
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Domain {
     Surface,
@@ -510,6 +514,21 @@ power={default={scalar=1.0},label="Power"}"#
     };
     let full = build(super::budget::RESIDENT_BYTES).unwrap();
     assert_eq!(build(full.len()).unwrap(), full);
+    // Compiler scratch is independent of the resident block. Reuse the
+    // same grant across assets, including after a failed replacement.
+    use super::budget::{Budgets, Pool};
+    let measure = Budgets::new(usize::MAX);
+    admit(&full, b"manifest", &measure).unwrap();
+    let cost = measure.usage(Pool::Temporary).peak;
+    assert_eq!(measure.usage(Pool::Temporary).live, 0);
+    let exact = Budgets::new(cost);
+    let held = exact.hold_temporary(1).unwrap();
+    let issue = admit(&full, b"manifest", &exact).unwrap_err();
+    assert_eq!(issue.phase, "workspace");
+    assert_eq!(exact.usage(Pool::Temporary).live, 1);
+    drop(held);
+    admit(&full, b"manifest", &exact).unwrap();
+    assert_eq!(exact.usage(Pool::Temporary).live, 0);
     let error = build(full.len() - 1).unwrap_err();
     assert!(
         error.contains("second") && error.contains("power") && error.contains("budget"),

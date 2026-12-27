@@ -173,6 +173,8 @@ struct Run<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     graphics: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    shader: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     capture: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audio: Option<Value>,
@@ -451,17 +453,28 @@ impl<'a> Run<'a> {
         let mut slot = CartridgeSlot::new(budgets);
         let mut reader = files::Hashed(files::open(path, "rom")?, Sha256::new());
         let admission = slot.read_rom(&mut reader, Some(&context));
-        if admission.is_ok() || admission.as_ref().is_err_and(|e| e.is_session_error()) {
+        if admission.is_ok()
+            || admission
+                .as_ref()
+                .is_err_and(|e| e.is_session_error() || e.shader_issue().is_some())
+        {
             self.identity["rom_sha256"] = json!(format!("{:x}", reader.1.finalize()));
         }
         admission.map_err(|e| {
             let error = if e.is_session_error() {
                 Failure::input("context_mismatch", "session")
+            } else if e.shader_issue().is_some() {
+                if e.is_host_error() {
+                    Failure::host("shader_workspace", "rom")
+                } else {
+                    Failure::rom("shader_admission", "rom")
+                }
             } else if e.is_host_error() {
                 Failure::host("read_failed", "rom")
             } else {
                 Failure::rom("admission", "rom")
             };
+            self.shader = e.shader_issue().map(|issue| json!(issue));
             error.detail(e.to_string())
         })?;
         let rom = slot.installed().unwrap();
@@ -1439,6 +1452,8 @@ fn main() -> ExitCode {
                 && (matches!(
                     e.reason,
                     "usage"
+                        | "shader_admission"
+                        | "shader_workspace"
                         | "publish_failed"
                         | "adapter"
                         | "software_adapter"

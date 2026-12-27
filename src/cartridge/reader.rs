@@ -42,6 +42,7 @@ fn scratch() -> usize {
 #[derive(Debug, PartialEq, Eq)]
 enum Cause {
     Rom,
+    Shader(Box<super::shader::ShaderIssue>),
     Session,
     Host,
 }
@@ -57,11 +58,20 @@ impl fmt::Display for RomError {
 impl std::error::Error for RomError {}
 
 impl RomError {
+    pub fn shader_issue(&self) -> Option<&super::shader::ShaderIssue> {
+        match &self.3 {
+            Cause::Shader(issue) => Some(issue),
+            _ => None,
+        }
+    }
     pub fn is_session_error(&self) -> bool {
         self.3 == Cause::Session
     }
     pub fn is_host_error(&self) -> bool {
         self.3 == Cause::Host
+            || self
+                .shader_issue()
+                .is_some_and(|issue| issue.phase == "workspace")
     }
 }
 
@@ -365,6 +375,9 @@ impl<'a> Rom<'a> {
     }
     pub fn tracker(&self, id: &str) -> Option<&[u8]> {
         self.audio.tracker(id)
+    }
+    pub(super) fn shader_manifest(&self) -> &[u8] {
+        &self.manifest
     }
     pub fn shaders(&self) -> impl Iterator<Item = super::shader::Shader<'_>> {
         self.shaders
@@ -1195,6 +1208,18 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     let bytes = decode_section(shaders, shader_len, shader_at)?;
                     super::shader::validate(&bytes, sizes.iter().map(|s| s[0])).map_err(|e| {
                         RomError(shader_at, e.into(), "re-export shaders", Cause::Rom)
+                    })?;
+                    super::shader::admit(&bytes, manifest, budgets).map_err(|issue| {
+                        RomError(
+                            shader_at,
+                            issue.to_string().into(),
+                            if issue.phase == "workspace" {
+                                "retry"
+                            } else {
+                                "re-export shaders"
+                            },
+                            Cause::Shader(issue),
+                        )
                     })?;
                     Some(std::rc::Rc::new(AssetBytes { bytes, _resident }))
                 };

@@ -11,6 +11,8 @@ pub(crate) use capture::Capture;
 mod bitmap;
 #[cfg(test)]
 mod pose;
+#[cfg(test)]
+mod shaders;
 use ax_core::cartridge::{
     Artwork, Rom, Skin,
     budget::{OwnedReservation, Pool, Reservation},

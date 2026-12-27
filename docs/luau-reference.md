@@ -117,7 +117,7 @@ Round projected positions after converting to canvas coordinates. Sprite and tex
 
 ### Inspect shader parameters in draw
 
-This build exports, loads and reflects version 1 shader assets. **Shader source is inert.** Changing a value affects what `get` returns. It does not run WGSL or change a sprite by itself. To see a change now, use the value in an ordinary draw call.
+This build [checks shader source](canvas-shaders.md) at export and load. **Games can read and change typed parameters, but cannot run WGSL yet.** Use a value in an ordinary draw call to see the change.
 
 Add a project-relative file to `ax.toml`.
 
