@@ -55,7 +55,7 @@ unsafe extern "C-unwind" fn interrupt(l: State, gc: i32) {
     if gc < 0 {
         unsafe {
             let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
-            if meter.interrupt().is_err() {
+            if meter.luau_interrupt().is_err() {
                 ffi::lua_pushnil(l);
                 ffi::lua_error(l);
             }

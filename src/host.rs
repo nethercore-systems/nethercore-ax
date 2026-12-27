@@ -35,6 +35,7 @@ pub(crate) struct Meter {
     query_bytes: Cell<usize>,
     deadline: Cell<Option<Instant>>,
     stopped: Cell<Option<Stop>>,
+    poll_countdown: Cell<u8>,
 }
 
 impl Meter {
@@ -50,6 +51,7 @@ impl Meter {
         self.remaining.set(work);
         self.query_bytes.set(0);
         self.deadline.set(Some(deadline));
+        self.poll_countdown.set(0);
         deadline
     }
 
@@ -76,6 +78,23 @@ impl Meter {
                 return Err(self.record(Stop::HostTimeout));
             }
             self.charge(1)?;
+        }
+        Ok(())
+    }
+
+    // Sample time in Luau only. An explicit host interrupt (e.g. before
+    // committing an edit) must check the deadline immediately.
+    pub(crate) fn luau_interrupt(&self) -> std::result::Result<(), Stop> {
+        if self.deadline.get().is_none() {
+            return Ok(());
+        }
+        let countdown = self.poll_countdown.get();
+        if countdown == 0 {
+            self.interrupt()?;
+            self.poll_countdown.set(63);
+        } else {
+            self.charge(1)?;
+            self.poll_countdown.set(countdown - 1);
         }
         Ok(())
     }
@@ -236,7 +255,7 @@ impl HostVm {
         lua.set_app_data(Rc::clone(&meter));
         let hook = Rc::clone(&meter);
         lua.set_interrupt(move |_| {
-            hook.interrupt().map_err(Error::external)?;
+            hook.luau_interrupt().map_err(Error::external)?;
             Ok(VmState::Continue)
         });
         Ok(Self {
@@ -525,6 +544,39 @@ mod tests {
             Some(&Stop::Work)
         );
         Ok(())
+    }
+
+    #[test]
+    fn luau_polls_are_sampled_but_native_checks_stay_immediate() {
+        let inactive = Meter::budget(0);
+        assert_eq!(inactive.luau_interrupt(), Ok(()));
+        assert_eq!(inactive.interrupt(), Ok(()));
+
+        let meter = Meter::default();
+        meter.begin(2, FIXTURE_WATCHDOG);
+        assert_eq!(meter.luau_interrupt(), Ok(()));
+        meter.deadline.set(Some(Instant::now()));
+        assert_eq!(meter.interrupt(), Err(Stop::HostTimeout));
+        assert_eq!(meter.take_stop(), Some(Stop::HostTimeout));
+
+        meter.begin(1, Duration::ZERO);
+        assert_eq!(meter.luau_interrupt(), Err(Stop::HostTimeout));
+        assert_eq!(meter.take_stop(), Some(Stop::HostTimeout));
+
+        meter.begin(64, FIXTURE_WATCHDOG);
+        assert_eq!(meter.luau_interrupt(), Ok(()));
+        meter.deadline.set(Some(Instant::now()));
+        for _ in 0..63 {
+            assert_eq!(meter.luau_interrupt(), Ok(()));
+        }
+        assert_eq!(meter.remaining(), 0);
+        assert_eq!(meter.luau_interrupt(), Err(Stop::HostTimeout));
+        assert_eq!(meter.take_stop(), Some(Stop::HostTimeout));
+
+        meter.begin(1, FIXTURE_WATCHDOG);
+        assert_eq!(meter.luau_interrupt(), Ok(()));
+        assert_eq!(meter.luau_interrupt(), Err(Stop::Work));
+        assert_eq!(meter.take_stop(), Some(Stop::Work));
     }
 
     #[test]
