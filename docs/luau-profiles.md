@@ -268,17 +268,17 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `table.foreach` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.foreachi` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.freeze` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`table.getn` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`table.insert` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`table.getn` | upstream | Mod 50 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`table.insert` | upstream | Mod 50 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.isfrozen` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.maxn` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.move` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.pack` | upstream | Yes 49 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`table.remove` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`table.remove` | upstream | Mod 50 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.sort` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.unpack` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `tonumber` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`tostring` | upstream | Mod 50 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8
+`tostring` | upstream | Mod 51 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8
 `type` | upstream | Yes 46 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 20
 `typeof` | upstream | Yes 46 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `unpack` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
@@ -359,7 +359,8 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 47. Yes: Game argument selection (src/host.rs)
 48. Mod: read-only subset of the pinned library (docs/core-vm.md #343)
 49. Yes: shallow copies and counted lists within the Game heap (docs/core-vm.md #343)
-50. Mod: native scalar text without object identity (docs/core-vm.md #344)
+50. Mod: fixed integer probes for sparse borders and metered native shifts (docs/core-vm.md #343)
+51. Mod: native scalar text without object identity (docs/core-vm.md #344)
 
 ## Disabled in this build
 

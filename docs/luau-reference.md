@@ -34,7 +34,21 @@ local function nextMove(i)
 end
 ```
 
-`moves.n` includes any `nil` arguments. It stays at its original value when you add or remove entries later. Track a changing count yourself or use `ipairs` to visit a dense list.
+`moves.n` includes any `nil` arguments. It stays at its original value when you add or remove entries later.
+
+For a changing list, use `#` or `table.getn` to read the current length. Keep entries consecutive from 1.
+
+```luau
+local layouts = {"Canal", "Market", "Plaza"}
+local current = table.remove(layouts, 1)
+layouts[#layouts + 1] = current
+table.insert(layouts, 2, "Tower")
+-- Market, Tower, Plaza, Canal
+```
+
+`table.insert(t, value)` appends. A position from 1 through `#t` shifts the remaining entries right. An index outside that range writes directly at that key. `table.remove(t)` takes the last entry. With an index in the list it returns that entry and closes the gap. Removing outside the list returns no values. Use signed 32-bit integer positions and writable tables. A shift moves references, keeping nested objects shared. Moving a long tail costs more update work than removing the last entry. If a loop already knows the index, write `items[i] = value` directly. Repeatedly finding the end with `#` or `table.insert` costs more on longer lists.
+
+A string's `#` counts bytes. In a table, `false` is an entry and `nil` makes a hole. With holes, the [chosen boundary](core-vm.md#game-list-boundaries) can skip entries or stop early. Use a separate count when gaps are meaningful.
 
 Use `table.clone` to edit a copy of a placement or a set of [node controls](#draw-an-intact-blender-model). The outer table is writable even when the original is frozen. Nested values still point to the originals. Replace a whole entry to leave the shared data alone.
 
@@ -287,7 +301,7 @@ The loop starts at index 1, reads each entry as it goes and stops at the first `
 
 For a working multi-file Game, run `ax-devkit copy pulse duel`. The first line of [main.luau](../examples/pulse/main.luau), `--@import hit beam`, binds `hit` to the first value returned by [beam.luau](../examples/pulse/beam.luau). Put the module beside the entry and start it with `--@module game 1`. The first word after `--@import` names a local variable. Use an ASCII letter or underscore followed by letters, digits or underscores. Mixed case works, for example `--@import checkHit beam`. The second word names the module. Use a lowercase file stem without a path or extension. The development linker resolves [fixed imports](adr/0014-offline-modules.md) at export and each Game evaluates the module once at load. Give each directive its own comment line. Runtime `require` is unavailable. Run `ax-devkit test duel --scenario dodge` to exercise the imported hit test.
 
-Game reserves `require`, `loadfile`, `loadstring`, `dofile` and `class`. It rejects other forms of generic iteration, `#`, `^`, `^=`, attributes, `--!native` and `--!optimize`. These are admission restrictions, not Luau syntax errors. Export checks each reachable file and the single linked entry without running it. Reading a ROM checks framing and text; starting Game checks the entry again inside the bounded compiler worker. Supplied bytecode is not accepted.
+Game reserves `require`, `loadfile`, `loadstring`, `dofile` and `class`. It rejects other forms of generic iteration, `^`, `^=`, attributes, `--!native` and `--!optimize`. These are admission restrictions, not Luau syntax errors. Export checks each reachable file and the single linked entry without running it. Reading a ROM checks framing and text; starting Game checks the entry again inside the bounded compiler worker. Supplied bytecode is not accepted.
 
 ### Read actions in `update()`
 

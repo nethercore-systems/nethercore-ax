@@ -283,11 +283,11 @@ fn linked_game_modules() {
                     "counter.luau:2:",
                 ),
                 (
-                    "--@module game 1\ntype F = () -> (number, typeof(#{}))",
+                    "--@module game 1\ntype F = () -> (number, typeof(#{ipairs}))",
                     "counter.luau:2:",
                 ),
                 (
-                    "--@module game 1\n--[[ok]]\nlocal x = #{}",
+                    "--@module game 1\n--[[ok]]\nlocal x = #(2^3)",
                     "counter.luau:3:",
                 ),
                 ("\x1bLua", "bytecode"),

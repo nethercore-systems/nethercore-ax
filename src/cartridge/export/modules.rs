@@ -88,7 +88,7 @@ fn imports<'a>(
     // Most files declare imports at the top. A large data table below
     // them needs no comment slots. The parser still sees the entire chunk.
     let mut comments = vec![0; source[..last].lines().count().max(1)];
-    let status = game::source::parse(source, &mut comments);
+    let status = game::source::parse_profile(source, &mut comments, header != GAME);
     for (index, (line, column)) in source.lines().zip(comments).enumerate() {
         let standalone = column as usize == line.len() - line.trim_ascii_start().len() + 1;
         let line = line.trim_ascii();

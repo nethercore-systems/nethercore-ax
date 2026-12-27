@@ -206,7 +206,9 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
                             library.to_bytes(),
                             CStr::from_ptr(lua_tostring(l, -2)).to_bytes()
                         ),
-                        (b"math", b"random") | (b"string", b"byte" | b"sub" | b"format")
+                        (b"math", b"random")
+                            | (b"string", b"byte" | b"sub" | b"format")
+                            | (b"table", b"getn" | b"insert" | b"remove")
                     );
                 if guarded {
                     same &= lua_type(l, -1) == LUA_TFUNCTION && lua_iscfunction(l, -1) == 0;
@@ -897,7 +899,17 @@ fn game_operations_match_the_linked_interpreter() {
         assert(("%02i:%02d • %s %%"):format(3, 7.9, bytes) == "03:07 • " .. bytes .. " %")
         assert(fmt("%* %* %* %#x %08X", true, nil, 0.125, 42, 65535) == "true nil 0.125 0x2a 0000FFFF")
         assert(fmt("%c%u/%o\0%d", 0, -1, 8, -0x8000000000000000) == "\00018446744073709551615/10\0-9223372036854775808")
+        assert(#bytes == 8 and #raw == 4)
         local part = {visible=true}
+        local cards, insert, remove = {}, table.insert, table.remove
+        assert(select('#',remove(cards))==0)
+        for i=1,68 do cards[#cards+1] = {id=i} end
+        assert(select('#',insert(cards,2,part))==0)
+        assert(table.getn(cards)==69 and cards[2]==part and remove(cards,2)==part)
+        assert(select('#',remove(cards,69))==0)
+        for i=1,68 do assert(cards[i].id==i) end
+        insert(cards,part)
+        assert(remove(cards)==part and #cards==68)
         local pack = table.pack
         assert(pack().n == 0 and pack("Jab", "Hook", "Kick").n == 3)
         local function pair() return part, nil end

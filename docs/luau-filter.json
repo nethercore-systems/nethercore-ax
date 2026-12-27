@@ -140,7 +140,10 @@
       "string.sub",
       "table",
       "table.clone",
+      "table.getn",
+      "table.insert",
       "table.pack",
+      "table.remove",
       "tostring",
       "type",
       "typeof"

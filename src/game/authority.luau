@@ -119,6 +119,65 @@ local bits = table.freeze({
     end,
 })
 
+-- Luau 748's sparse border depends on the table layout. Probe the same
+-- integer keys on every peer. A dense list has exactly one possible answer.
+local listLimit = 2147483648
+local function count(t)
+    if type(t) ~= "table" then error("expected a list") end
+    if t[1] == nil then return 0 end
+    local lo, hi = 1, 2
+    while t[hi] ~= nil do
+        if hi == listLimit then error("list index overflow") end
+        lo, hi = hi, 2 * hi
+    end
+    while hi - lo > 1 do
+        local m = (lo + hi) // 2
+        if t[m] == nil then hi = m else lo = m end
+    end
+    return lo
+end
+
+local function position(i)
+    assert(type(i) == "number" and i >= -listLimit and i < listLimit and i % 1 == 0,
+        "expected a 32-bit integer position")
+    return i
+end
+
+-- Shift in overlap order with a metered loop for every 32 references.
+local function insert(t, ...)
+    local n = count(t)
+    local args = select("#", ...)
+    local i, value = ...
+    if args == 1 then
+        i, value = n + 1, i
+    elseif args == 2 then
+        position(i)
+    else
+        error("expected a value or a position and value")
+    end
+    if n + 1 == listLimit and i >= 1 then error("list index overflow") end
+    if i >= 1 and i <= n then
+        t[n + 1] = t[n]
+        for last = n - 1, i, -32 do
+            local first = math.max(i, last - 31)
+            table.move(t, first, last, first + 1)
+        end
+    end
+    t[i] = value
+end
+
+local function remove(t, i)
+    local n = count(t)
+    i = if i == nil then n else position(i)
+    if i < 1 or i > n then return end
+    local value = t[i]
+    for first = i + 1, n, 32 do
+        table.move(t, first, math.min(n, first + 31), first - 1)
+    end
+    t[n] = nil
+    return value
+end
+
 local numbers = table.freeze({
     pi = math.pi, huge = math.huge, nan = math.nan, e = math.e,
     phi = math.phi, sqrt2 = math.sqrt2, tau = math.tau,
@@ -944,7 +1003,10 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
     env.type, env.typeof, env.ipairs = type, typeof, ipairs
     env.rawget, env.rawset, env.rawequal = rawget, rawset, rawequal
     env.math, env.bit32 = numbers, bits
-    env.table = table.freeze({clone = table.clone, pack = table.pack})
+    env.table = table.freeze({
+        clone = table.clone, pack = table.pack,
+        getn = count, insert = insert, remove = remove,
+    })
     env.tostring = scalar_text
     env.string = table.freeze({
         len = string.len, byte = slice(string.byte), sub = slice(string.sub), format = format,
@@ -955,7 +1017,15 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
     table.freeze(methods)
     table.freeze(env)
     math.randomseed(ctx.seed)
+    -- The compiler supplies bindLength. Keep the implementation out of
+    -- Game frames and pass zero visible varargs to the authored module.
     local cart = guestChunk()
+    if bindLength then
+        cart = cart(function(v)
+            if type(v) == "string" then return string.len(v) end
+            return count(v)
+        end)
+    end
     local function callback(name)
         local f = type(cart) == "table" and rawget(cart, name)
         return if type(f) == "function" then f else nil

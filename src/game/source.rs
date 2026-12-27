@@ -2,7 +2,7 @@
 #[cfg(test)]
 mod corpus;
 
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
 use std::fmt;
 
 unsafe extern "C" {
@@ -15,6 +15,9 @@ unsafe extern "C" {
         reason: *mut *const c_char,
         reads: *mut u8,
         length: *mut usize,
+        texture: bool,
+        record: Option<unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32) -> bool>,
+        output: *mut c_void,
     ) -> i32;
 }
 
@@ -35,17 +38,106 @@ impl fmt::Display for Rejection {
     }
 }
 
+// Use the pinned parser's operand boundaries. Only the isolated compiler
+// sees this expansion. Keep original line numbers, grouping, evaluation
+// order and the single-result adjustment of a unary operand.
+#[derive(Default)]
+pub(super) struct Lengths {
+    suffix: u32,
+    edits: Vec<(u32, u32, bool)>,
+}
+
+unsafe extern "C" fn record(
+    out: *mut c_void,
+    suffix: u32,
+    line: u32,
+    col: u32,
+    end: u32,
+    column: u32,
+) -> bool {
+    // SAFETY: parse_with_reads supplies a unique live Lengths for this call.
+    let ops = unsafe { &mut *out.cast::<Lengths>() };
+    if ops.edits.try_reserve(2).is_err() {
+        return false;
+    }
+    ops.suffix = suffix;
+    ops.edits.extend([(line, col, true), (end, column, false)]);
+    true
+}
+
+impl Lengths {
+    pub(super) fn active(&self) -> bool {
+        !self.edits.is_empty()
+    }
+
+    pub(super) fn lower(self, source: &str) -> Option<std::borrow::Cow<'_, str>> {
+        if self.edits.is_empty() {
+            return Some(source.into());
+        }
+        let mut edits = self.edits;
+        edits.sort_unstable();
+        let name = format!("__ax_len{}", self.suffix);
+        // Bind the operation once. A helper defined on the first line of
+        // Game source would also claim that line for every operand error.
+        let prefix = format!("return function({name}, ...) ");
+        let suffix = "\nend";
+        let open = format!("({name}((");
+        let close = ")))";
+        let mut out = String::new();
+        out.try_reserve_exact(
+            source.len()
+                + prefix.len()
+                + suffix.len()
+                + (open.len() + close.len() - 1) * (edits.len() / 2),
+        )
+        .ok()?;
+        out.push_str(&prefix);
+        let (mut line, mut start, mut from) = (0, 0, 0);
+        for (row, col, begin) in edits {
+            while line < row {
+                start += source.get(start..)?.find('\n')? + 1;
+                line += 1;
+            }
+            let pos = start + col as usize;
+            out.push_str(source.get(from..pos)?);
+            from = pos;
+            if begin {
+                if source.as_bytes().get(from) != Some(&b'#') {
+                    return None;
+                }
+                out.push_str(&open);
+                from += 1;
+            } else {
+                out.push_str(close);
+            }
+        }
+        out.push_str(source.get(from..)?);
+        out.push_str(suffix);
+        Some(out.into())
+    }
+}
+
 // Export needs real line comments even on failure: diagnose bad declarations
 // before their uses. Return the last line of Luau's header directives so
 // authoring tools can add local bindings without disabling --!strict.
 pub(crate) fn parse(source: &str, comments: &mut [u32]) -> Result<usize, Rejection> {
-    parse_with_reads(source, comments, &mut []).map(|(header, _)| header)
+    parse_profile(source, comments, false)
+}
+
+pub(crate) fn parse_profile(
+    source: &str,
+    comments: &mut [u32],
+    texture: bool,
+) -> Result<usize, Rejection> {
+    parse_with_reads(source, comments, &mut [], texture, None).map(|(header, _)| header)
 }
 
 pub(super) fn parse_with_reads(
     source: &str,
     comments: &mut [u32],
     reads: &mut [u8],
+    texture: bool,
+    lengths: Option<&mut Lengths>,
 ) -> Result<(usize, usize), Rejection> {
     if source.len() > i32::MAX as usize
         || crate::cartridge::check_text(source.as_bytes(), 0).is_err()
@@ -70,6 +162,9 @@ pub(super) fn parse_with_reads(
             &mut reason,
             reads.as_mut_ptr(),
             &mut length,
+            texture,
+            lengths.is_some().then_some(record),
+            lengths.map_or(std::ptr::null_mut(), |s| std::ptr::from_mut(s).cast()),
         )
     };
     match status {
@@ -97,7 +192,7 @@ pub fn check_source(source: &str) -> mlua::Result<()> {
 fn only_direct_literal_node_reads_can_narrow_the_catalog() {
     let reads = |source: &str| {
         let mut out = [0; 24];
-        let (_, used) = parse_with_reads(source, &mut [], &mut out).unwrap();
+        let (_, used) = parse_with_reads(source, &mut [], &mut out, false, None).unwrap();
         out[..used].to_vec()
     };
     assert_eq!(reads("ax.model(id, world)"), b"\0");
@@ -120,5 +215,5 @@ fn only_direct_literal_node_reads_can_narrow_the_catalog() {
     ] {
         assert!(reads(source).is_empty(), "{source}");
     }
-    assert!(parse_with_reads("return ax.nodes(", &mut [], &mut [0; 24]).is_err());
+    assert!(parse_with_reads("return ax.nodes(", &mut [], &mut [0; 24], false, None).is_err());
 }

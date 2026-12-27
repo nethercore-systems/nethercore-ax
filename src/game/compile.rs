@@ -193,14 +193,6 @@ fn chunks(
     generator: bool,
 ) -> Result<Chunks, Fault> {
     let compiler = compiler();
-    // Use the worker for both chunks. Keep return values on the metered VM
-    // stack even if a generator returns thousands of them by mistake.
-    let wrapper = if generator {
-        crate::cartridge::generation::DRIVER
-    } else {
-        include_str!("authority.luau")
-    };
-    let wrapper = compiler.compile(wrapper).map_err(|_| Fault::Compiler)?;
     let mut reads = if generator {
         Vec::new()
     } else {
@@ -208,7 +200,9 @@ fn chunks(
     };
     probe(source, &compiler);
     use super::source::Rejection;
-    let status = super::source::parse_with_reads(source, &mut [], &mut reads);
+    let mut lengths = super::source::Lengths::default();
+    let status =
+        super::source::parse_with_reads(source, &mut [], &mut reads, generator, Some(&mut lengths));
     match &status {
         Err(Rejection::Stopped) => return Err(Fault::Compiler),
         Err(e @ Rejection::Policy(..)) => return Err(Fault::Invalid(e.to_string())),
@@ -220,16 +214,33 @@ fn chunks(
         }
         _ => {}
     }
-    let guest = compiler.compile(source).map_err(|error| match error {
-        mlua::Error::SyntaxError { message, .. } => Fault::Invalid(
-            message
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(DIAGNOSTIC_CHARS)
-                .collect(),
-        ),
-        _ => Fault::Compiler,
-    })?;
+    // Keep both chunks in the isolated compiler. Only Game chunks using
+    // length return a factory. The binding stays outside user globals.
+    let authority;
+    let wrapper = if generator {
+        crate::cartridge::generation::DRIVER
+    } else {
+        authority = format!(
+            "local bindLength = {}; {}",
+            lengths.active(),
+            include_str!("authority.luau")
+        );
+        &authority
+    };
+    let wrapper = compiler.compile(wrapper).map_err(|_| Fault::Compiler)?;
+    let adjusted = lengths.lower(source).ok_or(Fault::Compiler)?;
+    let guest = compiler
+        .compile(adjusted.as_bytes())
+        .map_err(|error| match error {
+            mlua::Error::SyntaxError { message, .. } => Fault::Invalid(
+                message
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(DIAGNOSTIC_CHARS)
+                    .collect(),
+            ),
+            _ => Fault::Compiler,
+        })?;
     let (_, used) = status.map_err(|error| Fault::Invalid(error.to_string()))?;
     // Both chunks, a u32 wrapper length and the SHA-256 trailer.
     let size = 4 + wrapper.len() + guest.len() + 32;

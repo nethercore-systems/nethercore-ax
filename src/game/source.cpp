@@ -2,13 +2,22 @@
 #include "Luau/Parser.h"
 #include <climits>
 #include <cstring>
+#include <string>
 #include <string_view>
 #include <vector>
 
 namespace {
 using namespace Luau;
 
+// Report only scalar locations. The caller keeps the edits and owns all
+// source storage. No runtime dependency on a separate lexer or compiler.
+using Length = bool (*)(void*, unsigned, unsigned, unsigned, unsigned, unsigned);
+
 struct Policy : AstVisitor {
+    bool texture = false, stopped = false;
+    unsigned hashes = 0, lengths = 0, suffix = 0;
+    Length record = nullptr;
+    void* output = nullptr;
     unsigned line = 0;
     const char* reason = nullptr;
 
@@ -95,7 +104,15 @@ struct Policy : AstVisitor {
     }
     bool visit(AstStatClass* node) override { return reject(node->location, reservedClass); }
     bool visit(AstExprUnary* node) override {
-        return node->op != AstExprUnary::Op::Len || reject(node->location, "Game does not support #. Use ipairs for ordered arrays, table.pack(a, b, c).n for a fixed count or string.len for bytes");
+        if (node->op != AstExprUnary::Op::Len)
+            return true;
+        if (texture)
+            return reject(node->location, "Texture does not support #");
+        ++lengths;
+        const Location& span = node->location;
+        if (record && !record(output, suffix, span.begin.line, span.begin.column, span.end.line, span.end.column))
+            stopped = true;
+        return !stopped;
     }
     bool arithmetic(AstExprBinary::Op op, Location location) {
         return op != AstExprBinary::Op::Pow || reject(location,
@@ -109,11 +126,14 @@ struct Policy : AstVisitor {
 // Return 0 for admitted, positive for policy refusal, negative for parse failure.
 // A refusal points only to a static diagnostic, never a token or AST allocation.
 extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_t lines, unsigned* header, const char** reason,
-                        char* reads, size_t* length) noexcept {
+                        char* reads, size_t* length, bool texture, Length record, void* output) noexcept {
     try {
         Allocator allocator;
         AstNameTable names(allocator);
         Policy policy;
+        policy.texture = texture;
+        policy.record = record;
+        policy.output = output;
         if (*length) {
             policy.reads = reads;
             policy.capacity = *length;
@@ -127,6 +147,8 @@ extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_
                 break;
             if (token.type == Lexeme::Comment && token.location.begin.line < lines)
                 comments[token.location.begin.line] = token.location.begin.column + 1;
+            if (token.type == '#')
+                ++policy.hashes;
             if (token.type == Lexeme::Name) {
                 std::string_view name(token.name);
                 if (name == "ax")
@@ -154,7 +176,15 @@ extern "C" int ax_parse(const char* text, size_t size, unsigned* comments, size_
             if (name == "optimize" || name == "native")
                 policy.reject(comment.location, "Game does not support --!optimize or --!native directives");
         }
+        // Choose a chunk-local identifier that cannot be captured by a
+        // user binding, including names in nested scopes and type annotations.
+        if (policy.hashes && record)
+            while (names.get(("__ax_len" + std::to_string(policy.suffix)).c_str()).value)
+                ++policy.suffix;
         result.root->visit(&policy);
+        // No native length operator may survive a missed AST traversal.
+        if (policy.stopped || (!policy.reason && policy.hashes != policy.lengths))
+            return INT_MIN;
         *length = policy.reads && policy.tokens == policy.direct ? policy.used : 0;
         *reason = policy.reason;
         return int(policy.line);

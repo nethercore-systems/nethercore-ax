@@ -806,6 +806,12 @@ fn staged_examples_use_portable_projects_and_fresh_outputs() {
             && hint.contains("docs/luau-reference.md")
     );
     assert!(!c.root.join("two").exists());
+    c.put("main.luau", round.replace("reward = 1", "reward = #false"));
+    let message = cli("check private-workspace bad-length", false);
+    assert!(
+        message.contains("main.luau:2:") && message.contains("expected a list"),
+        "{message}"
+    );
     c.put("main.luau", round.replace("reward = 1", "reward = 2"));
     cli("check private-workspace one", false);
     cli("check private-workspace two", true);
@@ -1702,10 +1708,10 @@ fn admission_and_output_fail_closed() {
         ("native", "--!native"),
         ("attribute", "@native local function f() end"),
         ("iteration", "for k in {} do end"),
-        ("length", "local n=#{}"),
+        ("length", "local n=#(2^3)"),
         ("interp", "local s=`{ipairs}`"),
         ("type-interp", "type A = typeof(`id {2^3}`)"),
-        ("type-pack", "type F = () -> (number, typeof(#{}))"),
+        ("type-pack", "type F = () -> (number, typeof(#{ipairs}))"),
         ("numeric", "local n=2^3"),
         ("cr", "-- comment\rhidden"),
     ] {
@@ -1921,6 +1927,14 @@ fn profile_access() {
         ("frozen-string", "rawset(string, 'len', error)"),
         ("frozen-table", "table.clone = error"),
         ("length-type", "local n = string.len({})"),
+        (
+            "length-overflow",
+            "local t={} local k=1 for i=0,31 do t[k]=i k*=2 end local n=#t",
+        ),
+        ("insert-arg", "table.insert({}, 0.5, 1)"),
+        ("remove-arg", "table.remove({1}, 1/0)"),
+        ("insert-frozen", "table.insert(table, 2)"),
+        ("remove-frozen", "table.remove(ax.session().slots)"),
         ("clone-type", "local t = table.clone('text')"),
         ("identity", "local s = ('%s'):format({})"),
         ("clock", "local t = os.clock()"),

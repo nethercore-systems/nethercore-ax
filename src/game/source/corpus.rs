@@ -36,24 +36,24 @@ fn grammar() {
         ("type A = typeof(error('erased'))", run),
         ("type A = typeof(`text`)", run),
         ("type A = typeof(`id { {1} }`)", run),
-        ("type A = typeof(`id {#{} }`)", gated),
-        ("type A = typeof(#{})", gated),
+        ("type A = typeof(`id {#{} }`)", run),
+        ("type A = typeof(#{})", run),
         ("local a: {f: () -> (number, typeof(2^3))}", gated),
         ("type F = () -> ...typeof(1%2)", run),
         ("type F = () -> ...typeof(1^2)", gated),
         ("type A = typeof(function() for k in {} do end end)", gated),
-        ("local a = {} :: {x: typeof(1 :: typeof(#{}))}", gated),
+        ("local a = {} :: {x: typeof(1 :: typeof(#{}))}", run),
         (
             "local t={}; function t:id<T>(v:T) return v end; assert(t:id<<typeof(1)>>(3)==3)",
             run,
         ),
         (
             "local t={}; function t:id<T>(v:T) return v end; t:id<<typeof(#{})>>(3)",
-            gated,
+            run,
         ),
         (
             "local t={}; function t:f<T...>() end; t:f<<(number, typeof(#{}))>>()",
-            gated,
+            run,
         ),
         (
             "--!nocheck\nlocal function id<T>(x:T):T return x end; assert((id(3) :: number)==3)",
@@ -104,8 +104,43 @@ fn grammar() {
         ("for i: typeof(ipairs) in ipairs({}) do end", gated),
         ("for i in ipairs({ipairs}) do end", gated),
         ("for i in ipairs({}) do local f=ipairs end", gated),
-        ("for i in ipairs({}) do local n=#{} end", gated),
-        ("local function hidden() return #{} end", gated),
+        ("for i in ipairs({}) do local n=#{} end", run),
+        ("local function hidden() return #{} end", run),
+        (
+            "assert(select('#',...) == 0 and #{} == 0) -- keep the module boundary",
+            run,
+        ),
+        ("local t={1,2}; assert(# --[[keep]] t + #'abc' == 5)", run),
+        (
+            "local s='abcd';assert(#s:sub(1,3)==3 and #({1,2,3})==3)",
+            run,
+        ),
+        ("local t={1,2}; assert(#t==2) assert(#{3}==1)", run),
+        (
+            "local table, string, type, __ax_len0 = 0,0,0,0; assert(#'abc'==3 and #{}==0)",
+            run,
+        ),
+        (
+            "local n=0; local function f() n+=1 return {1,2},3 end; assert(select('#',#f())==1 and n==1)",
+            run,
+        ),
+        ("local t={1,2,3}; assert('len=3'==`len={#t}`)", run),
+        // The same writes can produce native lengths of 1 or 4 on different heaps.
+        (
+            r#"local a, b, c, t = {}, {}, {}, {}
+               t[1] = 1
+               t[3] = 3
+               t[a] = true
+               t[b] = true
+               t[c] = true
+               t[a] = nil
+               t[4] = 4
+               assert(#t == 1 and table.getn(t) == 1)
+               assert(table.remove(table.clone(t)) == 1)
+               table.insert(t, 2)
+               assert(#t == 4 and t[2] == 2 and t[4] == 4)"#,
+            run,
+        ),
         (
             "assert(`text` == 'text' and `{3}% {`id {4}`}` == '3% id 4')",
             run,

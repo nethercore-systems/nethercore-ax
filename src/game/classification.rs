@@ -318,6 +318,12 @@ fn decision(profile: &str, path: &str) -> Value {
             "read-only subset of the pinned library",
             "docs/core-vm.md #343",
         ),
+        "table.getn" | "table.insert" | "table.remove" if game => (
+            "modified",
+            "table",
+            "fixed integer probes for sparse borders and metered native shifts",
+            "docs/core-vm.md #343",
+        ),
         "table.clone" | "table.pack" if game => (
             "supported",
             "table",
