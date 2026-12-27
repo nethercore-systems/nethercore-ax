@@ -555,6 +555,14 @@ enum Panel<'a> {
 #[derive(Default)]
 struct Overlay<'a> {
     font: Option<(Bitmap, Reservation<'a>)>,
+    monitor: Option<MonitorImage<'a>>,
+}
+
+#[cfg(windows)]
+struct MonitorImage<'a> {
+    size: [u32; 2],
+    data: canvas::Uploaded<'static>,
+    _memory: Reservation<'a>,
 }
 
 #[cfg(windows)]
@@ -565,6 +573,17 @@ struct OverlayFrame<'a> {
 
 #[cfg(windows)]
 impl<'a> Overlay<'a> {
+    fn prepare_monitor(
+        &mut self,
+        monitor: &mut monitor::Monitor,
+        now: Instant,
+        notice: Option<&'static str>,
+    ) {
+        if monitor.prepare(now, notice) {
+            self.monitor = None;
+        }
+    }
+
     fn draw(
         &mut self,
         panel: Panel,
@@ -573,8 +592,22 @@ impl<'a> Overlay<'a> {
         target: &w::Texture,
         installed: Option<&Bitmap>,
         budgets: &'a Budgets,
-    ) -> Result<OverlayFrame<'a>> {
+    ) -> Result<Option<OverlayFrame<'a>>> {
         let display = [target.width(), target.height()];
+        let mut paint = |data: &canvas::Uploaded<'_>, font: &Option<(Bitmap, Reservation<'_>)>| {
+            let bitmap = installed.unwrap_or_else(|| &font.as_ref().unwrap().0);
+            let view = target.create_view(&Default::default());
+            bitmap.draw(device, encoder, &view, data);
+        };
+        let monitor = matches!(panel, Panel::Monitor(_));
+        if monitor
+            && let Some(saved) = &self.monitor
+            && saved.size == display
+        {
+            paint(&saved.data, &self.font);
+            return Ok(None);
+        }
+        self.monitor = None;
         let viewport = [0, 0, display[0], display[1]];
         let mut message;
         let (grid, quads) = match panel {
@@ -586,11 +619,11 @@ impl<'a> Overlay<'a> {
             }
             Panel::Monitor(rows) => (Canvas::scaled(viewport, Some([960, 540]), Scale::Fit), rows),
         };
-        let (mut ui, [vertices, lookup]) =
-            surface::hud_frame(device, budgets, quads.len(), grid.texels(quads))
-                .map_err(unsupported)?;
+        let texels = grid.texels(quads);
+        let (mut ui, [mut vertices, mut lookup]) =
+            surface::hud_frame(device, budgets, quads.len(), texels).map_err(unsupported)?;
         ui.view(display, grid, quads);
-        let charge = budgets
+        let mut charge = budgets
             .reserve(Pool::Display, 2 * ui.planned_bytes())
             .map_err(|_| unsupported("target_memory"))?;
         // A game with no HUD may need a font for its first prompt or F3.
@@ -605,21 +638,42 @@ impl<'a> Overlay<'a> {
         } else {
             None
         };
-        let data = surface::hud_upload(device, &ui).map_err(unsupported)?;
+        let memory = if monitor {
+            // Move only the retained ranges and GPU bytes to the host
+            // display. Staging stays charged through submission as usual.
+            let ranges = quads.len() * canvas::Frame::BATCH_BYTES;
+            vertices.shrink_to(quads.len() * canvas::Frame::CPU_PER_QUAD - ranges);
+            lookup.shrink_to(3 * texels * size_of::<u32>() - ui.texel_bytes());
+            charge.shrink_to(2 * ui.planned_bytes() - ui.bytes());
+            Some(
+                budgets
+                    .reserve(Pool::Display, ranges + ui.bytes() + ui.texel_bytes())
+                    .map_err(|_| unsupported("target_memory"))?,
+            )
+        } else {
+            None
+        };
+        let data = ui
+            .into_uploaded(|ui| surface::hud_upload(device, ui))
+            .map_err(unsupported)?;
         let mut upload = None;
         if let Some((memory, mut staging)) = font {
             let bitmap = staging.bitmap(target.format(), []).map_err(fault)?;
             self.font = Some((bitmap, memory));
             upload = Some(staging.into_charge());
         }
-        let bitmap = installed.unwrap_or_else(|| &self.font.as_ref().unwrap().0);
-        let view = target.create_view(&Default::default());
-        bitmap.draw(device, encoder, &view, &data);
-
-        Ok(OverlayFrame {
+        paint(&data, &self.font);
+        if let Some(memory) = memory {
+            self.monitor = Some(MonitorImage {
+                size: display,
+                data,
+                _memory: memory,
+            });
+        }
+        Ok(Some(OverlayFrame {
             _draw: [vertices, lookup, charge],
             _font_upload: upload,
-        })
+        }))
     }
 }
 
@@ -1473,6 +1527,12 @@ impl<'a> Scene<'a> {
                     return Ok(());
                 }
                 Err(err) if interactive => {
+                    // Discard optional display storage before reducing the
+                    // game's resolution on a tight device.
+                    #[cfg(windows)]
+                    if err.reason == "target_memory" && self.overlay.monitor.take().is_some() {
+                        continue;
+                    }
                     let smaller = display.map(|v| v.div_ceil(divisor * 2));
                     if matches!(err.reason, "bitmap_staging" | "target_memory")
                         && Viewports::for_views(&frame.views).fits(smaller)
@@ -1819,7 +1879,11 @@ impl<'a> Scene<'a> {
         let mut encoder = device.create_command_encoder(&Default::default());
         #[cfg(windows)]
         if let Some(monitor) = &mut self.monitor {
-            monitor.prepare(Instant::now(), self.mouse_notice.as_ref().map(|n| n.text));
+            self.overlay.prepare_monitor(
+                monitor,
+                Instant::now(),
+                self.mouse_notice.as_ref().map(|n| n.text),
+            );
             monitor.begin(&mut encoder, self.submissions);
         }
         let queries = timed.then(|| {
@@ -1905,14 +1969,15 @@ impl<'a> Scene<'a> {
                 )
             };
             match draw(panel) {
-                Ok(guards) => Some(guards),
+                Ok(guards) => guards,
                 // Stats are optional. Never refuse a playable game or lower
                 // its resolution to make room for the monitor.
                 Err(e) if optional && e.status == "unsupported" => self
                     .mouse_notice
                     .as_ref()
                     .map(|notice| draw(Panel::Message(notice)))
-                    .transpose()?,
+                    .transpose()?
+                    .flatten(),
                 Err(e) => return Err(e),
             }
         } else {

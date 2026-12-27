@@ -1,6 +1,7 @@
 //! Frame-local bitmap drawing on the host's display-referred sRGB output.
 use super::{attachment, bind, pipeline, texture};
 use bytemuck::{Pod, Zeroable, cast_slice};
+use std::borrow::Cow;
 use wgpu as w;
 
 /// Frame planning needs just a sprite ID and the extent of the uploaded image.
@@ -139,7 +140,14 @@ impl Canvas {
             q *= i128::from(view[axis + 2]);
             p = q * i128::from(target[axis]) + local * i128::from(target[axis + 2]);
         }
-        ((p + q / 2 - 1) / q) as u32
+        // Project in wide arithmetic, but normal display sizes only need a
+        // native division. Keep the same numerator for extreme coordinates.
+        let numerator = p + q / 2 - 1;
+        if let (Ok(n), Ok(d)) = (u64::try_from(numerator), u64::try_from(q)) {
+            (n / d) as u32
+        } else {
+            (numerator / q) as u32
+        }
     }
 
     fn bounds(&self, edges: [i128; 4]) -> [u32; 4] {
@@ -152,15 +160,19 @@ impl Canvas {
         draws
             .iter()
             .map(|q| {
-                let [x, y, w, h] = q.dst.map(i128::from);
-                let [x0, y0, x1, y1] = self.bounds([x, y, x + w, y + h]);
-                let [l, t, r, b] = self.bounds(q.clip.map(i128::from));
-                let width = x1.min(r).saturating_sub(x0.max(l));
-                let height = y1.min(b).saturating_sub(y0.max(t));
-                if width == 0 || height == 0 {
+                if Frame::lookup_axes(q.image) == [false; 2] {
                     return 0;
                 }
-                Frame::texel_capacity(q.image, [width, height])
+                let [x, y, w, h] = q.dst.map(i128::from);
+                let [l, t, r, b] = q.clip.map(i128::from);
+                // Projection is monotone. Intersect before rounding so the
+                // capacity pass projects only the four visible edges.
+                let [x0, y0, x1, y1] =
+                    self.bounds([x.max(l), y.max(t), (x + w).min(r), (y + h).min(b)]);
+                if x0 >= x1 || y0 >= y1 {
+                    return 0;
+                }
+                Frame::texel_capacity(q.image, [x1 - x0, y1 - y0])
             })
             .sum()
     }
@@ -230,6 +242,7 @@ struct Instance {
     rgba: u32,
 }
 
+#[derive(Clone)]
 struct Batch {
     texture: usize,
     clip: [u32; 4],
@@ -248,27 +261,32 @@ pub struct Frame {
 
 /// A single upload for both lookup indices and quad instances.
 pub struct Uploaded<'a> {
-    frame: &'a Frame,
+    batches: Cow<'a, [Batch]>,
+    cut: u64,
     data: Option<w::Buffer>,
 }
 
 impl Frame {
-    pub const CPU_PER_QUAD: usize = size_of::<Instance>() + size_of::<Batch>();
+    pub const BATCH_BYTES: usize = size_of::<Batch>();
+    pub const CPU_PER_QUAD: usize = size_of::<Instance>() + Self::BATCH_BYTES;
 
     /// Reserve for the total recorded count before filtering missing or clipped images.
     pub fn new(count: usize) -> Self {
         Self::with_texels(count, 0).expect("bitmap allocation")
     }
 
+    fn lookup_axes(image: Image) -> [bool; 2] {
+        match image {
+            Image::Sprite(_, [_, _, w, h]) => [w > 4, h > 5],
+            Image::Glyph(LABEL_FONT, _) => [true, true],
+            _ => [false, false],
+        }
+    }
+
     /// At most one index per target column or row beyond the inline cuts.
     pub fn texel_capacity(image: Image, [width, height]: [u32; 2]) -> usize {
-        match image {
-            Image::Sprite(_, [_, _, w, h]) => {
-                usize::from(w > 4) * width as usize + usize::from(h > 5) * height as usize
-            }
-            Image::Glyph(LABEL_FONT, _) => width as usize + height as usize,
-            _ => 0,
-        }
+        let [columns, rows] = Self::lookup_axes(image);
+        usize::from(columns) * width as usize + usize::from(rows) * height as usize
     }
 
     pub fn with_texels(count: usize, texels: usize) -> Option<Self> {
@@ -308,7 +326,8 @@ impl Frame {
         allocate: impl FnOnce(w::BufferDescriptor<'_>) -> Result<w::Buffer, &'static str>,
     ) -> Result<Uploaded<'_>, &'static str> {
         let mut upload = Uploaded {
-            frame: self,
+            batches: Cow::Borrowed(&self.batches),
+            cut: self.texel_bytes() as u64,
             data: None,
         };
         if self.instances.is_empty() {
@@ -339,6 +358,20 @@ impl Frame {
         Ok(upload)
     }
 
+    /// Keep just the uploaded buffer and its draw ranges. The CPU instances
+    /// and lookup tables are no longer needed after the copy.
+    pub fn into_uploaded<E>(
+        self,
+        upload: impl FnOnce(&Self) -> Result<Uploaded<'_>, E>,
+    ) -> Result<Uploaded<'static>, E> {
+        let Uploaded { data, cut, .. } = upload(&self)?;
+        Ok(Uploaded {
+            batches: Cow::Owned(self.batches),
+            cut,
+            data,
+        })
+    }
+
     pub fn view(&mut self, [width, height]: [u32; 2], canvas: Canvas, draws: &[Quad]) {
         self.view_with_atlases([width, height], canvas, draws, &[]);
     }
@@ -350,6 +383,7 @@ impl Frame {
         draws: &[Quad],
         atlases: &[AtlasInfo],
     ) {
+        let mut previous_clip = None;
         for q in draws {
             let (texture, region) = match q.image {
                 Image::Sprite(id, region @ [x, y, w, h]) => {
@@ -389,7 +423,14 @@ impl Frame {
                 }
             };
             self.planned += size_of::<Instance>();
-            let clip @ [l, t, r, b] = canvas.bounds(q.clip.map(i128::from));
+            let clip @ [l, t, r, b] = match previous_clip {
+                Some((logical, clip)) if logical == q.clip => clip,
+                _ => {
+                    let clip = canvas.bounds(q.clip.map(i128::from));
+                    previous_clip = Some((q.clip, clip));
+                    clip
+                }
+            };
             let [x, y, w, h] = q.dst.map(i128::from);
             let [x0, y0, x1, y1] = canvas.bounds([x, y, x + w, y + h]);
             if x0.max(l) >= x1.min(r) || y0.max(t) >= y1.min(b) {
@@ -513,8 +554,7 @@ impl Bitmap {
         let Some(data) = &upload.data else {
             return 0;
         };
-        let frame = upload.frame;
-        let cut = frame.texel_bytes() as u64;
+        let cut = upload.cut;
         // Inline-only frames never read the lookup. Bind the same buffer.
         let lookup = bind(
             device,
@@ -537,14 +577,14 @@ impl Bitmap {
         pass.set_bind_group(1, &lookup, &[]);
         pass.set_vertex_buffer(0, data.slice(cut..));
         let mut start = 0;
-        for batch in &frame.batches {
+        for batch in upload.batches.iter() {
             let [l, t, r, b] = batch.clip;
             pass.set_scissor_rect(l, t, r - l, b - t);
             pass.set_bind_group(0, &self.textures[batch.texture], &[]);
             pass.draw(0..6, start..batch.end);
             start = batch.end;
         }
-        frame.batches.len()
+        upload.batches.len()
     }
 }
 
@@ -608,6 +648,46 @@ fn reduced_target_preserves_the_display_clip_and_only_uploads_visible_axes() {
     let right = [961, 0, 962, 1080];
     let grid = Canvas::new(right, None).on_target(right, [481, 0, 481, 540]);
     assert_eq!(grid.bounds([0, 0, 962, 1080]), [481, 0, 962, 540]);
+}
+
+#[test]
+fn reduced_glyph_keeps_wide_products_until_rounding() {
+    // The 8-way cut denominator exceeds u64. Pixel centers across the
+    // 5-column and 7-row target both land exactly on the middle boundary.
+    let side = 2_000_000_000;
+    let display = [0, 0, side, side];
+    let grid =
+        Canvas::scaled(display, Some([side; 2]), Scale::Fit).on_target(display, [0, 0, 5, 7]);
+    let quad = Quad {
+        image: Image::Glyph(LABEL_FONT, 'A' as u32),
+        dst: display.map(|v| v as i32),
+        rgba: u32::MAX,
+        clip: display.map(|v| v as i32),
+    };
+    assert_eq!(grid.texels(&[quad]), 12);
+    let mut frame = Frame::with_texels(1, 12).unwrap();
+    frame.view([5, 7], grid, &[quad]);
+    assert_eq!(frame.texels, [0, 2, 4, 5, 7, 0, 1, 2, 4, 5, 6, 7]);
+}
+
+#[test]
+fn clipped_glyph_uses_each_backing_axis_and_owns_exact_ties() {
+    let label = Quad {
+        image: Image::Glyph(LABEL_FONT, 'K' as u32),
+        dst: [-1, -1, 8, 8],
+        rgba: u32::MAX,
+        clip: [1, 1, 6, 5],
+    };
+    // Target (5/3 + x/2, 4 + 3y/4). Invert at the six visible centers
+    // and add one for the negative glyph origin. Row 5.5 lands exactly
+    // on source row 3, which owns the boundary.
+    let grid = Canvas::new([3, 2, 6, 6], Some([8, 8])).on_target([2, 1, 9, 8], [1, 3, 6, 8]);
+    let plan = grid.texels(&[label]);
+    assert_eq!(plan, 6);
+    let mut frame = Frame::with_texels(1, plan).unwrap();
+    frame.view([7, 11], grid, &[label]);
+    assert_eq!(frame.texels, [2, 4, 6, 3, 4, 5]);
+    assert_eq!(frame.batches[0].clip, [2, 5, 5, 8]);
 }
 
 #[test]

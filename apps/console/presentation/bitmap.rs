@@ -306,6 +306,10 @@ fn reference_hud() {
             assert_eq!(metrics["texture_bytes"], 25_952);
             assert_eq!(metrics["instance_bytes"], 9 * 52);
         }
+        #[cfg(windows)]
+        if variant == "base" {
+            monitor_uploads(&mut scene);
+        }
         let mut report = scene.report.clone();
         report["artifacts"] = json!(artifacts);
         drop(scene);
@@ -323,6 +327,59 @@ fn reference_hud() {
         );
         files::publish(&dir, &serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     }
+}
+
+#[cfg(windows)]
+fn monitor_uploads(scene: &mut Scene<'_>) {
+    let mut monitor = monitor::Monitor::default();
+    let now = Instant::now();
+    let b = scene.budgets;
+    let available = b.remaining(Pool::Temporary);
+    let display = b.usage(Pool::Display).live;
+    monitor.cycle();
+    // Unchanged rows need no staging. A resize or refresh must replace them.
+    for (ms, width, reuse) in [
+        (0, 960, false),
+        (8, 960, true),
+        (16, 801, false),
+        (300, 801, false),
+        (308, 801, true),
+    ] {
+        let t = now + Duration::from_millis(ms);
+        monitor.finish(t, monitor::Rendering::default());
+        scene.overlay.prepare_monitor(&mut monitor, t, None);
+        let target = ax_graphics::texture(
+            &scene.device,
+            [width, 540],
+            scene.format,
+            w::TextureUsages::RENDER_ATTACHMENT,
+        );
+        let mut encoder = scene.device.create_command_encoder(&Default::default());
+        let pressure = reuse.then(|| b.reserve(Pool::Temporary, available).unwrap());
+        let guards = scene
+            .overlay
+            .draw(
+                Panel::Monitor(&monitor.quads),
+                (&scene.device, &scene.queue),
+                &mut encoder,
+                &target,
+                scene.bitmap.as_ref().map(|(font, ..)| font),
+                b,
+            )
+            .unwrap();
+        assert_eq!(guards.is_none(), reuse);
+        scene.queue.submit([encoder.finish()]);
+        scene.drain().unwrap();
+        drop((guards, pressure));
+        assert_eq!(b.remaining(Pool::Temporary), available);
+        assert!(b.usage(Pool::Display).live > display);
+    }
+    monitor.cycle();
+    monitor.cycle();
+    scene
+        .overlay
+        .prepare_monitor(&mut monitor, now + Duration::from_secs(1), None);
+    assert_eq!(b.usage(Pool::Display).live, display);
 }
 
 #[test]

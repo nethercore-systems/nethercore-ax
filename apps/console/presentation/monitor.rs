@@ -244,9 +244,10 @@ impl Monitor {
         self.level != Level::Off && self.counters.connection.is_some()
     }
 
-    pub fn prepare(&mut self, presented: Instant, notice: Option<&'static str>) {
+    /// Return true when the previous display list no longer describes these rows.
+    pub fn prepare(&mut self, presented: Instant, notice: Option<&'static str>) -> bool {
         if self.level == Level::Off && self.message.is_none() {
-            return;
+            return true;
         }
         let notice = notice.filter(|_| self.shows_connection());
         if self.notice != notice {
@@ -254,7 +255,7 @@ impl Monitor {
             self.refresh = None;
         }
         if self.refresh.is_some_and(|t| t > presented) {
-            return;
+            return false;
         }
         self.refresh = Some(presented + REFRESH);
         if self.message.is_some_and(|(_, until)| until <= presented) {
@@ -285,6 +286,7 @@ impl Monitor {
                 if i == 0 { 0x124b43ed } else { 0x0d1b2ae0 },
             );
         }
+        true
     }
 
     fn lines(&self, detailed: bool) -> Vec<String> {
