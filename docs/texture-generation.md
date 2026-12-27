@@ -63,6 +63,12 @@ At 128×128 the first row changes from ink to ivory at x = 16. At (16, 16) it is
 
 For a scale check, use nearest sampling with repeat and inspect UVs from −1 to 2 on both axes. Expect three identical tiles across and down. Use an unlit glTF material to check the pattern after tone mapping. Switch to a lit material to check the matte finish. The displayed colors will depend on the lighting.
 
+### Use the checker from a project module
+
+A developer module can import the same preset with `--@import pattern checker`. Call `pattern` with the job’s dimensions and layers, and your own `params` table containing `cells`, `light` and `dark`. For a two-color flag, see the [Winch example and its generator](../src/cartridge/export/textures.rs). Run it in this checkout with `cargo test --locked -p ax-core --lib -- cartridge::export::materials::winch_placements`.
+
+The CPU host lends each consumer the complete set through `Batch::layers(record)`. Each layer carries its slot, dimensions and RGBA8 bytes. The example passes two flags through the ordinary mesh image encoder and loads the cartridge. Both cranes share their geometry. A short final row fails before a replacement can publish. This checks the handoff inside AX Core. Ordinary export still needs a verified bake or a qualified load recipe.
+
 ## A painted panel with a glowing indicator
 
 [Plate](../authoring/textures/plate.luau) generates base color, ORM, normals and a separate emissive image. The ribs only vary along U, so it shades one row and copies it. The green light needs just two row patterns. In the [CPU check](../src/cartridge/export/textures.rs), use a 16×16 job with `strength = 0.06` and all four layers. At (7, 6) the RGBA bytes are `270000FF`, `FF8040FF`, `B380F4FF` and `00FF00FF`, respectively. Changing the red paint leaves the green light alone. Give the material a nonzero emissive factor to see the light.

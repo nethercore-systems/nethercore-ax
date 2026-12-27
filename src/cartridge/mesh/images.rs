@@ -60,16 +60,43 @@ impl From<Vec<[u8; 4]>> for Pixels {
     }
 }
 
+// Imported layers already have a fingerprint. A generated or baked map
+// stays borrowed from the validated batch until it is written to the ROM.
+pub(in crate::cartridge) trait Texels {
+    fn bytes(&self) -> &[u8];
+    fn digest(&self) -> [u8; 32];
+}
+
+impl Texels for Pixels {
+    fn bytes(&self) -> &[u8] {
+        self.rgba.as_flattened()
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+}
+
+impl Texels for &[u8] {
+    fn bytes(&self) -> &[u8] {
+        self
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        Sha256::digest(self).into()
+    }
+}
+
 // No valid array of inline RGBA8 texels can occupy this many layers.
 const LINKED: u32 = 1 << 31;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(in crate::cartridge) struct ImageSource {
+pub(in crate::cartridge) struct ImageSource<T = Pixels> {
     pub size: [u32; 2],
     #[serde(skip)]
     pub layer_sizes: Vec<[u32; 2]>,
-    pub layers: Vec<Pixels>,
+    pub layers: Vec<T>,
 }
 
 #[derive(Default)]
@@ -118,7 +145,7 @@ impl ImageBank {
         &mut self,
         bytes: &mut Vec<u8>,
         index: usize,
-        images: ImageSource,
+        images: ImageSource<impl Texels>,
         material: Option<ImportedMaterial>,
     ) -> Result<(), &'static str> {
         let count = u32::try_from(images.layers.len()).map_err(|_| "layer count exceeds u32")?;
@@ -128,12 +155,16 @@ impl ImageBank {
         for (i, pixels) in images.layers.iter().enumerate() {
             let layer = i as u32 + 1;
             let size = images.layer_sizes.get(i).copied().unwrap_or(images.size);
-            if (size[0] as usize).checked_mul(size[1] as usize) != Some(pixels.rgba.len()) {
+            if (size[0] as usize)
+                .checked_mul(size[1] as usize)
+                .and_then(|n| n.checked_mul(4))
+                != Some(pixels.bytes().len())
+            {
                 return Err("expected width times height RGBA8 pixels per image");
             }
             let mut source = [0; 2];
             if mapped.is_some() {
-                let key = (size, pixels.digest);
+                let key = (size, pixels.digest());
                 let owner = *self.first.entry(key).or_insert([part, layer]);
                 if owner[0] < part {
                     source = owner;
@@ -142,7 +173,7 @@ impl ImageBank {
             }
             if source == [0; 2] {
                 let name = mapped.map_or("rgba", |m| channel(m, layer));
-                let bytes = pixels.rgba.len() * 4;
+                let bytes = pixels.bytes().len();
                 self.costs.bytes += bytes;
                 let largest = &mut self.costs.largest;
                 if largest
@@ -173,7 +204,7 @@ impl ImageBank {
         }
         for (slot, pixels) in images.layers.into_iter().enumerate() {
             if !linked || links[slot] == [0; 2] {
-                bytes.extend_from_slice(pixels.rgba.as_flattened());
+                bytes.extend_from_slice(pixels.bytes());
             }
         }
         Ok(())

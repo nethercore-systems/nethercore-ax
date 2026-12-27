@@ -1,5 +1,5 @@
 //! Isolated, synchronous invocation. Only immutable output bytes outlive the VM.
-use super::{Failure, Image, Load, Param, Pool, Problem, Recipe, Stop, units};
+use super::{Failure, Layer, Load, Param, Pool, Problem, Recipe, Stop, units};
 use crate::{
     game::{DIAGNOSTIC_CHARS, Fault, Game, compile_generator},
     host::{Bindings, HostVm},
@@ -40,7 +40,7 @@ impl Load<'_> {
         &mut self,
         recipe: Recipe<'_>,
         layer_bytes: usize,
-        images: &mut Vec<Image>,
+        images: &mut Vec<Layer>,
     ) -> Result<(), Failure> {
         // Includes the parent pipe buffer and the decoded guest at the same
         // time. The compiler process itself retains its own OS memory guard.
@@ -115,7 +115,11 @@ impl Load<'_> {
                 buf.cursor()
                     .read_exact(&mut bytes)
                     .map_err(Error::external)?;
-                images.push(Image { slot, bytes });
+                images.push(Layer {
+                    slot,
+                    size: recipe.size,
+                    bytes,
+                });
             }
             Ok(())
         });

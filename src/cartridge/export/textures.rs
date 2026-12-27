@@ -518,6 +518,75 @@ fn plate() -> std::result::Result<(), Failure> {
     Ok(())
 }
 
+// Supply the Winch mesh binding check from the same CPU entry as the preset.
+pub(super) fn winch_flags(root: &Path, pools: &Budgets) -> generation::Batch {
+    use std::fs;
+    // An ordinary developer module imports the preset. No ORM requested.
+    for name in ["checker", "grid", "paint", "rgba8"] {
+        let path = format!("{name}.luau");
+        fs::copy(Path::new("authoring/textures").join(&path), root.join(path)).unwrap();
+    }
+    fs::write(
+        root.join("flags.luau"),
+        r#"--@module texture 1
+--@import pattern checker
+return function(job)
+    assert(job.layers.orm == nil)
+    local ink = if job.seed == 1 then {255,0,0,0} else {0,255,0,128}
+    pattern({width=job.width, height=job.height, layers=job.layers,
+        params={cells=2, dark=ink, light={0,0,255,255}}})
+end"#,
+    )
+    .unwrap();
+    let code = modules::link_entry(
+        root,
+        "flags",
+        "--@module texture 1",
+        Game::COMPILER_INPUT,
+        None,
+    )
+    .unwrap()
+    .0;
+    let mut host = Load::new(
+        pools,
+        Limits {
+            records: 4,
+            work: 1_000_000,
+            heap: 2 << 20,
+            watchdog: crate::host::FIXTURE_WATCHDOG,
+        },
+        Default::default(),
+    );
+    let jobs = [1u8, 2].map(|id| Record {
+        identity: [id; 32],
+        recipe: Recipe {
+            source: &code,
+            size: [2, 2],
+            seed: Some(id.into()),
+            params: &[],
+            layers: &[Slot::Base],
+        },
+    });
+    let batch = host.generate(&jobs).unwrap();
+    assert_eq!(
+        batch.layers(0).unwrap()[0].bytes.as_ptr(),
+        batch.layer(0, Slot::Base).unwrap().as_ptr()
+    );
+    assert!(batch.layers(2).is_none());
+    let resident = pools.usage(Pool::Resident).live;
+    // A failed replacement after a good first job leaves that complete
+    // batch available. The last byte of the second row is offset 15.
+    let mut broken = jobs;
+    broken[1].recipe.source = "return function(j) buffer.writeu32(j.layers.base, 13, 1) end";
+    let fault = host.generate(&broken).err().unwrap();
+    assert_eq!(fault.record, 1);
+    assert!(matches!(fault.problem, Problem::Script(_)), "{fault:?}");
+    assert_eq!(pools.usage(Pool::Resident).live, resident);
+    assert_eq!(pools.usage(Pool::PlannedGraphics).live, 32);
+    assert_eq!(pools.usage(Pool::Temporary).live, 0);
+    batch
+}
+
 #[test]
 fn diagnostic_checker() -> std::result::Result<(), Failure> {
     crate::ax_compile_worker();

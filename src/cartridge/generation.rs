@@ -123,20 +123,26 @@ impl Failure {
 /// that same allocation. It is impossible to publish one layer at a time.
 pub struct Batch {
     index: Vec<std::ops::Range<usize>>,
-    images: Vec<Image>,
+    images: Vec<Layer>,
     _resident: OwnedReservation,
     _graphics: OwnedReservation,
 }
 
-struct Image {
-    slot: Slot,
-    bytes: Vec<u8>,
+/// One straight, tightly packed RGBA8 map. The batch owns all storage and
+/// its reservations. Consumers can borrow the complete set without copying.
+pub struct Layer {
+    pub slot: Slot,
+    pub size: [u32; 2],
+    pub bytes: Vec<u8>,
 }
 
 impl Batch {
+    pub fn layers(&self, record: usize) -> Option<&[Layer]> {
+        self.images.get(self.index.get(record)?.clone())
+    }
+
     pub fn layer(&self, record: usize, slot: Slot) -> Option<&[u8]> {
-        self.images
-            .get(self.index.get(record)?.clone())?
+        self.layers(record)?
             .iter()
             .find(|image| image.slot == slot)
             .map(|image| image.bytes.as_slice())
@@ -375,7 +381,7 @@ impl<'a> Load<'a> {
             layers += r.layers.len();
         }
         let storage = bytes
-            .checked_add(layers * size_of::<Image>())
+            .checked_add(layers * size_of::<Layer>())
             .and_then(|n| n.checked_add(count * size_of::<std::ops::Range<usize>>()))
             .ok_or_else(|| self.invalid("directory overflow"))?;
         let _resident = self.reserve("layers", Pool::Resident, storage)?;

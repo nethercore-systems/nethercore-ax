@@ -1,6 +1,9 @@
 //! Reading a recipe or binding never opens its generator or bake.
 use super::{Diagnostic, file_stem, mesh, model, scene::number, valid_id};
-use crate::cartridge::{generation::Slot, reader::MaterialRef};
+use crate::cartridge::{
+    generation::{Layer, Slot},
+    reader::MaterialRef,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use toml_edit::{Item, TableLike};
 
@@ -284,7 +287,7 @@ pub(super) struct Usage {
 
 // Only a producer which has validated the complete product may supply these
 // layers. In particular, a saved last_bake ID is never such a product.
-pub(super) type Products = BTreeMap<String, Vec<(Slot, [u32; 2], mesh::Pixels)>>;
+pub(super) type Products<'a> = BTreeMap<String, &'a [Layer]>;
 
 #[derive(Default)]
 pub(in crate::cartridge) struct Catalog {
@@ -356,7 +359,7 @@ impl Catalog {
 
     pub(super) fn pack(
         &self,
-        mut products: Products,
+        products: Products<'_>,
         first: usize,
         images: &mut mesh::ImageBank,
     ) -> Result<Vec<u8>, String> {
@@ -378,8 +381,8 @@ impl Catalog {
         let mut indices = BTreeMap::new();
         for (index, id) in ids.into_iter().enumerate() {
             let Recipe { size, maps, .. } = self.recipes[id];
-            let mut product = products
-                .remove(id)
+            let product = products
+                .get(id)
                 .ok_or_else(|| format!("missing material output {id}"))?;
             let mut layers = Vec::new();
             for slot in maps.slots() {
@@ -391,13 +394,13 @@ impl Catalog {
                         size[1]
                     )
                 };
-                let i = product
+                let layer = product
                     .iter()
-                    .position(|&(s, extent, _)| s == slot && extent == size)
+                    .find(|layer| layer.slot == slot && layer.size == size)
                     .ok_or_else(error)?;
-                layers.push(product.swap_remove(i).2);
+                layers.push(layer.bytes.as_slice());
             }
-            if !product.is_empty() {
+            if product.len() != layers.len() {
                 return Err(format!("material {id}: duplicate or undeclared layer"));
             }
             indices.insert(id, index);
@@ -467,25 +470,34 @@ fn winch_placements_share_geometry_but_select_their_own_finish() {
     ) + r#"
 [generators.flags]
 version = 1
+seeded = true
 [materials.red]
 generator = "flags"
 version = 1
-width = 1
-height = 1
+seed = 1
+width = 2
+height = 2
 layers = { base = "rgba8" }
 [materials.green]
 generator = "flags"
 version = 1
-width = 1
-height = 1
+seed = 2
+width = 2
+height = 2
 layers = { base = "rgba8" }
 "#;
-    let red = [255, 0, 0, 0];
-    let green = [0, 255, 0, 128];
+
+    let pools = Budgets::new(32 << 20);
+    let batch = super::textures::winch_flags(root, &pools);
+    let blue = [0, 0, 255, 255];
+    let colors = |ink| [ink, blue, blue, ink];
+    let red = colors([255u8, 0, 0, 0]);
+    let green = colors([0, 255, 0, 128]);
+    let limits = super::SourceLimits::from(usize::MAX).bounded();
     let mut before = None;
-    for (name, left, views) in [("red", red, 4), ("green", green, 8)] {
-        // Rebind only the left crane. Ordinary material layers stand in
-        // for the producer, with no generator script or bake on disk.
+    for (name, left, views) in [("red", &red, 4), ("green", &green, 8)] {
+        // Only the left crane changes. An ordinary export still cannot
+        // execute the generator or pick unverified pixels from disk.
         let edit = common.replacen("2 = \"red\"", &format!("2 = \"{name}\""), 1);
         fs::write(root.join("ax.toml"), edit).unwrap();
         assert!(
@@ -494,12 +506,13 @@ layers = { base = "rgba8" }
                 .unwrap()
                 .contains("No verified material output")
         );
-        let color = |texel| vec![(Slot::Base, [1, 1], vec![texel].into())];
-        let products = Products::from([("red".into(), color(red)), ("green".into(), color(green))]);
         let build = super::assemble(
             root,
-            super::SourceLimits::from(usize::MAX).bounded(),
-            products,
+            limits,
+            Products::from([
+                ("red".into(), batch.layers(0).unwrap()),
+                ("green".into(), batch.layers(1).unwrap()),
+            ]),
         )
         .unwrap();
         let inspect = inspect_mesh(build.bytes(), |_| {}).unwrap();
@@ -538,8 +551,8 @@ layers = { base = "rgba8" }
         for row in &mut rows {
             let (source, mesh, _) = &views[row.asset];
             if row.asset >= originals {
-                let expected = if painted < 4 { left } else { red };
-                assert_eq!(mesh.images.unwrap().pixels, expected);
+                let expected = if painted < 4 { left } else { &red };
+                assert_eq!(mesh.images.unwrap().pixels, expected.as_flattened());
                 painted += 1;
                 row.asset = *source;
             }
@@ -550,4 +563,34 @@ layers = { base = "rgba8" }
         }
         before = Some(rows);
     }
+    // Also reject incomplete external sets, even with the right texel count
+    // in the wrong shape. Only the normal image encoder writes these layers.
+    let layer = |slot, size, bytes| Layer {
+        slot,
+        size,
+        bytes: vec![0; bytes],
+    };
+    let base = || layer(Slot::Base, [2, 2], 16);
+    for invalid in [
+        vec![],
+        vec![layer(Slot::Base, [1, 4], 16)],
+        vec![layer(Slot::Base, [2, 2], 15)],
+        vec![base(), base()],
+        vec![base(), layer(Slot::Orm, [2, 2], 16)],
+    ] {
+        let err = super::assemble(
+            root,
+            limits,
+            Products::from([
+                ("red".into(), invalid.as_slice()),
+                ("green".into(), batch.layers(1).unwrap()),
+            ]),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("material red"), "{err}");
+    }
+    drop(batch);
+    assert_eq!(pools.usage(Pool::Resident).live, 0);
+    assert_eq!(pools.usage(Pool::PlannedGraphics).live, 0);
 }

@@ -1029,7 +1029,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
 fn assemble(
     project: &Path,
     limits: SourceLimits,
-    products: materials::Products,
+    products: materials::Products<'_>,
 ) -> Result<Build, String> {
     let limit = limits.input_bytes;
     let config = limited_input(project, "ax.toml", limit).map_err(|e| e.detail)?;
