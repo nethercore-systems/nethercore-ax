@@ -3,7 +3,7 @@
 **Development contract 1.** You can run the [examples](../authoring/textures) against the AX host in this checkout. The downloadable DevKit cannot yet put one into a cartridge. Use normal images in current projects. [#354](https://github.com/nethercore-systems/nethercore-ax/issues/354) tracks delivery, including an ordinary game running from its ROM.
 
 ```sh
-cargo test --locked --release -p ax-core --lib cartridge::export::textures -- --nocapture
+cargo test --locked --release -p ax-core --lib -- cartridge::export::textures cartridge::generation --test-threads=1 --nocapture
 ```
 
 [rows.luau](../authoring/textures/rows.luau) builds two different scanlines and copies the right one into each row. [tiles.luau](../authoring/textures/tiles.luau) uses a reusable [checker sampler](../authoring/textures/sample.luau) instead. Both write exactly the same bytes. [deck.luau](../authoring/textures/deck.luau) is an independent developer example. Change its stripe width or seed to change a scuffed metal floor. Use the helper only where it earns its cost.
@@ -36,13 +36,52 @@ Use the same [glTF material meanings and defaults](adr/0003-rendering-and-shader
 
 Return **no values**. The host validates the entire declared set before publishing any immutable layer, then destroys the invocation. An omitted write keeps zero. An unknown slot, malformed input, write outside a buffer, extra return, error or exhausted budget discards the candidate. Report material, layer or parameter, module and line when known, and the failing phase. For a limit include contributor, used, request and available allowance. A fresh invocation starts clean.
 
+## Chipped paint with a reusable noise sample
+
+[Speckle](../authoring/textures/speckle.luau) uses [white](../authoring/textures/white.luau) to decide which cells expose metal. One decision writes both the paint color and the matching roughness and metallic values. Keep the files together. The example uses these settings.
+
+```toml
+[generators.speckle]
+version = 1
+seeded = true
+dependencies = ["white"]
+
+[generators.speckle.params]
+cell = { type = "integer", default = 2, min = 1, max = 64 }
+coverage = { type = "number", default = 0.125, min = 0, max = 1 }
+
+[materials.enamel]
+generator = "speckle"
+version = 1
+seed = 7
+width = 128
+height = 128
+layers = { base = "rgba8", orm = "rgba8" }
+```
+
+`cell` is the chip width in texels. `coverage` is the probability of a worn cell. On this 128×128 surface, seed 7 exposes 2,172 texels and seed 8 exposes 2,072. Both layers stay aligned. The test above also runs the loops backwards and compares every byte.
+
+`white(x, y, seed)` takes two signed 32-bit cell coordinates and an unsigned 32-bit seed. For each mix, wrap the input to an unsigned word `n` modulo 2³², then wrap `1664525*n + 1013904223 + 25173*(n % 65536)^2 + floor(n/65536)` the same way. Mix `738563*x + seed`, add `193939*y` and mix again. The largest intermediate magnitude is below 2⁵³, so Luau numbers represent every integer exactly. Dividing by 2³² gives an exact value in [0, 1). For example, `white(-1, 2, 7)` returns `897433715 / 4294967296`. No call changes the next sample.
+
+An optional **Editor** tool can read the Pickup project to choose coverage.
+
+```luau
+local name = assert(project.list()).documents[1]
+local doc = assert(project.read(name))
+return doc.scene.records.west.properties.amount / 100
+```
+
+For Pickup this returns 0.25. To keep the recipe independent of the project, save that number as `params = { coverage = 0.25 }` under `[materials.enamel]`. If the material needs to read the scene itself, choose an explicit bake while the Editor has the project grant. The cartridge cannot perform that read. The tool is separate from both texture modules.
+
 ## Authority and accounting
 
 Use the same isolated AX Core call for explicit preview, headless generation, explicit bake and pre-Game load. Only the last runs automatically, once per distinct eligible job before **any** Game code. The game still has `init`, `update` and `draw`. No generation on first draw, resize or rollback. Opening, saving and exporting projects must not run their scripts.
 
-The [linked inventory](luau-profiles.md) and [host access check](core-vm.md#check-installed-luau-access-340) distinguish native availability from guest grants. The linked build supplies floor, isfinite, sqrt, clamp, lerp, noise, bit32 and buffer operations. Game exposes the first four and checked bit operations. Neither Game nor the base Editor exposes buffers, lerp or noise. Base Editor has no math or bit32 table. The [development probe](../src/cartridge/export/textures.rs) selects only assert, error, select, native math.floor and math.isfinite, and buffer.create, writeu8, writeu32, fill and copy. These observations alone do not qualify production grants. No Game APIs or snapshots, input, gameplay RNG, mutable shared globals, time, files, network, project tools or dynamic code loading. A buffer containing source remains data.
+The [texture invocation](../src/cartridge/generation/guest.rs) installs only `assert`, `error`, `select`, `math.floor`, `math.isfinite`, `buffer.create`, `buffer.writeu8`, `buffer.writeu32`, `buffer.fill` and `buffer.copy`. Use nonnegative integer offsets and lengths. Word writes use Luau’s low bits, so filling with −1 writes 255. The [Luau guard](../src/cartridge/generation/call.luau) rejects nonfinite values and numbers outside the native conversion range. The [linked inventory](luau-profiles.md) and [access check](core-vm.md#check-installed-luau-access-340) distinguish available libraries from these grants. Game state, snapshots, RNG, player input, clock, files, network, project tools and dynamic loading are absent.
 
-Reserve validated output sizes first. Account for all records before deduplication. Share one cumulative generator allowance across the whole load, including linking, compilation, setup, interpreted work, native calls, staging and validation. Reserve scratch through cancellation and worker teardown, including overlap with any previous live result. Charge finished resources to normal asset and graphics pools. A native fill of a MiB took only three Luau interrupt units. Charge variable work before the native call and bound intervals between cancellation checks. Never depend on a timer for deterministic eligibility. A watchdog is a host failure. [#413](https://github.com/nethercore-systems/nethercore-ax/issues/413), [#432](https://github.com/nethercore-systems/nethercore-ax/issues/432) and [#400](https://github.com/nethercore-systems/nethercore-ax/issues/400) own enforcement and measurement before permanent limits.
+A [load](../src/cartridge/generation.rs) shares one allowance across all requests. Each declaration and its inputs count before deduplication. Equal recipes with the same identity share a single set of output bytes within a batch. Different recipes cannot claim the same identity. AX reserves the candidate’s asset and graphics charges alongside any existing installation. Each distinct call uses the isolated compiler and a fresh, disposable VM. The caller receives the complete immutable batch only after every call succeeds. A rejected replacement leaves the previous one intact.
+
+The meter charges for planning, compilation inputs, bytecode, setup and Luau execution. Each creation, zero fill, fill, copy and output transfer prepays one unit per started 64-byte block in this experiment. That includes the implicit remainder in `buffer.copy` and `buffer.fill`. An entire MiB can otherwise cost just three Luau interrupts. Known budget failures identify the record and operation, usage, request, limit and remedy. Allocation failures inside the VM can also stop with a memory error. Cancellation and host timeouts abort locally. [Calibration](https://github.com/nethercore-systems/nethercore-ax/issues/400) will evaluate the amounts on complete cartridges.
 
 ## What a project saves
 
@@ -107,12 +146,12 @@ Keep one Luau implementation. Dispatch supported behavior versions, including de
 
 The test above checks 2×2 texel centres in row order (01 then 10), u = 0.5 and −0.01 at v = 0 (both 1), 3×2 boundaries, reversed traversal and the four corners of a straight-alpha fill. Changing parity in the imported helper produces 10 then 01 and changes the source digest. Each axis contributes its own parity bit, so even at u = 2⁵², v = 0.5 the result is 1. Reject overflow of the cell sum, the wrong number of channels, a count of 2.5, a channel of 1.01, a wrong module role, unsupported version, invalid dimensions, unauthorized access, out-of-range writes and exhausted work or memory. A fresh white fill succeeds afterward.
 
-Windows x64 release probe, i9-12900K, 512×512 RGBA8, one warm-up and 11 fresh VMs per source. Times are local medians, including compilation and shutdown, excluding offline linking. Framed bytes use the AX section codec before material metadata. Full cartridge sizes also include code, references and metadata.
+Windows x64 release, i9-12900K, 512×512 RGBA8. Medians of 11 runs after one warm-up include worker startup, compilation, VM setup, checking, copying and shutdown. Offline linking is separate. Framed bytes use the AX section codec before material metadata.
 
-| Implementation | Luau units | Whole call | Copy out | First fitting tested VM heap | Framed source | Framed pixels |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Two scanlines | 11,779 | 1.41 ms | 0.24 ms | 1,536 KiB | 422 B | 885 B |
-| Sampler | 2,097,684 | 94.91 ms | 0.35 ms | 1,600 KiB | 694 B | 885 B |
-| Deck, seed 7 | 1,049,091 | 122.53 ms | 0.54 ms | 1,536 KiB | 726 B | 72,595 B |
+| Implementation | Work units | Whole call | Peak reserved host scratch | Framed source | Framed pixels |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Two scanlines | 69,263 | 9.43 ms | 8,390,055 B | 422 B | 885 B |
+| Sampler | 2,654,850 | 89.34 ms | 8,390,969 B | 694 B | 885 B |
+| Deck, seed 7 | 1,606,267 | 96.17 ms | 8,391,329 B | 726 B | 72,595 B |
 
-The next lower heap tested (64 KiB less) failed each time. Each VM held a 1 MiB output, with one extra 1 MiB host copy before teardown. These bounds exclude compiler scratch and driver allocations. The 5 s watchdog, 8 MiB heap and work allowances in this probe are test inputs. The fast checker gains little ROM space. The floor gains much more but costs real loading time. Measure a complete room before setting limits.
+The two checker implementations produce identical pixels. Copying two reusable rows saves about 80 ms here. Generating the deck saves more cartridge space. Each call uses a 1 MiB output and one 1 MiB copy into the candidate. The scratch column includes the reserved 8 MiB VM or compiler staging, whichever peaks higher. Including the isolated compiler’s process ceiling gives an upper bound of 142,606,353 bytes, separate from measured process memory and GPU use. The heap, watchdog and work allowances are test inputs.

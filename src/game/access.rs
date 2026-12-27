@@ -22,6 +22,7 @@ pub(super) use access_diff::diff;
 pub(super) fn completed(profile: &str, actual: Option<i32>) -> Result<i32, Value> {
     let expected = match profile {
         "Game" => 188,
+        "Texture" => 113,
         p if p.starts_with("Editor.") || p == "System" => 48,
         _ => 88,
     };
@@ -178,7 +179,10 @@ pub(super) fn reads(profile: &str, policy: &Value) -> String {
     for path in rules.as_object().unwrap().keys() {
         if path == "$"
             || path.starts_with('@')
-            || (profile == "Game" && RESERVED.contains(&path.as_str()))
+            // The linked-source policy permits ipairs only in a direct
+            // array loop. Texture has no such grant, even in a loop.
+            || (profile == "Texture" && path == "ipairs")
+            || (matches!(profile, "Game" | "Texture") && RESERVED.contains(&path.as_str()))
             || path
                 .split_once('.')
                 .is_some_and(|(root, _)| !want.contains_key(root))

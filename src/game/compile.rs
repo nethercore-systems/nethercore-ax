@@ -6,7 +6,11 @@ use std::{
     env,
     io::{self, Read, Write},
     process::{self, Command, Stdio},
-    sync::{OnceLock, mpsc},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -14,7 +18,9 @@ use std::{
 // Only the executable's bootstrap can opt this process into self-launch.
 static WORKER_ARGS: OnceLock<&[&str]> = OnceLock::new();
 const MARKER: &str = "AX_COMPILER_CHILD";
+const PLAY: &str = "1";
 const EXPORT: &str = "export";
+const GENERATOR: &str = "generator";
 const SYNTAX: i32 = 73;
 const STOPPED: i32 = 5;
 const DIAGNOSTIC_CHARS: usize = 200;
@@ -136,16 +142,17 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
     {
         process::exit(STOPPED);
     }
+    let mode = env::var_os(MARKER).unwrap();
     let Chunks {
         wrapper,
         guest,
         reads,
-    } = match chunks(&source, probe) {
+    } = match chunks(&source, probe, mode == GENERATOR) {
         Ok(chunks) => chunks,
         Err(Fault::Invalid(message)) => {
             // A diagnostic is never a successful reply. Only the authoring
             // host exposes it, with the corresponding local source location.
-            if env::var_os(MARKER).is_some_and(|mode| mode == EXPORT)
+            if (mode == EXPORT || mode == GENERATOR)
                 && io::stderr().write_all(message.as_bytes()).is_err()
             {
                 process::exit(STOPPED);
@@ -180,16 +187,27 @@ pub(super) struct Chunks {
     pub reads: Vec<u8>,
 }
 
-fn chunks(source: &str, probe: fn(&str, &mlua::chunk::Compiler)) -> Result<Chunks, Fault> {
+fn chunks(
+    source: &str,
+    probe: fn(&str, &mlua::chunk::Compiler),
+    generator: bool,
+) -> Result<Chunks, Fault> {
     let compiler = compiler();
-    let wrapper = compiler
-        .compile(include_str!("authority.luau"))
-        .map_err(|_| Fault::Compiler)?;
+    // Use the worker for both chunks. Keep return values on the metered VM
+    // stack even if a generator returns thousands of them by mistake.
+    let wrapper = if generator {
+        crate::cartridge::generation::DRIVER
+    } else {
+        include_str!("authority.luau")
+    };
+    let wrapper = compiler.compile(wrapper).map_err(|_| Fault::Compiler)?;
+    let mut reads = if generator {
+        Vec::new()
+    } else {
+        vec![0; (source.len() + 1).min(u16::MAX as usize)]
+    };
     probe(source, &compiler);
     use super::source::Rejection;
-    // Zero bytes means all hierarchies. A literal-only list is optional:
-    // neither many reads nor a near-limit chunk may shrink the code budget.
-    let mut reads = vec![0; (source.len() + 1).min(u16::MAX as usize)];
     let status = super::source::parse_with_reads(source, &mut [], &mut reads);
     match &status {
         Err(Rejection::Stopped) => return Err(Fault::Compiler),
@@ -235,9 +253,9 @@ fn chunks(source: &str, probe: fn(&str, &mlua::chunk::Compiler)) -> Result<Chunk
 /// that never opted into host re-entry also compile in their calling process.
 pub(crate) fn validate_entry(source: &str) -> Result<usize, String> {
     let result = if WORKER_ARGS.get().is_some() {
-        worker(source, EXPORT)
+        worker(source, EXPORT, None)
     } else {
-        chunks(source, |_, _| {})
+        chunks(source, |_, _| {}, false)
     };
     match result {
         Ok(chunks) => Ok(chunks.guest.len()),
@@ -249,10 +267,17 @@ pub(crate) fn validate_entry(source: &str) -> Result<usize, String> {
 }
 
 pub(super) fn compile(source: &str) -> Result<Chunks, Fault> {
-    worker(source, "1")
+    worker(source, PLAY, None)
 }
 
-fn worker(source: &str, mode: &str) -> Result<Chunks, Fault> {
+pub(crate) fn compile_generator(
+    source: &str,
+    cancel: &AtomicBool,
+) -> Result<(Vec<u8>, Vec<u8>), Fault> {
+    worker(source, GENERATOR, Some(cancel)).map(|result| (result.wrapper, result.guest))
+}
+
+fn worker(source: &str, mode: &str, cancel: Option<&AtomicBool>) -> Result<Chunks, Fault> {
     let args = WORKER_ARGS
         .get()
         .ok_or("call game::init_compiler first in main")?;
@@ -282,7 +307,11 @@ fn worker(source: &str, mode: &str) -> Result<Chunks, Fault> {
     let reply = thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
         let sender = thread::Builder::new().spawn_scoped(scope, move || {
-            let mut reply = Vec::new();
+            let mut reply = if mode == GENERATOR {
+                Vec::with_capacity(Game::COMPILER_REPLY + 1)
+            } else {
+                Vec::new()
+            };
             let sent = input.write_all(source.as_bytes());
             drop(input);
             let read = output
@@ -292,6 +321,9 @@ fn worker(source: &str, mode: &str) -> Result<Chunks, Fault> {
         });
         let reply = sender.ok().and_then(|_| {
             loop {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return None;
+                }
                 let remaining = Game::COMPILER_TIMEOUT.checked_sub(started.elapsed())?;
                 let received = rx.recv_timeout(remaining.min(Duration::from_millis(10)));
                 #[cfg(windows)]
@@ -310,10 +342,10 @@ fn worker(source: &str, mode: &str) -> Result<Chunks, Fault> {
         }
         let status = child.wait().map_err(|_| Fault::Compiler)?;
         match (status.code(), reply) {
-            (Some(SYNTAX), Some(r)) if mode != EXPORT && r.is_empty() => {
+            (Some(SYNTAX), Some(r)) if mode == PLAY && r.is_empty() => {
                 Err(Fault::Invalid("invalid Game source".into()))
             }
-            (Some(SYNTAX), Some(r)) if mode == EXPORT && r.len() <= 4 * DIAGNOSTIC_CHARS => Err(
+            (Some(SYNTAX), Some(r)) if mode != PLAY && r.len() <= 4 * DIAGNOSTIC_CHARS => Err(
                 Fault::Invalid(String::from_utf8(r).map_err(|_| Fault::Compiler)?),
             ),
             (Some(0), Some(r)) => Ok(r),
@@ -336,7 +368,7 @@ fn worker(source: &str, mode: &str) -> Result<Chunks, Fault> {
         (&[][..], &data[4..])
     };
     let n = (size & !HAS_READS) as usize;
-    if n == 0 || n >= chunks.len() {
+    if n == 0 || n >= chunks.len() || (mode == GENERATOR && !reads.is_empty()) {
         return Err(Fault::Compiler);
     }
     let (wrapper, guest) = chunks.split_at(n);

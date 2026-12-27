@@ -772,7 +772,78 @@ fn profiles(policy: &Value) -> BTreeMap<&'static str, Surface> {
         }
         profiles.insert(name, rows);
     }
+    profiles.insert("Texture", texture(policy));
     profiles
+}
+
+fn texture(policy: &Value) -> Surface {
+    use crate::cartridge::{
+        budget::Budgets,
+        generation::{self, Load, Recipe, Record, Slot},
+    };
+    let name = "Texture";
+    let vm = HostVm::fixture(crate::host::Profile::System, false).unwrap();
+    let env = vm
+        .run(|lua| {
+            let env = generation::test_environment(lua)?;
+            let trusted = lua.globals();
+            for (group, names) in [
+                ("math", &["floor", "isfinite"][..]),
+                (
+                    "buffer",
+                    &["create", "fill", "copy", "writeu8", "writeu32"][..],
+                ),
+            ] {
+                let guest: mlua::Table = env.raw_get(group)?;
+                let native: mlua::Table = trusted.raw_get(group)?;
+                for &key in names {
+                    let handle: mlua::Function = guest.raw_get(key)?;
+                    let original: mlua::Function = native.raw_get(key)?;
+                    let wrapped = group == "buffer";
+                    assert_eq!(handle == original, !wrapped, "{group}.{key}");
+                }
+            }
+            assert!(
+                env.raw_get::<mlua::Function>("select")?
+                    == trusted.raw_get::<mlua::Function>("select")?
+            );
+            Ok(env)
+        })
+        .unwrap();
+    let rows = editor(&vm, Some(env)).unwrap();
+    access::installed(name, policy, &rows);
+
+    let source = format!(
+        "return function(job)
+{}
+buffer.writeu32(job.layers.base,0,checked)
+end",
+        access::reads(name, policy)
+    );
+    let limits = generation::Limits {
+        records: 1,
+        heap: 2 << 20,
+        work: 10000,
+        watchdog: crate::host::FIXTURE_WATCHDOG,
+    };
+    let recipe = Recipe {
+        source: &source,
+        size: [1, 1],
+        layers: &[Slot::Base],
+        params: &[],
+        seed: None,
+    };
+    let pools = Budgets::new(32 << 20);
+    let result = Load::new(&pools, limits, Default::default())
+        .generate(&[Record {
+            identity: [0; 32],
+            recipe,
+        }])
+        .unwrap();
+    let value = i32::from_le_bytes(result.layer(0, Slot::Base).unwrap().try_into().unwrap());
+    let count = completed(name, Some(value)).unwrap();
+    println!("{name}: {count} guest reads");
+    rows
 }
 
 const PROBE: &str = r#"

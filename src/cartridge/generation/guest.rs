@@ -1,0 +1,275 @@
+//! Isolated, synchronous invocation. Only immutable output bytes outlive the VM.
+use super::{Failure, Image, Load, Param, Pool, Problem, Recipe, Stop, units};
+use crate::{
+    game::{Fault, Game, compile_generator},
+    host::{Bindings, HostVm},
+};
+use mlua::{Buffer, Error, Function, Lua, StdLib, Table, Value, chunk::ChunkMode};
+use std::{cell::Cell, io::Read, rc::Rc};
+
+impl Load<'_> {
+    pub(super) fn invoke(
+        &mut self,
+        recipe: Recipe<'_>,
+        layer_bytes: usize,
+        images: &mut Vec<Image>,
+    ) -> Result<(), Failure> {
+        // Includes the parent pipe buffer and the decoded guest at the same
+        // time. The compiler process itself retains its own OS memory guard.
+        self.charge("compiler", 1 + units(recipe.source.len()))?;
+        let mut scratch =
+            self.reserve("compiler", Pool::Temporary, 2 * Game::COMPILER_REPLY + 1)?;
+        self.compiler_peak = self.compiler_peak.max(
+            self.pools
+                .usage(Pool::Temporary)
+                .live
+                .saturating_add(Game::COMPILER_BYTES),
+        );
+        let compiled = compile_generator(recipe.source, &self.cancel);
+        self.check()?;
+        let (wrapper, code) = compiled.map_err(|e| {
+            self.failure(
+                "compiler",
+                match e {
+                    Fault::Invalid(message) => Problem::Script(message),
+                    _ => Problem::Compiler,
+                },
+            )
+        })?;
+        scratch.shrink_to(wrapper.capacity() + code.capacity());
+        self.charge("bytecode", units(wrapper.len() + code.len()))?;
+        self.charge("setup", 1 + recipe.params.len() + recipe.layers.len())?;
+
+        let _heap = self.reserve("VM", Pool::Temporary, self.limits.heap)?;
+        let vm = HostVm::guarded(
+            self.limits.heap,
+            self.meter.clone(),
+            self.limits.watchdog,
+            Some(self.cancel.clone()),
+        )
+        .map_err(|_| self.failure("VM", Problem::Host(Stop::Memory)))?;
+        let native = Rc::new(Native::default());
+        let stage = Cell::new("setup");
+        let result = vm.run(|lua| {
+            let driver = lua
+                .load(&wrapper)
+                .set_name("texture call")
+                .set_mode(ChunkMode::Binary)
+                .into_function()?;
+            let (env, call) = environment(lua, &native, driver)?;
+            let job = arguments(lua, recipe, layer_bytes, &native)?;
+            let layers: Table = job.raw_get("layers")?;
+            stage.set("module");
+            let run: Function = lua
+                .load(&code)
+                .set_name("texture")
+                .set_mode(ChunkMode::Binary)
+                .set_environment(env)
+                .eval()?;
+            stage.set("generate");
+            call.call::<()>((run, job))?;
+            let n = layer_bytes;
+            for &slot in recipe.layers {
+                stage.set(slot.name());
+                let buf: Buffer = layers.raw_get(slot.name())?;
+                if buf.len() != n {
+                    return Err(Error::runtime("invalid layer size"));
+                }
+                native.charge(lua, "copy out", n)?;
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(n)
+                    .map_err(|_| Error::external(Stop::Memory))?;
+                bytes.resize(n, 0);
+                buf.cursor()
+                    .read_exact(&mut bytes)
+                    .map_err(Error::external)?;
+                images.push(Image { slot, bytes });
+            }
+            Ok(())
+        });
+        self.check()?;
+        result.map_err(|e| match e.downcast_ref::<Stop>().copied() {
+            Some(Stop::Work) => {
+                let (name, request) = native.failed.get().unwrap_or((stage.get(), 1));
+                self.limit(
+                    name,
+                    "work",
+                    self.work() as usize,
+                    request,
+                    self.limits.work as usize,
+                )
+            }
+            Some(Stop::Memory) => match native.allocation.get() {
+                Some((name, used, bytes)) if bytes > self.limits.heap.saturating_sub(used) => {
+                    self.limit(name, "VM heap", used, bytes, self.limits.heap)
+                }
+                _ => self.failure(stage.get(), Problem::Host(Stop::Memory)),
+            },
+            Some(stop) => self.failure(stage.get(), Problem::Host(stop)),
+            None => self.failure(stage.get(), Problem::Script(e.to_string())),
+        })
+    }
+}
+
+#[derive(Default)]
+struct Native {
+    failed: Cell<Option<(&'static str, usize)>>,
+    allocation: Cell<Option<(&'static str, usize, usize)>>,
+}
+
+impl Native {
+    // The existing allocator enforces the heap, including VM overhead. Add
+    // diagnostics only when the contents alone already explain a refusal.
+    fn allocate(
+        &self,
+        lua: &Lua,
+        name: &'static str,
+        bytes: usize,
+        create: impl FnOnce() -> mlua::Result<Buffer>,
+    ) -> mlua::Result<Buffer> {
+        self.charge(lua, name, bytes)?;
+        let used = lua.used_memory();
+        create().inspect_err(|_| self.allocation.set(Some((name, used, bytes))))
+    }
+
+    fn charge(&self, lua: &Lua, name: &'static str, bytes: usize) -> mlua::Result<()> {
+        let n = units(bytes);
+        crate::host::charge_native(lua, n as u32).inspect_err(|_| self.failed.set(Some((name, n))))
+    }
+}
+
+fn arguments(lua: &Lua, r: Recipe<'_>, bytes: usize, native: &Native) -> mlua::Result<Table> {
+    let [width, height] = r.size;
+    let job = lua.create_table_from([("width", width), ("height", height)])?;
+    // Parameter equality and the effective inputs must agree, even for -0.
+    let canonical = |x: f64| if x == 0.0 { 0.0 } else { x };
+    let fields = lua.create_table_with_capacity(0, r.params.len())?;
+    for &(name, value) in r.params {
+        match value {
+            Param::Flag(b) => fields.raw_set(name, b)?,
+            Param::Number(n) => fields.raw_set(name, canonical(n))?,
+            Param::Vector(xs) => {
+                let vector = lua.create_sequence_from(xs.iter().copied().map(canonical))?;
+                vector.set_readonly(true);
+                fields.raw_set(name, vector)?;
+            }
+        }
+    }
+    fields.set_readonly(true);
+    job.raw_set("params", fields)?;
+    job.raw_set("seed", r.seed)?;
+    let layers = lua.create_table_with_capacity(0, r.layers.len())?;
+    for &slot in r.layers {
+        let output = native.allocate(lua, "zero layer", bytes, || {
+            lua.create_buffer_with_capacity(bytes)
+        })?;
+        layers.raw_set(slot.name(), output)?;
+    }
+    layers.set_readonly(true);
+    job.raw_set("layers", layers)?;
+    job.set_readonly(true);
+    Ok(job)
+}
+
+fn size(value: Value) -> mlua::Result<usize> {
+    let n = match value {
+        Value::Integer(n) => n as f64,
+        Value::Number(n) => n,
+        _ => -1.0,
+    };
+    if !(0.0..=f64::from(i32::MAX)).contains(&n) || n.fract() != 0.0 {
+        return Err(Error::runtime("expected a nonnegative buffer index"));
+    }
+    Ok(n as usize)
+}
+
+fn length(buf: &Buffer, start: usize, count: Option<Value>) -> mlua::Result<usize> {
+    let remaining = buf
+        .len()
+        .checked_sub(start)
+        .ok_or_else(|| Error::runtime("buffer offset"))?;
+    let n = count.map_or(Ok(remaining), size)?;
+    if n > remaining {
+        return Err(Error::runtime("buffer length"));
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+pub(crate) fn test_environment(lua: &Lua) -> mlua::Result<Table> {
+    let driver = lua.load(super::DRIVER).into_function()?;
+    Ok(environment(lua, &Rc::default(), driver)?.0)
+}
+
+fn environment(
+    lua: &Lua,
+    native: &Rc<Native>,
+    driver: Function,
+) -> mlua::Result<(Table, Function)> {
+    lua.load_std_libs(StdLib::BUFFER)?;
+    let env = Bindings::Game.environment(lua)?;
+    let math: Table = lua.globals().raw_get("math")?;
+    let selected = lua.create_table()?;
+    for name in ["floor", "isfinite"] {
+        selected.raw_set(name, math.raw_get::<Function>(name)?)?;
+    }
+    selected.set_readonly(true);
+    env.raw_set("math", selected)?;
+    let upstream: Table = lua.globals().raw_get("buffer")?;
+    let buffer = lua.create_table()?;
+    let (call, byte, word, fill): (Function, Function, Function, Function) =
+        driver.call(&upstream)?;
+    buffer.raw_set("writeu8", byte)?;
+    buffer.raw_set("writeu32", word)?;
+    // Size-dependent upstream calls are precharged, including omitted counts.
+    let create: Function = upstream.raw_get("create")?;
+    let w = native.clone();
+    buffer.raw_set(
+        "create",
+        lua.create_function(move |lua, n: Value| {
+            let bytes = size(n)?;
+            w.allocate(lua, "buffer.create", bytes, || create.call::<Buffer>(bytes))
+        })?,
+    )?;
+    let w = native.clone();
+    buffer.raw_set(
+        "fill",
+        lua.create_function(
+            move |lua, (buf, offset, byte, count): (Buffer, Value, Value, Option<Value>)| {
+                let start = size(offset)?;
+                let n = length(&buf, start, count)?;
+                w.charge(lua, "buffer.fill", n)?;
+                fill.call::<()>((buf, start, byte, n))
+            },
+        )?,
+    )?;
+    let copy: Function = upstream.raw_get("copy")?;
+    let w = native.clone();
+    buffer.raw_set(
+        "copy",
+        lua.create_function(
+            move |lua,
+                  (dst, to, src, from, count): (
+                Buffer,
+                Value,
+                Buffer,
+                Option<Value>,
+                Option<Value>,
+            )| {
+                let to = size(to)?;
+                let from = from.map_or(Ok(0), size)?;
+                let n = length(&src, from, count)?;
+                if to > dst.len() || n > dst.len() - to {
+                    return Err(Error::runtime("buffer destination"));
+                }
+                w.charge(lua, "buffer.copy", n)?;
+                copy.call::<()>((dst, to, src, from, n))
+            },
+        )?,
+    )?;
+    buffer.set_readonly(true);
+    env.raw_set("buffer", buffer)?;
+    env.set_readonly(true);
+    Ok((env, call))
+}

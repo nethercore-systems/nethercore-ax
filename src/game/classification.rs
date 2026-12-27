@@ -265,6 +265,24 @@ fn decision(profile: &str, path: &str) -> Value {
             "protected call diagnostics",
             "src/host.rs; src/game/authority.luau; document.rs",
         ),
+        "select" | "math" | "math.isfinite" | "math.floor" | "buffer" if profile == "Texture" => (
+            "supported",
+            "texture",
+            "fixed work in a disposable texture invocation",
+            "src/cartridge/generation/guest.rs",
+        ),
+        "buffer.writeu8" | "buffer.writeu32" if profile == "Texture" => (
+            "modified",
+            "texture",
+            "guard the native cast before the upstream write",
+            "src/cartridge/generation/call.luau",
+        ),
+        "buffer.create" | "buffer.copy" | "buffer.fill" if profile == "Texture" => (
+            "modified",
+            "texture",
+            "charge the entire byte range before the upstream operation",
+            "src/cartridge/generation/guest.rs",
+        ),
         "select" if game => (
             "supported",
             "base",
@@ -525,7 +543,7 @@ fn insert(rows: &mut Surface, path: &str, row: Value) -> Result<(), String> {
 pub(super) const RESERVED: [&str; 5] = ["require", "loadstring", "loadfile", "dofile", "class"];
 pub(super) const MEMBERSHIP: &str =
     "8df65b9b9216a0ab39155650191c8da04a92f1e2b3ba436714224471e08558c1";
-pub(super) const PROFILES: [&str; 8] = [
+pub(super) const PROFILES: [&str; 9] = [
     "Game",
     "Editor.off",
     "Editor.unrequested",
@@ -534,6 +552,7 @@ pub(super) const PROFILES: [&str; 8] = [
     "Document.edit",
     "Document.save",
     "System",
+    "Texture",
 ];
 
 pub(super) fn expand(up: &Surface) -> (Value, Surface, Value) {

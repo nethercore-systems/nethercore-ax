@@ -3,6 +3,10 @@ use std::{
     cell::Cell,
     fmt,
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -11,12 +15,14 @@ pub enum Stop {
     Work,
     Memory,
     HostTimeout,
+    Cancelled,
 }
 
 impl fmt::Display for Stop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Work => "VM work budget exhausted",
+            Self::Cancelled => "host operation cancelled",
             Self::Memory => "VM memory budget exhausted",
             Self::HostTimeout => "fatal host timeout (no game result)",
         })
@@ -245,16 +251,31 @@ impl HostVm {
     }
 
     pub(crate) fn new(bytes: usize, work: u32, watchdog: Duration) -> Result<Self> {
+        Self::guarded(bytes, Rc::new(Meter::budget(work)), watchdog, None)
+    }
+
+    pub(crate) fn guarded(
+        bytes: usize,
+        meter: Rc<Meter>,
+        watchdog: Duration,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
         let lua = Lua::new_with(StdLib::MATH, Default::default())?;
         if bytes < lua.used_memory() {
             return Err(Error::external(Stop::Memory));
         }
         lua.set_memory_limit(bytes)?;
         lua.gc_stop();
-        let meter = Rc::<Meter>::default();
+        let work = meter.remaining();
         lua.set_app_data(Rc::clone(&meter));
         let hook = Rc::clone(&meter);
         lua.set_interrupt(move |_| {
+            if cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return Err(hook.stop(Stop::Cancelled));
+            }
             hook.luau_interrupt().map_err(Error::external)?;
             Ok(VmState::Continue)
         });

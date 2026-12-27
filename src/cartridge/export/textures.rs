@@ -1,15 +1,19 @@
-//! Development examples, before any production grants or load limits.
-//! Link real modules and use the same Luau build and meter as the applications.
-use super::{RESIDENT_BYTES, codec, modules};
+//! Run the public examples through the generation entry, including the
+//! isolated compiler, host-selected grants and cumulative work.
+use super::{codec, modules};
 use crate::{
-    game::{Game, compiler},
-    host::{Bindings, FIXTURE_WATCHDOG, HostVm, Meter, Stop},
+    cartridge::{
+        budget::{Budgets, Pool},
+        generation::{self, Failure, Limits, Load, Param, Problem, Recipe, Record, Slot},
+    },
+    game::Game,
+    host::{FIXTURE_WATCHDOG, HostVm},
 };
-use mlua::{Error, Function, Lua, MultiValue, Result, StdLib, Table, chunk::ChunkMode};
+use mlua::{Function, Result};
 use sha2::{Digest, Sha256};
-use std::{path::Path, rc::Rc};
+use std::path::Path;
 
-// Probe allowances only. The application meter must charge native bytes as well.
+// Probe allowances only, pending calibration.
 const HEAP: usize = 8 << 20;
 const WORK: u32 = 8_000_000;
 
@@ -26,91 +30,67 @@ fn link(root: &str) -> String {
     .0
 }
 
-// Direct upstream calls for the experiment only. Interrupts count dispatches,
-// not the size of a buffer operation. Do not grant this profile to a ROM.
-fn environment(lua: &Lua) -> Result<Table> {
-    lua.load_std_libs(StdLib::BUFFER)?;
-    // Only assert, error and select. This does not install Game or its API.
-    let env = Bindings::Game.environment(lua)?;
-    for (lib, names) in [
-        ("math", &["floor", "isfinite"][..]),
-        (
-            "buffer",
-            &["create", "writeu8", "writeu32", "fill", "copy"][..],
-        ),
-    ] {
-        let upstream: Table = lua.globals().raw_get(lib)?;
-        let selected = lua.create_table_with_capacity(0, names.len())?;
-        for &name in names {
-            selected.raw_set(name, upstream.raw_get::<Function>(name)?)?;
-        }
-        selected.set_readonly(true);
-        env.raw_set(lib, selected)?;
-    }
-    env.set_readonly(true);
-    Ok(env)
-}
-
 const LIGHT: [u8; 4] = [255, 0, 188, 0];
 const DARK: [u8; 4] = [10, 11, 128, 255];
 
-fn draw(source: &str, size: [u32; 2], work: u32) -> Result<Vec<u8>> {
+fn draw(source: &str, size: [u32; 2], work: u32) -> std::result::Result<Vec<u8>, Failure> {
     generate(source, size, None, work)
 }
 
 fn generate(
     source: &str,
-    [width, height]: [u32; 2],
+    size: [u32; 2],
     seed: Option<u32>,
     work: u32,
-) -> Result<Vec<u8>> {
-    let bytes = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .filter(|&n| n > 0 && n <= RESIDENT_BYTES)
-        .ok_or_else(|| Error::runtime("invalid base size"))?;
-    let code = compiler().compile(source)?;
-    let vm = HostVm::new(HEAP, work, FIXTURE_WATCHDOG)?;
-    vm.run(|lua| {
-        let run: Function = lua
-            .load(&code)
-            .set_mode(ChunkMode::Binary)
-            .set_environment(environment(lua)?)
-            .eval()?;
-        let params = lua.create_table()?;
-        if seed.is_none() {
-            params.raw_set("columns", 2)?;
-            params.raw_set("rows", 2)?;
-            for (key, color) in [("light", LIGHT), ("dark", DARK)] {
-                let rgba = lua.create_sequence_from(color)?;
-                rgba.set_readonly(true);
-                params.raw_set(key, rgba)?;
-            }
-        }
-        params.set_readonly(true);
-        let out = lua.create_buffer_with_capacity(bytes)?;
-        let layers = lua.create_table_from([("base", &out)])?;
-        layers.set_readonly(true);
-        let job = lua.create_table_from([("width", width), ("height", height)])?;
-        job.raw_set("params", params)?;
-        job.raw_set("seed", seed)?;
-        job.raw_set("layers", layers)?;
-        job.set_readonly(true);
-        if !run.call::<MultiValue>(job)?.is_empty() {
-            return Err(Error::runtime("expected no return values"));
-        }
-        let left = lua.app_data_ref::<Rc<Meter>>().unwrap().remaining();
-        eprintln!(
-            "{width}x{height}: {} interrupt units, {} live bytes",
-            work - left,
-            lua.used_memory()
-        );
-        Ok(out.to_vec())
-    })
+) -> std::result::Result<Vec<u8>, Failure> {
+    crate::ax_compile_worker();
+    let pools = Budgets::new(32 << 20);
+    let mut load = Load::new(
+        &pools,
+        Limits {
+            records: 1,
+            work,
+            heap: HEAP,
+            watchdog: FIXTURE_WATCHDOG,
+        },
+        Default::default(),
+    );
+    let params = [
+        ("columns", Param::Number(2.0)),
+        ("dark", Param::Vector(&DARK.map(f64::from))),
+        ("light", Param::Vector(&LIGHT.map(f64::from))),
+        ("rows", Param::Number(2.0)),
+    ];
+    let recipe = Recipe {
+        source,
+        size,
+        seed,
+        params: if seed.is_some() { &[] } else { &params },
+        layers: &[Slot::Base],
+    };
+    let start = std::time::Instant::now();
+    let result = load.generate(&[Record {
+        identity: [0; 32],
+        recipe,
+    }]);
+    assert_eq!(pools.usage(Pool::Temporary).live, 0);
+    let elapsed = start.elapsed();
+    let batch = result?;
+    let output = batch.layer(0, Slot::Base).unwrap().to_vec();
+    drop(batch);
+    assert_eq!(pools.usage(Pool::Resident).live, 0);
+    assert_eq!(pools.usage(Pool::PlannedGraphics).live, 0);
+    eprintln!(
+        "{size:?}: {elapsed:?}, {} work, {} peak host scratch, {} including compiler ceiling",
+        load.work(),
+        pools.usage(Pool::Temporary).peak,
+        load.scratch_envelope()
+    );
+    Ok(output)
 }
 
 #[test]
-fn linked_and_direct_textures() -> Result<()> {
+fn linked_and_direct_textures() -> std::result::Result<(), Failure> {
     let (tiles, rows) = (link("tiles"), link("rows"));
     for s in [&tiles, &rows] {
         let actual = draw(s, [2, 2], 1000)?;
@@ -162,7 +142,126 @@ fn linked_and_direct_textures() -> Result<()> {
 }
 
 #[test]
-fn bounds_and_recovery() -> Result<()> {
+fn cell_samples() -> Result<()> {
+    HostVm::new(HEAP, WORK, FIXTURE_WATCHDOG)?.run(|lua| {
+        let white = lua
+            .load(link("white"))
+            .set_environment(generation::test_environment(lua)?)
+            .eval::<Function>()?;
+        // Independent integer reference, reducing each step with & 0xffff_ffff.
+        let vectors: &[(i32, i32, u32, u32)] = &[
+            (0, 0, 0, 3813531189),
+            (0, 0, 1, 2458123913),
+            (-1, 2, 7, 897433715),
+            (-1, 2, 8, 1634541826),
+            (-2147483648, 2147483647, 4294967295, 3452118492),
+            (2147483647, -2147483648, 0, 1895540611),
+            (-2147483648, -2147483648, 1, 1282768522),
+            (2147483647, 2147483647, 4294967295, 1885696259),
+        ];
+        for &(x, y, seed, word) in vectors {
+            assert_eq!(
+                white.call::<f64>((x, y, seed))?,
+                f64::from(word) / 4294967296.
+            );
+        }
+        for args in [
+            (0.5, 0., 0.),
+            (0., -2147483649., 0.),
+            (2147483648., 0., 0.),
+            (0., 0., -1.),
+            (0., 0., 4294967296.),
+            (f64::NAN, 0., 0.),
+            (0., f64::INFINITY, 0.),
+        ] {
+            assert!(white.call::<f64>(args).is_err());
+        }
+        assert!(white.call::<f64>(("0", 0, 0)).is_err());
+        let byte = |x, y, s| -> Result<u8> {
+            let v = white.call::<f64>((x, y, s))?;
+            assert!((0.0..1.0).contains(&v));
+            Ok((v * 256.) as u8)
+        };
+        let mut levels = [0; 256];
+        let mut changes = [false; 256];
+        let mut tile = [[0; 64]; 64];
+        for (j, row) in tile.iter_mut().enumerate() {
+            for (i, pixel) in row.iter_mut().enumerate() {
+                let (x, y) = (i as i32 - 32, j as i32 - 32);
+                *pixel = byte(x, y, 7)?;
+                levels[*pixel as usize] += 1;
+                changes[pixel.wrapping_sub(byte(x, y, 8)?) as usize] = true;
+            }
+            assert!(row.iter().any(|p| *p != row[0]));
+        }
+        assert!((0..64).all(|i| tile.iter().any(|row| row[i] != tile[0][i])));
+        assert!(levels.iter().all(|n| *n > 0));
+        assert!(changes.iter().all(|&hit| hit));
+        Ok(())
+    })
+}
+
+#[test]
+fn enamel() -> std::result::Result<(), Failure> {
+    crate::ax_compile_worker();
+    let source = link("speckle");
+    let paint = |source: &str, seed| {
+        let pools = Budgets::new(32 << 20);
+        let mut load = Load::new(
+            &pools,
+            Limits {
+                records: 1,
+                work: WORK,
+                heap: HEAP,
+                watchdog: FIXTURE_WATCHDOG,
+            },
+            Default::default(),
+        );
+        let recipe = Recipe {
+            source,
+            seed: Some(seed),
+            size: [128, 128],
+            params: &[
+                ("cell", Param::Number(2.)),
+                ("coverage", Param::Number(0.125)),
+            ],
+            layers: &[Slot::Base, Slot::Orm],
+        };
+        let batch = load.generate(&[Record {
+            identity: [0; 32],
+            recipe,
+        }])?;
+        Ok::<_, Failure>(
+            [Slot::Base, Slot::Orm]
+                .map(|slot| format!("{:x}", Sha256::digest(batch.layer(0, slot).unwrap()))),
+        )
+    };
+    let a = paint(&source, 7)?;
+    assert_eq!(
+        a,
+        [
+            "b7f4b053d790191a567def159b5317729441468e8d5c1ced84e21e0e4c21be97",
+            "30fb042f215c9ba6b1fc7ced2196ad4e0bb6600f7bb98bc1203c8daaba69ab3a"
+        ]
+    );
+    assert_eq!(
+        paint(&source, 8)?,
+        [
+            "372e87e7390c106e7115e831e7ff5c57c77b33765cc746de5ef62cb59c507070",
+            "17a9e56675aa33f9c508dc16cc43423e89434fc68d072f245706355dc6bf9f32"
+        ]
+    );
+    let back = source
+        .replace("= 0, height - 1 do", "= height - 1, 0, -1 do")
+        .replace("= 0, width - 1 do", "= width - 1, 0, -1 do");
+    assert_ne!(back, source);
+    assert_eq!(paint(&back, 7)?, a);
+    assert_ne!(paint(&source.replace("738563", "738569"), 7)?, a);
+    Ok(())
+}
+
+#[test]
+fn bounds_and_recovery() -> std::result::Result<(), Failure> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("authoring/textures");
     for role in ["--@module texture 2", "--@module game 1"] {
         let err = modules::link_entry(&path, "tiles", role, Game::COMPILER_INPUT, None)
@@ -172,9 +271,38 @@ fn bounds_and_recovery() -> Result<()> {
     }
     let rows = link("rows");
     let err = draw(&rows, [512, 512], 100).unwrap_err();
-    assert_eq!(err.downcast_ref::<Stop>(), Some(&Stop::Work));
-    let memory = draw(&rows, [2048, 2048], 100).unwrap_err();
-    assert_eq!(memory.downcast_ref::<Stop>(), Some(&Stop::Memory));
+    assert!(
+        matches!(
+            err.problem,
+            Problem::Limit {
+                counter: "work",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let memory = draw(&rows, [2048, 2048], WORK).unwrap_err();
+    assert_eq!(
+        memory.problem,
+        Problem::Limit {
+            counter: "VM heap",
+            used: 0,
+            requested: 16 << 20,
+            limit: HEAP
+        }
+    );
+    assert_eq!(memory.contributor, "layers");
+    let dynamic = draw(
+        "return function() buffer.create(16777216) end",
+        [2, 2],
+        WORK,
+    )
+    .unwrap_err();
+    assert_eq!(dynamic.contributor, "buffer.create");
+    assert!(
+        matches!(dynamic.problem, Problem::Limit{counter:"VM heap",used,requested:16_777_216,limit:HEAP} if used>0 && used<HEAP),
+        "{dynamic:?}"
+    );
     for bad in [[0, 1], [1, 0], [u32::MAX, u32::MAX]] {
         assert!(draw(&rows, bad, 100).is_err());
     }
@@ -184,16 +312,32 @@ fn bounds_and_recovery() -> Result<()> {
         "job.params.dark[1] = 0",
         "buffer.writeu8(job.layers.base, 24, 17)",
         "buffer.create(-1)",
+        "buffer.writeu8(job.layers.base, 0.5, 17)",
+        "buffer.writeu32(job.layers.base, 0.5, 17)",
+        "buffer.writeu8(job.layers.base, 0, 0/0)",
+        "buffer.writeu32(job.layers.base, 0, 1/0)",
+        "buffer.fill(job.layers.base, 0, 1e30)",
         "return 'pixels'",
         "ax.input(1)",
+        "project.list()",
+        "project.read('ax.toml')",
         "math.random()",
         "os.clock()",
         "require('other')",
     ] {
         let source = format!("return function(job) {body} end");
-        assert!(draw(&source, [3, 2], 100).is_err(), "{body}");
+        assert!(
+            matches!(
+                draw(&source, [3, 2], 10_000),
+                Err(Failure {
+                    problem: Problem::Script(_),
+                    ..
+                })
+            ),
+            "{body}"
+        );
     }
-    let white = "return function(j) buffer.fill(j.layers.base, 0, 255) end";
+    let white = "return function(j) buffer.fill(j.layers.base, 0, -1) end";
     assert_eq!(draw(white, [3, 2], 100)?, vec![255; 24]);
     Ok(())
 }
@@ -203,7 +347,7 @@ fn pure_samples() -> Result<()> {
     let sample = link("sample");
     let solid = link("solid");
     HostVm::new(HEAP, 10_000, FIXTURE_WATCHDOG)?.run(|lua| {
-        let env = environment(lua)?;
+        let env = generation::test_environment(lua)?;
         let load = |s: &str| lua.load(s).set_environment(env.clone()).eval::<Function>();
         let checker = load(&sample)?;
         let at = checker.call::<Function>((2, 2, true))?;

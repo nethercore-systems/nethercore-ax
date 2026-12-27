@@ -123,6 +123,7 @@ impl From<Fault> for Failure {
             Fault::Guest(phase, stop) => {
                 let reason = match stop {
                     Some(Stop::HostTimeout) => return Self::host("watchdog", "game").phase(phase),
+                    Some(Stop::Cancelled) => return Self::host("cancelled", "game").phase(phase),
                     Some(Stop::Work) => "work_budget",
                     Some(Stop::Memory) => "memory_budget",
                     None => "guest_error",

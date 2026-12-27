@@ -1,0 +1,405 @@
+//! Run linked texture recipes before Game, or for a headless authoring operation.
+//! The caller supplies qualified descriptors and limits. No cartridge grants
+//! execution through this module until the loader admits a complete recipe set.
+mod guest;
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+pub(crate) use guest::test_environment;
+pub(crate) const DRIVER: &str = include_str!("generation/call.luau");
+
+use super::budget::{Budgets, OwnedReservation, Pool};
+use crate::{
+    game::Game,
+    host::{Meter, Stop},
+};
+use std::{
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Slot {
+    Base,
+    Orm,
+    Normal,
+    Emissive,
+    Specular,
+    Transmission,
+}
+
+impl Slot {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Orm => "orm",
+            Self::Normal => "normal",
+            Self::Emissive => "emissive",
+            Self::Specular => "specular",
+            Self::Transmission => "transmission",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Param<'a> {
+    Flag(bool),
+    Number(f64),
+    Vector(&'a [f64]),
+}
+
+/// All declared layers are straight RGBA8 and share these dimensions.
+/// Source is the complete linked version 1 module, never a file name.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Recipe<'a> {
+    pub source: &'a str,
+    pub size: [u32; 2],
+    pub params: &'a [(&'a str, Param<'a>)],
+    pub seed: Option<u32>,
+    pub layers: &'a [Slot],
+}
+
+pub struct Record<'a> {
+    /// The caller's canonical identity covers the closure and effective inputs.
+    pub identity: [u8; 32],
+    pub recipe: Recipe<'a>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Problem {
+    Invalid(&'static str),
+    Limit {
+        counter: &'static str,
+        used: usize,
+        requested: usize,
+        limit: usize,
+    },
+    Host(Stop),
+    Compiler,
+    Script(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// Index in the original request. The caller owns material and source maps.
+    pub record: usize,
+    pub contributor: &'static str,
+    pub problem: Problem,
+}
+
+impl Failure {
+    pub fn remedy(&self) -> &'static str {
+        match self.problem {
+            Problem::Limit {
+                counter: "work", ..
+            } => "Simplify the recipe, share a material or bake it.",
+            Problem::Limit {
+                counter: "records", ..
+            } => "Reduce the number of declarations.",
+            Problem::Limit { .. } | Problem::Host(Stop::Memory) => {
+                "Reduce layer resolution or scratch space."
+            }
+            Problem::Host(_) | Problem::Compiler => "Retry the operation and check host resources.",
+            _ => "Check the recipe, inputs and declared layers.",
+        }
+    }
+}
+
+/// A distinct job writes one contiguous range per layer. Aliases refer to
+/// that same allocation. It is impossible to publish one layer at a time.
+pub struct Batch {
+    index: Vec<std::ops::Range<usize>>,
+    images: Vec<Image>,
+    _resident: OwnedReservation,
+    _graphics: OwnedReservation,
+}
+
+struct Image {
+    slot: Slot,
+    bytes: Vec<u8>,
+}
+
+impl Batch {
+    pub fn layer(&self, record: usize, slot: Slot) -> Option<&[u8]> {
+        self.images
+            .get(self.index.get(record)?.clone())?
+            .iter()
+            .find(|image| image.slot == slot)
+            .map(|image| image.bytes.as_slice())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub records: usize,
+    pub work: u32,
+    pub heap: usize,
+    pub watchdog: Duration,
+}
+
+pub struct Load<'a> {
+    pools: &'a Budgets,
+    limits: Limits,
+    records: usize,
+    current: usize,
+    compiler_peak: usize,
+    meter: Rc<Meter>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl<'a> Load<'a> {
+    pub fn new(pools: &'a Budgets, limits: Limits, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            pools,
+            limits,
+            records: 0,
+            current: 0,
+            compiler_peak: 0,
+            meter: Rc::new(Meter::budget(limits.work)),
+            cancel,
+        }
+    }
+
+    pub fn work(&self) -> u32 {
+        self.limits.work - self.meter.remaining()
+    }
+
+    pub fn records(&self) -> usize {
+        self.records
+    }
+
+    /// Worst simultaneous reservation, including existing host allocations and
+    /// the external compiler's process ceiling while that process is running.
+    /// This is an upper bound on the charged memory, not measured physical RSS.
+    pub fn scratch_envelope(&self) -> usize {
+        self.compiler_peak
+            .max(self.pools.usage(Pool::Temporary).peak)
+    }
+
+    fn failure(&self, contributor: &'static str, problem: Problem) -> Failure {
+        Failure {
+            record: self.current,
+            contributor,
+            problem,
+        }
+    }
+
+    fn limit(
+        &self,
+        contributor: &'static str,
+        counter: &'static str,
+        used: usize,
+        requested: usize,
+        limit: usize,
+    ) -> Failure {
+        self.failure(
+            contributor,
+            Problem::Limit {
+                counter,
+                used,
+                requested,
+                limit,
+            },
+        )
+    }
+
+    fn check(&self) -> Result<(), Failure> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(self.failure("generation", Problem::Host(Stop::Cancelled)));
+        }
+        Ok(())
+    }
+
+    fn charge(&self, contributor: &'static str, units: usize) -> Result<(), Failure> {
+        self.check()?;
+        if u32::try_from(units)
+            .ok()
+            .is_none_or(|v| self.meter.charge(v).is_err())
+        {
+            return Err(self.limit(
+                contributor,
+                "work",
+                self.work() as usize,
+                units,
+                self.limits.work as usize,
+            ));
+        }
+        Ok(())
+    }
+
+    fn reserve(
+        &self,
+        contributor: &'static str,
+        pool: Pool,
+        bytes: usize,
+    ) -> Result<OwnedReservation, Failure> {
+        let (name, result) = match pool {
+            Pool::Temporary => ("temporary", self.pools.hold_temporary(bytes)),
+            Pool::Resident => ("resident", self.pools.hold_resident(bytes)),
+            Pool::PlannedGraphics => ("graphics", self.pools.hold_graphics(bytes)),
+            Pool::Display => unreachable!("display memory is not a texture generation resource"),
+        };
+        result.map_err(|_| {
+            let used = self.pools.usage(pool).live;
+            self.limit(
+                contributor,
+                name,
+                used,
+                bytes,
+                used + self.pools.remaining(pool),
+            )
+        })
+    }
+
+    fn invalid(&self, message: &'static str) -> Failure {
+        self.failure("descriptor", Problem::Invalid(message))
+    }
+
+    fn plan(&self, r: &Recipe<'_>) -> Result<usize, Failure> {
+        let [w, h] = r.size;
+        if r.layers.is_empty() || w == 0 || h == 0 || r.source.is_empty() {
+            return Err(self.invalid("missing source, dimensions or layers"));
+        }
+        let bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| self.invalid("RGBA8 byte count overflow"))?;
+        for (i, &slot) in r.layers.iter().enumerate() {
+            if r.layers[..i].contains(&slot) {
+                return Err(self.invalid("duplicate layer"));
+            }
+        }
+        // Effective parameters arrive sorted by name from the caller.
+        let mut previous = "";
+        for &(name, value) in r.params {
+            self.charge("parameter", 1 + units(name.len()))?;
+            if name <= previous {
+                return Err(self.invalid("expected sorted unique parameter names"));
+            }
+            previous = name;
+            let valid = match value {
+                Param::Flag(_) => true,
+                Param::Number(x) => x.is_finite(),
+                Param::Vector(xs) => {
+                    (2..=4).contains(&xs.len()) && xs.iter().all(|x| x.is_finite())
+                }
+            };
+            if !valid {
+                return Err(self.invalid("invalid parameter"));
+            }
+        }
+        self.charge("linked source", units(r.source.len()))?;
+        let total = bytes
+            .checked_mul(r.layers.len())
+            .ok_or_else(|| self.invalid("output byte count overflow"))?;
+        if total > self.limits.heap {
+            return Err(self.limit("layers", "VM heap", 0, total, self.limits.heap));
+        }
+        if r.source.len() > Game::COMPILER_INPUT {
+            return Err(self.limit(
+                "compiler",
+                "source bytes",
+                0,
+                r.source.len(),
+                Game::COMPILER_INPUT,
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Preflight every declaration before allocating a single pixel. Renderer
+    /// residency is for the unique payload. Validation is per input record.
+    pub fn generate(&mut self, records: &[Record<'_>]) -> Result<Batch, Failure> {
+        self.current = 0;
+        self.check()?;
+        let count = records.len();
+        if count > self.limits.records - self.records {
+            return Err(self.limit(
+                "declarations",
+                "records",
+                self.records,
+                count,
+                self.limits.records,
+            ));
+        }
+        self.records += count;
+        let depth = count.checked_ilog2().unwrap_or(0) as usize;
+        self.charge("declarations", count.saturating_mul(1 + depth))?;
+        let _plan = self.reserve(
+            "directory",
+            Pool::Temporary,
+            count * size_of::<(usize, usize)>(),
+        )?;
+        let mut order = Vec::new();
+        order
+            .try_reserve_exact(count)
+            .map_err(|_| self.failure("directory", Problem::Host(Stop::Memory)))?;
+        for (i, row) in records.iter().enumerate() {
+            self.current = i;
+            order.push((i, self.plan(&row.recipe)?));
+        }
+        order.sort_unstable_by_key(|&(i, _)| (records[i].identity, i));
+        let groups =
+            || order.chunk_by(|&(a, _), &(b, _)| records[a].identity == records[b].identity);
+        let mut bytes = 0usize;
+        let mut layers = 0;
+        for group in groups() {
+            let (first, layer_bytes) = group[0];
+            self.current = first;
+            let r = records[first].recipe;
+            for &(other, _) in &group[1..] {
+                self.current = other;
+                self.check()?;
+                if records[other].recipe != r {
+                    return Err(self.invalid("different recipes have the same identity"));
+                }
+            }
+            let n = layer_bytes * r.layers.len();
+            bytes = bytes
+                .checked_add(n)
+                .ok_or_else(|| self.invalid("total byte count overflow"))?;
+            layers += r.layers.len();
+        }
+        let storage = bytes
+            .checked_add(layers * size_of::<Image>())
+            .and_then(|n| n.checked_add(count * size_of::<std::ops::Range<usize>>()))
+            .ok_or_else(|| self.invalid("directory overflow"))?;
+        let _resident = self.reserve("layers", Pool::Resident, storage)?;
+        let _graphics = self.reserve("layers", Pool::PlannedGraphics, bytes)?;
+        let mut images = Vec::new();
+        let mut index = Vec::new();
+        images
+            .try_reserve_exact(layers)
+            .map_err(|_| self.failure("layers", Problem::Host(Stop::Memory)))?;
+        index
+            .try_reserve_exact(count)
+            .map_err(|_| self.failure("directory", Problem::Host(Stop::Memory)))?;
+        index.resize(count, 0..0);
+        for group in groups() {
+            let (first, layer_bytes) = group[0];
+            self.current = first;
+            let start = images.len();
+            self.invoke(records[first].recipe, layer_bytes, &mut images)?;
+            for &(i, _) in group {
+                index[i] = start..images.len();
+            }
+        }
+        self.check()?;
+        Ok(Batch {
+            images,
+            index,
+            _resident,
+            _graphics,
+        })
+    }
+}
+
+// Prototype cost model for calibration. Round up each operation independently.
+fn units(n: usize) -> usize {
+    n.div_ceil(64)
+}

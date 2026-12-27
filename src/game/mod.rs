@@ -7,7 +7,7 @@ mod contract;
 mod draw_tests;
 pub(crate) mod source;
 mod vm;
-pub(crate) use compile::validate_entry;
+pub(crate) use compile::{compile_generator, validate_entry};
 pub use compile::{init_compiler, init_test_compiler, limit_worker};
 pub use source::check_source;
 

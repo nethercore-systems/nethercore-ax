@@ -1,0 +1,320 @@
+use super::*;
+use crate::{cartridge::budget::Usage, host::HostVm};
+use mlua::Function;
+
+const LIMITS: Limits = Limits {
+    records: 64,
+    work: 1_000_000,
+    heap: 2 << 20,
+    watchdog: Duration::from_secs(5),
+};
+const SOLID: &str = r#"return function(job) buffer.fill(job.layers.base, 0, 42) end"#;
+
+fn row(id: u8, source: &str) -> Record<'_> {
+    Record {
+        identity: [id; 32],
+        recipe: Recipe {
+            source,
+            size: [17, 1],
+            layers: &[Slot::Base],
+            seed: None,
+            params: &[],
+        },
+    }
+}
+
+fn live(p: &Budgets) -> [usize; 3] {
+    [Pool::Temporary, Pool::Resident, Pool::PlannedGraphics].map(|kind| p.usage(kind).live)
+}
+
+#[test]
+fn layered_replacement() {
+    crate::ax_compile_worker();
+    let pools = Budgets::new(32 << 20);
+    let cancel = Arc::<AtomicBool>::default();
+    let load = || Load::new(&pools, LIMITS, cancel.clone());
+    let old = load().generate(&[row(1, SOLID)]).unwrap();
+    let before = live(&pools);
+    let source = r#"return function(j)
+        assert(j.seed==4294967295 and j.params.enabled)
+        assert(j.layers.base == nil and j.params.opacity==0.5 and 1 / j.params.color[3] > 0)
+        buffer.writeu8(j.layers.emissive, 1, j.params.color[2])
+    end"#;
+    let mut overlay = row(2, source);
+    overlay.recipe.layers = &[Slot::Emissive, Slot::Normal];
+    overlay.recipe.params = &[
+        ("color", Param::Vector(&[0., 255., -0.])),
+        ("enabled", Param::Flag(true)),
+        ("opacity", Param::Number(0.5)),
+    ];
+    overlay.recipe.seed = Some(u32::MAX);
+    let mut jobs = [row(1, SOLID), overlay, row(1, SOLID)];
+    let next = load().generate(&jobs).unwrap();
+    assert_eq!(
+        next.layer(0, Slot::Base).unwrap().as_ptr(),
+        next.layer(2, Slot::Base).unwrap().as_ptr()
+    );
+    assert_eq!(next.layer(0, Slot::Emissive), None);
+    assert_eq!(next.layer(1, Slot::Base), None);
+    assert_eq!(next.layer(1, Slot::Normal), Some([0; 68].as_slice()));
+    assert_eq!(
+        &next.layer(1, Slot::Emissive).unwrap()[..4],
+        &[0, 255, 0, 0]
+    );
+    assert_eq!(live(&pools)[2], before[2] + 3 * 68);
+    drop(next);
+    assert_eq!(live(&pools), before);
+
+    for bad in [
+        "return function(j) j.layers.emissive=nil end",
+        "return function(j) buffer.writeu8(j.layers.normal,68,1) end",
+        "return function() return nil end",
+        "return function() ax.save(1,'x') end",
+        "return function() end!!!",
+    ] {
+        jobs[1].recipe.source = bad;
+        let err = load().generate(&jobs).err().unwrap();
+        assert_eq!(err.record, 1, "{err:?}");
+        assert!(matches!(err.problem, Problem::Script(_)), "{err:?}");
+        assert_eq!(live(&pools), before);
+        assert_eq!(old.layer(0, Slot::Base).unwrap(), [42; 68]);
+    }
+    jobs[1].recipe.source = source;
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(
+        load().generate(&jobs).err().unwrap().problem,
+        Problem::Host(Stop::Cancelled)
+    );
+    assert_eq!(live(&pools), before);
+    cancel.store(false, Ordering::Relaxed);
+    let new = load().generate(&jobs).unwrap();
+    assert_eq!(new.layer(1, Slot::Emissive).unwrap()[1], 255);
+    drop((old, new));
+    assert_eq!(live(&pools), [0; 3]);
+}
+
+#[test]
+fn charge_overlaps_before_copy() {
+    crate::ax_compile_worker();
+    let source = r#"return function(job)
+    local d, s = job.layers.base, buffer.create(7)
+    buffer.fill(s, 0, 3, 7)
+    buffer.copy(d, 1, s, 0, 7)
+    buffer.fill(d, 0, 1, 5)
+    buffer.fill(d, 8, 2)
+    buffer.copy(d, 3, d, 0, 65)
+    buffer.copy(d, 1, d, 5)
+    buffer.copy(d, 68, d, 68, 0)
+end"#;
+    let pools = Budgets::new(32 << 20);
+    let mut load = Load::new(&pools, LIMITS, Default::default());
+    let rows = [row(1, source)];
+    let batch = load.generate(&rows).unwrap();
+    let output = batch.layer(0, Slot::Base).unwrap();
+    assert_eq!(&output[..4], &[1; 4]);
+    assert_eq!(&output[4..7], &[3; 3]);
+    assert_eq!(&output[7..], &[2; 61]);
+    drop(batch);
+    let exact = load.work();
+    eprintln!("row work {exact}");
+    let mut redo = Load::new(
+        &pools,
+        Limits {
+            work: exact,
+            ..LIMITS
+        },
+        Default::default(),
+    );
+    drop(redo.generate(&rows).unwrap());
+    let denied = redo.generate(&rows).err().unwrap();
+    assert_eq!(
+        denied.problem,
+        Problem::Limit {
+            counter: "work",
+            used: exact as usize,
+            requested: 1,
+            limit: exact as usize
+        }
+    );
+    let mut short = Load::new(
+        &pools,
+        Limits {
+            work: exact - 1,
+            ..LIMITS
+        },
+        Default::default(),
+    );
+    let err = short.generate(&rows).err().unwrap();
+    assert_eq!(err.contributor, "copy out");
+    assert_eq!(
+        err.problem,
+        Problem::Limit {
+            counter: "work",
+            used: exact as usize - 2,
+            requested: 2,
+            limit: exact as usize - 1
+        }
+    );
+    assert_eq!(live(&pools), [0; 3]);
+}
+
+#[test]
+fn all_declarations_count() {
+    crate::ax_compile_worker();
+    let pools = Budgets::new(32 << 20);
+    let mut load = Load::new(&pools, LIMITS, Default::default());
+    let mut jobs = std::array::from_fn::<_, 64, _>(|_| row(1, SOLID));
+    let batch = load.generate(&jobs).unwrap();
+    assert_eq!(live(&pools)[2], 68);
+    let err = load.generate(&jobs[..1]).err().unwrap();
+    assert_eq!(
+        err.problem,
+        Problem::Limit {
+            counter: "records",
+            used: 64,
+            requested: 1,
+            limit: 64
+        }
+    );
+    drop(batch);
+    let check = || Load::new(&pools, LIMITS, Default::default());
+    jobs[63].recipe.params = &[("gain", Param::Number(1.0))];
+    let conflict = check().generate(&jobs).err().unwrap();
+    assert_eq!(conflict.record, 63);
+    assert!(matches!(
+        conflict.problem,
+        Problem::Invalid("different recipes have the same identity")
+    ));
+    jobs[63].recipe.layers = &[Slot::Base, Slot::Base];
+    assert_eq!(
+        check().generate(&jobs).err().unwrap().problem,
+        Problem::Invalid("duplicate layer")
+    );
+    jobs[63] = row(1, SOLID);
+    jobs[63].recipe.size = [u32::MAX, u32::MAX];
+    let err = check().generate(&jobs).err().unwrap();
+    assert_eq!(err.record, 63);
+    assert_eq!(err.problem, Problem::Invalid("RGBA8 byte count overflow"));
+    assert_eq!(live(&pools), [0; 3]);
+}
+
+#[test]
+fn cumulative_native_work() {
+    crate::ax_compile_worker();
+    let pools = Budgets::new(32 << 20);
+    let load = |work| Load::new(&pools, Limits { work, ..LIMITS }, Default::default());
+    let source = r#"return function(j)
+        local n = j.params.n
+        local scratch = buffer.create(n)
+        buffer.fill(scratch, 0, 83)
+        buffer.copy(j.layers.base, 0, scratch)
+    end"#;
+    let render = |load: &mut Load, n: f64| {
+        let params = [("n", Param::Number(n))];
+        let mut r = row(1, source);
+        r.recipe.params = &params;
+        load.generate(&[r])
+    };
+    let cost = |n| {
+        let mut runner = load(LIMITS.work);
+        let image = render(&mut runner, n).unwrap();
+        let bytes = image.layer(0, Slot::Base).unwrap();
+        assert!(bytes[..n as usize].iter().all(|&b| b == 83));
+        assert!(bytes[n as usize..].iter().all(|&b| b == 0));
+        runner.work()
+    };
+    // Crossing one block costs one extra unit in each of create, fill and copy.
+    let a = cost(64.);
+    let b = cost(65.);
+    assert_eq!(b, a + 3);
+    let mut exact = load(2 * (a + b));
+    for n in [64., 65., 65., 64.] {
+        drop(render(&mut exact, n).unwrap());
+    }
+    assert_eq!(exact.work(), 2 * (a + b));
+    let mut short = load(2 * (a + b) - 1);
+    for n in [64., 65., 65.] {
+        drop(render(&mut short, n).unwrap());
+    }
+    assert_eq!(
+        render(&mut short, 64.).err().unwrap().contributor,
+        "copy out"
+    );
+    // A native call that fits the heap can still exceed the remaining work.
+    let err = render(&mut load(500), 1_048_576.).err().unwrap();
+    assert_eq!(err.contributor, "buffer.create");
+    assert!(matches!(
+        err.problem,
+        Problem::Limit {
+            counter: "work",
+            requested: 16_384,
+            limit: 500,
+            ..
+        }
+    ));
+    assert_eq!(live(&pools), [0; 3]);
+}
+
+#[test]
+fn scratch_and_installed_overlap() {
+    crate::ax_compile_worker();
+    let limits = LIMITS;
+    let recipe = [row(1, SOLID)];
+    let run = |p| Load::new(p, limits, Default::default()).generate(&recipe);
+    let baseline = Budgets::new(32 << 20);
+    let old = run(&baseline).unwrap();
+    let need = live(&baseline);
+    let mem = baseline.usage(Pool::Temporary).peak;
+    for (i, pool) in [Pool::Resident, Pool::PlannedGraphics]
+        .into_iter()
+        .enumerate()
+    {
+        let mut used = baseline
+            .reserve(pool, baseline.remaining(pool) - need[i + 1] + 1)
+            .unwrap();
+        let prior = live(&baseline);
+        let err = run(&baseline).err().unwrap();
+        assert!(
+            matches!(err.problem,Problem::Limit{used,requested,limit,..} if used+requested==limit+1),
+            "{err:?}"
+        );
+        assert_eq!(prior, live(&baseline));
+        used.shrink_to(prior[i + 1] - need[i + 1] - 1);
+        drop(run(&baseline).unwrap());
+    }
+    assert_eq!(old.layer(0, Slot::Base).unwrap(), [42; 68]);
+    let tight = Budgets::new(mem - 1);
+    let err = run(&tight).err().unwrap();
+    assert!(
+        matches!(err.problem,Problem::Limit{counter:"temporary",used,requested,limit} if used+requested==limit+1),
+        "{err:?}"
+    );
+    assert_eq!(live(&tight), [0; 3]);
+    let exact = Budgets::new(mem);
+    drop(run(&exact).unwrap());
+    assert_eq!(exact.usage(Pool::Temporary), Usage { peak: mem, live: 0 });
+}
+
+#[test]
+fn terminal_stops_win_over_an_inner_catch() {
+    let cancel = Arc::<AtomicBool>::default();
+    for stop in [Stop::Work, Stop::Cancelled] {
+        let meter = Rc::new(Meter::budget(100));
+        let vm =
+            HostVm::guarded(LIMITS.heap, meter, LIMITS.watchdog, Some(cancel.clone())).unwrap();
+        let err = vm
+            .run(|lua| {
+                let env = test_environment(lua)?;
+                let f: Function = lua
+                    .load("return function() buffer.create(65536) end")
+                    .set_environment(env)
+                    .eval()?;
+                cancel.store(stop == Stop::Cancelled, Ordering::Relaxed);
+                assert!(f.call::<()>(()).is_err());
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(err.downcast_ref(), Some(&stop));
+        assert!(vm.run(|_| Ok(())).is_err());
+    }
+}
