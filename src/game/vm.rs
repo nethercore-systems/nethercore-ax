@@ -450,10 +450,11 @@ impl Vm {
                 ffi::lua_pushnil(l);
             }
             ffi::lua_pushcfunction(l, crate::collision::game::query);
+            ffi::lua_pushcfunction(l, read_input);
             // The loader and authority share only the guest table, never trusted globals.
             Bindings::Game.push(l);
             load(l, c"game", &guest, ffi::lua_gettop(l));
-            guest_call(l, 10, 4);
+            guest_call(l, 11, 4);
             ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
             for (key, name) in [
                 (c"ax.draw", "draw"),
@@ -1049,44 +1050,18 @@ impl Vm {
     ) -> Result<Option<Outcome>, Fault> {
         let mut outcome = None;
         let mut copied = Ok(());
-        // Per slot: 35 sample table writes (including nested fields) and one result entry.
+        // Prepay one complete sample per slot even when only buttons are read.
         self.run("update", 36 * inputs.len() as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.update".as_ptr());
-            ffi::lua_createtable(l, inputs.len() as i32, 0);
+            // Keep the canonical rows in the VM. No pointer into the host's
+            // input list survives a callback or enters a rollback image.
+            let rows = ffi::lua_newbuffer(l, inputs.len() * Sample::BYTE_LEN)
+                .cast::<[u8; Sample::BYTE_LEN]>();
             for (i, sample) in inputs.iter().enumerate() {
-                ffi::lua_createtable(l, 0, 9);
-                // A Luau number cannot represent every u64. Send exact low/high u32 words.
-                ffi::lua_createtable(l, 0, 3);
-                for (key, mask) in [
-                    (c"held", sample.buttons.held),
-                    (c"pressed", sample.buttons.pressed),
-                    (c"released", sample.buttons.released),
-                ] {
-                    push_pair(l, [mask as u32, (mask >> 32) as u32]);
-                    ffi::lua_rawsetfield(l, -2, key.as_ptr());
-                }
-                ffi::lua_rawsetfield(l, -2, c"buttons".as_ptr());
-                push_pair(l, sample.scalars);
-                ffi::lua_rawsetfield(l, -2, c"scalars".as_ptr());
-                for (key, pairs) in [(c"vectors", sample.vectors), (c"deltas", sample.deltas)] {
-                    ffi::lua_createtable(l, pairs.len() as i32, 0);
-                    for (j, pair) in pairs.into_iter().enumerate() {
-                        push_pair(l, pair);
-                        ffi::lua_rawseti(l, -2, (j + 1) as _);
-                    }
-                    ffi::lua_rawsetfield(l, -2, key.as_ptr());
-                }
-
-                // Keep the original low-byte, axis and motion fixture fields unchanged.
-                int_field(l, c"held", i32::from(sample.buttons.held as u8));
-                int_field(l, c"axis", sample.vectors[0][0].into());
-                int_field(l, c"pressed", i32::from(sample.buttons.pressed as u8));
-                int_field(l, c"released", i32::from(sample.buttons.released as u8));
-                push_pair(l, sample.deltas[0]);
-                ffi::lua_rawsetfield(l, -2, c"motion".as_ptr());
-                ffi::lua_rawseti(l, -2, (i + 1) as _);
+                rows.add(i).write(sample.to_le_bytes());
             }
-            guest_call(l, 1, 3);
+            ffi::lua_pushinteger(l, inputs.len() as _);
+            guest_call(l, 2, 3);
             if ffi::lua_type(l, -1) != ffi::LUA_TNIL {
                 copied = copy_saves(l, inputs.len(), saves);
                 if copied.is_err() {
@@ -1179,6 +1154,65 @@ unsafe fn load(l: State, name: &CStr, bytes: &[u8], env: i32) {
     }
 }
 
+// Only the trusted update wrapper holds this callback and its private buffer.
+// The slot and button are checked before crossing into Rust.
+unsafe extern "C-unwind" fn read_input(l: State) -> i32 {
+    unsafe {
+        let mut len = 0;
+        let raw = ffi::luaL_checkbuffer(l, 1, &mut len);
+        let rows = std::slice::from_raw_parts(
+            raw.cast::<[u8; Sample::BYTE_LEN]>(),
+            len / Sample::BYTE_LEN,
+        );
+        let slot = ffi::lua_tointeger(l, 2) as usize;
+        let sample = Sample::read(&rows[slot - 1]);
+        if ffi::lua_gettop(l) == 4 {
+            let mask = match ffi::lua_tointeger(l, 4) {
+                0 => sample.buttons.held,
+                1 => sample.buttons.pressed,
+                _ => sample.buttons.released,
+            };
+            let bit = ffi::lua_tointeger(l, 3) - 1;
+            ffi::lua_pushboolean(l, ((mask >> bit) & 1) as _);
+            return 1;
+        }
+        ffi::lua_createtable(l, 0, 9);
+        // A Luau number cannot represent every u64. Send exact low/high u32 words.
+        ffi::lua_createtable(l, 0, 3);
+        for (key, mask) in [
+            (c"held", sample.buttons.held),
+            (c"pressed", sample.buttons.pressed),
+            (c"released", sample.buttons.released),
+        ] {
+            push_pair(l, [mask as u32, (mask >> 32) as u32]);
+            ffi::lua_rawsetfield(l, -2, key.as_ptr());
+        }
+        ffi::lua_setreadonly(l, -1, 1);
+        ffi::lua_rawsetfield(l, -2, c"buttons".as_ptr());
+        push_pair(l, sample.scalars);
+        ffi::lua_rawsetfield(l, -2, c"scalars".as_ptr());
+        for (key, pairs) in [(c"vectors", sample.vectors), (c"deltas", sample.deltas)] {
+            ffi::lua_createtable(l, pairs.len() as i32, 0);
+            for (j, pair) in pairs.into_iter().enumerate() {
+                push_pair(l, pair);
+                ffi::lua_rawseti(l, -2, (j + 1) as _);
+            }
+            ffi::lua_setreadonly(l, -1, 1);
+            ffi::lua_rawsetfield(l, -2, key.as_ptr());
+        }
+
+        // Keep the original low-byte, axis and motion fixture fields unchanged.
+        int_field(l, c"held", i32::from(sample.buttons.held as u8));
+        int_field(l, c"axis", sample.vectors[0][0].into());
+        int_field(l, c"pressed", i32::from(sample.buttons.pressed as u8));
+        int_field(l, c"released", i32::from(sample.buttons.released as u8));
+        push_pair(l, sample.deltas[0]);
+        ffi::lua_rawsetfield(l, -2, c"motion".as_ptr());
+        ffi::lua_setreadonly(l, -1, 1);
+        1
+    }
+}
+
 unsafe fn push_pair(l: State, pair: [impl Into<f64> + Copy; 2]) {
     unsafe {
         ffi::lua_createtable(l, 2, 0);
@@ -1186,6 +1220,7 @@ unsafe fn push_pair(l: State, pair: [impl Into<f64> + Copy; 2]) {
             ffi::lua_pushnumber(l, value.into());
             ffi::lua_rawseti(l, -2, (i + 1) as _);
         }
+        ffi::lua_setreadonly(l, -1, 1);
     }
 }
 

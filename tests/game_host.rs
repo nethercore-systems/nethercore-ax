@@ -242,10 +242,13 @@ fn records_survive_failed_alias_writes_and_input_correction() -> Result<(), Stri
 #[test]
 fn ordered_actions_reach_update_and_corrected_replay() {
     let entry = r#"
-        local travel, wheel
+        local travel, wheel, previous
         return {init=function() end, draw=function() end, update=function()
+            local edge = ax.pressed(1,64)
             local a,b=ax.input(1),ax.input(2)
+            assert(ax.input(1)==a and a~=b and edge==(a.buttons.pressed[2]==2147483648))
             if travel == nil then
+                previous = a
                 assert(a.held==3 and a.pressed==2 and a.released==4 and a.axis==-13 and a.motion[2]==19)
                 assert(b.scalars and b.deltas, 'missing travel or wheel')
                 travel, wheel = b.scalars[1], b.deltas[2][2]
@@ -264,6 +267,7 @@ fn ordered_actions_reach_update_and_corrected_replay() {
                 assert(a.deltas[1][1]==-18 and a.deltas[1][2]==19)
                 assert(a.deltas[2][1]==32767 and a.deltas[2][2]==-21)
             else
+                assert(previous~=a and previous.buttons.pressed[2]==2147483648)
                 assert(ax.held(1,64) and ax.pressed(1,64)==false and ax.released(1,64)==false)
                 ax.finish_match({scores={travel+b.scalars[1], wheel+b.deltas[2][2]}})
             end
@@ -415,7 +419,12 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
     for body in [
         "ax.session().params.length=5",
         "ax.session().slots[1]=2",
+        "ax.input(1).axis=1",
+        "ax.input(1).buttons.held={}",
         "ax.input(1).buttons.held[2]=1",
+        "ax.input(1).scalars[1]=1",
+        "ax.input(2).vectors[1]={}",
+        "ax.input(1).motion[1]=1",
         "ax.input(2).deltas[2][1]=1",
         "rawset(ax.input(1).buttons.held,1,3)",
         "rawset(ax.session().params,'length',5)",

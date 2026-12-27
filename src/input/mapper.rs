@@ -168,7 +168,11 @@ impl ActionSampler {
             .pad
             .as_ref()
             .map_or_else(PadAxes::default, |p| p.axes);
-        let relative = relative_deltas(focused, &batch[..batch.len() - events.len()]);
+        let relative = if self.deltas.iter().all(Vec::is_empty) {
+            Default::default()
+        } else {
+            relative_deltas(focused, &batch[..batch.len() - events.len()])
+        };
         let scalars = self.scalars.each_mut().map(|sources| {
             sources
                 .iter_mut()

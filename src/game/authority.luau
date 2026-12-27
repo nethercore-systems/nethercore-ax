@@ -1,4 +1,4 @@
--- Mark before descending: the cart's sample can contain aliases and cycles.
+-- Mark before descending so shared or cyclic tables are frozen only once.
 local function freeze_tree(t)
     if table.isfrozen(t) then return end
     table.freeze(t)
@@ -192,7 +192,7 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, assets, assetCount, bank, tracks, skies, query, env, guestChunk)
+return function(ctx, records, assets, assetCount, bank, tracks, skies, query, read_input, env, guestChunk)
     local defaultID, default = next(assets)
     default = default or {0, 0}
     local camera, lights
@@ -231,17 +231,24 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
         end
     end
 
-    local inputs, first, view, layout, rects, meshes, rectLimit, record
+    local inputs, samples, first, view, layout, rects, meshes, rectLimit, record
     local hud, canvasWidth, canvasHeight, screenWidth, screenHeight, gridWidth, gridHeight
     local function random_u16() return math.random(0, 65535) end
-    local function input(slot)
+    local function check_slot(slot)
         assert(inputs and integer(slot, 1, players), "input requires update and a valid slot")
-        return inputs[slot]
     end
-    local function button(words, index)
-        assert(integer(index, 1, 64), "expected button 1-64")
-        local bit = index - 1
-        return bit32.extract(words[1 + bit // 32], bit % 32) == 1
+    local function input(slot)
+        check_slot(slot)
+        if not samples then samples = table.create(players) end
+        if not samples[slot] then samples[slot] = read_input(inputs, slot) end
+        return samples[slot]
+    end
+    local function button(field)
+        return function(slot, index)
+            check_slot(slot)
+            assert(integer(index, 1, 64), "expected button 1-64")
+            return read_input(inputs, slot, index, field)
+        end
     end
     -- Capture values now. Game code can reuse or mutate its option tables
     -- before update returns. The host chooses a listener only after confirmation.
@@ -857,9 +864,9 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
             rects[#rects + 1] = {x, y, w, h, rgb}
         end,
         input = input,
-        held = function(slot, index) return button(input(slot).buttons.held, index) end,
-        pressed = function(slot, index) return button(input(slot).buttons.pressed, index) end,
-        released = function(slot, index) return button(input(slot).buttons.released, index) end,
+        held = button(0),
+        pressed = button(1),
+        released = button(2),
         finish_match = function(payload)
             assert(inputs, "finish_match requires update")
             local result = copy_outcome(payload, players, team_ids, team_count)
@@ -890,12 +897,11 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, en
     local init, update = callback("init"), callback("update")
     local draw = callback("draw")
 
-    local function tick(samples)
-        assert(#samples == players, "expected one ordered sample per slot")
-        freeze_tree(samples)
-        inputs = samples
+    local function tick(rows, count)
+        assert(count == players, "expected one ordered sample per slot")
+        inputs = rows
         update()
-        inputs = nil
+        inputs, samples = nil, nil
         local result, audio, requests = first, if has_audio then sounds else nil, saves
         first, sounds, emitted, saves = nil, nil, nil, nil
         return result, audio, requests

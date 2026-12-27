@@ -116,6 +116,22 @@ impl SeatPad {
             neutral_triggers: [false; 2],
         }
     }
+
+    fn report(&mut self, axes: PadAxes) {
+        for (i, stick) in axes.sticks.into_iter().enumerate() {
+            let trigger = axes.triggers[i];
+            self.neutral_sticks[i] |= stick == [0; 2];
+            self.neutral_triggers[i] |= trigger == 0;
+            self.stick_ready[i] |= self.neutral_sticks[i];
+            self.trigger_ready[i] |= self.neutral_triggers[i];
+            if self.stick_ready[i] {
+                self.axes.sticks[i] = stick;
+            }
+            if self.trigger_ready[i] {
+                self.axes.triggers[i] = trigger;
+            }
+        }
+    }
 }
 
 impl DigitalSampler {
@@ -155,6 +171,14 @@ impl DigitalSampler {
         self
     }
 
+    fn levels(&mut self, button: Button) -> impl Iterator<Item = &mut Level> {
+        let start = self.bindings.partition_point(|(b, _)| b.button < button);
+        self.bindings[start..]
+            .iter_mut()
+            .take_while(move |(b, _)| b.button == button)
+            .map(|(_, level)| level)
+    }
+
     /// Consume the next tick from a complete, timestamp-ordered event prefix.
     /// Equal timestamps keep source order. Supply the complete prefix before
     /// sealing a tick, regardless of render cadence. Reject late input here;
@@ -182,96 +206,94 @@ impl DigitalSampler {
             pad.neutral_triggers = [false; 2];
         }
         for event in prefix {
-            if let Some(pad) = &mut self.pad {
-                if matches!(event.event, DigitalEvent::FocusLost)
-                    || matches!(event.event, DigitalEvent::DeviceLost(id) if id == pad.device)
-                {
-                    *pad = SeatPad::new(pad.device);
-                } else if let DigitalEvent::Pad(id, axes) = event.event
-                    && id == pad.device
-                    && self.focused
-                {
-                    for (i, stick) in axes.sticks.into_iter().enumerate() {
-                        let trigger = axes.triggers[i];
-                        pad.neutral_sticks[i] |= stick == [0; 2];
-                        pad.neutral_triggers[i] |= trigger == 0;
-                        pad.stick_ready[i] |= pad.neutral_sticks[i];
-                        pad.trigger_ready[i] |= pad.neutral_triggers[i];
-                        if pad.stick_ready[i] {
-                            pad.axes.sticks[i] = stick;
-                        }
-                        if pad.trigger_ready[i] {
-                            pad.axes.triggers[i] = trigger;
-                        }
-                    }
-                }
-            }
+            let mut changed = false;
             match event.event {
                 DigitalEvent::FocusLost => {
+                    if let Some(pad) = &mut self.pad {
+                        *pad = SeatPad::new(pad.device);
+                    }
                     self.focused = false;
                     // A button that looked idle can be pressed while we are unfocused.
                     for (_, level) in &mut self.bindings {
                         *level = Level::WaitingForNeutral;
                     }
+                    changed = true;
+                }
+                DigitalEvent::DeviceLost(device) => {
+                    if let Some(pad) = &mut self.pad
+                        && pad.device == device
+                    {
+                        *pad = SeatPad::new(device);
+                    }
+                    let start = self
+                        .bindings
+                        .partition_point(|(b, _)| b.button.device < device);
+                    for (_, level) in self.bindings[start..]
+                        .iter_mut()
+                        .take_while(|(b, _)| b.button.device == device)
+                    {
+                        *level = Level::WaitingForNeutral;
+                        changed = true;
+                    }
                 }
                 DigitalEvent::FocusGained => self.focused = true,
-                _ => {}
-            }
-            for (binding, level) in &mut self.bindings {
-                let trigger_index = self
-                    .pad
-                    .as_ref()
-                    .filter(|pad| pad.device == binding.button.device)
-                    .and(match binding.button.control {
-                        Button::PAD_LT => Some(0),
-                        Button::PAD_RT => Some(1),
-                        _ => None,
-                    });
-                match (self.focused, event.event) {
-                    (_, DigitalEvent::ButtonState(button, down))
-                        if button == binding.button && trigger_index.is_none() =>
-                    {
-                        if !down {
-                            *level = Level::Up;
-                        } else if *level != Level::Down {
-                            *level = Level::WaitingForNeutral;
-                        }
-                    }
-                    (true, DigitalEvent::Pad(device, report))
-                        if device == binding.button.device =>
-                    {
-                        if let Some(index) = trigger_index {
-                            let value = report.triggers[index];
+                DigitalEvent::Relative { .. } => {}
+                DigitalEvent::Pad(device, axes) => {
+                    let Some(pad) = self
+                        .pad
+                        .as_mut()
+                        .filter(|p| self.focused && p.device == device)
+                    else {
+                        continue;
+                    };
+                    pad.report(axes);
+                    let ready = pad.trigger_ready;
+                    for (i, control) in [Button::PAD_LT, Button::PAD_RT].into_iter().enumerate() {
+                        let value = axes.triggers[i];
+                        for level in self.levels(Button { device, control }) {
+                            let before = *level;
                             if value == 0 || (value <= 24_575 && *level == Level::Down) {
                                 *level = Level::Up;
-                            } else if value >= 32_768
-                                && *level == Level::Up
-                                && self.pad.as_ref().is_some_and(|p| p.trigger_ready[index])
-                            {
+                            } else if value >= 32_768 && *level == Level::Up && ready[i] {
                                 *level = Level::Down;
                             }
+                            changed |= before != *level;
                         }
                     }
-                    (true, DigitalEvent::Button(button, down))
-                        if button == binding.button && trigger_index.is_none() =>
+                }
+                DigitalEvent::Button(button, down) | DigitalEvent::ButtonState(button, down) => {
+                    let snapshot = matches!(event.event, DigitalEvent::ButtonState(..));
+                    if (!self.focused && !snapshot)
+                        || self.pad.as_ref().is_some_and(|pad| {
+                            pad.device == button.device
+                                && matches!(button.control, Button::PAD_LT | Button::PAD_RT)
+                        })
                     {
+                        continue;
+                    }
+                    for level in self.levels(button) {
+                        let before = *level;
                         if !down {
                             *level = Level::Up;
                         } else if *level == Level::Up {
-                            *level = Level::Down;
+                            *level = if snapshot {
+                                Level::WaitingForNeutral
+                            } else {
+                                Level::Down
+                            };
                         }
+                        changed |= before != *level;
                     }
-                    (_, DigitalEvent::DeviceLost(device)) if device == binding.button.device => {
-                        *level = Level::WaitingForNeutral;
-                    }
-                    _ => {}
                 }
             }
-
-            let next = self.actions();
-            sample.pressed |= next & !sample.held;
-            sample.released |= sample.held & !next;
-            sample.held = next;
+            // Several routes can hold one action. Resolve them together at
+            // each transition to preserve both edges within the same tick.
+            if changed {
+                let next = self.actions();
+                sample.pressed |= next & !sample.held;
+                sample.released |= sample.held & !next;
+                sample.held = next;
+            }
         }
         self.tick += 1;
         *events = rest;
@@ -284,15 +306,11 @@ impl DigitalSampler {
         let new_pad = next.pad.as_ref().map(|p| p.device);
         let changed_pad = old_pad != new_pad;
         for (b, state) in &mut next.bindings {
-            if let Ok(i) = self
-                .bindings
-                .binary_search_by_key(&(b.button, b.action), |(prev, _)| {
-                    (prev.button, prev.action)
-                })
+            if let Some(level) = self.level(b.button, b.action)
                 && !(changed_pad
                     && (Some(b.button.device) == old_pad || Some(b.button.device) == new_pad))
             {
-                *state = self.bindings[i].1;
+                *state = level;
             } else {
                 let already_neutral = !changed_pad
                     && self
@@ -316,10 +334,15 @@ impl DigitalSampler {
         self.released |= old_actions & !self.actions();
     }
 
-    fn down(&self, button: Button, action: u8) -> bool {
+    fn level(&self, button: Button, action: u8) -> Option<Level> {
         self.bindings
-            .iter()
-            .any(|(b, level)| b.button == button && b.action == action && *level == Level::Down)
+            .binary_search_by_key(&(button, action), |(b, _)| (b.button, b.action))
+            .ok()
+            .map(|i| self.bindings[i].1)
+    }
+
+    fn down(&self, button: Button, action: u8) -> bool {
+        self.level(button, action) == Some(Level::Down)
     }
 
     fn actions(&self) -> u64 {
@@ -786,6 +809,10 @@ mod tests {
                 button: unfocused,
                 action: 1,
             },
+            Binding {
+                button: keyboard,
+                action: 63,
+            },
         ];
         let events = [
             (0, Key(keyboard, true)),
@@ -804,13 +831,20 @@ mod tests {
             (25_000_000, Key(pad, true)), // exact boundary at 120 Hz
         ]
         .map(|(ns, event)| TimedDigitalEvent { ns, event });
-        let expected = [(1, 1, 1), (0, 0, 1), (0, 0, 0), (1, 1, 0), (1, 0, 0)].map(
-            |(held, pressed, released)| DigitalSample {
-                held,
-                pressed,
-                released,
-            },
-        );
+        // The keyboard also drives action 64, which the pad cannot keep held.
+        let high = 1 << 63;
+        let expected = [
+            (1, 1 | high, 1 | high),
+            (0, high, 1 | high),
+            (0, 0, 0),
+            (1, 1, 0),
+            (1, 0, 0),
+        ]
+        .map(|(held, pressed, released)| DigitalSample {
+            held,
+            pressed,
+            released,
+        });
         let mut sampler = DigitalSampler::new(120, &bindings).unwrap();
         let mut all = events.as_slice();
         for want in expected {
