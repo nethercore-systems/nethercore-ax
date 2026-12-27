@@ -10,6 +10,18 @@ use winit::{
     window::{Window, WindowAttributes},
 };
 
+// DXGI freezes the adapter list when it creates the factory. A surface
+// can still open on that factory after docking or unplugging a GPU.
+pub fn current(instance: &w::Instance) -> bool {
+    // SAFETY: only query the factory borrowed from this live instance.
+    // No backend handle is mutated, released or kept beyond the borrow.
+    unsafe {
+        instance
+            .as_hal::<w::hal::api::Dx12>()
+            .is_some_and(|dx| dx.raw_factory4().IsCurrent().as_bool())
+    }
+}
+
 // Keep only the backend instance for this event loop. A new window needs its
 // own surface, adapter selection, device and failure callback.
 pub fn attach(
@@ -18,6 +30,7 @@ pub fn attach(
     instance: Option<&w::Instance>,
 ) -> Result<(w::Instance, w::Surface<'static>), &'static str> {
     if let Some(instance) = instance
+        && current(instance)
         && let Ok(surface) = instance.create_surface(window.clone())
     {
         return Ok((instance.clone(), surface));

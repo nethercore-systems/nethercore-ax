@@ -581,13 +581,12 @@ fn idle_surface() {
         fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
         fn resumed(&mut self, events: &ActiveEventLoop) {
             let host = &mut self.0;
-            let prior = host.menu.video.instance.clone();
+            let prior = host.menu.video.instance.clone().unwrap();
+            let reusable = crate::video::current(&prior);
             host.resumed(events);
             host.result.unwrap();
             let active = host.menu.video.instance.as_ref().unwrap();
-            if let Some(prior) = &prior {
-                assert_eq!(prior, active);
-            }
+            assert_eq!(&prior == active, reusable);
             let mut seen = std::collections::BTreeSet::new();
             for (id, label) in &host.menu.video.adapters {
                 assert!(seen.insert(id), "duplicate graphics choice {label}");
@@ -657,6 +656,13 @@ fn idle_surface() {
         },
         false,
     );
+    // An instance with no DXGI factory cannot confirm its adapter list.
+    // It must be replaced before the first paint, even on Vulkan systems.
+    let mut desc = w::InstanceDescriptor::new_without_display_handle();
+    desc.backends = w::Backends::empty();
+    let unknown = w::Instance::new(desc);
+    assert!(!crate::video::current(&unknown));
+    probe.0.menu.video.instance = Some(unknown);
     events.run_app_on_demand(&mut probe).unwrap();
     assert!(probe.1);
     events.run_app_on_demand(&mut probe).unwrap();
