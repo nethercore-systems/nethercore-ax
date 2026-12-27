@@ -204,7 +204,17 @@ party = [[16]]
                 end
             end
         end
-        return {init=check, draw=check, update=function()
+        local function init()
+            check()
+            if initial[1] == "" then return end
+            -- Read 13 rows of 64 inventory codes for each of four players.
+            for i=1,4 do
+                local ids, sum = initial[i], 0
+                for item=1,832 do sum += ids:byte(item) end
+                assert(sum == 832 * i)
+            end
+        end
+        return {init=init, draw=check, update=function()
             check()
             for i=1,16 do if initial[i] then ax.save(i,initial[i]) end end
         end}

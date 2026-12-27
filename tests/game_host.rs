@@ -452,6 +452,7 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
         "('abc'):sub(1,-2147483649)",
         "string.sub('abc',nil)",
         "string.byte('abc',false)",
+        "('abc'):sub(1,'oops')",
         "local x='x'; for i=1,19 do x=x..x end; string.byte(x,1,-1)",
         "tostring({})",
         "local label = `{ax.session()}`",

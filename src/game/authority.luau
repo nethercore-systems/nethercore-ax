@@ -58,16 +58,17 @@ end
 
 -- Luau 748 casts both slice positions to signed int before clipping.
 -- Keep native defaults and coercion, including fractions that truncate in range.
-local function byte_index(v)
-    if v == nil then return nil end
-    local n = tonumber(v)
-    assert(n and n > -2147483649 and n < 2147483648, "expected a signed 32-bit string index")
-    return n
-end
-
+local INDEX_LO, INDEX_HI = -2147483649, 2147483648
 local function slice(op)
     return function(s, first, last)
-        return op(s, byte_index(first), byte_index(last))
+        -- A missing endpoint uses Luau's default. A failed conversion must not.
+        local i = if first == nil then nil else tonumber(first)
+        local j = if last == nil then nil else tonumber(last)
+        if (first == nil or i and i > INDEX_LO and i < INDEX_HI)
+            and (last == nil or j and j > INDEX_LO and j < INDEX_HI) then
+            return op(s, i, j)
+        end
+        error("expected a signed 32-bit string index")
     end
 end
 

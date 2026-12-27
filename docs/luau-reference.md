@@ -236,6 +236,23 @@ Read `ax.session().starting_saves[slot]` in `init()`. Each one-based slot has a 
 - Version and validate your own bytes. Allow up to 65,536 bytes per slot, including your version. Binary zero is fine. Encode at milestones instead of on every tick. For frequent byte conversion you can prepare a table of `string.format("%c", i)` for 0 through 255 at module load.
 - Every player’s starting bytes are visible to the game. Keep personal data out. [Standalone local play on Windows](console.md#local-progress-on-windows) loads and stores progress. Tests, replays, previews and online play currently start empty and never update a profile.
 
+For a small field, read one byte with `bytes:byte(i)`. To scan many item IDs, read short runs and reuse the returned values. This example counts occupied slots in a bag where zero means empty. Luau clips the last read at the end of the string.
+
+```luau
+local function occupied(bytes)
+    local count = 0
+    for i = 1, bytes:len(), 64 do
+        local ids = {bytes:byte(i, i + 63)}
+        for _, id in ipairs(ids) do
+            if id ~= 0 then count += 1 end
+        end
+    end
+    return count
+end
+```
+
+A range returns one value per byte. Reading an entire save into a table can consume much more memory than the save itself. Check `limits.load.init_work` and `limits.load.init_heap_peak_bytes` in the test report with your full roster.
+
 ### Suggest controls and show live prompts
 
 Declare actions in `ax.toml` before any tables. Add optional entries under `[controls]` by exact action name. Players can change button bindings in [Console Controls](console.md#local-controls-on-windows).
