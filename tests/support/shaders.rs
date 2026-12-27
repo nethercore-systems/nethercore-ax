@@ -121,6 +121,19 @@ fn refuse_and_recover() {
         ("gain=", "Bad=", "name"),
         ("lit=", "gain=", "gain"),
         ("bool=true", "bool=2", "pulse"),
+        ("vec2=[1.0,2.0]", "vec2=[1.0,2.0,nan]", "origin"),
+        ("vec3=[1.0,0.0,0.0]", "vec3=[1.0,0.0,0.0,1.0]", "axis"),
+        (
+            "vec4=[0.0,0.0,8.0,8.0]",
+            "vec4=[0.0,0.0,8.0,8.0,false]",
+            "bounds",
+        ),
+        (
+            "color=[1.0,0.5,0.0,1.0]",
+            "color=[1.0,0.5,0.0,1.0,2.0]",
+            "tint",
+        ),
+        ("vec2=[1.0,2.0]", "vec2=[1.0]", "origin"),
     ] {
         fs::write(dir.join("pulse.toml"), DEFINITION.replace(from, to)).unwrap();
         let error = export::build(dir).err().expect(to);
@@ -172,6 +185,42 @@ fn refuse_and_recover() {
         .reserve(Pool::Resident, b.remaining(Pool::Resident) - live + 1)
         .unwrap();
     assert!(slot.read_rom(cart.bytes(), None).is_err());
+}
+
+#[test]
+fn shader_ids_share_the_asset_namespace_on_load() {
+    let root = project();
+    let dir = root.path();
+    fs::copy("examples/pickup/mesh.json", dir.join("mesh.json")).unwrap();
+    let config = CONFIG.replace("[modes]", "mesh='token'\n[modes]");
+    fs::write(
+        dir.join("ax.toml"),
+        config.replace("[shaders.pulse]", "[shaders.token]"),
+    )
+    .unwrap();
+    assert!(export::build(dir).err().unwrap().contains("conflicts"));
+    fs::write(dir.join("ax.toml"), config).unwrap();
+    let cart = export::build(dir).unwrap();
+    let mut bad = cart.bytes().to_vec();
+    let at = frame::script_end(&bad) + 4;
+    frame::edit(&mut bad, at, |raw| {
+        let pos = raw.windows(5).position(|s| s == b"pulse").unwrap();
+        raw[pos..pos + 5].copy_from_slice(b"token");
+    });
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(cart.bytes(), None).unwrap();
+    let error = slot.read_rom(bad.as_slice(), None).unwrap_err();
+    assert!(error.to_string().contains("shader ID token"), "{error}");
+    assert_eq!(
+        slot.installed().unwrap().shaders().next().unwrap().id,
+        "pulse"
+    );
+    assert_eq!(
+        budgets.usage(Pool::Resident).live,
+        cart.report().resident_bytes()
+    );
+    slot.read_rom(cart.bytes(), None).unwrap();
 }
 
 #[test]

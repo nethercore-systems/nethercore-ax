@@ -1420,6 +1420,18 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     _resident: art_charge,
                 },
             };
+            if let Some(shaders) = &rom.shaders {
+                // Mesh IDs include every model part. The audio iterators visit
+                // logical aliases as well as the owners of shared payloads.
+                let names = mesh_id
+                    .iter()
+                    .copied()
+                    .chain(rom.sky_names().map(|(id, _)| id))
+                    .chain(rom.samples().map(|sample| sample.id))
+                    .chain(rom.audio().music().map(|(id, _)| id));
+                super::shader::check_ids(shaders.data(), names)
+                    .map_err(|e| RomError(shader_at, e.into(), "re-export shaders", Cause::Rom))?;
+            }
             drop(_decoder);
             drop(package);
             drop(staging);

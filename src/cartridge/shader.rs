@@ -15,13 +15,23 @@ pub enum Domain {
 #[serde(rename_all = "lowercase")]
 pub enum Value {
     Scalar(f32),
-    Vec2([f32; 2]),
-    Vec3([f32; 3]),
-    Vec4([f32; 4]),
+    Vec2(#[serde(deserialize_with = "components")] [f32; 2]),
+    Vec3(#[serde(deserialize_with = "components")] [f32; 3]),
+    Vec4(#[serde(deserialize_with = "components")] [f32; 4]),
     Integer(i32),
     Bool(bool),
-    Color([f32; 4]),
+    Color(#[serde(deserialize_with = "components")] [f32; 4]),
     Texture2d(u32),
+}
+
+// toml_edit's fixed-array deserializer stops at N. Consume the entire
+// authored sequence before narrowing so extra components never disappear.
+fn components<'de, D: serde::Deserializer<'de>, const N: usize>(
+    input: D,
+) -> Result<[f32; N], D::Error> {
+    Vec::<f32>::deserialize(input)?
+        .try_into()
+        .map_err(|_| serde::de::Error::custom(format_args!("expected exactly {N} components")))
 }
 
 #[derive(Deserialize)]
@@ -427,6 +437,18 @@ pub(super) fn validate(bytes: &[u8], atlases: impl Iterator<Item = u32>) -> Resu
                 .check(param.default, |v| texture(ids, v))
                 .map_err(|e| format!("{id}.{name}: {e} ({:?})", param.default))?;
         }
+    }
+    Ok(())
+}
+
+// Reuse the validated directory for the shared cartridge asset namespace.
+pub(super) fn check_ids<'a>(
+    bytes: &[u8],
+    mut other: impl Iterator<Item = &'a str>,
+) -> Result<(), String> {
+    let (_, dir) = section(bytes)?;
+    if let Some(id) = other.find(|id| dir.find(id).is_some()) {
+        return Err(format!("shader ID {id} already used by another asset"));
     }
     Ok(())
 }
