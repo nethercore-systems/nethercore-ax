@@ -8,8 +8,9 @@ return function(columns, rows, seamless)
     check(columns)
     check(rows)
     return function(u, v)
-        local x, y = u * columns, v * rows
-        assert(math.isfinite(x) and math.isfinite(y), "invalid UV")
-        return (math.floor(x) + math.floor(y)) % 2
+        local x, y = math.floor(u * columns), math.floor(v * rows)
+        assert(math.isfinite(x + y), "invalid UV")
+        -- Keep the low bit even if x + y would round to an even number.
+        return if x % 2 == y % 2 then 0 else 1
     end
 end

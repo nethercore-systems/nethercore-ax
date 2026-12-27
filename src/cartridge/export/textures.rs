@@ -30,7 +30,8 @@ fn link(root: &str) -> String {
 // not the size of a buffer operation. Do not grant this profile to a ROM.
 fn environment(lua: &Lua) -> Result<Table> {
     lua.load_std_libs(StdLib::BUFFER)?;
-    let env = Bindings::Base.environment(lua)?;
+    // Only assert, error and select. This does not install Game or its API.
+    let env = Bindings::Game.environment(lua)?;
     for (lib, names) in [
         ("math", &["floor", "isfinite"][..]),
         (
@@ -130,10 +131,7 @@ fn linked_and_direct_textures() -> Result<()> {
     assert_eq!(fast, simple);
     // Replacing a transitive module invalidates qualification even if it
     // still links. A deliberate phase shift must fail the original vector.
-    let changed = tiles.replace(
-        "math.floor(x) + math.floor(y)",
-        "math.floor(x) + math.floor(y) + 1",
-    );
+    let changed = tiles.replace("x % 2 == y % 2", "x % 2 ~= y % 2");
     assert_ne!(Sha256::digest(&tiles), Sha256::digest(&changed));
     let actual = draw(&changed, [2, 2], 1000)?;
     assert_eq!(actual, [DARK, LIGHT, LIGHT, DARK].as_flattened());
@@ -216,6 +214,8 @@ fn pure_samples() -> Result<()> {
             (0.75, 0.75, 0),
             (0.5, 0.0, 1),
             (-0.01, 0.0, 1),
+            // Combining cell indices first would lose the low bit of the smaller one.
+            (2_f64.powi(52), 0.5, 1),
         ] {
             assert_eq!(at.call::<u8>((u, v))?, expected);
         }
@@ -231,19 +231,17 @@ fn pure_samples() -> Result<()> {
             assert!(at.call::<u8>((u, 0)).is_err());
         }
 
+        assert!(at.call::<f64>((f64::MAX / 2., f64::MAX / 2.)).is_err());
+
         let color = load(&solid)?;
-        for bad in [
-            &[1., 0., 1.01, 0.][..],
-            &[0., 0., 0.],
-            &[0., 0., 0., 0., 0.],
-        ] {
-            assert!(
-                color
-                    .call::<Function>(lua.create_sequence_from(bad.iter().copied())?)
-                    .is_err()
-            );
-        }
-        let fill = color.call::<Function>(lua.create_sequence_from([1., 0., 0.5, 0.])?)?;
+        assert!(color.call::<Function>((1., 0., 1.01, 0.)).is_err());
+        assert!(color.call::<Function>((1., 0., f64::NAN, 0.)).is_err());
+        assert!(color.call::<Function>((0., 0., 0.)).is_err());
+        assert!(color.call::<Function>((0., 0., 0., 0., 0.)).is_err());
+        let sparse = lua.create_sequence_from([1., 0., 0.5, 0.])?;
+        sparse.raw_set(6, 0.)?;
+        assert!(color.call::<Function>(sparse).is_err());
+        let fill = color.call::<Function>((1., 0., 0.5, 0.))?;
         for i in (0..6).chain((0..6).rev()) {
             let uv = ((f64::from(i % 3) + 0.5) / 3., (f64::from(i / 3) + 0.5) / 2.);
             assert_eq!(fill.call::<(f64, f64, f64, f64)>(uv)?, (1., 0., 0.5, 0.));
