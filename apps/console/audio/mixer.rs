@@ -90,6 +90,7 @@ impl Voice<'_> {
         } else {
             0..s.frames
         };
+        let render = render && self.levels != [0.; 2];
         let stride = usize::from(s.channels);
         let start = f64::from(range.start) * f64::from(RATE);
         let end = f64::from(range.end) * f64::from(RATE);
@@ -104,12 +105,15 @@ impl Voice<'_> {
                 } else {
                     self.looping.then_some(range.start as usize)
                 };
-                for (lane, mixed) in frame.iter_mut().enumerate() {
-                    let get = |at: usize| f32::from(s.pcm[at * stride + lane.min(stride - 1)]);
-                    let a = get(index);
-                    let b = next.map_or(0., get);
-                    *mixed += (a + (b - a) * fraction) * self.levels[lane];
-                }
+                let sample = |lane| {
+                    let a = f32::from(s.pcm[index * stride + lane]);
+                    let b = next.map_or(0., |i| f32::from(s.pcm[i * stride + lane]));
+                    a + (b - a) * fraction
+                };
+                let left = sample(0);
+                let right = if stride == 1 { left } else { sample(1) };
+                frame[0] += left * self.levels[0];
+                frame[1] += right * self.levels[1];
             }
             // Adding pitch once per sample preserves fractional loop boundaries on resume.
             self.cursor += self.step;
@@ -295,7 +299,7 @@ fn pulse_motor_survives_partitioned_pulls_and_a_full_mixer() {
             26 => Vec::new(),
             _ => vec![voice(1, 0.8171234567 + f64::from(tick) * 0.017)],
         };
-        let capture = !(27..51).contains(&tick);
+        let capture = !(27..48).contains(&tick);
         let row = AudioTick {
             tick,
             lag: 0,
@@ -304,11 +308,19 @@ fn pulse_motor_survives_partitioned_pulls_and_a_full_mixer() {
         };
         whole.begin(&row, |_, _, _| {});
         split.begin(&row, |_, _, _| {});
+        // The recording starts while the motor is out of earshot.
+        let inaudible = (48..51).contains(&tick);
+        if inaudible {
+            split.voices[0].levels = [0.; 2];
+        }
         whole.pull(&mut a, true);
         for part in b.chunks_mut(31) {
             split.pull(part, capture);
         }
-        if capture {
+        if inaudible {
+            assert!(b.iter().all(|frame| *frame == [0.; 2]));
+        }
+        if capture && !inaudible {
             assert!(a == b, "different samples at tick {tick}");
         } else {
             assert_eq!(whole.voices[0].cursor, split.voices[0].cursor);
