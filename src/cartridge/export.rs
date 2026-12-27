@@ -178,6 +178,10 @@ pub struct Report {
     pub atlas_pixels: usize,
     pub shader_bytes: usize,
     pub shader_stored: usize,
+    pub material_bytes: usize,
+    pub material_stored: usize,
+    pub material_index: usize,
+    pub material_upload: usize,
     pub font_bytes: usize,
     pub font_stored: usize,
     pub skies: SkyReport,
@@ -257,6 +261,8 @@ impl Report {
             + self.atlas_bytes
             + self.font_bytes
             + self.shader_bytes
+            + self.material_bytes
+            + self.material_index
             + self.skies.directory
             + self.skies.pixels
             + self.trackers.resident
@@ -274,6 +280,7 @@ impl Report {
 
     pub fn planned_graphics(&self) -> usize {
         self.atlas_pixels
+            + self.material_upload
             + self.skies.pixels
             + self
                 .meshes
@@ -318,6 +325,16 @@ impl Report {
                 f,
                 "scene ax.toml compiled={0} stored={1} resident={0}",
                 self.scene_bytes, self.scene_stored
+            )?;
+        }
+        if self.material_bytes != 0 {
+            writeln!(
+                f,
+                "materials stored={} decoded={} prepared={} upload={}",
+                self.material_stored,
+                self.material_bytes,
+                self.material_index,
+                self.material_upload
             )?;
         }
         if self.shader_bytes != 0 {
@@ -427,7 +444,9 @@ impl Report {
             - self.font_stored
             + self.font_bytes
             - self.shader_stored
-            + self.shader_bytes;
+            + self.shader_bytes
+            - self.material_stored
+            + self.material_bytes;
         for m in &self.meshes {
             packed = packed - m.stored + m.packed;
         }
@@ -468,6 +487,7 @@ impl Report {
                 - self.atlas_stored
                 - self.font_stored
                 - self.shader_stored
+                - self.material_stored
                 - self.skies.stored
                 - self.model_stored
                 - mesh_bytes,
@@ -493,6 +513,7 @@ impl Report {
             .max(self.skies.stored)
             .max(self.atlas_stored)
             .max(self.shader_stored)
+            .max(self.material_stored)
             .max(self.font_stored);
         if size > MAX_PACKAGED_BYTES && self.model_stored == largest {
             write!(
@@ -507,6 +528,11 @@ impl Report {
                 f,
                 "\nax.toml [skies.{}]: reduce face dimensions of the largest compiled sky or remove unused skies",
                 sky.id
+            )?;
+        } else if size > MAX_PACKAGED_BYTES && self.material_stored == largest {
+            write!(
+                f,
+                "\nax.toml [materials]: reduce output dimensions or share finishes"
             )?;
         } else if size > MAX_PACKAGED_BYTES && self.shader_stored == largest {
             write!(f, "\nax.toml [shaders]: remove unused shader assets")?;
@@ -997,7 +1023,14 @@ impl SourceLimits {
 
 /// Apply the host's input allowance in addition to format and compiler limits.
 pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Result<Build, String> {
-    let limits = limits.into().bounded();
+    assemble(project, limits.into().bounded(), materials::Products::new())
+}
+
+fn assemble(
+    project: &Path,
+    limits: SourceLimits,
+    products: materials::Products,
+) -> Result<Build, String> {
     let limit = limits.input_bytes;
     let config = limited_input(project, "ax.toml", limit).map_err(|e| e.detail)?;
     let Declarations {
@@ -1013,12 +1046,9 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         skies,
         mesh,
         scene,
-        materials,
+        mut materials,
         ..
     } = encode_manifest(&config).map_err(|e| e.detail)?;
-    if let Some(issue) = materials.unresolved {
-        return Err(issue.detail);
-    }
     let (source, original_source_bytes, compiled_bytes, source_map) =
         modules::link(project, limits.code_bytes, None)?;
     let word = |n| {
@@ -1056,7 +1086,17 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     let mut primitives = Vec::new();
     let mut directory = Vec::new();
     let mut images = mesh::ImageBank::default();
+    let mut uniforms = Vec::new();
     for input in mesh {
+        if products.is_empty()
+            && let Some(usage) = materials.targets.remove(&input.id)
+        {
+            return Err(input.unavailable(project, artwork, usage).detail);
+        }
+        let usage = materials.targets.get_mut(&input.id);
+        if usage.is_some() {
+            uniforms.resize(primitives.len(), false);
+        }
         let report = input
             .export(
                 project,
@@ -1064,15 +1104,38 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
                 &mut primitives,
                 &mut directory,
                 &mut images,
+                (usage, &mut uniforms),
             )
             .map_err(|e| e.detail)?;
         meshes.push(report);
     }
 
+    let finishes = materials.pack(products, primitives.len(), &mut images)?;
+    let mut material_index = 0;
+    let mut material_upload = images.costs.bytes;
+    if !finishes.is_empty() {
+        let ids: Vec<_> = meshes
+            .iter()
+            .flat_map(|m| {
+                std::iter::repeat_n(
+                    m.id.as_str(),
+                    m.model.as_ref().map_or(1, |model| model.primitives),
+                )
+            })
+            .collect();
+        let budgets = Budgets::new(workspace());
+        let plan =
+            super::reader::MaterialPlan::read(&finishes, &scene, &directory, &ids, &budgets, 0)
+                .map_err(|e| format!("ax.toml [materials]: {e}"))?;
+        material_index = plan.index_bytes();
+        material_upload += plan.uniform_bytes(&finishes, |part| uniforms[part]);
+    }
     let mut bytes = codec::MAGIC.to_vec();
     let shader_data =
         pack_shaders(project, &manifest, &shaders, &atlases, limit).map_err(|e| e.detail)?;
-    let envelope: u16 = if !shader_data.is_empty() {
+    let envelope: u16 = if !finishes.is_empty() {
+        14
+    } else if !shader_data.is_empty() {
         13
     } else if !fonts.is_empty() {
         12
@@ -1105,6 +1168,11 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     bytes.extend(expanded);
     bytes.extend_from_slice(&compressed);
 
+    let material_stored = if envelope >= 14 {
+        codec::section(&mut bytes, &finishes)?
+    } else {
+        0
+    };
     let shader_stored = if envelope >= 13 {
         codec::section(&mut bytes, &shader_data)?
     } else {
@@ -1166,6 +1234,10 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         atlas_stored,
         shader_stored,
         shader_bytes: shader_data.len(),
+        material_stored,
+        material_bytes: finishes.len(),
+        material_index,
+        material_upload,
         font_stored,
         font_bytes: fonts.len(),
         scene_stored,
@@ -1204,6 +1276,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
 struct Imported {
     parts: Vec<mesh::Source>,
     model: Option<model::Source>,
+    opaque: BTreeSet<u32>,
     warnings: Vec<String>,
 }
 
@@ -1257,7 +1330,12 @@ impl MeshInput {
             None => self.source.to_owned(),
         }
     }
-    fn load(&self, root: &Path, limit: usize) -> Result<(Imported, usize), Diagnostic> {
+    fn load(
+        &self,
+        root: &Path,
+        limit: usize,
+        targets: &materials::Targets,
+    ) -> Result<(Imported, usize), Diagnostic> {
         let dir;
         let root = if let Some(folder) = &self.folder {
             dir = source_folder(root, Path::new(folder))
@@ -1266,27 +1344,45 @@ impl MeshInput {
         } else {
             root
         };
-        let (mut input, bytes) = self.read(root, limit).map_err(|mut e| {
+        let (mut input, bytes) = self.read(root, limit, targets).map_err(|mut e| {
             if let Some(folder) = &self.folder {
                 e.detail = format!("{folder}/{}", e.detail);
             }
             e
         })?;
+        let slots = input.model.as_ref().map_or(1, |m| m.materials.len().max(1));
+        if let Some((&slot, _)) = targets.last_key_value()
+            && slot as usize > slots
+        {
+            return Err(format!("{}: material slot is absent ({slot})", self.name()).into());
+        }
         for warning in &mut input.warnings {
             *warning = format!("{}: {warning}", self.name());
         }
         Ok((input, bytes))
     }
 
-    fn read(&self, root: &Path, limit: usize) -> Result<(Imported, usize), Diagnostic> {
+    fn read(
+        &self,
+        root: &Path,
+        limit: usize,
+        targets: &materials::Targets,
+    ) -> Result<(Imported, usize), Diagnostic> {
         if matches!(self.source, gltf::NAME | gltf::GLB) {
-            gltf::load(root, self.source, limit, self.retain)
+            gltf::load(root, self.source, limit, self.retain, targets)
         } else {
             let text = mesh_json(root, self.source, limit)?;
+            let part = mesh::json(&text)?;
+            if targets.contains_key(&1) && part.surface.is_none() {
+                return Err(
+                    "mesh.json: material slot 1 requires a surface with UVs and tangents".into(),
+                );
+            }
             Ok((
                 Imported {
-                    parts: vec![mesh::json(&text)?],
+                    parts: vec![part],
                     model: None,
+                    opaque: BTreeSet::new(),
                     warnings: Vec::new(),
                 },
                 text.len(),
@@ -1294,8 +1390,23 @@ impl MeshInput {
         }
     }
 
-    fn prepare(&self, root: &Path, limit: usize) -> Result<Prepared, Diagnostic> {
-        let (input, _) = self.load(root, limit)?;
+    // The binding remains editable even without a verified product. Give
+    // authors the source diagnostics they can act on now, in the same pass.
+    fn unavailable(&self, root: &Path, limit: usize, usage: materials::Usage) -> Diagnostic {
+        let mut issue = usage.unavailable;
+        if let Err(cause) = self.prepare(root, limit, &usage.slots) {
+            issue.detail.push_str(&format!(" {}", cause.detail));
+        }
+        issue
+    }
+
+    fn prepare(
+        &self,
+        root: &Path,
+        limit: usize,
+        targets: &materials::Targets,
+    ) -> Result<Prepared, Diagnostic> {
+        let (input, _) = self.load(root, limit, targets)?;
         let error = |why| format!("{}: {why}", self.name());
         let mut directory = Vec::new();
         if let Some(model) = input.model {
@@ -1326,10 +1437,26 @@ impl MeshInput {
         sections: &mut Vec<Vec<u8>>,
         directory: &mut Vec<u8>,
         images: &mut mesh::ImageBank,
+        (usage, uniforms): (Option<&mut materials::Usage>, &mut Vec<bool>),
     ) -> Result<MeshReport, Diagnostic> {
-        let (input, original) = self.load(root, limit)?;
+        let plain = materials::Targets::new();
+        let (input, original) =
+            self.load(root, limit, usage.as_ref().map_or(&plain, |u| &u.slots))?;
         let error = |why| format!("{}: {why}", self.name());
         let animation_index_bytes = input.animation_index_bytes();
+        if let Some(usage) = usage {
+            usage.opaque = input.opaque;
+            for (i, part) in input.parts.iter().enumerate() {
+                let owner = input
+                    .model
+                    .as_ref()
+                    .and_then(|m| m.paints[i].checked_sub(1));
+                let material = part
+                    .material
+                    .or_else(|| owner.and_then(|index| input.parts[index as usize].material));
+                uniforms.push(material.is_some_and(|m| m.needs_uniform()));
+            }
+        }
         let model_report = if let Some(model) = input.model {
             let rigid = model.rig.is_none();
             let placements = if rigid {
@@ -1686,12 +1813,16 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     let ids: Vec<_> = mesh.iter().map(|m| m.id.as_str()).collect();
     let (scene, fields) = match root.get("scene") {
         Some(item) => {
-            let locate = |mut e: Diagnostic| {
+            let locate = |e: &mut Diagnostic| {
                 e.detail = detail(e.scene_span(item), &format!("scene: {}", e.detail));
-                e
             };
-            let encoded = scene::encode(item, &ids, &mut materials).map_err(locate)?;
-            materials.unresolved = materials.unresolved.map(locate);
+            let encoded = scene::encode(item, &ids, &mut materials).map_err(|mut e| {
+                locate(&mut e);
+                e
+            })?;
+            for usage in materials.targets.values_mut() {
+                locate(&mut usage.unavailable);
+            }
             encoded
         }
         None => Default::default(),

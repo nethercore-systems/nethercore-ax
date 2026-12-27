@@ -7,7 +7,7 @@ use super::{
     skin, valid_id,
 };
 use glam::{Mat4, Vec3};
-pub(super) use images::{ImageBank, ImageCosts, ImageSource, Pixels};
+pub(super) use images::{ImageBank, ImageCosts, ImageSource, Maps, Pixels};
 pub use images::{ImageScope, ImageView, Images};
 use robust::{Coord, orient2d};
 use sha2::Sha256;

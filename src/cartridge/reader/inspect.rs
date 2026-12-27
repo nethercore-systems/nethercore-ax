@@ -139,7 +139,14 @@ pub fn inspect_mesh(
     let mesh = meshes.first();
     let mut records = json!({});
     if let Some(scene) = rom.scene()? {
-        scene.visit(|r| records[r.id] = json!({"kind":r.kind,"mesh":r.mesh}));
+        scene.visit(|r| {
+            records[r.id] = json!({"kind":r.kind,"mesh":r.mesh});
+            if let Some(binding) = rom.binding(r.ordinal) {
+                for (slot, id, _) in binding.slots() {
+                    records[r.id]["materials"][slot.to_string()] = json!(id);
+                }
+            }
+        });
     }
     let compatibility = if actions.is_some() {
         "reader supported; Console not tested"
@@ -180,6 +187,30 @@ pub fn inspect_mesh(
     }
     if let Some(models) = report_models {
         report["models"] = models;
+    }
+    if let Some(m) = &rom.materials {
+        let bytes = &m.data.bytes;
+        let mut outputs = json!({});
+        for (id, maps, images) in m.plan.outputs(bytes) {
+            outputs[id] = json!({
+                "slots": maps.slots().map(|s| s.name()).collect::<Vec<_>>(),
+                "size": images.size, "rgba8_bytes": images.pixels.len(),
+                "layer_sources": (0..images.layers as usize).map(|i|
+                    images.source(i).map(|(p,layer)| [p+1,layer+1])).collect::<Vec<_>>()
+            });
+        }
+        let views = rom
+            .draw_meshes()
+            .enumerate()
+            .skip(rom.mesh_count())
+            .zip(m.plan.selections(bytes))
+            .map(|((index, (source, part, opaque)), id)| {
+                json!({"draw":index+1, "source":source+1, "output":id,
+                    "force_opaque":opaque, "material":part.material})
+            })
+            .collect::<Vec<_>>();
+        report["material_block"] = json!({"stored":m.stored, "decoded":bytes.len(),
+            "prepared":m.plan.index_bytes(), "compression":"zstd", "outputs":outputs, "views":views});
     }
     if let Some(index) = &rom.animations {
         report["animation_index_bytes"] = json!(index.bytes());

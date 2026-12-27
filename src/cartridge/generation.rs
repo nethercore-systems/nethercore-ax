@@ -34,7 +34,16 @@ pub enum Slot {
 }
 
 impl Slot {
-    fn name(self) -> &'static str {
+    pub(super) const ALL: [Self; 6] = [
+        Self::Base,
+        Self::Orm,
+        Self::Normal,
+        Self::Emissive,
+        Self::Specular,
+        Self::Transmission,
+    ];
+
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Base => "base",
             Self::Orm => "orm",

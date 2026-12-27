@@ -259,7 +259,7 @@ pub(super) fn encode(
             ));
         }
     }
-    for (&id, &(node, _)) in &nodes {
+    for (record, (&id, &(node, _))) in nodes.iter().enumerate() {
         out.push(match node.get("kind").and_then(Item::as_str) {
             Some("marker") => 1,
             Some("region") => 2,
@@ -280,7 +280,7 @@ pub(super) fn encode(
                 .ok_or_else(|| Diagnostic::at("record", id, "mesh", "unknown mesh"))?,
         };
         if let Some(slots) = node.get("materials") {
-            materials.bind(id, asset, slots)?;
+            materials.bind(record as u8, id, asset, slots)?;
         }
         text(&mut out, asset)?;
         let world = worlds[id].to_cols_array().map(|n| n as f32);
@@ -374,6 +374,7 @@ pub(crate) enum Property<'a> {
     Text(&'a str),
 }
 pub(crate) struct Record<'a> {
+    pub ordinal: u8,
     pub id: &'a str,
     pub kind: &'static str,
     pub mesh: &'a str,
@@ -456,7 +457,7 @@ pub(super) fn scan(
     let mut props: Properties = [("", Property::Text("")); MAX];
     // Native table writes plus one unit per 16 bytes scanned/interned.
     let mut work = 1 + bytes.len().div_ceil(16);
-    for &id in ids.iter() {
+    for (ordinal, &id) in ids.iter().enumerate() {
         let kind = match r.byte()? {
             1 => "marker",
             2 => "region",
@@ -504,6 +505,7 @@ pub(super) fn scan(
         }
         work += 18 + n;
         visit(Record {
+            ordinal: ordinal as u8,
             id,
             kind,
             mesh: asset,

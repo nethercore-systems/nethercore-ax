@@ -480,6 +480,21 @@ Within a rigid model several finishes can share images. `layer_source` names the
 
 Use glTF `OPAQUE` for solid surfaces, `MASK` for cutouts such as grilles and leaves, and `BLEND` for alpha blending. For a cutout, AX multiplies base factor alpha, base texture alpha and vertex alpha. At or above `alphaCutoff` (default 0.5) the pixel is solid and writes depth. Below it the whole pixel disappears, including emission. The background remains visible even if drawn later. A cutoff of zero keeps every pixel. Use a positive normal 32-bit float for any other threshold. Inspect `material.alpha_cutoff` on the exported part. To keep its cutout, draw with the imported finish.
 
+### Draw a saved finish
+
+In a ROM with [verified material output](texture-generation.md#what-a-project-saves), each bound placement exposes a read-only `record.material` table. It maps one-based mesh slots to material IDs. Unbound records have `nil`. Use the original table, even when drawing the mesh at a different position. Two copies can share a position and still wear different colors.
+
+```luau
+local r = ax.record("left")
+if r and r.mesh then
+    ax.mesh(r.mesh, r.world, r.material)
+end
+```
+
+Omitting the argument keeps the imported finish. You can pass another record's table for the same mesh. With `ax.model`, use `material` for the saved selection and `materials` for per-slot tint and emission controls. Both work with independent poses and clips.
+
+Each selected slot replaces its whole set of maps. Missing maps use glTF defaults. Numeric factors, UV transforms, sampling and alpha settings still come from that slot. A zero emissive factor stays dark even with an emissive image. In `ax-devkit inspect rom`, follow `scene.records` to `material_block.outputs` for image layers and `material_block.views` for the resolved primitive and factors.
+
 ### See through a glass surface
 
 For a window or lens, use glTF `KHR_materials_transmission`. Leave coverage `OPAQUE` for an unbroken pane. Set `transmissionFactor` to 1 for clear glass or to 0 for ordinary paint. The optional texture multiplies the factor by its linear red channel. Inspect `material.transmission.factor` and `map` in the ROM. Map 0 uses the factor alone. Zero transmission omits the entry.
@@ -653,6 +668,7 @@ local crane = ax.record("left")
 local nodes = ax.nodes("crane")
 local hook = nodes[nodes.index.Lower]
 local pose = ax.model(crane.mesh, crane.world, {
+    material = crane.material,
     clips = {
         SwingMotion=0.4, ReachMotion=0.15,
         LowerMotion=0.5, ReelMotion=0.25,

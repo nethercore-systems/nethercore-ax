@@ -1,5 +1,6 @@
 //! Base color, ORM, normal, emissive and transmission layers. No runtime glTF state.
 use super::{DVec3, Diagnostic, Document, Path, artwork_file, mesh, numbers, png};
+use crate::cartridge::generation::Slot;
 use gltf::{
     Semantic::*,
     accessor::{DataType::F32, Dimensions::*},
@@ -800,12 +801,13 @@ impl Document {
         basis: glam::DMat3,
         data: &[u8],
         source: &mut mesh::Source,
-        (paint, material, set): (&mut Paint, &mesh::ImportedMaterial, u32),
+        (paint, material, set, maps): (&mut Paint, &mesh::ImportedMaterial, u32, mesh::Maps),
         remaining: &mut usize,
     ) -> Result<(), String> {
         let attrs = &primitive.attributes;
         let n = attrs.get(&Valid(Normals)).copied();
-        if n.is_none() && !material.unlit {
+        let needs_frame = material.maps[2] != 0 || maps.contains(Slot::Normal);
+        if n.is_none() && (!material.unlit || needs_frame) {
             return Err(if attrs.contains_key(&Valid(Colors(0))) {
                 "COLOR_0: missing NORMAL; export mesh normals".into()
             } else {
@@ -813,7 +815,8 @@ impl Document {
             });
         }
         let uv = attrs.get(&Valid(TexCoords(set))).copied();
-        if paint.mapped() && uv.is_none() {
+        let mapped = paint.mapped() || maps.0 != 0;
+        if mapped && uv.is_none() {
             return Err(format!(
                 "missing TEXCOORD_{set}; export the selected UV map"
             ));
@@ -846,7 +849,7 @@ impl Document {
             Ok(accessor)
         };
         let count = source.positions.len();
-        let keep = paint.mapped() || source.skin.is_some() || color.is_some();
+        let keep = mapped || source.skin.is_some() || color.is_some();
         // Positions and indices are already charged. Unused UVs and tangents
         // are still checked but do not need an array of their own.
         let attributes = if keep { 52 } else { 12 };
@@ -888,7 +891,7 @@ impl Document {
             images: None,
         };
         // The image owner and the first draw need not be the same finish.
-        if material.maps[2] != 0 && supplied.is_none() {
+        if needs_frame && supplied.is_none() {
             for (i, n) in ns.iter_mut().enumerate() {
                 *n = direction(DVec3::from_array(n.map(f64::from)), "NORMAL", i)?
                     .as_vec3()

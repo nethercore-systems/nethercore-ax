@@ -35,6 +35,7 @@ pub(super) struct Vm {
     meter: Box<Meter>,
     paint: Box<Paint>,
     models: Option<Rc<crate::cartridge::ModelData>>,
+    material_remap: Option<Rc<crate::cartridge::Remap>>,
     _skins: Option<Rc<crate::cartridge::AssetBytes>>,
     _animations: Option<Rc<crate::cartridge::Animations>>,
     diagnostics: Option<Diagnostics>,
@@ -90,6 +91,7 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
             b"map" => diagnostic::model_fault(l, "map"),
             b"clip" => diagnostic::model_fault(l, "clip"),
             b"material" => diagnostic::model_fault(l, "material"),
+            b"saved_material" => diagnostic::model_fault(l, "saved_material"),
             b"visible" => diagnostic::model_fault(l, "visible"),
             b"skinned_nodes" => diagnostic::model_fault(l, "skinned_nodes"),
             b"modulate" => {
@@ -284,7 +286,10 @@ impl Vm {
         // and name lookups are already charged in models::prepare.
         let mut nodes = 0;
         let mut catalog_work = rom.map_or(0, |r| {
-            r.samples().len() + 4 * r.audio().music_count() + r.sky_names().count()
+            r.samples().len()
+                + 4 * r.audio().music_count()
+                + r.sky_names().count()
+                + r.material_work()
         });
         for (first, mesh, model) in assets() {
             catalog_work += 3;
@@ -367,6 +372,7 @@ impl Vm {
                 ..Paint::default()
             }),
             models: rom.and_then(|r| r.models.clone()),
+            material_remap: rom.and_then(|r| r.material_remap()),
             _skins: rom.and_then(|r| r.skins.clone()),
             _animations: rom.and_then(|r| r.animations.clone()),
             diagnostics: diagnostics.clone(),
@@ -408,11 +414,6 @@ impl Vm {
             load(l, c"authority", &wrapper, 0);
             ffi::lua_call(l, 0, 1);
             push_context(l, context, starts);
-            if let Some(scene) = scene {
-                push_scene(l, scene);
-            } else {
-                ffi::lua_pushnil(l);
-            }
             ffi::lua_createtable(l, 0, 0);
             let mut count = 0;
             let (rigid, skinned) = hierarchies.split_at(bindings.len());
@@ -493,6 +494,12 @@ impl Vm {
                 ffi::lua_rawset(l, -3);
                 count += 1;
             }
+            if let Some(scene) = scene {
+                push_scene(l, scene, rom);
+            } else {
+                ffi::lua_pushnil(l);
+            }
+            ffi::lua_insert(l, -2); // records, assets
             ffi::lua_pushinteger(l, count);
             ffi::lua_createtable(l, 0, rom.map_or(0, |r| r.samples().len() as _));
             for (index, sample) in rom.into_iter().flat_map(|r| r.samples()).enumerate() {
@@ -758,6 +765,7 @@ impl Vm {
         let mut submitted = Vec::new();
         let list = ptr::from_ref(&*self.paint);
         let directory = self.models.clone();
+        let remap = self.material_remap.clone();
         let mut canvas = None;
         let mut shared = false;
         let mut tiled = false;
@@ -998,7 +1006,19 @@ impl Vm {
                         ffi::lua_pop(l, 1);
                     }
                 }
-                ffi::lua_pop(l, 2);
+                ffi::lua_pop(l, 1);
+                // Look up finishes only after expansion and named edits, which
+                // address the original primitive even for a linked rig.
+                if let Some(remap) = &remap {
+                    if ffi::lua_rawgetfield(l, -1, c"material".as_ptr()) == ffi::LUA_TNUMBER {
+                        let offset = ffi::lua_tointeger(l, -1) as usize;
+                        for part in &mut meshes[start..] {
+                            part.asset = remap.parts[offset + (part.asset - draw.asset)] as usize;
+                        }
+                    }
+                    ffi::lua_pop(l, 1);
+                }
+                ffi::lua_pop(l, 1);
             }
             if meshes.len() != total || joints.len() != joint_count {
                 ffi::lua_error(l);
@@ -1302,7 +1322,7 @@ unsafe fn int_field(l: State, key: &CStr, value: i32) {
 
 // The scene scan reserved the cost of writing these scalar fields. Freeze each
 // table as we finish it so load never walks the same records again in Luau.
-unsafe fn push_scene(l: State, scene: &Scene<'_>) {
+unsafe fn push_scene(l: State, scene: &Scene<'_>, rom: Option<&crate::cartridge::Rom<'_>>) {
     unsafe {
         let text = |s: &str| {
             ffi::lua_pushlstring(l, s.as_ptr().cast(), s.len());
@@ -1318,6 +1338,29 @@ unsafe fn push_scene(l: State, scene: &Scene<'_>) {
             if !record.mesh.is_empty() {
                 text(record.mesh);
                 ffi::lua_rawsetfield(l, -2, c"mesh".as_ptr());
+            }
+            if let Some(binding) = rom.and_then(|rom| rom.binding(record.ordinal)) {
+                // Use the exact frozen table as the key in this asset's private
+                // catalog. Game may inspect the IDs, never pick a draw index.
+                text(record.mesh);
+                ffi::lua_rawget(l, -5); // assets, records, id, record, asset
+                ffi::lua_createtable(l, 0, binding.slots().len() as _);
+                let mut size = [0; 2];
+                for (slot, id, extent) in binding.slots() {
+                    text(id);
+                    ffi::lua_rawseti(l, -2, slot as _);
+                    size = extent; // source rectangles only apply to a single primitive
+                }
+                ffi::lua_setreadonly(l, -1, 1);
+                ffi::lua_pushvalue(l, -1);
+                ffi::lua_rawsetfield(l, -4, c"material".as_ptr());
+                ffi::lua_createtable(l, 3, 0);
+                for (i, n) in [binding.offset(), size[0], size[1]].into_iter().enumerate() {
+                    ffi::lua_pushinteger(l, n as _);
+                    ffi::lua_rawseti(l, -2, (i + 1) as _);
+                }
+                ffi::lua_rawset(l, -3);
+                ffi::lua_pop(l, 1);
             }
             ffi::lua_createtable(l, 12, 0);
             for (i, n) in record.world.into_iter().enumerate() {

@@ -20,7 +20,7 @@ The [owner chose Option A](https://github.com/nethercore-systems/nethercore-ax/i
 
 ### Release framing (#242)
 
-The [writer](../../src/cartridge/export.rs) emits `AXZ1` at offset zero. The envelope number (2–13) selects the sections and the schema number selects the manifest. Re-export development `AXCR` envelopes 2–13. The raw envelope 1 above remains a reader control.
+The [writer](../../src/cartridge/export.rs) emits `AXZ1` at offset zero. The envelope number (2–14) selects the sections and the schema number selects the manifest. Re-export development `AXCR` envelopes 2–14. The raw envelope 1 above remains a reader control.
 
 After asset packing and deduplication, use [one Zstd frame](../../src/cartridge/codec.rs) per independently loaded payload. Keep lengths, manifest and the directories specified below readable for admission. Pin `zstd` 0.14.5 and bundled Zstandard 1.6.0 via Cargo.lock, level 9, single thread, 2 MiB window, pledged content size, checksum on, no dictionary. Include the [BSD notices](../zstd-LICENSE.txt) with binaries. An absent optional section has length zero. Reject extra frames, trailing data, missing sizes, checksum failures and length mismatches. The 16 MiB gate covers the entire file including framing.
 
@@ -344,6 +344,16 @@ Use little-endian words (`u32`), with byte lengths for UTF-8 strings. Start with
 
 A shader stores its interface version (1), one domain byte (0 Surface, 1 Canvas, 2 Screen), the project-relative TOML filename and WGSL source as length-prefixed strings, then a parameter directory. Each parameter stores minimum and maximum in order, each a presence byte (0 or 1) followed by a little-endian f64 if present. The default starts with a byte tag. Tags 0–4 encode scalar, vec2, vec3, vec4 and linear RGBA as little-endian f32 components. Tags 5–7 encode i32, boolean byte (0 or 1) and atlas ID. Remaining UTF-8 bytes are the optional label. Validate the complete declaration at export and load. WGSL compilation and execution are separate gates.
 
+### Envelope 14 for placement materials
+
+For [saved finishes](../texture-generation.md#what-a-project-saves) with verified output, insert a positive little-endian `u32` length and one Zstd frame after the compressed entry. Follow with the envelope 13 shader length (zero if absent) and remaining sections. Without bindings retain the earlier framing. A recipe or last-bake ID alone cannot supply verified pixels.
+
+Start the frame with a positive little-endian `u32` output count. Store each used output once in strictly increasing AX ID order. Each entry has a `u32` byte length, the ID bytes, a nonzero mask byte and a source byte. Bits 0–5 select base, ORM, normal, emissive, specular and transmission in order. Reject other bits and unknown sources. Source 0 stores an ordinary RGBA8 image record with one layer per set bit, all the same size. For image links, number outputs sequentially after the physical primitives. A link must point directly to matching stored pixels in an earlier record.
+
+Read the remaining bytes as nine-byte assignments, ordered strictly by scene record then slot. Store the zero-based scene ordinal (`u8`), one-based material slot (`u32`) and zero-based output ordinal (`u32`). Require a mesh on each selected record, a matching primitive for each slot and a use for every output. A mesh without a material table has slot 1. The [reader](../../src/cartridge/reader/bindings.rs) resolves the selected slots before Game starts. Each distinct primitive and finish pair borrows the original geometry and animation. Charge the decoded frame, indices and primitive mappings as resident data, and new pixels and material uniforms to planned graphics. Game keeps the mappings after upload.
+
+The high bit of the output word selects opaque coverage, leaving 31 bits for the ordinal. Set it only for a glTF `OPAQUE` slot receiving a base map. Keep the original slot metadata. Console uses the inclusive cutoff zero on that view alone so every texel covers the surface even when another placement uses alpha from the same image. Reject a flag without a base layer or disagreement about the same primitive and output.
+
 ## Export a script project
 
 From the repository root, with the [pinned build prerequisites](../../CONTRIBUTING.md#fresh-checkout):
@@ -365,6 +375,7 @@ For custom layouts set `contract = 1`, `entry = "main.luau"`, `actions` and opti
 | Optional `default_params` table | Add 4 to the schema number when nonempty. After any actions and control hints, store a `u8` count and that many records sorted by key. Each key is a bitcode `&str` followed by a little-endian `i32`. | 1–32 distinct parameter IDs in strictly increasing order. A supplied session overrides matching keys. Enforce the 32-key maximum after merging. | Exact keys and values |
 | Optional `title` before any table | From envelope 2, append the title directly after the counted declarations. A title adds 2 to the schema number. The title follows the optional default parameters. | `Rom::title` reads the remaining manifest bytes as one nonblank UTF-8 line without control characters or line separators. The original record limits still apply. | Exact display text |
 | `main.luau` | From envelope 2, one Zstd frame containing verbatim UTF-8 source without imports or [linked source](0014-offline-modules.md) with imports | Same reader, `Rom::source`; positive S, subject to aggregate resident reservation | Byte exact entry |
+| `[scene.records.<id>].materials` | [Envelope 14](#envelope-14-for-placement-materials), shared layers and assignments | Require a usable UV surface and normals for normal maps | Exact IDs, slots and RGBA8 pixels |
 | `[shaders.<id>]` | [Envelope 13](#envelope-13-for-shader-declarations), Zstd source and typed defaults | Draw-local material and instance values | Reflection and validation only |
 | `[fonts]` | [Envelope 12](#envelope-12-for-bitmap-fonts), Zstd directory and metric rows | Game HUD, retained after atlas upload | Integer metrics and atlas regions |
 | `[skies]` [cube faces](#envelope-11-for-baked-skies) | From envelope 11, filtered sRGB mips | `Artwork::skies()` before upload, `sky_names()` after | Sharp RGB preserved, filtered levels quantized |

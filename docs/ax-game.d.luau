@@ -39,8 +39,9 @@ export type AXMusic = {gain: number?, loop: boolean?, seek: number?, fade: numbe
 
 -- Affine matrices use three column vectors followed by XYZ translation.
 export type AXAffine = {number}
+export type AXMaterialBinding = {[number]: string}
 export type AXRecord = {
-    id: string, kind: string, mesh: string?, world: AXAffine,
+    id: string, kind: string, mesh: string?, material: AXMaterialBinding?, world: AXAffine,
     properties: {[string]: number | string},
 }
 export type AXJoint = {translation: {number}, rotation: {number}, scale: {number}}
@@ -55,9 +56,9 @@ export type AXFinish = {tint: number?, emission_scale: number?}
 export type AXFinishes = {[string | number]: AXFinish}
 export type AXModel = {
     clips: {[string]: number}?, nodes: {[string]: AXLocal}?, pose: {AXJoint}?,
-    materials: AXFinishes?, glow: number?, visible: boolean?, cast_shadow: boolean?,
+    material: AXMaterialBinding?, materials: AXFinishes?, glow: number?, visible: boolean?, cast_shadow: boolean?,
 }
-export type AXMaterial = number | {glow: number} | AXPaint
+export type AXMaterial = number | {glow: number} | AXPaint | AXMaterialBinding
 export type AXPaint = {
     base: number?, roughness: number?, metallic: number?, specular: number?,
     opacity: number?, ao: number?, vertex_color: boolean?, blend: ("alpha" | "additive")?,

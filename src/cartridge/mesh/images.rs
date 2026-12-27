@@ -1,8 +1,46 @@
 //! Image slots belong to the material. Pixels belong to the first primitive
 //! that stored the same prepared RGBA8 grid, even across source documents.
 use super::ImportedMaterial;
+use crate::cartridge::generation::Slot;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
+
+/// A material supplies one complete set of maps in Slot order. A missing
+/// channel has the same meaning as a glTF material without that texture.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::cartridge) struct Maps(pub u8);
+
+impl Maps {
+    pub fn contains(self, slot: Slot) -> bool {
+        self.0 & (1 << slot as u8) != 0
+    }
+
+    pub fn slots(self) -> impl Iterator<Item = Slot> {
+        Slot::ALL.into_iter().filter(move |&s| self.contains(s))
+    }
+
+    pub fn apply(self, source: Option<ImportedMaterial>) -> ImportedMaterial {
+        let mut m = source.unwrap_or(ImportedMaterial::THREE_MAPS);
+        let mut layers = [0; Slot::ALL.len()];
+        for (index, slot) in self.slots().enumerate() {
+            layers[slot as usize] = index as u32 + 1;
+        }
+        let [base, orm, normal, emissive, specular, transmission] = layers;
+        m.maps = [base, orm, normal, emissive];
+        m.occlusion_map = None;
+        if specular != 0 || m.specular.is_some() {
+            let s = m.specular.get_or_insert(super::Specular::DEFAULT);
+            s.color_map = specular;
+            s.map = specular;
+        }
+        if transmission != 0 || m.transmission.is_some() {
+            m.transmission
+                .get_or_insert(super::Transmission { factor: 0., map: 0 })
+                .map = transmission;
+        }
+        m
+    }
+}
 
 /// Many finishes can reuse a large prepared image. Fingerprint it once,
 /// before sharing it between the material slots of a source document.
@@ -76,7 +114,7 @@ fn channel(m: ImportedMaterial, slot: u32) -> &'static str {
 }
 
 impl ImageBank {
-    pub(super) fn write(
+    pub(in crate::cartridge) fn write(
         &mut self,
         bytes: &mut Vec<u8>,
         index: usize,
@@ -232,7 +270,10 @@ pub struct Images<'a> {
 }
 
 impl<'a> Images<'a> {
-    pub(super) fn take(bytes: &mut &'a [u8], material_layers: u32) -> Result<Self, &'static str> {
+    pub(in crate::cartridge) fn take(
+        bytes: &mut &'a [u8],
+        material_layers: u32,
+    ) -> Result<Self, &'static str> {
         const INVALID: &str = "invalid RGBA8 dimensions or layer count";
         let (header, rest) = bytes
             .split_first_chunk::<12>()

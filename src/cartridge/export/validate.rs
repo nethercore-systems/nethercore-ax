@@ -36,7 +36,7 @@ fn declarations(
     let config = limited_input(root, "ax.toml", limits.input_bytes)?;
     let data = encode_manifest(&config)?;
     let mut issues = Vec::new();
-    issues.extend(data.materials.unresolved);
+    let mut targets = data.materials.targets;
     let mut warnings = Vec::new();
     let session = session.unwrap_or(data.preview);
     if let Err(e) = super::super::reader::check_manifest(
@@ -98,7 +98,11 @@ fn declarations(
         }
     }
     for mesh in data.mesh {
-        match mesh.prepare(root, limit) {
+        if let Some(usage) = targets.remove(&mesh.id) {
+            issues.push(mesh.unavailable(root, limit, usage));
+            continue;
+        }
+        match mesh.prepare(root, limit, &Default::default()) {
             Ok(prepared) => warnings.extend(prepared.warning),
             Err(mut issue) => {
                 issue.record.get_or_insert(mesh.id);

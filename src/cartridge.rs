@@ -12,7 +12,7 @@ mod qoa;
 mod samples;
 pub use samples::Sample;
 mod reader;
-pub(crate) use reader::{Animations, AssetBytes, ModelData, Tracks, check_text};
+pub(crate) use reader::{Animations, AssetBytes, ModelData, Remap, Tracks, check_text};
 pub(crate) mod scene;
 pub mod shader;
 pub(crate) mod skin;

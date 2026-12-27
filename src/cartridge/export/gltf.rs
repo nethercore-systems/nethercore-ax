@@ -1,5 +1,5 @@
 //! One bounded authoring path. Never give a document URI to the filesystem.
-use super::{Diagnostic, Imported, artwork_file, mesh, mesh_json, read_sized};
+use super::{Diagnostic, Imported, artwork_file, materials::Targets, mesh, mesh_json, read_sized};
 use crate::cartridge::{model, skin};
 use glam::{DAffine3, DQuat, DVec3};
 use gltf::{
@@ -259,6 +259,7 @@ impl Document {
         root: &Path,
         limit: usize,
         retain: bool,
+        targets: &Targets,
     ) -> Result<(Imported, usize), Diagnostic> {
         self.validate_buffers(data)?;
         let skin = !self.skins.is_empty()
@@ -340,6 +341,7 @@ impl Document {
                 .collect();
         }
         let mut owners = vec![None; paints.len()];
+        let mut opaque = std::collections::BTreeSet::new();
         let mut remaining = super::workspace().min(super::RESIDENT_BYTES);
         let mut parts = Vec::new();
         // A mesh can be used both with authored weights and as a rigid prop.
@@ -379,15 +381,22 @@ impl Document {
                 }
             }
             for (index, (primitive, p)) in mesh.primitives().zip(&raw.primitives).enumerate() {
+                let slot = p
+                    .material
+                    .map_or(u32::from(self.materials.is_empty()), |m| {
+                        m.value() as u32 + 1
+                    });
                 if let Some(group) = &mut model {
                     group.paints.push(0);
                     if !group.materials.is_empty() {
-                        group
-                            .slots
-                            .push(p.material.map_or(0, |m| m.value() as u32 + 1));
+                        group.slots.push(slot);
                     }
                 }
-                let shaded = p.material.is_some()
+                // Keep only the extra vertex lanes that a selected finish needs.
+                // A later placement may need a UV or tangent the original did not.
+                let maps = targets.get(&slot).copied().unwrap_or_default();
+                let shaded = maps.0 != 0
+                    || p.material.is_some()
                     || p.attributes
                         .keys()
                         .any(|k| matches!(k, Valid(Normals | Tangents | TexCoords(_) | Colors(_))));
@@ -462,6 +471,13 @@ impl Document {
                         let material = default.defaults;
                         (&mut default, material, 0)
                     };
+                    // Imported OPAQUE pixels have already dropped their alpha.
+                    // A replacement image may serve several different modes.
+                    if maps.contains(crate::cartridge::generation::Slot::Base)
+                        && primitive.material().alpha_mode() == json::material::AlphaMode::Opaque
+                    {
+                        opaque.insert(slot);
+                    }
                     // A part with no normals needs its own unlit tag even
                     // when its pixels and factors match the first part.
                     source.material = (material != inherited
@@ -473,7 +489,7 @@ impl Document {
                         basis.matrix3,
                         data,
                         &mut source,
-                        (paint, &material, uv_set),
+                        (paint, &material, uv_set, maps),
                         &mut remaining,
                     )
                     .map_err(locate)?;
@@ -498,6 +514,7 @@ impl Document {
             Imported {
                 parts,
                 model,
+                opaque,
                 warnings,
             },
             external,
@@ -617,6 +634,7 @@ pub(super) fn load(
     name: &str,
     limit: usize,
     retain: bool,
+    targets: &Targets,
 ) -> Result<(Imported, usize), Diagnostic> {
     let invalid = |why: &str| Diagnostic::new("invalid", format!("{name}: {why}"));
     let packed;
@@ -700,7 +718,7 @@ pub(super) fn load(
         (sidecar.as_slice(), text.len() + length)
     };
     let (source, external) = doc
-        .prepare(text, data, root, limit - original, retain)
+        .prepare(text, data, root, limit - original, retain, targets)
         .map_err(|e| Diagnostic::new(e.code, format!("{name}: {}", e.detail)))?;
     original = original
         .checked_add(external)

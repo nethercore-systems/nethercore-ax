@@ -74,6 +74,7 @@ struct PreparedViews<'a> {
 
 fn append_pose(
     skin: Skin<'_>,
+    source: usize,
     draw: &MeshDraw,
     joints: &[[f32; 16]],
     palettes: &mut Vec<[f32; 16]>,
@@ -99,7 +100,7 @@ fn append_pose(
         }
     };
     // A repeated sample still owns its own consecutive upload slice.
-    let key = (draw.asset, clip, seconds.map(f32::to_bits));
+    let key = (source, clip, seconds.map(f32::to_bits));
     if *last == Some(key) {
         palettes.extend_from_within(offset - joint_count..);
     } else {
@@ -366,7 +367,10 @@ pub(crate) fn formats(
 // Hold only the GPU binding, pose link and playback metadata after upload.
 struct Retained<'a> {
     skin: Option<Skin<'a>>,
-    skin_part: Option<usize>,
+    skin_part: Option<u32>,
+    // Several finishes may share this primitive. Equal vertex bytes alone
+    // do not imply equal animation or bind data.
+    source: usize,
     part: surface::Uploaded<'a>,
 }
 
@@ -391,7 +395,7 @@ impl<'a> Retained<'a> {
         let first = *next == 0;
         let (_, joint) = skin
             .placement(*next)
-            .filter(|(part, _)| self.skin_part == Some(*part))
+            .filter(|(part, _)| self.skin_part == Some(*part as u32))
             .ok_or_else(|| fault("rig_placement"))?;
         *next += 1;
         if *next == count {
@@ -966,10 +970,13 @@ impl<'a> Scene<'a> {
         let begin = Instant::now();
         let decoded = rom.upload_bytes();
         let count = rom.atlases().len();
+        let originals = rom.mesh_count();
+        let extra = rom.material_view_count();
         let directory = budgets
             .reserve(
                 Pool::Resident,
                 count * (size_of::<canvas::AtlasInfo>() + size_of::<w::BindGroup>())
+                    + extra * size_of::<Retained>()
                     + sky_count * size_of::<w::TextureView>(),
             )
             .map_err(|_| unsupported("bitmap_resident"))?;
@@ -980,7 +987,7 @@ impl<'a> Scene<'a> {
         let (sky_bytes, sky_staging) = upload_skies(rom, &device, &queue, budgets, &mut skies)?;
         let mut assets: Vec<Retained<'_>> = Vec::new();
         assets
-            .try_reserve_exact(rom.mesh_count())
+            .try_reserve_exact(originals + extra)
             .map_err(|_| unsupported("mesh_staging"))?;
         let images = ax_core::cartridge::ImageScope::default();
         let mut uploads = surface::MeshUploads::new(
@@ -990,16 +997,26 @@ impl<'a> Scene<'a> {
             uses(w::TextureFormat::Rgba8Unorm),
             ax_graphics::Skinning::Animated,
             &images,
-            || rom.meshes(),
+            || rom.draw_meshes().map(|(_, mesh, _)| mesh),
         )
         .map_err(unsupported)?;
-        for asset in rom.meshes() {
+        for (source, mut asset, opaque) in rom.draw_meshes() {
+            if opaque {
+                // Coverage uses >= in the color and shadow passes. The zero
+                // threshold accepts even fully transparent shared texels.
+                asset
+                    .material
+                    .as_mut()
+                    .expect("saved material")
+                    .alpha_cutoff = Some(0.);
+            }
             let part = uploads
                 .upload(&asset, assets.len(), |i| &assets[i].part)
                 .map_err(unsupported)?;
             assets.push(Retained {
                 part,
-                skin_part: asset.skin_part,
+                skin_part: asset.skin_part.map(|part| part as u32),
+                source,
                 skin: None,
             });
         }
@@ -1064,6 +1081,9 @@ impl<'a> Scene<'a> {
             json!({"decoded":decoded,"retained":rom.upload_bytes(),"atlases_uploaded":count});
         for (retained, skin) in assets.iter_mut().zip(rom.playback_skins()) {
             retained.skin = skin;
+        }
+        for i in originals..assets.len() {
+            assets[i].skin = assets[assets[i].source].skin;
         }
         let scene = Self {
             #[cfg(windows)]
@@ -1192,7 +1212,14 @@ impl<'a> Scene<'a> {
                 let retained = &self.assets[draw.asset];
                 let (sample, joint) = retained.placement(&mut next)?;
                 if let Some(skin) = sample {
-                    append_pose(skin, draw, &view.joints, &mut palettes, &mut last_pose)?;
+                    append_pose(
+                        skin,
+                        retained.source,
+                        draw,
+                        &view.joints,
+                        &mut palettes,
+                        &mut last_pose,
+                    )?;
                 }
                 let palette_start = palettes.len() - retained.skin.map_or(0, |s| s.joint_count())
                     + joint.unwrap_or(0);

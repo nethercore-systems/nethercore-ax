@@ -108,9 +108,9 @@ The meter charges for planning, compilation inputs, bytecode, setup and Luau exe
 
 ## What a project saves
 
-AX can save shared recipes in `ax.toml` and edit them through the existing [project grant](console.md). **Bound materials cannot yet ship.** Validation and export identify the placement, slot, material and mode instead of silently using the mesh's original paint. Unbound recipes have no effect on the ROM. Opening, editing and saving need no generator installation, preview or bake.
+AX can save shared recipes in `ax.toml` and edit them through the existing [project grant](console.md). **DevKit cannot yet export a bound recipe.** Console can draw [verified output](adr/0004-cartridge-budget-and-export.md#envelope-14-for-placement-materials), but the project still needs a producer for [load recipes](https://github.com/nethercore-systems/nethercore-ax/issues/407) or [fresh bakes](https://github.com/nethercore-systems/nethercore-ax/issues/396). Validation and export name the placement, slot, material and mode when output is unavailable. Unbound recipes have no effect on the ROM. Opening, editing and saving need no generator installation, preview or bake.
 
-For the [Pickup scene](../examples/pickup/records.toml), add this declaration and recipe. On each of the existing `east` and `west` records add `materials = { 1 = "landing" }` next to `mesh = "pickup"`. Slots are one-based and may be sparse. Leave a slot out to keep its imported material.
+For the [Pickup scene](../examples/pickup/records.toml), add this declaration and recipe. On each of the existing `east` and `west` records add `materials = { 1 = "landing" }` next to `mesh = "pickup"`. Slots are one-based and may be sparse. Leave a slot out to keep its imported material. Pickup's plain mesh has no UVs, so this editing example also exercises the missing-surface diagnostic. For a textured placement use a mesh with UVs and [pass the saved finish in draw](luau-reference.md#draw-a-saved-finish).
 
 ```toml
 [generators.tiles]

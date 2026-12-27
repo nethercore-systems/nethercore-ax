@@ -479,6 +479,7 @@ layers = { orm="rgba8", normal="rgba8", emissive="rgba8", specular="rgba8", tran
     assert!(
         error.starts_with("ax.toml:")
             && error.contains("landing (load)")
+            && error.contains("UVs and tangents")
             && error.contains("slot 1"),
         "{error}"
     );

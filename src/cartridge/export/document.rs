@@ -786,7 +786,7 @@ impl Buffer {
                     return Err(Diagnostic::new("cancelled", "Open cancelled."));
                 }
                 check_root(&buffer.root)?;
-                let mut prepared = mesh.prepare(&buffer.root, limit)?;
+                let mut prepared = mesh.prepare(&buffer.root, limit, &Default::default())?;
                 if warning.is_none() {
                     warning = prepared.warning.take();
                 }

@@ -202,6 +202,11 @@ pub(super) unsafe fn model_fault(l: State, kind: &str) -> ! {
                 single_line(&String::from_utf8_lossy(bytes), len > bytes.len())
             };
             let message = match kind {
+                "saved_material" => format!(
+                    "{} on '{}' needs the original record.material from a placement of this mesh.",
+                    label(3),
+                    label(2)
+                ),
                 "map" => {
                     // The role comes from the wrapper. Never echo guest strings
                     // or call a guest formatter for a malformed layer number.

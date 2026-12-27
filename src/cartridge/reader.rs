@@ -14,7 +14,10 @@ use sha2::{Digest, Sha256};
 use std::{fmt, io::Read, time::Duration};
 
 mod animation;
+mod bindings;
 pub(crate) use animation::{Animations, Channel as MotionChannel, Tracks};
+pub(crate) use bindings::Remap;
+pub(super) use bindings::{MaterialPlan, MaterialRef};
 mod inspect;
 pub use inspect::inspect_mesh;
 
@@ -197,6 +200,7 @@ pub struct Artwork {
     pub(crate) skins: Option<std::rc::Rc<AssetBytes>>,
     pub(crate) models: Option<std::rc::Rc<ModelData>>,
     pub(crate) animations: Option<std::rc::Rc<Animations>>,
+    materials: Option<bindings::Materials>,
     sky_directory: Vec<u8>,
     sky_pixels: Vec<u8>,
     atlases: Vec<u8>,
@@ -443,7 +447,14 @@ impl Artwork {
             .as_ref()
             .filter(|s| !std::rc::Rc::ptr_eq(s, &self.mesh))
             .map_or(0, |s| s.bytes.capacity());
-        self.mesh.bytes.capacity() + self.atlases.capacity() + self.sky_pixels.capacity() + rigs
+        self.mesh.bytes.capacity()
+            + self.atlases.capacity()
+            + self.sky_pixels.capacity()
+            + rigs
+            + self
+                .materials
+                .as_ref()
+                .map_or(0, |m| m.data.bytes.capacity())
     }
 
     /// A new device needs fresh media from the same verified cartridge.
@@ -458,6 +469,7 @@ impl Artwork {
             return;
         }
         self.uploaded = true;
+        self.materials = None;
         self.sky_pixels = Vec::new();
         self.atlases = Vec::new();
         self.atlas_count = 0;
@@ -539,15 +551,15 @@ impl Artwork {
     pub fn meshes(&self) -> impl Iterator<Item = mesh::StaticMesh<'_>> {
         self.entries().map(|(m, _, _)| m)
     }
+    fn indexed<'a>(&'a self, mut m: model::Model<'a>) -> model::Model<'a> {
+        if let Some(rig) = &mut m.rig {
+            rig.tracks = self.tracks(m.first);
+        }
+        m
+    }
     pub(crate) fn models(&self) -> impl Iterator<Item = model::Model<'_>> {
-        model_directory(self.models.as_ref().map_or(&[][..], |m| m.bytes.as_slice())).map(
-            |mut m| {
-                if let Some(rig) = &mut m.rig {
-                    rig.tracks = self.tracks(m.first);
-                }
-                m
-            },
-        )
+        model_directory(self.models.as_ref().map_or(&[][..], |m| m.bytes.as_slice()))
+            .map(|m| self.indexed(m))
     }
     fn groups(&self) -> impl Iterator<Item = (usize, Option<model::Model<'_>>)> {
         groups(self.mesh_count(), self.models())
@@ -892,6 +904,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 streams,
                 samples,
                 skies,
+                materials,
                 shaders,
                 fonts,
                 atlases,
@@ -909,7 +922,9 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 title_start,
             } = check_manifest(manifest, schema, session, budgets)?;
             let start = HEADER + manifest.len() + if expanded.is_some() { 4 } else { 0 };
-            let shader_at = start + entry.len() + 4;
+            let material_at = start + entry.len() + 4;
+            let material_len = section_size(materials, material_at)?;
+            let shader_at = material_at + materials.len() + 4 * usize::from(envelope >= 14);
             let shader_stored = shaders.len();
             let shader_len = section_size(shaders, shader_at)?;
             let font_at = shader_at + shader_stored + 4 * usize::from(envelope >= 13);
@@ -1136,6 +1151,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 .and_then(|n| n.checked_add(model_len))
                 .and_then(|n| n.checked_add(atlas_len))
                 .and_then(|n| n.checked_add(shader_len))
+                .and_then(|n| n.checked_add(material_len))
                 .and_then(|n| n.checked_add(font_len))
                 .and_then(|n| n.checked_add(sky.directory.len()))
                 .and_then(|n| n.checked_add(sky.pixels))
@@ -1352,6 +1368,29 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     }
                 }
             }
+            let materials = if materials.is_empty() {
+                None
+            } else {
+                let _resident = budgets
+                    .hold_resident(material_len)
+                    .map_err(resident_error)?;
+                let bytes = decode_section(materials, material_len, material_at)?;
+                let plan =
+                    MaterialPlan::read(&bytes, &scene, table, mesh_id, budgets, material_at)?;
+                material_upload += plan
+                    .check(&bytes, count, |index| {
+                        (
+                            raw_part(&mesh, &[], first, &rest, index),
+                            part_range(first, &rest, index).1,
+                        )
+                    })
+                    .map_err(|why| invalid(material_at, why))?;
+                Some(bindings::Materials {
+                    stored: materials.len(),
+                    data: AssetBytes { bytes, _resident },
+                    plan,
+                })
+            };
             let graphics = [base_upload, graphics(material_upload)?];
             let copy = |bytes: &[u8]| {
                 let mut owned = Vec::new();
@@ -1393,6 +1432,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     + models.as_ref().map_or(0, |m| m.bytes.capacity())
                     + atlases.capacity()
                     + shaders.as_ref().map_or(0, |s| s.bytes.capacity())
+                    + materials.as_ref().map_or(0, |m| m.data.bytes.capacity())
                     + fonts.as_ref().map_or(0, |f| f.bytes.capacity())
                     + sky_directory.capacity()
                     + sky_pixels.capacity()
@@ -1447,6 +1487,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     models,
                     skins: None,
                     animations: None,
+                    materials,
                     mesh: std::rc::Rc::new(AssetBytes {
                         bytes: mesh,
                         _resident: mesh_charge,
@@ -1553,6 +1594,7 @@ fn atlas<'a>(bytes: &mut &'a [u8]) -> Option<ax_graphics::canvas::Atlas<'a>> {
 }
 
 struct Sections<'a> {
+    materials: &'a [u8],
     shaders: &'a [u8],
     fonts: &'a [u8],
     skies: &'a [u8],
@@ -1610,8 +1652,8 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let envelope = u16::from_le_bytes(header[4..6].try_into().unwrap());
     let compressed = match envelope {
         1 if !release => false,
-        2..=13 if release => true,
-        2..=13 => return Err(invalid(4, "development ROM. Re-export with this DevKit")),
+        2..=14 if release => true,
+        2..=14 => return Err(invalid(4, "development ROM. Re-export with this DevKit")),
         _ => return Err(invalid(4, "unsupported envelope")),
     };
     let schema = u16::from_le_bytes(header[6..8].try_into().unwrap());
@@ -1654,6 +1696,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let mut scene = &[][..];
     let mut trackers = &[][..];
     let mut streams = &[][..];
+    let mut materials = &[][..];
     let mut shaders = &[][..];
     let mut fonts = &[][..];
     let mut skies = &[][..];
@@ -1680,6 +1723,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
             section = tail;
             Ok::<_, RomError>(block)
         };
+        materials = take(14, "missing material length", "invalid material length")?;
         shaders = take(13, "missing shader length", "invalid shader length")?;
         fonts = take(12, "missing font length", "invalid font length")?;
         skies = take(11, "missing sky length", "invalid sky length")?;
@@ -1699,6 +1743,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         return Err(invalid(12, "source length must fill the remaining file"));
     }
     Ok(Sections {
+        materials,
         shaders,
         fonts,
         skies,

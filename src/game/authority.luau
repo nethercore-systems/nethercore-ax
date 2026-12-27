@@ -691,7 +691,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             local data = assets[id] and assets[id][3]
             assert(data, "expected a model or skinned mesh ID")
             assert(type(world) == "table" and #world == 12, "expected affine model world")
-            local clocks, overrides, strength, slot, time, pose, edits
+            local clocks, overrides, strength, slot, time, pose, edits, binding
             local flags, hidden = 0, false
             if options ~= nil then
                 assert(type(options) == "table", "expected model options")
@@ -703,6 +703,9 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                         flags = cast_flag(values)
                     elseif kind == "glow" then
                         strength = glow(values)
+                    elseif kind == "material" then
+                        binding = type(values) == "table" and assets[id][values]
+                        if not binding then record("saved_material", id, "ax.model") end
                     elseif kind == "materials" then
                         edits = material_controls(data, id, values, 0)
                     elseif kind == "clips" then
@@ -744,7 +747,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                                 part.visible == false, part.cast_shadow == false}
                         end
                     else
-                        error("expected clips, nodes, pose, materials, glow, visible or cast_shadow in model options")
+                        error("expected clips, nodes, pose, material, materials, glow, visible or cast_shadow in model options")
                     end
                 end
             end
@@ -755,6 +758,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                     ax.mesh(id, world, if strength then {glow=strength} else nil)
                     local entry = meshes[#meshes]
                     entry.flags, entry.pose, entry.materials = flags, matrices, edits
+                    if binding then entry.material = binding[1] end
                     meshes[-1] += data.nodes.count
                 end
                 for name, index in next, data.nodes.index do
@@ -763,9 +767,10 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                 return table.freeze(joints)
             end
             local surface
-            if not hidden and (edits or (strength and strength > 0)) then
+            if not hidden and (edits or binding or (strength and strength > 0)) then
                 local row = record("mesh", meshes[0] + 1, strength, nil, nil, nil, assets[id][1])
                 surface = {row = row, materials = edits}
+                if binding then surface.material = binding[1] end
             end
             return data.submit(meshes, world, clocks, overrides, surface, flags ~= 0, hidden)
         end,
@@ -786,7 +791,10 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             local opacity, ao, emission, surfaceFlags = 1, 1, 0, 0
             local baseMap, orm, normal = 0, 0, 0
             local material = type(rgb) == "table" and rgb
-            if material and material.glow ~= nil then
+            local binding = material and asset[material]
+            if binding then
+                rgb = nil
+            elseif material and material.glow ~= nil then
                 assert(next(material) == "glow" and next(material, "glow") == nil, "glow keeps imported materials")
                 emission = glow(material.glow)
                 rgb = nil
@@ -808,6 +816,8 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                         else
                             emission = glow(value)
                         end
+                    elseif type(key) == "number" then
+                        record("saved_material", id, "ax.mesh")
                     elseif key ~= "base" then
                         assert(key == "roughness" or key == "metallic" or key == "specular" or key == "opacity" or key == "ao")
                         assert(type(value) == "number" and value >= 0 and value <= 1)
@@ -838,11 +848,13 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                         assert(data and rgb == nil, "materials require a model or skin with imported finishes")
                         edits = material_controls(data, id, value, 1)
                     elseif key == "source" then
-                        local mapped = (rgb == nil and asset[7]) or baseMap > 0 or orm > 0
+                        local mapped = binding or (rgb == nil and asset[7]) or baseMap > 0 or orm > 0
                             or normal > 0 or (material and material.emissive_map)
                         if not mapped or (asset[4] or 1) ~= 1 then record("source") end
                         local w, h = asset[5], asset[6]
-                        if asset[8] and rgb ~= nil then
+                        if binding then
+                            w, h = binding[2], binding[3]
+                        elseif asset[8] and rgb ~= nil then
                             -- A Game finish can select any subset of the maps.
                             w, h = math.huge, math.huge
                             for name, layer in next, material do
@@ -853,7 +865,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                             end
                         end
                         if not valid_source(value, w, h) then
-                            if asset[8] then record("source", w, h, table.unpack(asset, 8, 7+imageCount*2)) end
+                            if asset[8] and not binding then record("source", w, h, table.unpack(asset, 8, 7+imageCount*2)) end
                             record("source", w, h)
                         end
                         source = value
@@ -875,8 +887,10 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             local row = record("mesh", meshes[0] + 1, emission, world, rest or asset[4], source, asset[1],
                 x, y, z, rgb, seconds, roughness, metallic, specular, opacity, ao,
                 surfaceFlags, baseMap, orm, normal, index)
-            if data or asset[4] then
-                meshes[#meshes + 1] = {row = row, parts = rest or asset[4], links = asset[0], materials = edits}
+            if data or asset[4] or binding then
+                local entry = {row = row, parts = rest or asset[4], links = asset[0], materials = edits}
+                if binding then entry.material = binding[1] end
+                meshes[#meshes + 1] = entry
             else
                 meshes[#meshes + 1] = row
             end
