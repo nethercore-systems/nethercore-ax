@@ -60,7 +60,7 @@ fn explain_stopped_pickup_and_play_again() {
             }
             if ticks == 3 {
                 // Timed peer recordings also draw a spectator at the confirmed row.
-                crate::replay::Boundaries::default().record(
+                let _picture = crate::replay::Boundaries::default().record(
                     &mut live.game,
                     2,
                     &[None],
