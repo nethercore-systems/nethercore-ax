@@ -283,6 +283,12 @@ fn validate_at_export_and_untrusted_load() {
     let temp = project();
     let root = temp.path();
     let file = root.join("pulse.toml");
+    // An asset ID is never evidence of an entry point, even if it looks like one.
+    fs::write(
+        root.join("ax.toml"),
+        CONFIG.replace("[shaders.pulse]", "[shaders.canvas_vertex]"),
+    )
+    .unwrap();
     let b = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&b);
     let placeholder = format!("{:256}", "fn pulse() {}");
@@ -292,7 +298,47 @@ fn validate_at_export_and_untrusted_load() {
     let live = b.usage(Pool::Resident).live;
     for (phase, source) in [
         ("parse", "fn broken( {"),
+        (
+            "parse",
+            "fn canvas_fragment(v: Canvas) -> vec4f { return missing_tint; }",
+        ),
+        (
+            "parse",
+            "fn fragment() {} fn canvas_fragment(v: Canvas) -> vec4f { return v.color; }",
+        ),
+        (
+            "parse",
+            "fn ax_time()->f32{return 1.;} fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
+        ),
         ("ir", "fn wrong() -> f32 { return; }"),
+        (
+            "admission",
+            "fn mix(a:vec2f,b:vec2f,w:vec2f)->vec2f{return b;} fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
+        ),
+        (
+            "admission",
+            "fn mix(a:f32,b:f32)->f32{return a+b;} fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
+        ),
+        (
+            "admission",
+            "const mix=2u; fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
+        ),
+        (
+            "admission",
+            "struct mix {a:f32} fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
+        ),
+        (
+            "admission",
+            "// built-in in a comment: mix\nalias mix=vec2f; fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
+        ),
+        (
+            "admission",
+            "// uses an atlas\nfn clamp(a:f32,b:f32,c:f32)->f32{return a;} fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
+        ),
+        (
+            "admission",
+            "fn clamp(x:vec2f,l:vec2f,h:vec2f)->vec2f{return x;} fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
+        ),
         (
             "admission",
             "@vertex fn main() -> @builtin(position) vec4f {return vec4f(0);}",
@@ -364,9 +410,22 @@ fn validate_at_export_and_untrusted_load() {
         );
         let project = export::validate(root, None, false).project.unwrap();
         let location = project.issues[0].shader.as_ref().unwrap();
-        assert_eq!(location.phase, phase);
-        assert_eq!(location.coordinate_space, "file");
-        assert_eq!(location.line, 5, "{source}");
+        assert_eq!(location.phase, phase, "{source}");
+        assert_eq!(location.coordinate_space, "file", "{source}");
+        let line = if source.starts_with("//") { 2 } else { 1 };
+        assert_eq!(location.line, 4 + line, "{source}");
+        assert_eq!(location.shader, "canvas_vertex");
+        if source.contains("mix")
+            || source.contains("clamp")
+            || source.starts_with("fn fragment(")
+            || source.starts_with("fn ax_time(")
+        {
+            assert!(location.reason.contains("rename"), "{source}: {location}");
+        }
+        if phase == "parse" {
+            assert_eq!(location.stage, "module");
+            assert_eq!(location.entry, "unknown");
+        }
         let mut bad = good.bytes().to_vec();
         let at = frame::script_end(&bad) + 4;
         frame::edit(&mut bad, at, |raw| {
@@ -380,7 +439,9 @@ fn validate_at_export_and_untrusted_load() {
         assert!(err.to_string().contains(phase), "{source}: {err}");
         let issue = err.shader_issue().unwrap();
         assert_eq!(issue.coordinate_space, "source");
-        assert_eq!(issue.line, 1);
+        assert_eq!(issue.line, line);
+        assert_eq!(issue.stage, location.stage);
+        assert_eq!(issue.entry, location.entry);
         assert_eq!(issue.column, location.column);
         assert_eq!(issue.manifest_sha256, location.manifest_sha256);
         assert_eq!(issue.reason, location.reason);
@@ -442,6 +503,12 @@ fn accept_independent_canvas_stages_and_helpers() {
         vertex.to_string(),
         fragment.to_string(),
         format!("{vertex}\n{fragment}"),
+        format!(
+            "// fn mix()\nfn mixer(mix:f32)->f32 {{return mix;}}\nfn fade()->f32 {{return mix(0.0,1.0,mixer(0.5));}}\n{fragment}"
+        ),
+        format!("alias vec2u = vec2i;\n{fragment}"),
+        format!("fn abs(x:f32)->f32{{return x;}}\n{fragment}"),
+        "fn mix(a:f32,b:f32)->f32{return a+b;}".to_string(),
     ] {
         fs::write(root.join("pulse.toml"), definition(&source)).unwrap();
         let cart = export::build(root).unwrap();

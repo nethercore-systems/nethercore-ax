@@ -38,11 +38,13 @@ Both stages can read `ax_time()`, seconds since the initial state. It is zero be
 
 Call `ax_param_NAME()` for a declared value. Scalars, vectors, integers, booleans and colors give `f32`, `vec2f` through `vec4f`, `i32`, `bool` and straight linear `vec4f`, respectively. For a `texture2d` parameter use `ax_param_NAME(uv)` with a `vec2f` over the whole declared atlas. It returns a clamped nearest sample as linear RGBA. In the accessor name encode an underscore as `_u` and a hyphen as `_h`. For example, `rim-light` becomes `ax_param_rim_hlight()`.
 
+Call WGSL built-ins such as `mix` normally. AX rejects a hook if an AX call for projection, sampling or parameter access would resolve to your helper. For example, name a helper `mixer` so `mix` still blends the quad edges. Local names inside a function are fine. Give types and aliases names distinct from WGSL built-ins. AX supplies `vertex`, `fragment`, `Canvas`, `ax_time` and the parameter accessors.
+
 Use local values, math, helpers, branches and bounded loops. A supported loop has the form `for (var i = 0u; i < 4u; i++)`. Use a constant unsigned bound and leave the counter alone in the body. Derivatives such as `fwidth` belong in fragment code. Omit stage attributes, resource declarations, pointers, atomics, storage writes, discard and pipeline overrides. The host owns resources, projection, targets and compositing.
 
 ## Read a failure
 
-Use `ax-devkit validate PROJECT --json` and inspect `errors[].shader`. For a refused ROM, inspect `shader` in the Console report. `manifest_sha256` identifies the manifest and `shader` names the asset. Lines and columns start at 1. DevKit maps a verbatim source string to its TOML file. A ROM holds only the decoded string, so `#source` counts within that string. Escaped strings can use this form too.
+Use `ax-devkit validate PROJECT --json` and inspect `errors[].shader`. For a refused ROM, inspect `shader` in the Console report. `manifest_sha256` identifies the manifest and `shader` names the asset. When parsing stops before a function can be identified, the report gives `stage = "module"` and `entry = "unknown"`. Lines and columns start at 1. DevKit maps a verbatim source string to its TOML file. A ROM holds only the decoded string, so `#source` counts within that string. Escaped strings can use this form too.
 
 | Phase | What to check |
 | --- | --- |

@@ -145,9 +145,11 @@ impl<'a> Source<'a> {
             bindings: Vec::new(),
             charge: budgets.hold_temporary(0).expect("empty reservation"),
         };
+        // Use canonical types throughout the host code. WGSL shorthand
+        // aliases like vec2f aren't in Naga's built-in identifier set.
         if shader.domain == Domain::Canvas {
             source.extend(
-                "struct Canvas { position: vec2f, uv: vec2f, color: vec4f }\n",
+                "struct Canvas { position: vec2<f32>, uv: vec2<f32>, color: vec4<f32> }\n",
                 0,
             )?;
         }
@@ -181,7 +183,7 @@ fn ax_time() -> f32 { return bitcast<f32>(ax_data[ax_base]); }
         self.issue(
             "workspace",
             n::Span::default(),
-            self.shader.id,
+            "unknown",
             "shader temporary budget exceeded; free scratch space and retry",
         )
     }
@@ -211,15 +213,15 @@ fn ax_time() -> f32 { return bitcast<f32>(ax_data[ax_base]); }
             }
             Value::Vec2(v) => {
                 self.words.extend(v.map(f32::to_bits));
-                "vec2f"
+                "vec2<f32>"
             }
             Value::Vec3(v) => {
                 self.words.extend(v.map(f32::to_bits));
-                "vec3f"
+                "vec3<f32>"
             }
             Value::Vec4(v) | Value::Color(v) => {
                 self.words.extend(v.map(f32::to_bits));
-                "vec4f"
+                "vec4<f32>"
             }
             Value::Integer(v) => {
                 self.words.push(v as u32);
@@ -235,9 +237,9 @@ fn ax_time() -> f32 { return bitcast<f32>(ax_data[ax_base]); }
                 writeln!(
                     text,
                     "@group(2) @binding({texture}) var ax_image_{name}: texture_2d<f32>;
-fn ax_param_{name}(uv: vec2f) -> vec4f {{
-    let size = vec2f(textureDimensions(ax_image_{name}));
-    return textureLoad(ax_image_{name}, vec2u(clamp(uv*size,vec2f(0),size-1.0)), 0);
+fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
+    let size = vec2<f32>(textureDimensions(ax_image_{name}));
+    return textureLoad(ax_image_{name}, vec2<u32>(clamp(uv*size,vec2<f32>(0),size-1.0)), 0);
 }}"
                 )
                 .unwrap();
@@ -316,11 +318,25 @@ fn ax_param_{name}(uv: vec2f) -> vec4f {{
 
     fn parse(&self) -> Result<(n::Module, n::valid::ModuleInfo)> {
         let module = n::front::wgsl::parse_str(&self.text).map_err(|e| {
-            let span = e
-                .labels()
-                .next()
-                .map_or(n::Span::default(), |(span, _)| span);
-            self.issue("parse", span, self.shader.id, e.message())
+            // A duplicate name can put the primary label on a host entry
+            // appended after the hook. Prefer the author's declaration.
+            let mut labels = e.labels().map(|(span, _)| span);
+            let first = labels.next().unwrap_or_default();
+            let authored = self.owned(first);
+            if let Some(other) = labels.find(|s| self.owned(*s) != authored) {
+                let at = if authored { first } else { other };
+                if let (Some(a), Some(b)) = (first.to_range(), other.to_range())
+                    && self.text[a.clone()] == self.text[b]
+                {
+                    let name = bounded(&self.text[a], 96);
+                    let reason = format!("redefinition of `{name}` (rename this declaration to avoid a conflict with AX)");
+                    return self.issue("parse", at, "unknown", &reason);
+                }
+                return self.issue("parse", at, "unknown", e.message());
+            }
+            // Parse errors have no function IR. Never infer an entry or
+            // stage from the asset ID, which may itself be a hook name.
+            self.issue("parse", first, "unknown", e.message())
         })?;
         let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
             .validate(&module)
@@ -344,18 +360,69 @@ fn ax_param_{name}(uv: vec2f) -> vec4f {{
                     write!(why, " / {err}").unwrap();
                     next = err.source();
                 }
-                let entry = match e.as_inner() {
-                    n::valid::ValidationError::Function { name, .. }
-                    | n::valid::ValidationError::EntryPoint { name, .. } => name.as_str(),
-                    _ => self.shader.id,
-                };
-                self.issue("ir", span, entry, &why)
+                match e.as_inner() {
+                    n::valid::ValidationError::Function { name, .. } => {
+                        self.issue("ir", span, name, &why)
+                    }
+                    n::valid::ValidationError::EntryPoint { name, stage, .. } => {
+                        let mut issue = self.issue("ir", span, name, &why);
+                        issue.stage = policy::stage_name(*stage);
+                        issue
+                    }
+                    _ => self.issue("ir", span, "unknown", &why),
+                }
             })?;
         Ok((module, info))
     }
 
+    // A declaration can shadow a built-in used in a generated accessor
+    // before Naga finishes lowering the module. Naga also omits some alias
+    // spans. On those failures only, use its duplicate-declaration labels
+    // to point at the author's identifier. Never submit this diagnostic text.
+    fn shadow_span(&mut self, generated: &str) -> Option<n::Span> {
+        let end = self.text.len();
+        // Only diagnostic context from the host or a name supplied by Naga.
+        // The decision to reject has already been made on WGSL or IR.
+        let words = generated.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        for &name in n::keywords::wgsl::BUILTIN_IDENTIFIERS {
+            if words.clone().any(|word| word == name) {
+                self.extend(&format!("\nconst {name}=0;"), 0).ok()?;
+            }
+        }
+        if end == self.text.len() {
+            return None;
+        }
+        let error = n::front::wgsl::parse_str(&self.text).err()?;
+        let mut labels = error.labels();
+        let added = labels.next()?.0.to_range()?;
+        let original = labels.next()?.0;
+        (added.start >= end
+            && self.owned(original)
+            && self.text[added] == self.text[original.to_range()?])
+        .then_some(original)
+    }
+
+    fn shadow(&self, name: &str, span: n::Span) -> Box<ShaderIssue> {
+        self.issue(
+            "admission",
+            span,
+            "unknown",
+            &format!("rename `{name}` to avoid shadowing a WGSL built-in in a Canvas hook"),
+        )
+    }
+
+    fn explain(&mut self, issue: Box<ShaderIssue>) -> Box<ShaderIssue> {
+        if let Some(generated) = issue.generated.as_deref()
+            && let Some(at) = self.shadow_span(generated)
+            && let Some(range) = at.to_range()
+        {
+            return self.shadow(&self.text[range], at);
+        }
+        issue
+    }
+
     fn check(mut self) -> Result<Option<Self>> {
-        let (module, info) = self.parse()?;
+        let (module, info) = self.parse().map_err(|issue| self.explain(issue))?;
         policy::check(&self, &module, &info)?;
         let hook = |name| {
             module
@@ -367,13 +434,15 @@ fn ax_param_{name}(uv: vec2f) -> vec4f {{
         if !vertex && !fragment {
             return Ok(None);
         }
+        policy::check_types(&mut self, &module)?;
         // Do not put host entry points or internal sampling helpers in
         // scope until all guest expressions and calls have been checked.
         drop((module, info));
         let mut stages = String::new();
         ax_graphics::canvas::append_stages(&mut stages, vertex, fragment);
         self.extend(&stages, self.bindings.len())?;
-        let (linked, info) = self.parse()?;
+        let (linked, info) = self.parse().map_err(|issue| self.explain(issue))?;
+        policy::check_linkage(&self, &linked)?;
         // wgpu infers the layout from resources actually used by either stage.
         // Match by binding number, even when an earlier texture is unused.
         let mut used = vec![false; self.bindings.len()];

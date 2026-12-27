@@ -11,7 +11,7 @@ pub fn append_stages(text: &mut String, vertex: bool, fragment: bool) {
         text.push_str("fn canvas_vertex(v: Canvas) -> Canvas { return v; }\n");
     }
     if !fragment {
-        text.push_str("fn canvas_fragment(v: Canvas) -> vec4f { return v.color; }\n");
+        text.push_str("fn canvas_fragment(v: Canvas) -> vec4<f32> { return v.color; }\n");
     }
     text.push_str(include_str!("canvas/sampling.wgsl"));
     text.push_str(include_str!("canvas/stages.wgsl"));

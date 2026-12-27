@@ -5,6 +5,58 @@ use n::{
     valid::ShaderStages,
 };
 
+pub(super) fn stage_name(stage: n::ShaderStage) -> &'static str {
+    match stage {
+        n::ShaderStage::Vertex => "vertex",
+        n::ShaderStage::Fragment => "fragment",
+        n::ShaderStage::Compute => "compute",
+        _ => "module",
+    }
+}
+
+// A type alias or constructor can change host data without a function call.
+// Keep WGSL's built-in namespace intact for types in linked modules.
+pub(super) fn check_types(source: &mut Source<'_>, m: &n::Module) -> Result<()> {
+    for (h, ty) in m.types.iter() {
+        if let Some(name) = &ty.name
+            && n::keywords::wgsl::BUILTIN_IDENTIFIER_SET.contains(name)
+        {
+            let span = m.types.get_span(h);
+            let at = if source.owned(span) {
+                span
+            } else {
+                source.shadow_span(name).unwrap_or(span)
+            };
+            return Err(source.shadow(name, at));
+        }
+    }
+    Ok(())
+}
+
+// Host WGSL calls produce values. Built-ins lower to dedicated expressions.
+// Only the hooks may resolve to developer functions from a generated stage
+// or parameter accessor.
+pub(super) fn check_linkage(source: &Source<'_>, m: &n::Module) -> Result<()> {
+    let host = m
+        .functions
+        .iter()
+        .filter(|(h, _)| !source.owned(m.functions.get_span(*h)))
+        .map(|(_, f)| f)
+        .chain(m.entry_points.iter().map(|ep| &ep.function));
+    for f in host {
+        for (_, expr) in f.expressions.iter() {
+            if let E::CallResult(callee) = *expr
+                && source.owned(m.functions.get_span(callee))
+                && let Some(name) = m.functions[callee].name.as_deref()
+                && !matches!(name, "canvas_vertex" | "canvas_fragment")
+            {
+                return Err(source.shadow(name, m.functions.get_span(callee)));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn check(source: &Source<'_>, m: &n::Module, info: &n::valid::ModuleInfo) -> Result<()> {
     let problem = |span, name, why| source.issue("admission", span, name, why);
     if let Some(ep) = m.entry_points.first() {
@@ -19,20 +71,15 @@ pub(super) fn check(source: &Source<'_>, m: &n::Module, info: &n::valid::ModuleI
             &ep.name,
             "remove the entry point and target attributes; AX supplies the stages",
         );
-        issue.stage = match ep.stage {
-            n::ShaderStage::Vertex => "vertex",
-            n::ShaderStage::Fragment => "fragment",
-            n::ShaderStage::Compute => "compute",
-            _ => "module",
-        };
+        issue.stage = stage_name(ep.stage);
         return Err(issue);
     }
-    for (h, var) in m.global_variables.iter() {
+    for (h, _) in m.global_variables.iter() {
         let span = m.global_variables.get_span(h);
         if source.owned(span) {
             return Err(problem(
                 span,
-                var.name.as_deref().unwrap_or("global"),
+                "unknown",
                 "remove module variables and bindings; declare parameters in the shader asset",
             ));
         }
@@ -40,7 +87,7 @@ pub(super) fn check(source: &Source<'_>, m: &n::Module, info: &n::valid::ModuleI
     if let Some((h, _)) = m.overrides.iter().next() {
         return Err(problem(
             m.overrides.get_span(h),
-            "override",
+            "unknown",
             "use constants or typed parameters instead of pipeline overrides",
         ));
     }
@@ -60,7 +107,7 @@ pub(super) fn check(source: &Source<'_>, m: &n::Module, info: &n::valid::ModuleI
         {
             return Err(problem(
                 span,
-                "type",
+                "unknown",
                 "use plain numeric data without resource or stage attributes",
             ));
         }
