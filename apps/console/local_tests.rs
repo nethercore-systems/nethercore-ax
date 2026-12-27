@@ -68,7 +68,8 @@ fn local_play_starts_ready_but_ignores_held_controls() {
 }
 
 #[test]
-fn one_local_seat_owns_only_space() {
+fn one_local_player_keeps_the_guest_slot_across_devices() {
+    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
     let schema = ActionSchema::new(&[ax_core::input::Action {
         name: "move",
         kind: ActionKind::Button,
@@ -78,6 +79,8 @@ fn one_local_seat_owns_only_space() {
         assert!(Seats::<u8>::new(&schema, count, 0).is_err());
     }
     let mut s = Seats::<u8>::new(&schema, 1, 0).unwrap();
+    let local = crate::direct::local_seats(&[0, 1, 2, 3], 3);
+    s.assign(&local, &[1, 2, 3, 4]);
     s.focus(0, true, |_| unreachable!()).unwrap();
     s.inside = true;
     assert!(s.title_change(false, false));
@@ -103,6 +106,24 @@ fn one_local_seat_owns_only_space() {
     assert_eq!(s.row(3).unwrap(), first);
     assert_eq!(s.presses, [2]);
     assert!(s.transfers.is_empty() && !s.shared.get());
+
+    // Changing the controller never creates a second human or changes match identity.
+    s.device(at(4), 2, key(Released)).unwrap();
+    s.device(at(4), 1, mouse(Released)).unwrap();
+    s.pad_report(at(4), 0, Some(GamepadReading::default()))
+        .unwrap();
+    assert_eq!(s.row(4).unwrap()[0].buttons.held, 0);
+    s.pad_report(
+        at(5),
+        0,
+        Some(GamepadReading {
+            Buttons: GamepadButtons::A,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!(s.row(5).unwrap(), first);
+    assert_eq!(s.players(Some(&local)), [4]);
 }
 
 #[test]

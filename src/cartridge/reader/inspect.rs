@@ -15,7 +15,17 @@ pub fn inspect_mesh(
     let rom = slot.installed().unwrap();
     let actions = rom.actions()?;
     let mut modes = json!({});
-    rom.visit_modes(|mode| {
+    let mut player_limits = json!({});
+    let devices = actions
+        .as_ref()
+        .map_or(crate::input::MAX_LOCAL_PLAYERS, crate::input::local_limit);
+    rom.visit_modes_with_limits(|mode, limit| {
+        // Layouts arrive sorted by player count, including team variants.
+        let total = usize::from(mode.layouts.last().unwrap().players);
+        player_limits[mode.id] = json!({
+            "max_local_players": limit.min(devices).min(total),
+            "max_total_players": total,
+        });
         modes[mode.id] = mode
             .layouts
             .iter()
@@ -161,6 +171,7 @@ pub fn inspect_mesh(
         "original_sizes": null, "runtime_usage": null, "previews": "unsupported"
     });
     report["modes"] = modes;
+    report["player_limits"] = player_limits;
     if !defaults.is_empty() {
         report["default_params"] = defaults.into();
     }

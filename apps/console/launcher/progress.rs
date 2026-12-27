@@ -365,6 +365,11 @@ fn room_launch_maps_sparse_local_profiles_and_ignores_remote_saves() {
     store.write(2, None, Some(b"profile two")).unwrap();
     progress.select(&digest);
     let mut room = progress.for_room();
+    assert_eq!(
+        room.launch_room(&digest, &[0, 1, 2, 3], 3),
+        [None, None, None, Some(b"profile two".to_vec())]
+    );
+    assert_eq!(room.finish(), None);
     let owners = [0, 1, 0, 1];
     assert_eq!(
         room.launch_room(&digest, &owners, 1),

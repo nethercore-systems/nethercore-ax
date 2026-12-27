@@ -985,8 +985,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     let Declarations {
         preview,
         actions,
-        titled,
-        defaults,
+        schema,
         manifest,
         trackers,
         streams,
@@ -1076,7 +1075,6 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         2
     };
     bytes.extend(envelope.to_le_bytes());
-    let schema = super::manifest_schema(actions.as_ref(), titled, defaults);
     bytes.extend(schema.to_le_bytes());
     bytes.extend(word(manifest.len())?);
     bytes.extend(word(compressed.len())?);
@@ -1394,8 +1392,7 @@ struct Declarations {
     trackers: trackers::Inputs,
     streams: streams::Inputs,
     actions: Option<ActionSchema>,
-    titled: bool,
-    defaults: bool,
+    schema: u16,
     manifest: Vec<u8>,
     mesh: Vec<MeshInput>,
     scene: Vec<u8>,
@@ -1470,6 +1467,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 | "duration_seconds"
                 | "default_params"
                 | "modes"
+                | "max_local_players"
                 | "actions"
                 | "controls"
                 | "mesh"
@@ -1722,6 +1720,23 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             .filter(|m| (1..=MAX_MODES).contains(&m.len()))
             .ok_or_else(|| field("modes", "expected 1-256 modes"))?,
     };
+    let limits = root.get("max_local_players");
+    if let Some(table) = limits.and_then(Item::as_table_like) {
+        if table.is_empty() {
+            return Err(field(
+                "max_local_players",
+                "max_local_players needs at least one mode",
+            ));
+        }
+        for (id, _) in table.iter() {
+            if !modes.contains_key(id) {
+                return Err(field(
+                    "max_local_players",
+                    &format!("max_local_players refers to unknown mode '{id}'"),
+                ));
+            }
+        }
+    }
     let seconds = duration.unwrap_or_default();
     let mut bytes = bitcode::encode(&(
         MATCH_CONTRACT_VERSION,
@@ -1789,6 +1804,34 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             }
         }
         bytes.extend(bitcode::encode(&(id, layouts.len() as u8)));
+        if let Some(limits) = limits {
+            // A single value applies to every mode. An omitted table entry
+            // keeps the standard Console limit.
+            let cap = match limits.as_table_like() {
+                Some(t) => t.get(id),
+                None => Some(limits),
+            };
+            let ceiling = crate::input::MAX_LOCAL_PLAYERS as u8;
+            let value = match cap {
+                None => ceiling,
+                Some(item) => item
+                    .as_integer()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .filter(|n| (1..=ceiling).contains(n))
+                    .ok_or_else(|| {
+                        Diagnostic::located(
+                            "max_local_players",
+                            None,
+                            id,
+                            detail(
+                                item.span(),
+                                &format!("max_local_players must be 1-{ceiling} for mode '{id}'"),
+                            ),
+                        )
+                    })?,
+            };
+            bytes.push(value);
+        }
         for (players, sizes) in layouts.into_keys() {
             if preview
                 .as_ref()
@@ -1959,9 +2002,13 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         atlases,
         shaders,
         fonts,
+        schema: super::manifest_schema(
+            actions.as_ref(),
+            title.is_some(),
+            !defaults.is_empty(),
+            limits.is_some(),
+        ),
         actions,
-        titled: title.is_some(),
-        defaults: !defaults.is_empty(),
         streams,
         trackers,
         manifest: bytes,

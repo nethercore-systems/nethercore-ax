@@ -9,25 +9,11 @@ use serde::{Deserialize, de};
 
 pub use super::launch::{GAMEPADS, JSON_LIMIT, Session};
 
-/// The simulation roster is independent of the devices on one Console.
-pub const MAX_LOCAL: usize = GAMEPADS + 1;
+pub use ax_core::input::{MAX_LOCAL_PLAYERS as MAX_LOCAL, local_limit};
 
-pub fn local_limit(schema: &ActionSchema) -> usize {
-    // Only gamepad triggers supply scalar actions on the desktop.
-    if schema
-        .declarations()
-        .iter()
-        .any(|(_, kind)| *kind == ActionKind::Scalar)
-    {
-        GAMEPADS
-    } else {
-        MAX_LOCAL
-    }
-}
-
-pub fn local_capacity() -> Failure {
+pub fn local_capacity(limit: usize) -> Failure {
     Failure::input("local_capacity", "seats")
-        .detail("Spread players over more Consoles. Each supports four pads and one keyboard/mouse seat if the game allows it.".into())
+        .detail(format!("Local player limit for this mode is {limit} per Console. Spread players over more Consoles."))
 }
 
 pub fn parse<T: de::DeserializeOwned>(bytes: &[u8], field: &'static str) -> Result<T> {

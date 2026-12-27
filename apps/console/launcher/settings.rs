@@ -7,6 +7,8 @@ pub(super) struct Preset {
     pub index: usize,
     // [players, first layout index] for each supported group size, smallest first.
     counts: Vec<[usize; 2]>,
+    multiplayer: Option<(usize, usize)>,
+    pub local_limit: usize,
     pub return_to: Option<usize>,
     modes: Vec<String>,
     starts: Vec<usize>,
@@ -25,10 +27,17 @@ fn sizes(sizes: &[u8]) -> String {
 impl Preset {
     // Keep the list of modes and just the active mode's layouts. Do not build
     // a Context or a Luau table for every possible match in a large cartridge.
-    pub fn read(rom: &Rom<'_>, index: Option<usize>, seed: u16) -> Result<(Self, Context)> {
+    pub fn read(
+        rom: &Rom<'_>,
+        index: Option<usize>,
+        seed: u16,
+        devices: usize,
+    ) -> Result<(Self, Context)> {
         let mut choices = Self {
             index: 0,
             counts: vec![],
+            multiplayer: None,
+            local_limit: devices,
             return_to: None,
             modes: vec![],
             starts: vec![],
@@ -37,22 +46,29 @@ impl Preset {
         };
         let mut count = 0;
         let mut chosen = None;
-        let mut players = u8::MAX;
-        rom.visit_modes(|mode| {
+        // Prefer a playable local default. A network-only mode still
+        // participates in the friends picker, even at the same count.
+        let mut best = (true, usize::MAX);
+        rom.visit_modes_with_limits(|mode, cap| {
+            let limit = cap.min(devices);
             choices.starts.push(count);
             choices.modes.push(mode.id.to_owned());
             for layout in mode.layouts {
                 let n = usize::from(layout.players);
-                if let Err(pos) = choices.counts.binary_search_by_key(&n, |pair| pair[0]) {
+                if n > 1 && choices.multiplayer.is_none_or(|(players, _)| n < players) {
+                    choices.multiplayer = Some((n, count));
+                }
+                if n <= limit
+                    && let Err(pos) = choices.counts.binary_search_by_key(&n, |pair| pair[0])
+                {
                     choices.counts.insert(pos, [n, count]);
                 }
-                if index == Some(count)
-                    || (index.is_none() && layout.players < players)
-                    || count == 0
+                if index == Some(count) || (index.is_none() && (n > limit, n) < best) || count == 0
                 {
                     choices.index = count;
                     choices.current = choices.modes.len() - 1;
-                    players = layout.players;
+                    choices.local_limit = limit;
+                    best = (n > limit, n);
                     chosen = Some(Context::for_layout(mode.id, *layout, seed));
                 }
                 count += 1;
@@ -86,17 +102,16 @@ impl Preset {
     }
 
     pub fn multiplayer(&self) -> Option<usize> {
-        self.counts.iter().find(|[n, _]| *n > 1).map(|pair| pair[1])
+        self.multiplayer.map(|(_, index)| index)
     }
 
-    pub fn show(&self, info: &Table, local_limit: usize) -> mlua::Result<()> {
+    pub fn show(&self, info: &Table) -> mlua::Result<()> {
         info.set("modes", self.modes.as_slice())?;
         info.set("starts", self.starts.as_slice())?;
         info.set("mode", self.current + 1)?;
         info.set("layouts", self.layouts.as_slice())?;
         info.set("layout", self.index - self.starts[self.current] + 1)?;
-        let end = self.counts.partition_point(|[n, _]| *n <= local_limit);
-        info.set("counts", &self.counts[..end])?;
+        info.set("counts", self.counts.as_slice())?;
         info.set("multiplayer", self.multiplayer().is_some())
     }
 }
@@ -152,7 +167,7 @@ impl Launcher<'_> {
     pub(super) fn choose(&mut self, index: Option<usize>, seed: u16) -> Result<()> {
         let schema = self.schema()?;
         let rom = self.rom().unwrap();
-        let (preset, mut ctx) = Preset::read(rom, index, seed)?;
+        let (preset, mut ctx) = Preset::read(rom, index, seed, super::input::local_limit(&schema))?;
         if index.is_some() && self.preset.is_some() {
             ctx.params
                 .clone_from(&self.setup.as_ref().unwrap().0.params);

@@ -191,7 +191,7 @@ impl<'a> Launcher<'a> {
         if op == "show" {
             let seats: usize = request.get("seats").map_err(|_| invalid)?;
             let seat: usize = request.get("seat").map_err(|_| invalid)?;
-            if seats > self.slots() || !(1..=seats).contains(&seat) {
+            if seats > self.local_limit || seats > self.slots() || !(1..=seats).contains(&seat) {
                 return Err(invalid);
             }
             let schema = self.schema()?;

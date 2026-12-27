@@ -409,6 +409,91 @@ fn inclusive_finished_file_sizes() {
 }
 
 #[test]
+fn per_console_limits_are_checked_against_each_match_layout() {
+    use ax_core::{
+        game::Context,
+        peer::{Endpoint, Setup},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("main.luau"), ENTRY).unwrap();
+    let export = |limit: &str| {
+        fs::write(dir.path().join("ax.toml"),
+            format!("max_local_players = {limit}\nactions=[]\ncontract=1\nentry='main.luau'\n[modes]\narena=[[8],[16]]\ncoop=[[2],[4]]\n")).unwrap();
+        build(dir.path())
+    };
+    for bad in ["0", "6", "-1", "1.5", "true", "{}", "{arena=0}", "{typo=1}"] {
+        assert!(
+            export(bad).err().unwrap().contains("max_local_players"),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        export("1").unwrap().bytes(),
+        export("{coop=1, arena=1}").unwrap().bytes()
+    );
+    let cart = export("{arena=4, coop=1}").unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let admit = |mode: &str, groups: &[u8]| {
+        let seats: Vec<_> = (1..).zip(groups.iter().copied()).collect();
+        let ctx = Context {
+            version: 1,
+            mode: mode.into(),
+            seed: 1,
+            teams: vec![None; groups.len()],
+            params: Default::default(),
+        };
+        for peer in 0..=*groups.iter().max().unwrap() {
+            Setup::new(
+                &budgets,
+                cart.bytes(),
+                &ctx,
+                &seats,
+                Endpoint { peer, session: 1 },
+                [1; 32],
+            )?;
+        }
+        Ok::<_, String>(())
+    };
+    admit("coop", &[0, 1, 2, 3]).unwrap();
+    assert!(admit("coop", &[0, 0, 1, 1]).is_err());
+    admit("arena", &[0, 0, 0, 0, 1, 1, 2, 3]).unwrap();
+    admit("arena", &[0, 1, 0, 0, 1, 2, 0, 1, 2, 2, 2, 3, 3, 3, 3, 1]).unwrap();
+    admit("arena", &(0..16).collect::<Vec<_>>()).unwrap();
+    for owners in [
+        [0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3],
+        [0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3],
+    ] {
+        assert!(
+            admit("arena", &owners)
+                .unwrap_err()
+                .contains("local players")
+        );
+    }
+    // Neither a gap in the supported counts nor a new Console grants another slot.
+    assert!(admit("arena", &[0, 1, 2, 3]).is_err());
+    assert!(
+        admit(
+            "arena",
+            &[0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4]
+        )
+        .is_err()
+    );
+    let mut slot = CartridgeSlot::new(&budgets);
+    for invalid in [0, 6] {
+        let mut bytes = cart.bytes().to_vec();
+        let first = 16 + 9 + 2 + "arena".len();
+        assert_eq!(bytes[first], 4);
+        bytes[first] = invalid;
+        assert!(
+            slot.read_rom(bytes.as_slice(), None)
+                .unwrap_err()
+                .to_string()
+                .contains("max_local_players")
+        );
+    }
+}
+
+#[test]
 fn cartridge_defaults_are_canonical_and_session_overrides_win() {
     use ax_core::game::Context;
     let root = tempfile::tempdir().unwrap();

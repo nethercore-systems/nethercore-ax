@@ -109,16 +109,21 @@ pub fn valid_id(id: &str) -> bool {
     check_id(id).is_ok()
 }
 
-// Optional sections after modes, in wire order: actions, controls, parameters, title.
+// One additional byte per mode when an author limits local play.
+const MODE_LIMITS: u16 = 1 << 4;
+
+// The low bits describe sections after modes, in wire order: actions, controls, parameters, title.
 fn manifest_schema(
     actions: Option<&crate::input::ActionSchema>,
     titled: bool,
     defaults: bool,
+    limits: bool,
 ) -> u16 {
     1 + u16::from(actions.is_some())
         + 2 * u16::from(titled)
         + 4 * u16::from(defaults)
         + 8 * u16::from(actions.is_some_and(crate::input::ActionSchema::has_controls))
+        + MODE_LIMITS * u16::from(limits)
 }
 
 fn valid_title(text: &str) -> bool {

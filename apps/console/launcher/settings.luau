@@ -3,6 +3,7 @@ return function(s, game, choices, line, rows, event, x, y)
     local edit = choices and not choices.custom
     local list, field = s.list, s.field
     local counts = list == 'counts'
+    local currentLocal = counts and game.players <= choices.localLimit
     local options = if counts then choices.counts elseif list == 'modes' then choices.modes
         elseif list == 'layouts' then choices.layouts else game.params
     local first = s.first or 1
@@ -75,7 +76,7 @@ return function(s, game, choices, line, rows, event, x, y)
             local text
             if counts then
                 local n = option[1]
-                text = (if n == game.players then '> ' else '  ')..(if n == 1 then '1 player' else n..' players')
+                text = (if currentLocal and n == game.players then '> ' else '  ')..(if n == 1 then '1 player' else n..' players')
             elseif named then
                 text = option[1]..'    '..option[2]
             else
@@ -152,7 +153,7 @@ return function(s, game, choices, line, rows, event, x, y)
     elseif counts then
         local choice = options[action]
         -- Keep an explicit mode, teams and seed when the count is unchanged.
-        return if choice[1] == game.players then 'done' else choice[2]
+        return if currentLocal and choice[1] == game.players then 'done' else choice[2]
     elseif list == 'params' then
         input('value', options[action][1], options[action][2])
     elseif list then

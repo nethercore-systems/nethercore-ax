@@ -266,6 +266,7 @@ pub struct Launcher<'a> {
     #[cfg(windows)]
     pub close: bool,
     owners: Vec<u8>,
+    local_limit: usize,
     // This Console's device preference, filtered to seats it actually owns at play.
     pub(super) controls: [u8; ax_core::input::MAX_SLOTS],
     recording: Option<PathBuf>,
@@ -331,6 +332,7 @@ impl<'a> Launcher<'a> {
             #[cfg(windows)]
             close: false,
             owners: vec![],
+            local_limit: 0,
             controls: std::array::from_fn(|i| (i + 1) as u8),
             recording: None,
             late: None,
@@ -361,6 +363,7 @@ impl<'a> Launcher<'a> {
         self.message = message;
         self.report.clear();
         self.owners.clear();
+        self.local_limit = 0;
         self.recording = None;
         self.late = None;
     }
@@ -379,12 +382,6 @@ impl<'a> Launcher<'a> {
             return Err(loaded.err().unwrap_or(Problem::Changed.message()));
         }
         self.digest = loaded?;
-        #[cfg(windows)]
-        if self.owner == 0
-            && let Some(progress) = &mut self.progress
-        {
-            progress.select(&self.digest);
-        }
         let label = label(
             &path,
             self.rom().and_then(Rom::title).or_else(|| {
@@ -477,12 +474,23 @@ impl<'a> Launcher<'a> {
         ctx: Context,
         preset: Option<Preset>,
     ) -> Result<()> {
+        let rom = self.rom().unwrap();
+        let local_limit = match &preset {
+            Some(p) => p.local_limit,
+            None => {
+                rom.check_session(&ctx)
+                    .map_err(|_| "Invalid session. Check the mode, player count and teams.")?;
+                rom.local_player_limit(&ctx.mode, &schema)
+                    .map_err(|_| "Cannot read game modes.")?
+            }
+        };
+        let ctx = rom.resolve_params(&ctx).into_owned();
+        let slots = ctx.teams.len();
+        let fits = |owners: &[u8]| super::direct::valid_owners(owners, slots, local_limit);
         #[cfg(windows)]
-        if self.setup.is_none() {
-            self.bindings.profile = self.load_profile(&self.digest, &schema);
-        }
-        let local_limit = input::local_limit(&schema);
-        let ctx = self.rom().unwrap().resolve_params(&ctx).into_owned();
+        let incompatible = self.owner != 0
+            && self.invitation.roster.len() == slots
+            && !fits(&self.invitation.roster);
         let setup = self
             .vm
             .run(|lua| {
@@ -491,18 +499,23 @@ impl<'a> Launcher<'a> {
                 info.set("custom", preset.is_none())?;
                 info.set("localLimit", local_limit)?;
                 if let Some(p) = &preset {
-                    p.show(&info, local_limit)?;
+                    p.show(&info)?;
                 }
                 #[cfg(windows)]
                 {
                     info.set("inviteSlots", self.invitation.roster.len())?;
+                    info.set("inviteOverLimit", incompatible)?;
                 }
                 Ok(info)
             })
             .map_err(|_| "Cannot show session controls.")?;
-        let slots = ctx.teams.len();
-        if slots != self.slots() {
-            let consoles = slots.div_ceil(input::GAMEPADS).max(2);
+        // On returning to a compatible mode, restore the host's groups
+        // even when the temporary layout would also fit.
+        if slots != self.slots()
+            || (slots > 1 && !fits(&self.owners))
+            || (self.owner != 0 && self.local_limit != local_limit)
+        {
+            let consoles = slots.div_ceil(local_limit.min(input::GAMEPADS)).max(2);
             self.owners = (0..slots).map(|i| (i * consoles / slots) as u8).collect();
             #[cfg(windows)]
             {
@@ -512,12 +525,22 @@ impl<'a> Launcher<'a> {
                 } else {
                     &self.invitation.roster
                 };
-                if roster.len() == slots {
+                if fits(roster) {
                     self.owners.copy_from_slice(roster);
                 }
             }
             self.recording = None;
         }
+        #[cfg(windows)]
+        if self.setup.is_none() {
+            if self.owner == 0
+                && let Some(progress) = &mut self.progress
+            {
+                progress.select(&self.digest);
+            }
+            self.bindings.profile = self.load_profile(&self.digest, &schema);
+        }
+        self.local_limit = local_limit;
         self.setup = Some((ctx, setup));
         self.preset = preset;
         self.message = "";
@@ -754,7 +777,7 @@ impl<'a> Launcher<'a> {
                     .vm
                     .run(|_| seats.sequence_values().collect::<mlua::Result<Vec<u8>>>())
                     .map_err(|_| SystemFailure)?;
-                if !super::direct::valid_owners(&owners, self.slots(), input::MAX_LOCAL)
+                if !super::direct::valid_owners(&owners, self.slots(), self.local_limit)
                     || (self.owner != 0 && owners.iter().max() != self.owners.iter().max())
                 {
                     return Err(SystemFailure);
@@ -989,6 +1012,12 @@ impl<'a> Launcher<'a> {
         {
             return Err("Choose a session with the same player count as Host.");
         }
+        if self.owner != 0
+            && !self.invitation.roster.is_empty()
+            && !super::direct::valid_owners(&self.invitation.roster, self.slots(), self.local_limit)
+        {
+            return Err("Too many players on one Console for this mode. Ask Host to regroup.");
+        }
         let seats = (self.slots() > 2).then_some((self.owners.as_slice(), self.owner));
         let width = seats.map_or(1, |(ids, owner)| {
             ids.iter().filter(|&&id| id == owner).count()
@@ -1143,6 +1172,9 @@ impl<'a> Launcher<'a> {
             .ok_or(Problem::Unsupported.message())
     }
     fn start(&mut self) -> Result<(Game, super::ActionSchema), PlayError> {
+        if self.slots() > self.local_limit {
+            return Err("Too many players here. Choose fewer players or Play with friends.".into());
+        }
         let schema = self.schema()?;
         #[cfg(windows)]
         if self.slots() > input::GAMEPADS {

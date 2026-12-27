@@ -130,7 +130,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     if state.settings then
         local request = settings(state.settings, game, if room.mode then nil else setup, line, rows, event, x, y)
         if request and state.settings.list == 'counts' then
-            state = {focus='play'}
+            state = {focus=if request == 'done' and slots > setup.localLimit then 'friends' else 'play'}
             return if request == 'done' then nil else request
         end
         if request == 'done' then
@@ -156,6 +156,14 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     local localLimit = setup and setup.localLimit
     local networkOnly = localLimit and slots > localLimit
     local minimum = if localLimit then (slots + localLimit - 1) // localLimit else 0
+    local inviteWarning
+    if invited and setup then
+        if setup.inviteSlots and setup.inviteSlots > 0 and setup.inviteSlots ~= slots then
+            inviteWarning = 'Choose a mode for '..setup.inviteSlots..' players to join.'
+        elseif setup.inviteOverLimit then
+            inviteWarning = 'Invite exceeds '..localLimit..' per Console. Ask Host to regroup.'
+        end
+    end
     local function profile(count)
         local name = room.names[1]
         if count == 1 then return if name == '' then 'Set your name...' else 'Name   '..name end
@@ -381,7 +389,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
                     line('seat', 'Online player    P'..localSeats..'    Swap', 77)
                 end
                 if invited then
-                    line('join', 'Join as Console '..(owner+1)..' of '..consoles, 102)
+                    line(if inviteWarning then nil else 'join', inviteWarning or 'Join as Console '..(owner+1)..' of '..consoles, 102)
                 else
                     line('host', 'Test in '..consoles..' windows on this PC', 102)
                 end
@@ -416,8 +424,8 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
                 line(nil, players..' on this PC'..(if setup.custom then '    Custom session' else ''), 27)
             end
             if invited and slots >= 2 then
-                if setup.inviteSlots > 0 and setup.inviteSlots ~= slots then
-                    line(nil, 'Choose a mode for '..setup.inviteSlots..' players to join.', 53)
+                if inviteWarning then
+                    line(nil, inviteWarning, 53)
                 else
                     line('join', 'Join as Console '..(owner+1)..' of '..consoles, 53)
                 end

@@ -113,6 +113,70 @@ fn local_play_offers_only_the_player_counts_in_the_cartridge() {
 }
 
 #[test]
+fn local_play_and_network_seats_follow_the_selected_mode() {
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    fs::write(
+        project.join("ax.toml"),
+        "contract=1\nentry='main.luau'\nactions=[['look','delta']]\n\
+         [modes]\ncoop=[[2],[3],[4]]\npractice=[[1]]\nversus=[[4],[8],[16]]\n\
+         [max_local_players]\ncoop=1\nversus=4\n",
+    )
+    .unwrap();
+    fs::write(project.join("main.luau"), START_GAME).unwrap();
+    let rom = project.join("arena.axrom");
+    build(project).unwrap().publish(&rom).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    menu.select(rom).unwrap();
+    // Four local humans must select versus, even though coop also accepts four.
+    menu.click("counts", None);
+    assert!(menu.shows("4 players") && !menu.shows("2 players") && !menu.shows("3 players"));
+    menu.click("2", None);
+    assert_eq!(menu.setup.as_ref().unwrap().0.mode, "versus");
+    assert_eq!(menu.owners, [0, 0, 1, 1]);
+    assert!(menu.button("play").is_some());
+    assert!(menu.start().is_ok());
+
+    // Changing mode without changing player count must recheck a 2+2 split.
+    menu.choose(Some(2), 7).unwrap();
+    assert_eq!(menu.setup.as_ref().unwrap().0.mode, "coop");
+    assert_eq!(menu.owners, [0, 1, 2, 3]);
+    assert!(menu.button("play").is_none() && menu.button("friends").is_some());
+    assert!(menu.shows("4 consoles"));
+    assert!(menu.start().is_err());
+    menu.click("counts", None);
+    menu.click("2", None);
+    assert_eq!(menu.setup.as_ref().unwrap().0.mode, "versus");
+    assert!(menu.button("play").is_some());
+    menu.choose(Some(6), 7).unwrap();
+    assert_eq!(menu.slots(), 16);
+    assert_eq!(
+        menu.owners,
+        [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]
+    );
+    assert!(menu.start().is_err());
+
+    #[cfg(windows)]
+    {
+        // An invitation may match the player count but not this mode.
+        menu.owner = 1;
+        menu.invitation.roster = vec![0, 0, 1, 1];
+        menu.choose(Some(2), 7).unwrap();
+        assert!(menu.button("join").is_none() && menu.shows("Ask Host to regroup"));
+        menu.click("advanced", None);
+        assert!(menu.button("join").is_none());
+        assert!(menu.prepare().unwrap_err().contains("regroup"));
+        assert!(menu.pending.is_none());
+        menu.click("return", None);
+        menu.choose(Some(4), 7).unwrap();
+        assert!(menu.button("join").is_some());
+        assert_eq!(menu.owners, menu.invitation.roster);
+    }
+}
+
+#[test]
 fn match_settings_travel_with_the_invitation() {
     crate::ax_compile_worker();
     let folder = tempfile::tempdir().unwrap();
@@ -1107,9 +1171,9 @@ fn round_trip() {
     );
     fs::write(&invalid, session.replace("pickup-duel", "wrong")).unwrap();
     menu.click("session", Some(&invalid));
-    assert!(key(&mut menu, "Enter"));
-    assert!(menu.start().is_err() && menu.recent.is_empty());
-    menu.click("advanced", None);
+    assert!(menu.message.contains("Invalid session"));
+    assert_eq!(menu.setup.as_ref().unwrap().0, original);
+    assert!(menu.recent.is_empty());
     menu.click("session", Some(Path::new("examples/pickup/session.json")));
     assert!(key(&mut menu, "Enter"));
     let (mut game, _) = menu.start().unwrap();
@@ -1310,10 +1374,10 @@ fn choose_nonconsecutive_seats_before_inviting() {
     crate::ax_compile_worker();
     let dir = tempfile::tempdir().unwrap();
     let rom = dir.path().join("friends.axrom");
-    build(Path::new("examples/pickup"))
-        .unwrap()
-        .publish(&rom)
-        .unwrap();
+    fs::write(dir.path().join("ax.toml"),
+        "entry='main.luau'\ncontract=1\nactions=[['move','button']]\n[modes]\npickup-duel=[[2,1,1]]\nrace=[[3],[4],[16]]\n").unwrap();
+    fs::write(dir.path().join("main.luau"), START_GAME).unwrap();
+    build(dir.path()).unwrap().publish(&rom).unwrap();
     let path = dir.path().join("session.json");
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();
@@ -1640,11 +1704,15 @@ fn retry_before_publication() {
             }
             (menu.waiting, menu.message)
         };
-        click(&mut menu, "session", Some(&bad));
+        let previous = menu.setup.as_ref().unwrap().0.clone();
         assert_eq!(
-            click(&mut menu, start, None),
-            (false, "Check the cartridge and session.")
+            click(&mut menu, "session", Some(&bad)),
+            (
+                false,
+                "Invalid session. Check the mode, player count and teams."
+            )
         );
+        assert_eq!(menu.setup.as_ref().unwrap().0, previous);
         click(&mut menu, "session", Some(session));
         assert!(menu.inspection.is_some());
         fs::write(&cart, changed.bytes()).unwrap();

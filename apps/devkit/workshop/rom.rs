@@ -59,7 +59,11 @@ fn lines(v: &Value) -> Vec<String> {
         rows.insert(0, format!("Title   {title:.64}"));
     }
     for (id, layouts) in v["modes"].as_object().unwrap() {
-        rows.push(format!("Mode: {id}"));
+        let limits = &v["player_limits"][id];
+        rows.push(format!(
+            "Mode: {id}   Local {}   Total {}",
+            limits["max_local_players"], limits["max_total_players"]
+        ));
         for layout in layouts.as_array().unwrap() {
             rows.push(format!(
                 "  Seats {}   Teams {}",

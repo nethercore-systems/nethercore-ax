@@ -771,13 +771,27 @@ impl Rom<'_> {
 
     /// Selection happened before the host chose a session. Reuse the same
     /// admission rules, including the combined parameter count after defaults.
-    pub(crate) fn check_session(&self, context: &Context) -> Result<(), RomError> {
+    pub fn check_session(&self, context: &Context) -> Result<(), RomError> {
         let _scratch = self
             .budgets
             .reserve(Pool::Temporary, scratch())
             .map_err(temporary)?;
         check_manifest(&self.manifest, self.schema, Some(context), self.budgets)?;
         Ok(())
+    }
+
+    /// Only needed for live play. Replays and diagnostic views may group
+    /// arbitrary slots without assigning them to physical devices.
+    pub fn local_player_limit(&self, mode: &str, schema: &ActionSchema) -> Result<usize, RomError> {
+        let mut limit = crate::input::local_limit(schema);
+        if (self.schema - 1) & super::MODE_LIMITS != 0 {
+            self.visit_modes_with_limits(|item, cap| {
+                if item.id == mode {
+                    limit = limit.min(cap);
+                }
+            })?;
+        }
+        Ok(limit)
     }
 
     /// Display help is borrowed from the cartridge, independent of session bindings.
@@ -810,12 +824,21 @@ impl Rom<'_> {
         .map(|(schema, _)| Some(schema))
     }
 
-    pub fn visit_modes(&self, visit: impl FnMut(Mode<'_>)) -> Result<(), RomError> {
+    pub fn visit_modes(&self, mut visit: impl FnMut(Mode<'_>)) -> Result<(), RomError> {
+        self.visit_modes_with_limits(|mode, _| visit(mode))
+    }
+
+    /// Mode layouts set total player counts. The second argument is the
+    /// author's ceiling per Console, before device requirements.
+    pub fn visit_modes_with_limits(
+        &self,
+        visit: impl FnMut(Mode<'_>, usize),
+    ) -> Result<(), RomError> {
         let _scratch = self
             .budgets
             .reserve(Pool::Temporary, scratch())
             .map_err(temporary)?;
-        scan(&self.manifest[..self.modes_end], visit)?;
+        scan(&self.manifest[..self.modes_end], self.schema, visit)?;
         Ok(())
     }
 }
@@ -1576,7 +1599,10 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         _ => return Err(invalid(4, "unsupported envelope")),
     };
     let schema = u16::from_le_bytes(header[6..8].try_into().unwrap());
-    if !matches!(schema, 1..=8 | 10 | 12 | 14 | 16) || (!compressed && schema != 1) {
+    if !matches!(schema, 1..=32)
+        || ((schema - 1) & 8 != 0 && (schema - 1) & 1 == 0)
+        || (!compressed && schema != 1)
+    {
         return Err(invalid(6, "unsupported schema"));
     }
     let flags = schema - 1;
@@ -1586,7 +1612,8 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         usize::try_from(word).map_err(|_| invalid(at, "length overflow"))
     };
     let m = length(8)?;
-    let extra = usize::from(actions) * MAX_ACTION_BYTES
+    let extra = usize::from(flags & super::MODE_LIMITS != 0) * MAX_MODES
+        + usize::from(actions) * MAX_ACTION_BYTES
         + usize::from(defaults) * (1 + super::MAX_PARAMS * (1 + MAX_ID_BYTES + 4));
     if m < 14 + usize::from(actions) || (!titled && flags & 8 == 0 && m > MAX_MANIFEST + extra) {
         return Err(invalid(8, "invalid manifest length"));
@@ -1737,7 +1764,7 @@ pub(super) fn check_manifest(
     budgets: &Budgets,
 ) -> Result<ManifestIndex, RomError> {
     let mut selected = None;
-    let (duration, modes_end) = scan(manifest, |mode| {
+    let (duration, modes_end) = scan(manifest, schema, |mode, _| {
         if let Some(ctx) = session
             && ctx.mode == mode.id
         {
@@ -1807,7 +1834,8 @@ pub(super) fn check_manifest(
 
 fn scan(
     bytes: &[u8],
-    mut visit: impl FnMut(Mode<'_>),
+    schema: u16,
+    mut visit: impl FnMut(Mode<'_>, usize),
 ) -> Result<(Option<Duration>, usize), RomError> {
     let mut r = Records {
         rest: bytes,
@@ -1849,6 +1877,15 @@ fn scan(
         if !(1..=MAX_LAYOUTS).contains(&count) {
             return Err(invalid(r.at - 1, "expected 1-64 layouts"));
         }
+        let limit = if (schema - 1) & super::MODE_LIMITS != 0 {
+            let limit = usize::from(r.record::<u8>(1)?);
+            if !(1..=crate::input::MAX_LOCAL_PLAYERS).contains(&limit) {
+                return Err(invalid(r.at - 1, "invalid max_local_players"));
+            }
+            limit
+        } else {
+            crate::input::MAX_LOCAL_PLAYERS
+        };
         if count > r.rest.len() / 2 {
             return Err(invalid(r.at, "missing layouts"));
         }
@@ -1885,10 +1922,13 @@ fn scan(
                 team_sizes: sizes,
             };
         }
-        visit(Mode {
-            id,
-            layouts: &layouts[..count],
-        });
+        visit(
+            Mode {
+                id,
+                layouts: &layouts[..count],
+            },
+            limit,
+        );
     }
     Ok((duration, r.at - HEADER))
 }

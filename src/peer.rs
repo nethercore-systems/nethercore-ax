@@ -123,6 +123,7 @@ pub struct Installation<'a> {
     cart: CartridgeSlot<'a, Rom<'a>>,
     context: Context,
     digest: [u8; 32],
+    local_limit: usize,
     schema: ActionSchema,
     saves: Saves,
 }
@@ -155,9 +156,13 @@ impl<'a> Installation<'a> {
             .actions()
             .map_err(|e| e.to_string())?
             .ok_or("missing action schema")?;
+        let local_limit = rom
+            .local_player_limit(&context.mode, &schema)
+            .map_err(|e| e.to_string())?;
         let context = rom.resolve_params(context).into_owned();
         Ok(Self {
             cart,
+            local_limit,
             saves: vec![None; context.teams.len()],
             context,
             schema,
@@ -176,6 +181,9 @@ impl<'a> Installation<'a> {
     }
     pub fn rom_sha256(&self) -> &[u8] {
         &self.digest
+    }
+    pub fn local_limit(&self) -> usize {
+        self.local_limit
     }
     pub fn slot_count(&self) -> usize {
         self.context.teams.len()
@@ -201,10 +209,13 @@ impl<'a> Installation<'a> {
         build: [u8; 32],
     ) -> Result<Setup<'a>, String> {
         check_roster(&self.context, seats, local)?;
-        Ok(self.setup(seats, local, build))
-    }
-    fn setup(self, seats: &'a [(u8, u8)], local: Endpoint, build: [u8; 32]) -> Setup<'a> {
+        if seats.iter().any(|&(_, peer)| {
+            seats.iter().filter(|&&(_, owner)| peer == owner).count() > self.local_limit
+        }) {
+            return Err("too many local players on one Console".into());
+        }
         let Self {
+            local_limit: _,
             cart,
             context,
             digest,
@@ -237,7 +248,7 @@ impl<'a> Installation<'a> {
             &context.params,
             progress,
         )));
-        Setup {
+        Ok(Setup {
             cart: Rc::new(cart),
             context,
             seats,
@@ -245,7 +256,7 @@ impl<'a> Installation<'a> {
             schema,
             offer,
             saves,
-        }
+        })
     }
 }
 
@@ -271,8 +282,7 @@ impl<'a> Setup<'a> {
         local: Endpoint,
         build: [u8; 32],
     ) -> Result<Self, String> {
-        check_roster(context, seats, local)?;
-        Ok(Installation::read(budgets, input, context)?.setup(seats, local, build))
+        Installation::read(budgets, input, context)?.bind(seats, local, build)
     }
 
     pub fn context(&self) -> &Context {

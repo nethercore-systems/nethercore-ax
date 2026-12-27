@@ -629,9 +629,9 @@ fn check_seats(owners: &[u8], installation: &Installation<'_>) -> Result<()> {
     if !valid_owners(
         owners,
         installation.slot_count(),
-        input::local_limit(installation.schema()),
+        installation.local_limit(),
     ) {
-        return Err(input::local_capacity());
+        return Err(input::local_capacity(installation.local_limit()));
     }
     Ok(())
 }
@@ -845,15 +845,17 @@ pub(super) fn execute<'a>(
             locals = local_list
                 .map(|list| input::local_slots(list, context.teams.len()))
                 .transpose()?;
-            if owners.is_none() {
+            let installation = load(budgets, files::open(path, "rom")?, &context)?;
+            if let Some(owners) = &owners {
+                check_seats(owners, &installation)?;
+            } else {
                 // The two-peer shorthand assigns every other slot to the other Console.
                 let here = locals.as_ref().map_or(1, Vec::len);
-                if here.max(context.teams.len() - here) > input::MAX_LOCAL {
-                    return Err(input::local_capacity());
+                if here.max(context.teams.len() - here) > installation.local_limit() {
+                    return Err(input::local_capacity(installation.local_limit()));
                 }
             }
-            let wire = Wire::open(dir, remotes, port, host, join)?;
-            (wire, load(budgets, files::open(path, "rom")?, &context)?)
+            (Wire::open(dir, remotes, port, host, join)?, installation)
         };
         (wire, installation, owners)
     };

@@ -510,6 +510,12 @@ impl<'a> Run<'a> {
         let source = source.as_ref().unwrap_or(&cart);
         #[cfg(windows)]
         let local = if split {
+            let limit = rom
+                .local_player_limit(&context.mode, &cart)
+                .map_err(|_| Failure::host("read_failed", "modes"))?;
+            if slots > limit {
+                return Err(input::local_capacity(limit));
+            }
             self.identity["required"] = json!(["cpu_game", renderer, "window", "split_kbm"]);
             Some(local::Seats::local(&cart, slots, ticks)?)
         } else {

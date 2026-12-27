@@ -7,6 +7,23 @@ mod mapper;
 pub use mapper::{ActionSampler, Source};
 use std::collections::BTreeMap;
 
+/// Four pads and, when every action can use it, one keyboard and mouse.
+pub const GAMEPADS: usize = 4;
+pub const MAX_LOCAL_PLAYERS: usize = GAMEPADS + 1;
+
+pub fn local_limit(schema: &ActionSchema) -> usize {
+    // Only gamepad triggers supply scalar actions on the desktop.
+    if schema
+        .declarations()
+        .iter()
+        .any(|(_, kind)| *kind == ActionKind::Scalar)
+    {
+        GAMEPADS
+    } else {
+        MAX_LOCAL_PLAYERS
+    }
+}
+
 /// Use one monotonic session origin. At an exact boundary, an event belongs
 /// to the new tick. Multiplication before division avoids a drifting period.
 pub fn tick_at(ns: u64, hz: u16) -> u64 {

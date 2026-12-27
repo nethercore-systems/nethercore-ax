@@ -128,9 +128,9 @@ Check F1 or the message on return if saving stops. Close other copies of the gam
 
 ### Starting from one cartridge
 
-Choose a game in **My games** or open its `.axrom`. Console starts with the smallest group the cartridge supports. Press **Enter** on **Play locally** to start. If the group needs more than one Console, choose **Play with friends** and check **Network seats**. The game may show its own menu or begin play immediately.
+Choose a game in **My games** or open its `.axrom`. Console starts with the smallest group that can play on this PC. If all matches need friends, it selects the smallest online group. Press **Enter** on **Play locally** to start. If the group needs more than one Console, choose **Play with friends** and check **Network seats**. The game may show its own menu or begin play immediately.
 
-For couch play, **Change players on this PC** lists the supported group sizes when there is more than one. Choose a size, then **Play locally**. Changing size selects the first layout for that count in cartridge order. Choosing the same size preserves your match settings. Use **Controls** to check local assignments.
+For couch play, **Change players on this PC** lists the sizes you can play locally. Selecting a size picks the first eligible layout in cartridge order. Choosing your current local size preserves your match settings. From an online-only mode you can switch to a local mode with the same number of players. Use **Controls** to check local assignments.
 
 To set up a specific match, open **Advanced → Match settings**. Choose **Mode**, then **Players**. Options with a single choice are fixed. In **Team assignments**, select two players to swap their teams without changing team sizes. Each fresh selection gets a new seed. You can set it to any number from 0 to 65535. **F5** restarts with the same settings.
 
@@ -442,6 +442,31 @@ The output identifies the delayed slot, tick and number of repeated updates. A r
 
 To check the winner, set `expect` to the version 1 object with the session seed, zero-based first result tick and ordered seat scores. To test part of a longer game, supply a `replay` with watched values and checks, then omit `expect` or set it to `null`. The game must still be in progress after the last tick. An early finish fails at its first result tick. Every scenario needs a score expectation or replay checks.
 
+### Players on one Console and in the whole match
+
+Declare exact match sizes in `[modes]`. For a game that needs a mouse per player, put `max_local_players = 1` at the top of `ax.toml` before any tables. A four-player match will start with four Consoles. The limit applies to the host and every guest, including a new match after a rematch request.
+
+To give different modes different limits, use a table instead of that single line.
+
+```toml
+contract = 1
+entry = "main.luau"
+actions = [["jump", "button"]]
+
+[modes]
+practice = [[1]]
+coop = [[2], [3], [4]]
+arena = [[4], [8], [16]]
+
+[max_local_players]
+coop = 1
+arena = 4
+```
+
+Here, eight people can play arena as 4+2+1+1. Sixteen can play as 4+4+4+4, but 5+4+4+3 exceeds the first Console's limit. The largest layout sets `max_total_players`. The arena still needs exactly four, eight or sixteen players. Team sizes must also match a declared layout.
+
+`ax-devkit inspect rom game.axrom` shows both effective maxima under `player_limits` for each mode. Local values must be integers from 1 to 5. Omit the setting or a mode to keep the normal device rules. A solo layout still has only one seat. A game with one human and fifteen game-controlled bots should declare one seat. Only session slots take input and save profiles. Spectator views take none. The game still chooses a shared screen or [separate cameras](#local-views) in draw. Explicit diagnostic previews can group other slots without creating a playable local session.
+
 ### Check a solo or local game
 
 For a solo mode, put `training = [[1]]` under `[modes]` in `ax.toml`. Inspection shows an empty list of team sizes for this layout. The session still needs one team entry and one starting save per seat. Use `null` for each unteamed seat. This is a complete `session.json` for that mode.
@@ -684,7 +709,7 @@ A game can keep the visible pointer inside the window or hide it for continuous 
 
 When local play starts or you press F8, Console assigns connected standard gamepads in Windows list order to seats without desktop controls first, then to the remaining players in order. For four-player twin-stick play with one keyboard, connect three pads. Games with scalar actions need a pad per player, starting with player one. Only the first local player receives mouse movement. If another player can use the keyboard for every button, a mouse delta action alone adds no gamepad requirement. A gamepad cannot supply a second mouse. The title shows current Windows pad numbers. If a pad disconnects, the others keep their seats. Press F8 to fill vacant seats again. On focus return or rejoin, release held controls and center the sticks before pressing again. Keyboard and mouse taps can report both edges in a single tick. Windows pad polling can miss changes between reads.
 
-A match supports 1–16 slots. Each Console supports up to four gamepads. A fifth local player needs a keyboard or mouse layout that covers the game’s controls. If a saved layout leaves a seat without controls or requires five pads, open **Controls** and reset the affected player or restore missing bindings. Console checks this before hosting or confirming a live seat. Games with scalar triggers support four local players. Use more Consoles for larger groups. Buttons above 16 have no live default. Mouse deltas belong to player one. The stick dead zone is 4096/32767 per axis, the trigger dead zone is 2048/65535. After calibration, a trigger button presses at 32768 and releases at 24575. Stick, trigger-axis and movement-direction remapping, full hardware qualification and Linux live play remain open.
+A match supports 1–16 slots. Each Console supports up to four gamepads. A [game or mode](#players-on-one-console-and-in-the-whole-match) can set a lower local limit. A fifth local player needs a keyboard or mouse layout that covers the game’s controls. If a saved layout leaves a seat without controls or requires five pads, open **Controls** and reset the affected player or restore missing bindings. Console checks this before hosting or confirming a live seat. Games with scalar triggers support four local players. Use more Consoles for larger groups. Buttons above 16 have no live default. Mouse deltas belong to player one. The stick dead zone is 4096/32767 per axis, the trigger dead zone is 2048/65535. After calibration, a trigger button presses at 32768 and releases at 24575. Stick, trigger-axis and movement-direction remapping, full hardware qualification and Linux live play remain open.
 
 In [private loopback](peer-input.md#host-and-join-on-windows-260), count only the seats on this Console, in ascending slot order unless you swapped controls. For example, with seats 2 and 4 in a two-button game, Space and E control slot 2 while right and left click control slot 4. With one local seat, a one-button game uses Space or the first joined pad. For several actions the keyboard, mouse and first joined pad all control that seat. Mouse buttons start with left click. **Controls** lets you switch guides when Play splits the mouse and keyboard and this Console has just one seat. Focus one window at a time. For simultaneous control on one PC use **Play**.
 

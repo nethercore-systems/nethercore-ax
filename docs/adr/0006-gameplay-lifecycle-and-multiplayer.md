@@ -24,7 +24,7 @@ Keep the three callbacks. Read `ax.session()` for settings and starting progress
 
 ### Ordinary play and competitive starts
 
-Omitting `[modes]` exports a normal one-seat, unteamed `solo` layout. A game can ignore `ax.session()` entirely. Play starts with the smallest declared layout, breaking ties in canonical cartridge order. Local players can choose another supported layout and assign controllers before Play. A host selects connected seats before sharing a room. Guests receive the same settings. A different roster requires a fresh start.
+Omitting `[modes]` exports a normal one-seat, unteamed `solo` layout. A game can ignore `ax.session()` entirely. Play starts with the smallest locally playable layout, falling back to the smallest online match. Ties use canonical cartridge order. A [local player limit](../console.md#players-on-one-console-and-in-the-whole-match) applies to each Console before admission. A mode’s largest layout gives the maximum total. Both checks leave draw-time views and replay grouping independent. Local players can choose another supported layout and assign controllers before Play. A host selects connected seats before sharing a room. Guests receive the same settings. A different roster requires a fresh start.
 
 Connected slots stay fixed. The game can let a connected player sit out a race. Use normal synchronized inputs in `update()` for the garage, ready screen and votes. Filter a stable list of tracks by active players and use the agreed random stream to break ties. Keep display names and controller assignments out of this choice. A future competitive host can lock a validated preset before launch and skip only the menus it settles. No second simulation path is needed.
 

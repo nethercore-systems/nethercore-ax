@@ -104,8 +104,9 @@ impl Layout {
     // Controls may show an incomplete mapping so a player can repair it.
     // Admission and device setup must agree on what can actually be played.
     pub fn for_play(schema: &ActionSchema, slots: usize, profile: &Profile) -> crate::Result<Self> {
-        if slots > crate::input::local_limit(schema) {
-            return Err(crate::input::local_capacity());
+        let limit = crate::input::local_limit(schema);
+        if slots > limit {
+            return Err(crate::input::local_capacity(limit));
         }
         let layout = Self::with_profile(schema, slots, profile);
         if slots > crate::input::GAMEPADS && !schema.declarations().is_empty() {

@@ -39,9 +39,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     }
 }
 
-/// A normal split-screen group. Simulation slots and diagnostic previews
-/// are independent of the number of gamepads on one Console.
-pub const GAMEPADS: usize = 4;
+pub use ax_core::input::GAMEPADS;
 pub const JSON_LIMIT: usize = 16 << 10;
 /// Picture requests and mix plans share the Workshop file allowance.
 pub const INPUT_BYTES: usize = 256 << 10;
