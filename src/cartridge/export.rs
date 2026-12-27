@@ -26,6 +26,7 @@ use toml_edit::{Array, Document, Item};
 pub mod document;
 mod gltf;
 pub(super) mod materials;
+pub use materials::bake;
 mod memory;
 pub use memory::import_memory;
 use memory::workspace;
@@ -1023,14 +1024,7 @@ impl SourceLimits {
 
 /// Apply the host's input allowance in addition to format and compiler limits.
 pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Result<Build, String> {
-    assemble(project, limits.into().bounded(), materials::Products::new())
-}
-
-fn assemble(
-    project: &Path,
-    limits: SourceLimits,
-    products: materials::Products<'_>,
-) -> Result<Build, String> {
+    let limits = limits.into().bounded();
     let limit = limits.input_bytes;
     let config = limited_input(project, "ax.toml", limit).map_err(|e| e.detail)?;
     let Declarations {
@@ -1082,18 +1076,27 @@ fn assemble(
     let atlas_bytes = pack_atlases(project, &atlases, artwork, Some((&mut sheets, &mut costs)))
         .map_err(|e| e.detail)?;
 
+    let baked = materials
+        .baked(project, &config, limits)
+        .map_err(|e| e.detail)?;
+    let products: materials::Products = baked
+        .iter()
+        .map(|(id, layers)| (id.clone(), layers.as_slice()))
+        .collect();
     let mut meshes = Vec::new();
     let mut primitives = Vec::new();
     let mut directory = Vec::new();
     let mut images = mesh::ImageBank::default();
     let mut uniforms = Vec::new();
     for input in mesh {
-        if products.is_empty()
-            && let Some(usage) = materials.targets.remove(&input.id)
+        let mut usage = materials.targets.get_mut(&input.id);
+        if let Some(usage) = &mut usage
+            && let Some(issue) = usage.unavailable.take()
         {
-            return Err(input.unavailable(project, artwork, usage).detail);
+            return Err(input
+                .unavailable(project, artwork, &usage.slots, issue)
+                .detail);
         }
-        let usage = materials.targets.get_mut(&input.id);
         if usage.is_some() {
             uniforms.resize(primitives.len(), false);
         }
@@ -1392,9 +1395,14 @@ impl MeshInput {
 
     // The binding remains editable even without a verified product. Give
     // authors the source diagnostics they can act on now, in the same pass.
-    fn unavailable(&self, root: &Path, limit: usize, usage: materials::Usage) -> Diagnostic {
-        let mut issue = usage.unavailable;
-        if let Err(cause) = self.prepare(root, limit, &usage.slots) {
+    fn unavailable(
+        &self,
+        root: &Path,
+        limit: usize,
+        targets: &materials::Targets,
+        mut issue: Diagnostic,
+    ) -> Diagnostic {
+        if let Err(cause) = self.prepare(root, limit, targets) {
             issue.detail.push_str(&format!(" {}", cause.detail));
         }
         issue
@@ -1821,7 +1829,9 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 e
             })?;
             for usage in materials.targets.values_mut() {
-                locate(&mut usage.unavailable);
+                if let Some(issue) = &mut usage.unavailable {
+                    locate(issue);
+                }
             }
             encoded
         }

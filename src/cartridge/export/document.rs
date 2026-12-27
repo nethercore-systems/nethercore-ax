@@ -238,7 +238,7 @@ fn source_version(root: &Path, name: &str) -> Result<Option<FileVersion>, Diagno
         .map_err(|e| Diagnostic::new("io", e))
 }
 
-fn verify_content(
+pub(super) fn verify_content(
     path: &Path,
     name: &str,
     size: usize,
@@ -258,7 +258,14 @@ impl Inputs {
         self.files.iter().filter(|(p, _)| artwork(p))
     }
 
-    fn record<T, E>(
+    pub(super) fn module_sources(self) -> Result<BTreeMap<String, (usize, [u8; 32])>, Diagnostic> {
+        self.files
+            .into_iter()
+            .map(|(path, stamp)| Ok((source_name(&path)?, stamp)))
+            .collect()
+    }
+
+    pub(super) fn record<T, E>(
         root: &Path,
         cancel: Option<Arc<AtomicBool>>,
         read: impl FnOnce() -> Result<T, E>,
@@ -368,7 +375,9 @@ impl Inputs {
                 limits.code_bytes
             } else if relative == Path::new(NAME) {
                 limits.input_bytes
-            } else if artwork(relative) {
+            } else if artwork(relative) || relative.extension().is_some_and(|e| e == "axbake") {
+                // A bake is an input to a particular export. It must not
+                // become a prerequisite for editing or saving the recipe.
                 limits.artwork_bytes
             } else if super::streams::source_name(&name) {
                 limits.media_bytes().max(limits.pcm_bytes)

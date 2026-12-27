@@ -1,4 +1,5 @@
 //! Reading a recipe or binding never opens its generator or bake.
+pub mod bake;
 use super::{Diagnostic, file_stem, mesh, model, scene::number, valid_id};
 use crate::cartridge::{
     generation::{Layer, Slot},
@@ -183,6 +184,7 @@ fn positive(item: &Item) -> Option<u32> {
 }
 
 struct Recipe {
+    revision: Option<String>,
     mode: &'static str,
     size: [u32; 2],
     maps: mesh::Maps,
@@ -273,14 +275,22 @@ fn recipe(
             ));
         }
     }
-    Ok(Recipe { mode, size, maps })
+    Ok(Recipe {
+        revision: table
+            .get("last_bake")
+            .and_then(Item::as_str)
+            .map(String::from),
+        mode,
+        size,
+        maps,
+    })
 }
 
 pub(super) type Targets = BTreeMap<u32, mesh::Maps>;
 
 pub(super) struct Usage {
     pub slots: Targets,
-    pub unavailable: Diagnostic,
+    pub unavailable: Option<Diagnostic>,
     pub opaque: BTreeSet<u32>,
     bindings: Vec<(u8, u32, String)>,
 }
@@ -342,15 +352,26 @@ impl Catalog {
                 .as_str()
                 .and_then(|name| self.recipes.get_key_value(name))
                 .ok_or_else(|| error(&format!("unknown material at slot {slot}")))?;
-            let usage = self.targets.entry(mesh.to_owned()).or_insert_with(|| Usage {
-                slots: Targets::new(),
-                opaque: BTreeSet::new(),
-                bindings: Vec::new(),
-                unavailable: error(&format!(
-                    "slot {slot} uses {material} ({}). No verified material output is available. Remove the binding to export the imported paint.",
-                    recipe.mode,
-                )),
-            });
+            let usage = self
+                .targets
+                .entry(mesh.to_owned())
+                .or_insert_with(|| Usage {
+                    slots: Targets::new(),
+                    opaque: BTreeSet::new(),
+                    bindings: Vec::new(),
+                    unavailable: None,
+                });
+            if usage.unavailable.is_none() && (recipe.mode != "bake" || recipe.revision.is_none()) {
+                let step = if recipe.mode == "bake" {
+                    "Bake this material first."
+                } else {
+                    "Use bake mode and bake explicitly, or remove the binding to export the imported paint."
+                };
+                usage.unavailable = Some(error(&format!(
+                    "slot {slot} uses {material} ({}). No verified material output is available. {step}",
+                    recipe.mode
+                )));
+            }
             usage.slots.entry(slot).or_default().0 |= recipe.maps.0;
             usage.bindings.push((record, slot, material.clone()));
         }
@@ -489,11 +510,81 @@ layers = { base = "rgba8" }
 
     let pools = Budgets::new(32 << 20);
     let batch = super::textures::winch_flags(root, &pools);
+    let manifest = root.join("ax.toml");
+    let baked = common.replace(
+        "generator = \"flags\"",
+        "generator = \"flags\"\nmode = \"bake\"",
+    );
+    fs::write(&manifest, &baked).unwrap();
+    let mut host = crate::cartridge::generation::Load::new(
+        &pools,
+        crate::cartridge::generation::Limits {
+            records: 8,
+            work: 1_000_000,
+            heap: 2 << 20,
+            watchdog: crate::host::FIXTURE_WATCHDOG,
+        },
+        Default::default(),
+    );
+    let prepare = |name: &str| bake::prepare(root, name, usize::MAX.into()).unwrap();
+    let red_key = prepare("red").bake(&mut host).unwrap();
+    let green_key = prepare("green").bake(&mut host).unwrap();
+    assert_ne!(red_key, green_key);
+    let current = fs::read_to_string(&manifest).unwrap();
+    assert_eq!(red_key, prepare("red").bake(&mut host).unwrap());
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), current);
+    let stored = root.join(format!("{red_key}.axbake"));
+    let original = fs::read(&stored).unwrap();
+    let first = super::build(root).unwrap();
+    // With one valid binding, point to the other placement if its producer is missing.
+    let mixed = current
+        .replacen("2 = \"red\"", "2 = \"green\"", 1)
+        .replace(&format!("last_bake = \"{red_key}\""), "");
+    fs::write(&manifest, mixed).unwrap();
+    let missing = super::build(root).err().unwrap();
+    assert!(
+        missing.contains("right") && missing.contains("red (bake)") && missing.contains("Bake"),
+        "{missing}"
+    );
+    fs::write(&manifest, &current).unwrap();
+    let mut bad = original.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    fs::write(&stored, &bad).unwrap();
+    let broken = super::build(root).err().unwrap();
+    assert!(broken.contains("red") && broken.contains("move it aside"));
+    assert!(prepare("red").bake(&mut host).is_err());
+    assert_eq!(fs::read(&stored).unwrap(), bad);
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), current);
+    let check = super::validate(root, None, false).project.unwrap();
+    assert_eq!(check.issues.len(), 1);
+    assert_eq!(check.issues[0].detail, broken);
+    fs::write(
+        &manifest,
+        current.replace("mode = \"bake\"", "mode = \"load\""),
+    )
+    .unwrap();
+    let load = super::build(root).err().unwrap();
+    assert!(load.contains("red (load)") && !load.contains("damaged"));
+    fs::write(&manifest, &current).unwrap();
+    fs::remove_file(&stored).unwrap();
+    assert!(super::build(root).err().unwrap().contains("red"));
+    assert_eq!(prepare("red").bake(&mut host).unwrap(), red_key);
+    assert_eq!(fs::read(&stored).unwrap(), original);
+    let helper = root.join("rgba8.luau");
+    let original_helper = fs::read_to_string(&helper).unwrap();
+    fs::write(&helper, original_helper.clone() + "\n-- edited").unwrap();
+    assert!(super::build(root).err().unwrap().contains("rgba8.luau"));
+    fs::write(&helper, &original_helper).unwrap();
+    let stale = prepare("red");
+    fs::write(&manifest, current.replace("seed = 1", "seed = 7")).unwrap();
+    assert!(stale.bake(&mut host).is_err());
+    assert!(super::build(root).err().unwrap().contains("red"));
+    fs::write(&manifest, &current).unwrap();
+    assert_eq!(super::build(root).unwrap().bytes(), first.bytes());
     let blue = [0, 0, 255, 255];
     let colors = |ink| [ink, blue, blue, ink];
     let red = colors([255u8, 0, 0, 0]);
     let green = colors([0, 255, 0, 128]);
-    let limits = super::SourceLimits::from(usize::MAX).bounded();
     let mut before = None;
     for (name, left, views) in [("red", &red, 4), ("green", &green, 8)] {
         // Only the left crane changes. An ordinary export still cannot
@@ -506,15 +597,19 @@ layers = { base = "rgba8" }
                 .unwrap()
                 .contains("No verified material output")
         );
-        let build = super::assemble(
-            root,
-            limits,
-            Products::from([
-                ("red".into(), batch.layers(0).unwrap()),
-                ("green".into(), batch.layers(1).unwrap()),
-            ]),
+        fs::write(
+            &manifest,
+            current.replacen("2 = \"red\"", &format!("2 = \"{name}\""), 1),
         )
         .unwrap();
+        let build = super::build(root).unwrap();
+        assert!(
+            super::validate(root, None, false)
+                .project
+                .unwrap()
+                .issues
+                .is_empty()
+        );
         let inspect = inspect_mesh(build.bytes(), |_| {}).unwrap();
         assert_eq!(inspect["scene"]["records"]["left"]["materials"]["2"], name);
         assert_eq!(
@@ -578,16 +673,19 @@ layers = { base = "rgba8" }
         vec![base(), base()],
         vec![base(), layer(Slot::Orm, [2, 2], 16)],
     ] {
-        let err = super::assemble(
-            root,
-            limits,
-            Products::from([
-                ("red".into(), invalid.as_slice()),
-                ("green".into(), batch.layers(1).unwrap()),
-            ]),
-        )
-        .err()
-        .unwrap();
+        let err = super::encode_manifest(&current.replacen("2 = \"red\"", "2 = \"green\"", 1))
+            .unwrap()
+            .materials
+            .pack(
+                Products::from([
+                    ("red".into(), invalid.as_slice()),
+                    ("green".into(), batch.layers(1).unwrap()),
+                ]),
+                0,
+                &mut mesh::ImageBank::default(),
+            )
+            .err()
+            .unwrap();
         assert!(err.contains("material red"), "{err}");
     }
     drop(batch);

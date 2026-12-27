@@ -1,9 +1,9 @@
 # Generating a texture in Luau
 
-**Development contract 1.** You can run the [examples](../authoring/textures) against the AX host in this checkout. The downloadable DevKit cannot yet put one into a cartridge. Use normal images in current projects. [#354](https://github.com/nethercore-systems/nethercore-ax/issues/354) tracks delivery, including an ordinary game running from its ROM.
+**Development contract 1.** With this checkout you can [bake a material](#bake-a-material) and export a playable cartridge. AX Core runs the explicit bake. DevKit can validate and export the saved result. The [headless authoring command](https://github.com/nethercore-systems/nethercore-ax/issues/402), [Workshop action](https://github.com/nethercore-systems/nethercore-ax/issues/403) and [generation at load](https://github.com/nethercore-systems/nethercore-ax/issues/407) are separate work. Try these [examples](../authoring/textures) locally.
 
 ```sh
-cargo test --locked --release -p ax-core --lib -- cartridge::export::textures cartridge::generation --test-threads=1 --nocapture
+cargo test --locked --release -p ax-core --lib -- cartridge::export::textures cartridge::export::materials cartridge::generation --test-threads=1 --nocapture
 ```
 
 [rows.luau](../authoring/textures/rows.luau) builds two different scanlines and copies the right one into each row. [tiles.luau](../authoring/textures/tiles.luau) calls a reusable [sampler](../authoring/textures/sample.luau) for every texel. Both write exactly the same bytes. [deck.luau](../authoring/textures/deck.luau) is an independent developer example. Change its stripe width or seed to change a scuffed metal floor. Use the helper only where it earns its cost.
@@ -141,7 +141,7 @@ The meter charges for planning, compilation inputs, bytecode, setup and Luau exe
 
 ## What a project saves
 
-AX can save shared recipes in `ax.toml` and edit them through the existing [project grant](console.md). **DevKit cannot yet export a bound recipe.** Console can draw [verified output](adr/0004-cartridge-budget-and-export.md#envelope-14-for-placement-materials), but the project still needs a producer for [load recipes](https://github.com/nethercore-systems/nethercore-ax/issues/407) or [fresh bakes](https://github.com/nethercore-systems/nethercore-ax/issues/396). Validation and export name the placement, slot, material and mode when output is unavailable. Unbound recipes have no effect on the ROM. Opening, editing and saving need no generator installation, preview or bake.
+Save shared recipes in `ax.toml` and edit them through the existing [project grant](console.md). Opening, editing and saving need no generator installation, preview or bake. Unbound recipes have no effect on the ROM. Validation and export report missing products and source geometry issues. A finished cartridge uses [ordinary mesh images](adr/0004-cartridge-budget-and-export.md#envelope-14-for-placement-materials).
 
 For the [Pickup scene](../examples/pickup/records.toml), add this declaration and recipe. On each of the existing `east` and `west` records add `materials = { 1 = "landing" }` next to `mesh = "pickup"`. Slots are one-based and may be sparse. Leave a slot out to keep its imported material. Pickup's plain mesh has no UVs, so this editing example also exercises the missing-surface diagnostic. For a textured placement use a mesh with UVs and [pass the saved finish in draw](luau-reference.md#draw-a-saved-finish).
 
@@ -171,7 +171,26 @@ Use `boolean` for flags. A `number` or `integer` default sets the shape to a sca
 
 Both placements now use four columns. To make west unique, copy `landing` to `[materials.west-tile]` and change only west's slot to `"west-tile"` in the same edit. Set the copy's columns to 8. Undo twice to restore sharing. The [headless check](../tests/support/document.rs) exercises this through `project.edit`, save and reopen. Run `cargo test --locked --test console document::shared_material_document -- --exact`.
 
-The default `mode = "load"` needs no pixels. Explicit `mode = "bake"` keeps the recipe too. An optional `last_bake = "landing-r3"` identifies the last complete revision independently of mode and subsequent edits. It confers no evidence of freshness. [Bake publication](https://github.com/nethercore-systems/nethercore-ax/issues/396) must stage a fresh revision, validate every layer and its [provenance](adr/0015-generated-assets.md), then publish by switching one reference with the mode. Cancellation, a stale edit or an error on layer two must leave the old revision intact for existing readers. A stale bake must refuse export. No PNG intermediate is required.
+The default `mode = "load"` selects generation at load. This path cannot ship yet. AX ignores any previous baked pixels in that mode. Select `mode = "bake"` to export verified layers. Both modes keep the editable recipe and can retain a separate `last_bake` reference.
+
+## Bake a material
+
+Try `cargo test --locked -p ax-core --lib -- cartridge::export::materials --test-threads=1` in this checkout. This runs the checker directly and through a seeded project module on Winch. It also checks an interrupted save, a missing file and an edit during generation.
+
+For a project using the [scale checker](#check-scale-and-seams-on-a-mesh), set `mode = "bake"` under `[materials.scale]`. In a copy of Winch, put `materials = { 2 = "scale" }` on the left scene record. Pass `material = stand.material` alongside `materials` in the existing `ax.model` options. Save your edits first.
+
+From the isolated authoring process, use its approved project directory, source limits and [generation host](../src/cartridge/generation.rs). The compiler must already be initialized. This is the AX Core call, pending the DevKit command.
+
+```rust
+use ax_core::cartridge::export::bake;
+
+let selected = bake::prepare(project, "scale", source_limits)?;
+let revision = selected.bake(&mut host)?;
+```
+
+Check in the changed `ax.toml` and `<revision>.axbake` alongside the generator and its imports. AX writes one immutable file containing the [receipt](adr/0015-generated-assets.md) followed by all declared RGBA8 planes. The receipt covers the texture tool version, module names and exact file digests, effective settings, seed, dimensions, slots and each output digest. No PNG conversion is required. After checking the staged result and the original inputs AX switches only `last_bake`. An interrupted write can leave an unreferenced file. Prior revisions remain readable.
+
+A fresh checkout can now run `ax-devkit validate game --json` and `ax-devkit export game winch.axrom` with the project in `game`. Neither command runs the generator. The cartridge carries the selected pixels. Changing a used helper, seed or effective setting requires an explicit rebake. Restore a missing file or bake it again. If a file is damaged, move it aside first. AX never overwrites a conflicting revision.
 
 ## Deciding what can ship
 

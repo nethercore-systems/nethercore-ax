@@ -223,7 +223,7 @@ impl<'a> Load<'a> {
         )
     }
 
-    fn check(&self) -> Result<(), Failure> {
+    pub(super) fn check(&self) -> Result<(), Failure> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(self.failure("generation", Problem::Host(Stop::Cancelled)));
         }
