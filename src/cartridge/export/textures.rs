@@ -33,6 +33,19 @@ fn link(root: &str) -> String {
 const LIGHT: [u8; 4] = [255, 0, 188, 0];
 const DARK: [u8; 4] = [10, 11, 128, 255];
 
+fn generator(pools: &Budgets, work: u32) -> Load<'_> {
+    Load::new(
+        pools,
+        Limits {
+            records: 1,
+            work,
+            heap: HEAP,
+            watchdog: FIXTURE_WATCHDOG,
+        },
+        Default::default(),
+    )
+}
+
 fn draw(source: &str, size: [u32; 2], work: u32) -> std::result::Result<Vec<u8>, Failure> {
     generate(source, size, None, work)
 }
@@ -45,16 +58,7 @@ fn generate(
 ) -> std::result::Result<Vec<u8>, Failure> {
     crate::ax_compile_worker();
     let pools = Budgets::new(32 << 20);
-    let mut load = Load::new(
-        &pools,
-        Limits {
-            records: 1,
-            work,
-            heap: HEAP,
-            watchdog: FIXTURE_WATCHDOG,
-        },
-        Default::default(),
-    );
+    let mut load = generator(&pools, work);
     let params = [
         ("columns", Param::Number(2.0)),
         ("dark", Param::Vector(&DARK.map(f64::from))),
@@ -207,16 +211,7 @@ fn enamel() -> std::result::Result<(), Failure> {
     let source = link("speckle");
     let paint = |source: &str, seed| {
         let pools = Budgets::new(32 << 20);
-        let mut load = Load::new(
-            &pools,
-            Limits {
-                records: 1,
-                work: WORK,
-                heap: HEAP,
-                watchdog: FIXTURE_WATCHDOG,
-            },
-            Default::default(),
-        );
+        let mut load = generator(&pools, WORK);
         let recipe = Recipe {
             source,
             seed: Some(seed),
@@ -350,6 +345,15 @@ fn pure_samples() -> Result<()> {
         let env = generation::test_environment(lua)?;
         let load = |s: &str| lua.load(s).set_environment(env.clone()).eval::<Function>();
         let checker = load(&sample)?;
+        // In texel units this falls exactly on the edge of cell 15.
+        let scaled = checker.call::<Function>((22, 22, true, 33, 33))?;
+        for x in [-33., 0., 33.] {
+            for y in [-33., 0., 33.] {
+                assert_eq!(scaled.call::<u8>((22.5 + x, 0.5 + y))?, 1);
+                assert_eq!(scaled.call::<u8>((22.5 + x, 22.5 + y))?, 0);
+            }
+        }
+        assert!(checker.call::<Function>((2, 2, true, 0, 1)).is_err());
         let at = checker.call::<Function>((2, 2, true))?;
         for (u, v, expected) in [
             (0.25, 0.25, 0),
@@ -472,16 +476,7 @@ fn plate() -> std::result::Result<(), Failure> {
     assert_ne!(source, reverse);
     for src in [&source, &reverse] {
         let pools = Budgets::new(32 << 20);
-        let mut load = Load::new(
-            &pools,
-            Limits {
-                records: 1,
-                work: WORK,
-                heap: HEAP,
-                watchdog: FIXTURE_WATCHDOG,
-            },
-            Default::default(),
-        );
+        let mut load = generator(&pools, WORK);
         let recipe = Recipe {
             source: src,
             seed: None,
@@ -519,6 +514,78 @@ fn plate() -> std::result::Result<(), Failure> {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn diagnostic_checker() -> std::result::Result<(), Failure> {
+    crate::ax_compile_worker();
+    let source = link("checker");
+    let reverse = source
+        .replace("= 0, width - 1 do", "= width - 1, 0, -1 do")
+        .replace("= 0, height - 1 do", "= height - 1, 0, -1 do");
+    assert_ne!(source, reverse);
+    const IVORY: [u8; 4] = [255, 255, 240, 255];
+    const INK: [u8; 4] = [18, 24, 40, 255];
+    let sample = |src: &str, size, cells: f64, light: &[f64], layers: &[Slot]| {
+        let pools = Budgets::new(32 << 20);
+        let mut host = generator(&pools, WORK);
+        let params = [
+            ("cells", Param::Number(cells)),
+            ("dark", Param::Vector(&INK.map(f64::from))),
+            ("light", Param::Vector(light)),
+        ];
+        let job = Recipe {
+            source: src,
+            size,
+            params: &params,
+            seed: None,
+            layers,
+        };
+        let result = host.generate(&[Record {
+            identity: [0; 32],
+            recipe: job,
+        }]);
+        assert_eq!(pools.usage(Pool::Temporary).live, 0);
+        result
+    };
+    let both = &[Slot::Base, Slot::Orm];
+    let ivory = &IVORY.map(f64::from);
+    for (n, cells) in [(2u32, 2u32), (33, 22), (128, 8), (128, 16), (128, 64)] {
+        for src in [&source, &reverse] {
+            let out = sample(src, [n, n], cells.into(), ivory, both)?;
+            let base = out.layer(0, Slot::Base).unwrap();
+            let orm = out.layer(0, Slot::Orm).unwrap();
+            eprintln!(
+                "checker {n}x{n}, {cells} cells: base {:x}, orm {:x}",
+                Sha256::digest(base),
+                Sha256::digest(orm)
+            );
+            let cell = |i: u32| (2 * i + 1) * cells / (2 * n);
+            for i in 0..n * n {
+                let start = 4 * i as usize;
+                let dark = (cell(i % n) + cell(i / n)).is_multiple_of(2);
+                assert_eq!(base[start..start + 4], if dark { INK } else { IVORY });
+                assert_eq!(orm[start..start + 4], [255, 255, 0, 255]);
+            }
+        }
+    }
+    let tiny = sample(&source, [2, 2], 2., ivory, &[Slot::Base])?;
+    assert_eq!(
+        tiny.layer(0, Slot::Base).unwrap(),
+        [INK, IVORY, IVORY, INK].as_flattened()
+    );
+    assert!(tiny.layer(0, Slot::Orm).is_none());
+    for (size, cells, color) in [
+        ([2, 2], 0., ivory.as_slice()),
+        ([2, 2], 3., ivory),
+        ([2, 2], 66., ivory),
+        ([2, 1], 2., ivory),
+        ([2, 2], 2., &ivory[..3]),
+        ([2, 2], 2., &[1., 2., 3., 256.]),
+    ] {
+        assert!(sample(&source, size, cells, color, both).is_err());
     }
     Ok(())
 }

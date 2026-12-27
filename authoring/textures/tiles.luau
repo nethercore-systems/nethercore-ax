@@ -1,9 +1,6 @@
 --@module texture 1
 --@import checker sample
-
-local function pack(c: {number}): number
-    return c[1] + c[2] * 256 + c[3] * 65536 + c[4] * 16777216
-end
+--@import pack rgba8
 
 return function(job)
     local light = pack(job.params.light)
@@ -11,11 +8,11 @@ return function(job)
     local target = job.layers.base
     local width = job.width
     local height = job.height
-    local parity = checker(job.params.columns, job.params.rows)
+    local parity = checker(job.params.columns, job.params.rows, false, width, height)
     for y = 0, height - 1 do
-        local v = (y + 0.5) / height
+        local v = y + 0.5
         for x = 0, width - 1 do
-            local u = (x + 0.5) / width
+            local u = x + 0.5
             local color = if parity(u, v) == 0 then light else dark
             buffer.writeu32(target, (y * width + x) * 4, color)
         end

@@ -6,7 +6,7 @@
 cargo test --locked --release -p ax-core --lib -- cartridge::export::textures cartridge::generation --test-threads=1 --nocapture
 ```
 
-[rows.luau](../authoring/textures/rows.luau) builds two different scanlines and copies the right one into each row. [tiles.luau](../authoring/textures/tiles.luau) uses a reusable [checker sampler](../authoring/textures/sample.luau) instead. Both write exactly the same bytes. [deck.luau](../authoring/textures/deck.luau) is an independent developer example. Change its stripe width or seed to change a scuffed metal floor. Use the helper only where it earns its cost.
+[rows.luau](../authoring/textures/rows.luau) builds two different scanlines and copies the right one into each row. [tiles.luau](../authoring/textures/tiles.luau) calls a reusable [sampler](../authoring/textures/sample.luau) for every texel. Both write exactly the same bytes. [deck.luau](../authoring/textures/deck.luau) is an independent developer example. Change its stripe width or seed to change a scuffed metal floor. Use the helper only where it earns its cost.
 
 ## One call per recipe
 
@@ -28,13 +28,40 @@ end
 | `seed` | An unsigned integer from 0 through 4294967295 if declared, otherwise absent. Always supply it for seeded recipes. No implicit random stream. |
 | `layers` | Fixed map from declared slot to a zero-filled output buffer owned by AX. Only the bytes are writable. |
 
-**Checker settings.** `columns` and `rows` are integers from 1 through 256, both default 2. The optional sampler’s seamless mode requires even counts. `light` and `dark` are four encoded bytes each, defaulting to `[255, 0, 188, 0]` and `[10, 11, 128, 255]` here. Both implementations declare only `base` and no seed. Deck declares `base`, takes no settings and uses an explicit seed of 7 in the example. These are recipe choices. There is no global limit on the number of panels in a texture.
+**Settings for `rows` and `tiles`.** `columns` and `rows` are integers from 1 through 256, both default 2. The optional sampler’s seamless mode requires even counts. `light` and `dark` are four encoded bytes each, defaulting to `[255, 0, 188, 0]` and `[10, 11, 128, 255]` here. Both implementations declare only `base` and no seed. Deck declares `base`, takes no settings and uses an explicit seed of 7 in the example. These are recipe choices. There is no global limit on the number of panels in a texture.
 
 Texel centres are `((x + 0.5) / width, (y + 0.5) / height)`, from the upper left, right and down. Write RGBA8 at zero-based byte offset `4 * (y * width + x)`, no padding. The little-endian word in `buffer.writeu32` has red in its low byte. Preserve RGB at zero alpha. [solid.luau](../authoring/textures/solid.luau) samples straight **linear** channels. Pass four numbers by value so the color stays constant. `solid(1, 0, 0.5, 0)` corresponds to light above after sRGB encoding and nearest-byte rounding. Do not gamma-correct alpha.
 
 Use the same [glTF material meanings and defaults](adr/0003-rendering-and-shader-contract.md) in both modes. Default base is white, roughness and metallic are 1. Emission and transmission default to zero. Omit unused slots. Base and emissive RGB are sRGB. Tangent normal XYZ, ORM (occlusion, roughness, metallic) and transmission R are linear data. Emissive color and strength are independent of paint. Specular color uses sRGB and strength uses linear alpha. Use ordinary material factors, sampler and placement transforms separately. A factor edit does not regenerate pixels unless it also changes an explicit recipe input.
 
 Return **no values**. The host validates the entire declared set before publishing any immutable layer, then destroys the invocation. An omitted write keeps zero. An unknown slot, malformed input, write outside a buffer, extra return, error or exhausted budget discards the candidate. Report material, layer or parameter, module and line when known, and the failing phase. For a limit include contributor, used, request and available allowance. A fresh invocation starts clean. Keep the important part of an error near the start. AX retains up to 200 characters of a generator’s message and releases the compiler and VM storage even while a caller retains the error.
+
+## Check scale and seams on a mesh
+
+For a project with UVs, put [checker.luau](../authoring/textures/checker.luau), [grid.luau](../authoring/textures/grid.luau), [rgba8.luau](../authoring/textures/rgba8.luau) and [paint.luau](../authoring/textures/paint.luau) alongside `ax.toml`. Add these tables. This saves the settings. To run the generator from the checkout, use `cargo test --locked -p ax-core --lib -- cartridge::export::textures::diagnostic_checker --nocapture`.
+
+```toml
+[generators.checker]
+version = 1
+
+[generators.checker.params]
+cells = { type = "integer", default = 8, min = 2, max = 64 }
+dark = { type = "integer", default = [18, 24, 40, 255], min = 0, max = 255 }
+light = { type = "integer", default = [255, 255, 240, 255], min = 0, max = 255 }
+
+[materials.scale]
+generator = "checker"
+version = 1
+width = 128
+height = 128
+layers = { base = "rgba8", orm = "rgba8" }
+```
+
+This preset uses ink and ivory. Each side has eight cells. Add `params = { cells = 16 }` under `[materials.scale]` to halve their width. Use an even count from 2 to 64 so the pattern alternates across each seam. The generator checks parity and requires equal positive dimensions. Choose a multiple of the cell count for uniform cell widths. The pattern has no variation, so omit the seed.
+
+At 128×128 the first row changes from ink to ivory at x = 16. At (16, 16) it is ink again. Each color covers 8,192 texels. The optional ORM layer stays [255, 255, 0, 255] at both densities. If you omit it, set metallic to 0 and roughness to 1 on the mesh.
+
+For a scale check, use nearest sampling with repeat and inspect UVs from −1 to 2 on both axes. Expect three identical tiles across and down. Use an unlit glTF material to check the pattern after tone mapping. Switch to a lit material to check the matte finish. The displayed colors will depend on the lighting.
 
 ## A painted panel with a glowing indicator
 
@@ -115,7 +142,7 @@ For the [Pickup scene](../examples/pickup/records.toml), add this declaration an
 ```toml
 [generators.tiles]
 version = 1
-dependencies = ["sample"]
+dependencies = ["rgba8", "sample"]
 
 [generators.tiles.params]
 columns = { type = "integer", default = 2, min = 1, max = 256 }
@@ -132,7 +159,7 @@ layers = { base = "rgba8" }
 params = { columns = 4 }
 ```
 
-The ID `tiles` names the root [tiles.luau](../authoring/textures/tiles.luau). The optional `dependencies` snapshot lists the other modules it imports, here [sample](../authoring/textures/sample.luau). The linker follows the actual imports. A difference means the snapshot is stale. Follow the `--@import` headers through each module and update the list in `ax.toml` or omit it. Neither step runs a script. Matching IDs alone cannot prove unchanged contents or qualify a build. Missing files leave the snapshot and mode intact. You can still edit defaults and overrides.
+The ID `tiles` names the root [tiles.luau](../authoring/textures/tiles.luau). The optional `dependencies` snapshot lists the other modules it imports, here [rgba8](../authoring/textures/rgba8.luau) and [sample](../authoring/textures/sample.luau). The linker follows the actual imports. A difference means the snapshot is stale. Follow the `--@import` headers through each module and update the list in `ax.toml` or omit it. Neither step runs a script. Matching IDs alone cannot prove unchanged contents or qualify a build. Missing files leave the snapshot and mode intact. You can still edit defaults and overrides.
 
 Use `boolean` for flags. A `number` or `integer` default sets the shape to a scalar or a vector of two through four finite components. Optional inclusive bounds apply to each component. Editing a default affects every recipe that omits that setting. Override only declared settings. When a generator declares `seeded = true`, supply an unsigned 32-bit `seed` on every material using it. Otherwise omit the seed. Declare positive integer width and height and at least one `rgba8` output from `base`, `orm`, `normal`, `emissive`, `specular` and `transmission`.
 
@@ -169,12 +196,12 @@ Keep one Luau implementation. Dispatch supported behavior versions, including de
 
 The test above checks 2×2 texel centres in row order (01 then 10), u = 0.5 and −0.01 at v = 0 (both 1), 3×2 boundaries, reversed traversal and the four corners of a straight-alpha fill. Changing parity in the imported helper produces 10 then 01 and changes the source digest. Each axis contributes its own parity bit, so even at u = 2⁵², v = 0.5 the result is 1. Reject overflow of the cell sum, the wrong number of channels, a count of 2.5, a channel of 1.01, a wrong module role, unsupported version, invalid dimensions, unauthorized access, out-of-range writes and exhausted work or memory. A fresh white fill succeeds afterward.
 
-Windows x64 release, i9-12900K, 512×512 RGBA8. Medians of 11 runs after one warm-up include worker startup, compilation, VM setup, checking, copying and shutdown. Offline linking is separate. Framed bytes use the AX section codec before material metadata.
+Windows x64 release on an i9-12900K, 512×512 RGBA8 with the shared scanline and RGBA8 helpers. Medians of 11 runs after one warm-up include worker startup, compilation, VM setup, checking, copying and shutdown. Offline linking is separate. Framed bytes use the AX section codec before material metadata.
 
 | Implementation | Work units | Whole call | Peak reserved host scratch | Framed source | Framed pixels |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Two scanlines | 73,360 | 9.91 ms | 8,390,117 B | 422 B | 885 B |
-| Sampler | 2,916,995 | 103.33 ms | 8,391,031 B | 694 B | 885 B |
-| Deck, seed 7 | 1,868,412 | 109.22 ms | 8,391,391 B | 726 B | 72,595 B |
+| Two scanlines | 58,078 | 8.99 ms | 8,391,169 B | 742 B | 885 B |
+| Sampler | 2,917,047 | 105.37 ms | 8,391,508 B | 944 B | 885 B |
+| Deck, seed 7 | 1,868,412 | 115.36 ms | 8,391,391 B | 726 B | 72,595 B |
 
-The two checker implementations produce identical pixels. Copying two reusable rows saves about 93 ms here. Generating the deck saves more cartridge space. Each call uses a 1 MiB output and one 1 MiB copy into the candidate. The scratch column includes the reserved 8 MiB VM or compiler staging, whichever peaks higher. Including the isolated compiler’s process ceiling gives an upper bound of 142,606,353 bytes, separate from measured process memory and GPU use. The heap, watchdog and work allowances are test inputs.
+The two checker implementations produce identical pixels. Copying two reusable rows saves about 96 ms here. On this simple image the sampler source alone costs 59 bytes more than the compressed pixels. The deck saves about 70 KiB before metadata. Each call uses a 1 MiB output and one 1 MiB copy into the candidate. The scratch column includes the reserved 8 MiB VM or compiler staging, whichever peaks higher. Including the isolated compiler’s process ceiling gives an upper bound of 142,606,353 bytes, separate from measured process memory and GPU use. The heap, watchdog and work allowances are test inputs.
