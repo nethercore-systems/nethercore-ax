@@ -1024,13 +1024,16 @@ impl<'a> Launcher<'a> {
             order: &self.controls,
             profile,
         };
-        let digest = round.live_layout().map(|(digest, _, _)| *digest);
-        let player = self.player(controls, digest, true);
+        let digest = *round.digest();
+        let player = self.peer_player(controls, &round);
         let (confirmed, result) = super::direct::window(events, self.budgets, wire, round, player);
         let (message, lines) = match result {
             Ok(lines) => ("", lines),
-            Err(e) if e.status == "guest_fault" || e.reason == "watchdog" => {
-                ("", stop_report(&e, digest.as_ref()))
+            Err(e)
+                if e.status == "guest_fault"
+                    || matches!(e.reason, "watchdog" | "missing_callback" | "invalid_source") =>
+            {
+                ("", stop_report(&e, &digest))
             }
             Err(e) => {
                 retry =
@@ -1089,7 +1092,7 @@ impl<'a> Launcher<'a> {
             Ok(()) => self.back(""),
             Err(PlayError::Setup(message)) => self.back(message),
             Err(PlayError::Stopped(e)) => {
-                let report = stop_report(&e, Some(&self.digest));
+                let report = stop_report(&e, &self.digest);
                 self.back("");
                 self.report = report;
             }
@@ -1203,7 +1206,7 @@ pub(crate) fn identity(digest: Option<&[u8; 32]>) -> String {
 
 // Release players see only AX's own codes and short fingerprints. Guest
 // text, file names and source locations belong to the matching DevKit.
-fn stop_report(e: &super::Failure, digest: Option<&[u8; 32]>) -> Vec<String> {
+fn stop_report(e: &super::Failure, digest: &[u8; 32]) -> Vec<String> {
     let phase = match e.failed_tick {
         Some(tick) if tick >= 0 => format!("{}   tick {tick}", e.phase),
         _ if e.phase == "draw" => "draw   initial frame".into(),
@@ -1214,7 +1217,7 @@ fn stop_report(e: &super::Failure, digest: Option<&[u8; 32]>) -> Vec<String> {
         play_message(e).into(),
         format!("Stage    {phase}"),
         format!("Reason   {}", e.reason),
-        identity(digest),
+        identity(Some(digest)),
         "Share these details with the game author.".into(),
         "Return to My games to retry or open another game.".into(),
     ]

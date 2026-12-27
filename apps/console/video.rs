@@ -363,6 +363,7 @@ impl Counters {
 
 #[derive(Default)]
 pub struct Live {
+    pub rom: Option<[u8; 32]>,
     pub menu: Option<Box<crate::launcher::Playing>>,
     pub settings: Settings,
     pub counters: Counters,
@@ -378,11 +379,12 @@ pub struct Player<'a> {
 }
 
 impl<'a> Player<'a> {
-    pub fn new(controls: crate::local::Controls<'a>, menu: &Menu) -> Self {
+    pub fn new(controls: crate::local::Controls<'a>, menu: &Menu, digest: [u8; 32]) -> Self {
         Self {
             controls,
             progress: None,
             live: Live {
+                rom: Some(digest),
                 settings: menu.settings.clone(),
                 display: menu.display.clone(),
                 instance: menu.instance.clone(),

@@ -899,13 +899,17 @@ pub(super) struct Round<'a> {
 }
 #[cfg(windows)]
 impl Round<'_> {
+    pub(super) fn digest(&self) -> &[u8; 32] {
+        self.installation
+            .rom_sha256()
+            .try_into()
+            .expect("ROM digest")
+    }
+
     pub(super) fn live_layout(&self) -> Option<(&[u8; 32], &crate::ActionSchema, usize)> {
         self.samples.is_empty().then(|| {
             (
-                self.installation
-                    .rom_sha256()
-                    .try_into()
-                    .expect("ROM digest"),
+                self.digest(),
                 self.installation.schema(),
                 self.locals.as_ref().map_or(1, Vec::len),
             )
@@ -1588,7 +1592,9 @@ fn peer_report() {
                 assert!(menu.report.len() > 10);
                 menu.event("reset", [-1.; 2], |_| unreachable!()).unwrap();
                 assert!(!menu.paint(&budgets).unwrap().0.is_empty());
+                assert!(menu.shows("More results"));
                 menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap();
+                assert!(menu.shows("First page") && menu.shows("Build"));
                 assert!(!menu.paint(&budgets).unwrap().0.is_empty());
                 continue;
             }

@@ -119,7 +119,7 @@ impl Monitor {
             .preferred
             .as_ref()
             .is_some_and(|p| *p != crate::video::key(info));
-        let identity = crate::launcher::identity(live.menu.as_deref().map(|menu| menu.digest()));
+        let identity = crate::launcher::identity(live.rom.as_ref());
         Self {
             counters: live.counters.clone(),
             level: live.settings.monitor,

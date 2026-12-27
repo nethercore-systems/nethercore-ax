@@ -1602,6 +1602,10 @@ fn retry_before_publication() {
         fs::write(&recording, [0; 2 * crate::Sample::BYTE_LEN]).unwrap();
         click(&mut menu, start, None);
         assert!(menu.waiting && menu.pending.is_some() && (menu.owner != 0) == invited);
+        let round = &menu.pending.as_ref().unwrap().round;
+        let player = menu.peer_player(Default::default(), round);
+        assert!(player.live.menu.is_none());
+        assert_eq!(player.live.rom, Some(menu.digest));
         assert!(budgets.usage(Pool::Temporary).live > 0 && menu.inspection.is_none());
         fs::remove_file(&recording).unwrap();
         fs::write(&cart, changed.bytes()).unwrap();

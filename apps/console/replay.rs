@@ -35,14 +35,16 @@ impl Boundaries {
         screen: Screen,
         budgets: &Budgets,
     ) -> Result<Picture> {
+        let failed = |fault| Failure::from(fault).at(tick);
         if tick + 1 == game.frame() {
-            return Ok(game.record_at(slots, screen, budgets)?);
+            return game.record_at(slots, screen, budgets).map_err(failed);
         }
         let image = self.cells[tick as usize % self.cells.len()]
             .as_ref()
             .and_then(|cell| cell.data())
             .ok_or_else(|| Failure::host("peer_checkpoint", "game"))?;
-        Ok(game.record_confirmed_at(tick, &image, slots, screen, budgets)?)
+        game.record_confirmed_at(tick, &image, slots, screen, budgets)
+            .map_err(failed)
     }
 }
 

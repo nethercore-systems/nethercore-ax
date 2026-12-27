@@ -35,7 +35,7 @@ pub(crate) struct Playing {
 
 impl Launcher<'_> {
     pub(crate) fn local_player(&self) -> Player<'_> {
-        let mut player = self.player(self.local_controls(), Some(self.digest), false);
+        let mut player = self.player(self.local_controls(), self.digest, false);
         if self.preset.is_some()
             && let Some(progress) = &self.progress
         {
@@ -45,42 +45,44 @@ impl Launcher<'_> {
         player
     }
 
-    pub(in crate::launcher) fn player<'a>(
+    pub(in crate::launcher) fn peer_player<'a>(
         &self,
         controls: Controls<'a>,
-        digest: Option<[u8; 32]>,
-        online: bool,
+        round: &crate::direct::Round<'_>,
     ) -> Player<'a> {
-        let mut player = Player::new(controls, &self.video);
-        if let Some(digest) = digest {
-            player.live.menu = Some(Box::new(Playing {
-                warning: None,
-                vm: self.vm.clone(),
-                handler: self.handler.clone(),
-                bindings: Bindings {
-                    profile: player.controls.profile.clone(),
-                    guide: None,
-                },
-                digest,
-                library: self.library.clone(),
-                online,
-                players: vec![],
-                shared: false,
-                sound: None,
-                device: None,
-                pointer: [-1.; 2],
-                message: "",
-            }));
+        // A recording has a cartridge identity but no live binding editor.
+        if round.live_layout().is_none() {
+            Player::new(controls, &self.video, *round.digest())
+        } else {
+            self.player(controls, *round.digest(), true)
         }
+    }
+
+    fn player<'a>(&self, controls: Controls<'a>, digest: [u8; 32], online: bool) -> Player<'a> {
+        let mut player = Player::new(controls, &self.video, digest);
+        player.live.menu = Some(Box::new(Playing {
+            warning: None,
+            vm: self.vm.clone(),
+            handler: self.handler.clone(),
+            bindings: Bindings {
+                profile: player.controls.profile.clone(),
+                guide: None,
+            },
+            digest,
+            library: self.library.clone(),
+            online,
+            players: vec![],
+            shared: false,
+            sound: None,
+            device: None,
+            pointer: [-1.; 2],
+            message: "",
+        }));
         player
     }
 }
 
 impl Playing {
-    pub fn digest(&self) -> &[u8; 32] {
-        &self.digest
-    }
-
     pub fn active(&self) -> bool {
         self.bindings.guide.is_some()
     }
@@ -368,7 +370,7 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     std::fs::remove_file(path).unwrap();
     app.back("");
     let mut panel = app
-        .player(Controls::default(), Some(digest), true)
+        .player(Controls::default(), digest, true)
         .live
         .menu
         .unwrap();
@@ -457,7 +459,7 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     let mut next = Launcher::new(&budgets).unwrap();
     next.open_library(root);
     let mut other = next
-        .player(Controls::default(), Some([2; 32]), false)
+        .player(Controls::default(), [2; 32], false)
         .live
         .menu
         .unwrap();

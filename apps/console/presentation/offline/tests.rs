@@ -31,6 +31,7 @@ fn explain_stopped_pickup_and_play_again() {
         ("local function update()", "update   tick 6", 7),
         ("local function draw()", "draw   initial frame", 0),
         ("local function draw()", "draw   tick 0", 1),
+        ("local function draw()", "draw   tick 2", 3),
         ("", "", 1),
     ] {
         let mut entry = source.clone();
@@ -57,7 +58,23 @@ fn explain_stopped_pickup_and_play_again() {
                     &mut seats,
                 )?;
             }
-            Generation::default().draw(&mut live.game, &live.locals, Screen::HEADLESS, &budgets)?;
+            if ticks == 3 {
+                // Timed peer recordings also draw a spectator at the confirmed row.
+                crate::replay::Boundaries::default().record(
+                    &mut live.game,
+                    2,
+                    &[None],
+                    Screen::HEADLESS,
+                    &budgets,
+                )?;
+            } else {
+                Generation::default().draw(
+                    &mut live.game,
+                    &live.locals,
+                    Screen::HEADLESS,
+                    &budgets,
+                )?;
+            }
             Ok(false)
         });
         assert_eq!(result.is_ok(), phase.is_empty());

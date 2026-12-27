@@ -59,8 +59,10 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             state.focus = if room.address then 'lan_connect' else 'lan_paste'
         elseif room.mode == 'review' then
             state.focus = 'lan_accept'
+        elseif #report > 0 then
+            state.focus = if #report > 10 then 'page' else 'back'
         elseif not room.mode and not selected then
-            state.focus = if #report > 0 then 'back' else 'open'
+            state.focus = 'open'
         end
     end
     if state.graphics then
