@@ -11,8 +11,8 @@ mod models;
 mod scalar;
 
 use super::{
-    ConfirmedSave, Context, Fault, Game, Motion, Outcome, OutcomeKind, SaveRow, Screen, Sound,
-    View, Viewports,
+    ConfirmedSave, Context, Fault, Game, MeshDraw, Motion, Outcome, OutcomeKind, SaveRow, Screen,
+    Sound, View, Viewports,
 };
 use crate::{
     Sample,
@@ -33,7 +33,7 @@ pub(super) struct Vm {
     l: State,
     arena: Rc<Arena>,
     meter: Box<Meter>,
-    hud: Box<hud::List>,
+    paint: Box<Paint>,
     models: Option<Rc<crate::cartridge::ModelData>>,
     _skins: Option<Rc<crate::cartridge::AssetBytes>>,
     _animations: Option<Rc<crate::cartridge::Animations>>,
@@ -79,6 +79,7 @@ unsafe fn charge_draw(l: State, meter: &Meter, name: DrawCall, row: i64, cost: u
 // before it enters the private list, while the original caller is live.
 unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
     unsafe {
+        let list = &*ffi::lua_tolightuserdata(l, ffi::lua_upvalueindex(1)).cast::<Paint>();
         let kind = ffi::lua_tostring(l, 1);
         if kind.is_null() {
             ffi::lua_error(l);
@@ -134,16 +135,16 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
                 }
                 (DrawCall::Light, fields + usize::from(shadows != 0))
             }
-            b"binding" => return hud::record(l, meter, "binding"),
-            b"mouse" => return hud::record(l, meter, "mouse"),
-            b"project" => return hud::record(l, meter, "project"),
-            b"canvas" => return hud::record(l, meter, "canvas"),
-            b"sprite" => return hud::record(l, meter, "sprite"),
-            b"text" => return hud::record(l, meter, "text"),
+            b"binding" => return hud::record(l, &list.hud, meter, "binding"),
+            b"mouse" => return hud::record(l, &list.hud, meter, "mouse"),
+            b"project" => return hud::record(l, &list.hud, meter, "project"),
+            b"canvas" => return hud::record(l, &list.hud, meter, "canvas"),
+            b"sprite" => return hud::record(l, &list.hud, meter, "sprite"),
+            b"text" => return hud::record(l, &list.hud, meter, "text"),
             _ => ffi::lua_error(l),
         };
         let mut work = fields as u32 + 1;
-        if name == DrawCall::Mesh && ffi::lua_gettop(l) >= 5 {
+        if name == DrawCall::Mesh {
             match ffi::lua_type(l, 5) {
                 ffi::LUA_TTABLE => {
                     ffi::lua_rawgetfield(l, 5, c"work".as_ptr());
@@ -158,16 +159,88 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
             }
         }
         charge_draw(l, meter, name, ffi::lua_tointeger(l, 2), work);
-        // Validate the caller's affine while its source location is live.
-        // Rigid models also check each composed transform on expansion.
-        if name == DrawCall::Mesh
-            && ffi::lua_isnil(l, 4) == 0
-            && !crate::cartridge::scene::valid_world(&models::read_transform(l, 4))
-        {
-            ffi::luaL_error(l, c"invalid or singular mesh transform".as_ptr());
+        if name == DrawCall::Mesh {
+            let draw = read_mesh(l);
+            // Finish borrowing before any Luau call can unwind.
+            let row = {
+                let mut meshes = list.meshes.borrow_mut();
+                let index = meshes.len();
+                meshes.push(draw);
+                index
+            };
+            ffi::lua_pushinteger(l, row as _);
+            return 1;
         }
     }
     0
+}
+
+#[derive(Default)]
+struct Paint {
+    hud: hud::List,
+    meshes: std::cell::RefCell<Vec<MeshDraw>>,
+}
+
+fn imported(asset: usize) -> MeshDraw {
+    MeshDraw {
+        asset,
+        basis: glam::Mat3::IDENTITY.to_cols_array(),
+        offset: [0.; 3],
+        rgb: None,
+        factors: None,
+        motion: Motion::Rest,
+        standard: None,
+        surface: ax_graphics::Surface::default(),
+    }
+}
+
+// Capture the arguments of the trusted mesh call while the original caller
+// is live. No reference to Game's transform or material survives submission.
+unsafe fn read_mesh(l: State) -> MeshDraw {
+    unsafe {
+        let number = |i| ffi::lua_tonumber(l, i) as f32;
+        let mut draw = imported(ffi::lua_tointeger(l, 7) as usize);
+        if ffi::lua_type(l, 3) == ffi::LUA_TTABLE {
+            let [r, g, b, map] = models::read_floats(l, 3);
+            draw.surface.emissive = [r, g, b];
+            draw.surface.maps[3] = map as u16;
+        } else {
+            draw.surface.glow = number(3);
+        }
+        if ffi::lua_gettop(l) == 7 {
+            // ax.model supplies the transform and flags when expanding nodes.
+            return draw;
+        }
+        if ffi::lua_isnil(l, 4) == 0 {
+            let world = models::read_floats(l, 4);
+            if !crate::cartridge::scene::valid_world(&world) {
+                ffi::luaL_error(l, c"invalid or singular mesh transform".as_ptr());
+            }
+            draw.basis.copy_from_slice(&world[..9]);
+            draw.offset.copy_from_slice(&world[9..]);
+        } else {
+            draw.offset = [number(8), number(9), number(10)];
+        }
+        if ffi::lua_type(l, 6) == ffi::LUA_TTABLE {
+            draw.surface.source = models::read_floats(l, 6).map(|v| v as u16);
+        }
+        if ffi::lua_isnil(l, 11) == 0 {
+            draw.rgb = Some(ffi::lua_tointeger(l, 11) as u32);
+        }
+        if ffi::lua_isnil(l, 12) == 0 {
+            draw.motion = Motion::Clip(ffi::lua_tointeger(l, 22) as u8, number(12));
+        }
+        if ffi::lua_isnil(l, 13) == 0 {
+            draw.standard = Some([number(13), number(14), number(15)]);
+        }
+        draw.surface.opacity = number(16);
+        draw.surface.ao = number(17);
+        draw.surface.flags = ffi::lua_tointeger(l, 18) as u32;
+        for (map, slot) in draw.surface.maps.iter_mut().zip(19..=21) {
+            *map = ffi::lua_tointeger(l, slot) as u16;
+        }
+        draw
+    }
 }
 
 // All counts originate in the wrapper. Check the combined payload again
@@ -285,7 +358,7 @@ impl Vm {
             l,
             arena: arena.clone(),
             meter: Box::default(),
-            hud: Box::default(),
+            paint: Box::default(),
             models: rom.and_then(|r| r.models.clone()),
             _skins: rom.and_then(|r| r.skins.clone()),
             _animations: rom.and_then(|r| r.animations.clone()),
@@ -451,10 +524,11 @@ impl Vm {
             }
             ffi::lua_pushcfunction(l, crate::collision::game::query);
             ffi::lua_pushcfunction(l, read_input);
+            ffi::lua_pushcfunction(l, freeze_tree);
             // The loader and authority share only the guest table, never trusted globals.
             Bindings::Game.push(l);
             load(l, c"game", &guest, ffi::lua_gettop(l));
-            guest_call(l, 11, 4);
+            guest_call(l, 12, 4);
             ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
             for (key, name) in [
                 (c"ax.draw", "draw"),
@@ -575,7 +649,7 @@ impl Vm {
     }
 
     pub(super) fn set_binding_labels(&mut self, labels: Rc<dyn super::BindingLabels>) {
-        self.hud.labels = Some(labels);
+        self.paint.hud.labels = Some(labels);
     }
 
     pub(super) fn save(&self) -> Image {
@@ -674,7 +748,8 @@ impl Vm {
         let mut rects = Vec::new();
         let mut meshes = Vec::new();
         let mut joints = Vec::new();
-        let list = ptr::from_ref(&*self.hud);
+        let mut submitted = Vec::new();
+        let list = ptr::from_ref(&*self.paint);
         let directory = self.models.clone();
         let mut canvas = None;
         let mut shared = false;
@@ -778,13 +853,20 @@ impl Vm {
             let count = ffi::lua_tointeger(l, -1) as usize;
             ffi::lua_pop(l, 1);
             let list = &*list;
-            let (len, capacity) = list.usage();
+            // The host rows and the final expanded draws coexist during transfer.
+            // Count the full capacity of each against the view reservation.
+            submitted = list.meshes.take();
+            if submitted.capacity() > available / size_of::<MeshDraw>() {
+                ffi::lua_error(l);
+            }
+            available -= submitted.capacity() * size_of::<MeshDraw>();
+            let (len, capacity) = list.hud.usage();
             if count != len || capacity > available / size_of::<Quad>() {
                 ffi::lua_error(l);
             }
             available -= capacity * size_of::<Quad>();
-            // ax.model records the pose buffer directly. ax.mesh records
-            // one material row for a single primitive or a whole model.
+            // The wrapper preserves submission order across simple meshes,
+            // placements and ax.model pose buffers.
             ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
             ffi::lua_rawgeti(l, -1, 0);
             let total = ffi::lua_tointeger(l, -1) as usize;
@@ -808,73 +890,29 @@ impl Vm {
                 std::slice::from_raw_parts_mut(data.cast::<models::Parent>(), count)
             };
             for i in 1..=ffi::lua_objlen(l, -1) {
-                if ffi::lua_rawgeti(l, -1, i as _) == ffi::LUA_TBUFFER {
-                    // append fills the asset and transform from each posed node.
-                    let imported = super::MeshDraw {
-                        asset: 0,
-                        basis: [0.; 9],
-                        offset: [0.; 3],
-                        rgb: None,
-                        factors: None,
-                        motion: Motion::Rest,
-                        standard: None,
-                        surface: ax_graphics::Surface::default(),
-                    };
-                    models::append(l, imported, &mut meshes, total);
+                let kind = ffi::lua_rawgeti(l, -1, i as _);
+                if kind == ffi::LUA_TBUFFER {
+                    // Unmodified rigid ax.model carries only its node placements.
+                    models::append(l, imported(0), &mut meshes, total);
                     ffi::lua_pop(l, 1);
                     continue;
                 }
-                let mut seconds = None;
-                let mut lit = false;
-                let mut color = None;
-                let mut light = [0.; 4];
-                let values: [f32; View::MESH_FIELDS] = std::array::from_fn(|j| {
-                    let kind = ffi::lua_rawgeti(l, -1, (j + 1) as _);
-                    let value = if j == 10 && kind == ffi::LUA_TTABLE {
-                        for (k, component) in light.iter_mut().enumerate() {
-                            ffi::lua_rawgeti(l, -1, (k + 1) as _);
-                            *component = ffi::lua_tonumber(l, -1) as f32;
-                            ffi::lua_pop(l, 1);
-                        }
-                        0.
-                    } else {
-                        ffi::lua_tonumber(l, -1) as f32
-                    };
-                    if j == 3 && ffi::lua_isnil(l, -1) == 0 {
-                        color = Some(value as u32);
+                if kind == ffi::LUA_TTABLE {
+                    ffi::lua_rawgetfield(l, -1, c"row".as_ptr());
+                }
+                let id = ffi::lua_tointeger(l, -1) as usize;
+                let Some(mut draw) = submitted.get(id).copied() else {
+                    ffi::lua_error(l);
+                };
+                ffi::lua_pop(l, 1);
+                if kind == ffi::LUA_TNUMBER {
+                    if meshes.len() >= total {
+                        ffi::lua_error(l);
                     }
-                    if j == 4 && ffi::lua_isnil(l, -1) == 0 {
-                        seconds = Some(value);
-                    }
-                    if j == 5 {
-                        lit = ffi::lua_isnil(l, -1) == 0;
-                    }
-                    ffi::lua_pop(l, 1);
-                    value
-                });
-                let [
-                    x,
-                    y,
-                    z,
-                    _,
-                    _,
-                    rough,
-                    metal,
-                    spec,
-                    opacity,
-                    ao,
-                    glow,
-                    flags,
-                    base,
-                    orm,
-                    normal,
-                    clip,
-                    asset,
-                    basis @ ..,
-                ] = values;
-                let motion = if ffi::lua_rawgeti(l, -1, (View::MESH_FIELDS + 1) as _)
-                    == ffi::LUA_TBUFFER
-                {
+                    meshes.push(draw);
+                    continue;
+                }
+                if ffi::lua_rawgetfield(l, -1, c"pose".as_ptr()) == ffi::LUA_TBUFFER {
                     let mut bytes = 0;
                     let p = ffi::lua_tobuffer(l, -1, &mut bytes).cast::<[f32; 16]>();
                     let start = joints.len();
@@ -886,46 +924,17 @@ impl Vm {
                     for k in 0..count {
                         joints.push(p.add(k).read_unaligned());
                     }
-                    Motion::Joints {
+                    draw.motion = Motion::Joints {
                         start: start as _,
                         count: count as _,
-                    }
-                } else if let Some(t) = seconds {
-                    Motion::Clip(clip as u8, t)
-                } else {
-                    Motion::Rest
-                };
-                ffi::lua_pop(l, 1);
-                let mut source = [0; 4];
-                for (i, value) in source.iter_mut().enumerate() {
-                    let kind = ffi::lua_rawgeti(l, -1, (View::MESH_FIELDS + 2 + i) as _);
-                    *value = ffi::lua_tointeger(l, -1) as u16;
+                    };
+                    ffi::lua_rawgetfield(l, -2, c"flags".as_ptr());
+                    draw.surface.flags = ffi::lua_tointeger(l, -1) as u32;
                     ffi::lua_pop(l, 1);
-                    if kind == ffi::LUA_TNIL {
-                        break;
-                    }
                 }
-                let draw = super::MeshDraw {
-                    asset: asset as usize,
-                    basis,
-                    offset: [x, y, z],
-                    rgb: color,
-                    factors: None,
-                    motion,
-                    standard: lit.then_some([rough, metal, spec]),
-                    surface: ax_graphics::Surface {
-                        opacity,
-                        ao,
-                        glow,
-                        emissive: [light[0], light[1], light[2]],
-                        flags: flags as u32,
-                        maps: [base, orm, normal, light[3]].map(|id| id as u16),
-                        source,
-                        ..Default::default()
-                    },
-                };
+                ffi::lua_pop(l, 1);
                 let start = meshes.len();
-                match ffi::lua_rawgeti(l, -1, 0) {
+                match ffi::lua_rawgetfield(l, -1, c"parts".as_ptr()) {
                     ffi::LUA_TBUFFER => models::append(l, draw, &mut meshes, total),
                     ffi::LUA_TTABLE => {
                         let rest = &directory.as_ref().expect("prepared model").rest;
@@ -938,18 +947,18 @@ impl Vm {
                         if parts > total - meshes.len() {
                             ffi::lua_error(l);
                         }
-                        if ffi::lua_rawgeti(l, -2, -2) == ffi::LUA_TNUMBER {
+                        if ffi::lua_rawgetfield(l, -2, c"links".as_ptr()) == ffi::LUA_TNUMBER {
                             let offset = ffi::lua_tointeger(l, -1) as usize;
                             let table = directory.as_ref().expect("model table");
                             for part in table.linked_parts(offset, parts) {
-                                meshes.push(super::MeshDraw {
+                                meshes.push(MeshDraw {
                                     asset: draw.asset + part,
                                     ..draw
                                 });
                             }
                         } else {
                             for asset in draw.asset..draw.asset + parts {
-                                meshes.push(super::MeshDraw { asset, ..draw });
+                                meshes.push(MeshDraw { asset, ..draw });
                             }
                         }
                         ffi::lua_pop(l, 1);
@@ -958,7 +967,7 @@ impl Vm {
                 }
                 ffi::lua_pop(l, 1);
                 // Rigid ranges and skin placements now share the same primitive keys.
-                if ffi::lua_rawgeti(l, -1, -1) == ffi::LUA_TTABLE {
+                if ffi::lua_rawgetfield(l, -1, c"materials".as_ptr()) == ffi::LUA_TTABLE {
                     let offset = (ffi::lua_rawgeti(l, -1, 0) == ffi::LUA_TNUMBER)
                         .then(|| ffi::lua_tointeger(l, -1) as usize);
                     ffi::lua_pop(l, 1);
@@ -1004,7 +1013,9 @@ impl Vm {
                 rects.push(rect);
             }
         });
-        let (hud, canvas_start, uniform_canvas, mouse_mode) = self.hud.take();
+        // A failed callback may have recorded rows before it stopped.
+        self.paint.meshes.take();
+        let (hud, canvas_start, uniform_canvas, mouse_mode) = self.paint.hud.take();
         let layout = if tiled { grid } else { split };
         let painted = match painted {
             Ok(()) if !shared && !layout.fits(screen.size) => Err(Fault::TargetSize),
@@ -1151,6 +1162,57 @@ unsafe fn load(l: State, name: &CStr, bytes: &[u8], env: i32) {
         if ffi::luau_load(l, name.as_ptr(), bytes.as_ptr().cast(), bytes.len(), env) != 0 {
             ffi::lua_error(l);
         }
+    }
+}
+
+// The trusted wrapper passes one table. Walk it on the metered Luau
+// stack. Pending work is either a fresh table
+// or a parent table followed by its numeric raw-iteration cursor.
+unsafe extern "C-unwind" fn freeze_tree(l: State) -> i32 {
+    unsafe {
+        let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
+        while ffi::lua_gettop(l) > 0 {
+            let mut cursor = 0;
+            if ffi::lua_type(l, -1) == ffi::LUA_TNUMBER {
+                cursor = ffi::lua_tointeger(l, -1) as i32;
+                ffi::lua_pop(l, 1);
+            } else if ffi::lua_getreadonly(l, -1) != 0 {
+                ffi::lua_pop(l, 1);
+                continue;
+            } else {
+                // Mark before descending. A key or value can lead back here.
+                ffi::lua_setreadonly(l, -1, 1);
+            }
+            ffi::luaL_checkstack(l, 3, c"freezing game data".as_ptr());
+            loop {
+                // One unit per entry and one terminal step per new table.
+                if meter.charge(1).is_err() {
+                    ffi::lua_pushnil(l);
+                    ffi::lua_error(l);
+                }
+                cursor = ffi::lua_rawiter(l, -1, cursor);
+                if cursor < 0 {
+                    ffi::lua_pop(l, 1);
+                    break;
+                }
+                let key = ffi::lua_type(l, -2) == ffi::LUA_TTABLE;
+                let value = ffi::lua_type(l, -1) == ffi::LUA_TTABLE;
+                if !key && !value {
+                    ffi::lua_pop(l, 2);
+                    continue;
+                }
+                // Resume the parent after both child tables have been visited.
+                ffi::lua_pushinteger(l, cursor.into());
+                ffi::lua_insert(l, -3);
+                if !key {
+                    ffi::lua_remove(l, -2);
+                } else if !value {
+                    ffi::lua_pop(l, 1);
+                }
+                break;
+            }
+        }
+        0
     }
 }
 

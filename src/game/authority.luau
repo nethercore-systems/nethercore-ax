@@ -1,13 +1,3 @@
--- Mark before descending so shared or cyclic tables are frozen only once.
-local function freeze_tree(t)
-    if table.isfrozen(t) then return end
-    table.freeze(t)
-    for k, v in next, t do
-        if type(k) == "table" then freeze_tree(k) end
-        if type(v) == "table" then freeze_tree(v) end
-    end
-end
-
 local function integer(v, lo, hi)
     return type(v) == "number" and v >= lo and v <= hi and v == math.floor(v)
 end
@@ -192,7 +182,7 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, assets, assetCount, bank, tracks, skies, query, read_input, env, guestChunk)
+return function(ctx, records, assets, assetCount, bank, tracks, skies, query, read_input, freeze_tree, env, guestChunk)
     local defaultID, default = next(assets)
     default = default or {0, 0}
     local camera, lights
@@ -722,9 +712,8 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                 local matrices, joints = data.pose(data.nodes, world, slot, time, pose, meshes[0] + 1)
                 if not hidden then
                     ax.mesh(id, world, if strength then {glow=strength} else nil)
-                    meshes[#meshes][12] = flags
-                    meshes[#meshes][27] = matrices
-                    if edits then meshes[#meshes][-1] = edits end
+                    local entry = meshes[#meshes]
+                    entry.flags, entry.pose, entry.materials = flags, matrices, edits
                     meshes[-1] += data.nodes.count
                 end
                 for name, index in next, data.nodes.index do
@@ -734,8 +723,8 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             end
             local surface
             if not hidden and (edits or (strength and strength > 0)) then
-                record("mesh", meshes[0] + 1, nil, nil)
-                surface = {[9] = 1, [10] = 1, [11] = strength, [17] = assets[id][1], [-1] = edits}
+                local row = record("mesh", meshes[0] + 1, strength, nil, nil, nil, assets[id][1])
+                surface = {row = row, materials = edits}
             end
             return data.submit(meshes, world, clocks, overrides, surface, flags ~= 0, hidden)
         end,
@@ -746,7 +735,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             if named then
                 id, asset, world = x, assets[x], y
                 assert(asset and type(world) == "table" and #world == 12, "expected mesh ID and affine world")
-                x,y,z,rgb,clip,seconds,options = world[10],world[11],world[12],z,rgb,clip,seconds
+                rgb, clip, seconds, options = z, rgb, clip, seconds
             else
                 assert(assetCount <= 1, "specify a mesh ID")
             end
@@ -840,17 +829,16 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                 index = clip_slot(data, id, clip, 1) - 1
                 assert(position(seconds), "expected finite clip seconds")
             end
-            record("mesh", meshes[0] + 1, emission, world, rest or asset[4], source)
-            local entry = {x, y, z, rgb, seconds, roughness, metallic, specular,
-                opacity, ao, emission, surfaceFlags, baseMap, orm, normal, index, asset[1],
-                1,0,0,0,1,0,0,0,1}
-            if world then table.move(world, 1, 9, 18, entry) end
-            if edits then entry[-1] = edits end
-            -- Slot 27 holds an optional joint buffer on model submissions.
-            if source then table.move(source, 1, 4, 28, entry) end
-            meshes[#meshes + 1] = entry
-            if rest or asset[4] then entry[0] = rest or asset[4] end
-            if asset[0] then entry[-2] = asset[0] end
+            -- Capture the numeric fields once. Only models need extra
+            -- placement, material or joint data when the list expands.
+            local row = record("mesh", meshes[0] + 1, emission, world, rest or asset[4], source, asset[1],
+                x, y, z, rgb, seconds, roughness, metallic, specular, opacity, ao,
+                surfaceFlags, baseMap, orm, normal, index)
+            if data or asset[4] then
+                meshes[#meshes + 1] = {row = row, parts = rest or asset[4], links = asset[0], materials = edits}
+            else
+                meshes[#meshes + 1] = row
+            end
             if rest and rest.parents > (meshes.parents or 0) then meshes.parents = rest.parents end
             meshes[0] += if rest then rest.parts else asset[4] or 1
         end,

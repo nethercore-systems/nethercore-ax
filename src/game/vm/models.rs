@@ -348,7 +348,7 @@ pub(super) unsafe fn push(
     }
 }
 
-pub(super) unsafe fn read_transform<const N: usize>(l: State, index: i32) -> [f32; N] {
+pub(super) unsafe fn read_floats<const N: usize>(l: State, index: i32) -> [f32; N] {
     unsafe {
         std::array::from_fn(|i| {
             ffi::lua_rawgeti(l, index, (i + 1) as _);
@@ -417,7 +417,7 @@ unsafe fn animate(
 unsafe fn override_vector<const N: usize>(l: State, slot: i32) -> Option<[f32; N]> {
     unsafe {
         let present = ffi::lua_rawgeti(l, -1, slot.into()) != ffi::LUA_TNIL;
-        let value = present.then(|| read_transform(l, -1));
+        let value = present.then(|| read_floats(l, -1));
         ffi::lua_pop(l, 1);
         value
     }
@@ -452,7 +452,7 @@ unsafe fn component<const N: usize>(l: State, key: &std::ffi::CStr) -> [f32; N] 
         if ffi::lua_objlen(l, -1) != N {
             ffi::luaL_error(l, c"expected local XYZ or XYZW".as_ptr());
         }
-        let value = read_transform(l, -1);
+        let value = read_floats(l, -1);
         ffi::lua_pop(l, 1);
         value
     }
@@ -483,7 +483,7 @@ unsafe fn build_pose(l: State) -> Result<i32, &'static str> {
         let root = if sample {
             None
         } else {
-            let world = read_transform(l, 2);
+            let world = read_floats(l, 2);
             if !scene::valid_world(&world) {
                 return Err("invalid or singular model transform");
             }
@@ -681,7 +681,7 @@ unsafe fn expand(l: State) -> Result<(), &'static str> {
         let rest = ffi::lua_tolightuserdata(l, ffi::lua_upvalueindex(3)).cast::<Rest>();
         let node_count = ffi::lua_tointeger(l, ffi::lua_upvalueindex(4)) as usize;
         let rest = std::slice::from_raw_parts(rest, node_count);
-        let world = read_transform(l, 2);
+        let world = read_floats(l, 2);
         if !scene::valid_world(&world) {
             return Err("invalid or singular model transform");
         }
@@ -786,7 +786,7 @@ unsafe fn expand(l: State) -> Result<(), &'static str> {
             }
             ffi::lua_pushvalue(l, 6);
             if ffi::lua_isnil(l, 5) == 0 {
-                ffi::lua_rawseti(l, 5, 0);
+                ffi::lua_rawsetfield(l, 5, c"parts".as_ptr());
                 ffi::lua_pushvalue(l, 5);
             }
             ffi::lua_rawseti(l, 1, (ffi::lua_objlen(l, 1) + 1) as _);

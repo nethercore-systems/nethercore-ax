@@ -147,9 +147,8 @@ unsafe fn clip(l: State, at: i32) -> [i32; 4] {
     }
 }
 
-pub(super) unsafe fn record(l: State, meter: &Meter, kind: &'static str) -> i32 {
+pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static str) -> i32 {
     unsafe {
-        let list = &*ffi::lua_tolightuserdata(l, ffi::lua_upvalueindex(1)).cast::<List>();
         if kind == "project" {
             return project(l, list, meter);
         }

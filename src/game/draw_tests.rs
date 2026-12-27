@@ -406,12 +406,15 @@ fn standard_material_copies_and_rejects_overrides() {
 fn draw_effects_are_discarded_even_on_error() {
     let probe = r#"
         local nested = {value=7}
-        local sample = {a=nested, b=nested}
+        local key, keyed = {{value=11}}, {value=13}
+        key[2]=key[1]
+        local sample = {a=nested, b=nested, [key]=keyed}
         sample.self = sample
         local hidden, retained, n = {{value=9}}, nil, 0
         local function clean()
             assert(ax.view()==nil and ax.session().viewer==nil and retained==nil)
             assert(hidden[1].value==9 and nested.value==7)
+            assert(key[3]==nil and key[1]==key[2] and key[1].value==11 and keyed.value==13)
         end
         clean()
         return {sample=sample,
@@ -419,6 +422,10 @@ fn draw_effects_are_discarded_even_on_error() {
             update=function(...)
                 clean(); assert(select('#',...)==0 and n==1)
                 nested.value+=1
+                key[3]=0
+                key[1].value+=1
+                keyed.value+=1
+                assert(key[3]==0 and key[1].value==12 and keyed.value==14)
                 ax.finish_match({scores={nested.value, ax.random_u16()}})
             end,
             draw=function(...)
@@ -452,6 +459,9 @@ fn draw_effects_are_discarded_even_on_error() {
     for bad in [
         "",
         "nested.value=8",
+        "key[3]=0",
+        "key[1].value=8",
+        "keyed.value=8",
         "local alias=v.sample.self.b; alias.value=8",
         "v.sample.a={}",
         "v.slot=1",
