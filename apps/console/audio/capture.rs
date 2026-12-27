@@ -67,16 +67,26 @@ pub struct Capture<'a> {
 }
 
 impl<'a> Capture<'a> {
-    pub fn new(plan: Plan, budgets: &'a Budgets, limits: &mut Value) -> Result<Self> {
-        // Tracker startup scratch has been released. The mixer and any
-        // other reservations in this run are already accounted for.
-        let available = budgets.remaining(Pool::Temporary);
+    pub fn new(
+        plan: Plan,
+        budgets: &'a Budgets,
+        picture: usize,
+        limits: &mut Value,
+    ) -> Result<Self> {
+        // Previously drawn pictures already hold their actual bytes. Each new
+        // one needs recording scratch, then keeps only its own payload.
+        let available = budgets.remaining(Pool::Temporary).saturating_sub(picture);
         let ticks = available.saturating_sub(FIXED_BYTES) / PCM_BYTES_PER_TICK;
         limits["available_bytes"] = json!(available);
         limits["max_capture_ticks"] = json!(ticks);
         limits["bytes_per_tick"] = json!(PCM_BYTES_PER_TICK);
         let bytes = plan.bytes();
-        let work = budgets.reserve(Pool::Temporary, bytes).map_err(|_| {
+        let mut work = budgets.reserve(Pool::Temporary, bytes + picture).map_err(|_| {
+            let alongside = if picture == 0 {
+                String::new()
+            } else {
+                format!(" and allowing {picture} bytes to record the next picture")
+            };
             let advice = if ticks == 0 {
                 format!("One tick needs {} bytes. Omit other captures or run without --audio.", FIXED_BYTES + PCM_BYTES_PER_TICK)
             } else {
@@ -84,9 +94,10 @@ impl<'a> Capture<'a> {
                 format!("Use --audio {}..{end} for {ticks} ticks, or shorten the plan and adjust its checks.", end - ticks)
             };
             Failure::host("audio_memory", "audio").detail(format!(
-                "Audio capture needs {bytes} temporary bytes. {available} remain after mixer setup. {advice}"
+                "Audio capture needs {bytes} temporary bytes. {available} remain after mixer setup{alongside}. {advice}"
             ))
         })?;
+        work.shrink_to(bytes);
         Ok(Self {
             pcm: Vec::with_capacity(plan.frames().len()),
             plan,
@@ -285,30 +296,38 @@ impl<'a> Capture<'a> {
 #[test]
 fn suggested_interval_fits_the_remaining_bytes() {
     let room = FIXED_BYTES + 3 * PCM_BYTES_PER_TICK - 1;
-    let budgets = Budgets::new(room + 100);
-    let _other = budgets.reserve(Pool::Temporary, 100).unwrap();
-    let plan = |start| Plan {
-        start,
-        end: 900,
-        ..Default::default()
-    };
-    let mut limits = json!({});
-    let error = Capture::new(plan(897), &budgets, &mut limits)
-        .err()
-        .unwrap();
-    assert_eq!(error.reason, "audio_memory");
-    assert_eq!(limits["available_bytes"], room);
-    assert_eq!(limits["max_capture_ticks"], 2);
-    assert!(error.detail.unwrap().contains("--audio 898..900"));
+    for picture in [0, ax_core::game::View::RECORDING_BYTES] {
+        let budgets = Budgets::new(room + 100 + picture);
+        let _other = budgets.reserve(Pool::Temporary, 100).unwrap();
+        let plan = |start| Plan {
+            start,
+            end: 900,
+            ..Default::default()
+        };
+        let mut limits = json!({});
+        let error = Capture::new(plan(897), &budgets, picture, &mut limits)
+            .err()
+            .unwrap();
+        assert_eq!(error.reason, "audio_memory");
+        assert_eq!(limits["available_bytes"], room);
+        assert_eq!(limits["max_capture_ticks"], 2);
+        let detail = error.detail.unwrap();
+        assert!(detail.contains("--audio 898..900"));
+        assert_eq!(detail.contains("picture"), picture > 0);
 
-    let take = Capture::new(plan(898), &budgets, &mut limits).unwrap();
-    let error = Capture::new(plan(899), &budgets, &mut limits)
-        .err()
-        .unwrap();
-    assert_eq!(limits["max_capture_ticks"], 0);
-    assert!(error.detail.unwrap().contains("One tick needs"));
-    drop(take);
-    assert_eq!(budgets.remaining(Pool::Temporary), room);
+        let take = Capture::new(plan(898), &budgets, picture, &mut limits).unwrap();
+        assert_eq!(
+            budgets.remaining(Pool::Temporary),
+            picture + PCM_BYTES_PER_TICK - 1
+        );
+        let error = Capture::new(plan(899), &budgets, picture, &mut limits)
+            .err()
+            .unwrap();
+        assert_eq!(limits["max_capture_ticks"], 0);
+        assert!(error.detail.unwrap().contains("One tick needs"));
+        drop(take);
+        assert_eq!(budgets.remaining(Pool::Temporary), room + picture);
+    }
 }
 
 #[test]
@@ -321,6 +340,7 @@ fn float_faults_are_located_before_pcm_clamping() {
             ..Default::default()
         },
         &budgets,
+        0,
         &mut json!({}),
     )
     .unwrap();

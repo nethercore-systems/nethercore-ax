@@ -103,6 +103,9 @@ impl<'a> Output<'a> {
         self.capture = Some(capture::Capture::new(
             plan,
             self.budgets,
+            run.pictures
+                .as_ref()
+                .map_or(0, |p| p.next_recording_bytes()),
             &mut run.limits["audio"],
         )?);
         Ok(())

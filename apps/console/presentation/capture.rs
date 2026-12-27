@@ -89,6 +89,14 @@ impl<'a> Capture<'a> {
         Ok(())
     }
 
+    pub(crate) fn next_recording_bytes(&self) -> usize {
+        if self.frames.len() < self.ticks.len() {
+            ax_core::game::View::RECORDING_BYTES
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn drain(
         &mut self,
         game: &mut Game,
@@ -104,7 +112,17 @@ impl<'a> Capture<'a> {
             let screen = Screen::new(self.request.size);
             let (views, charge) = saved
                 .record(game, tick, &[self.slot], screen, self.budgets)
-                .map_err(|e| e.at(tick))?;
+                .map_err(|error| {
+                    let error = error.at(tick);
+                    if error.reason == "recording_memory" {
+                        error.detail(
+                            "Recording the next picture needs more temporary memory. Request fewer pictures, split the run, or shorten any simultaneous --audio capture."
+                                .into(),
+                        )
+                    } else {
+                        error
+                    }
+                })?;
             self.frames.push(Recording {
                 screen,
                 charge: Some(charge),
