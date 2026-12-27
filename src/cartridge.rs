@@ -3,6 +3,7 @@
 pub mod budget;
 mod codec;
 pub mod export;
+pub(crate) mod font;
 mod mesh;
 pub(crate) mod model;
 pub mod opus;

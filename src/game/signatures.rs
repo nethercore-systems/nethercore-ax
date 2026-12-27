@@ -179,12 +179,18 @@ pub(super) const GAME: &[Call] = &[
         help: "Draw an atlas region with linear RGBA tint. Clip edges are left, top, right, bottom. `ax.sprite(1, 0, 0, 8, 8, 4, 4, 16, 16, 0xffffffff)`",
     },
     Call {
+        path: "ax.text_size",
+        phase: DRAW,
+        forms: &["(font: number, text: string) -> (number, number)"],
+        help: "Return the longest line advance and total line height. `local w, h = ax.text_size(2, \"Ready\")`",
+    },
+    Call {
         path: "ax.text",
         phase: DRAW,
         forms: &[
-            "(font: number, text: string, x: number, y: number, rgba: number, clip: {number}?) -> ()",
+            "(font: number, text: string, x: number, y: number, rgba: number, clip: {number}?, align: (\"left\" | \"center\" | \"right\")?) -> ()",
         ],
-        help: "Draw text with linear RGBA tint and optional clip edges. `ax.text(2, \"Ready\", 6, 4, 0xffffffff)`",
+        help: "Draw bitmap text with linear RGBA tint. Align each line at x. `ax.text(2, \"Ready\", 6, 4, 0xffffffff)`",
     },
     Call {
         path: "ax.camera",

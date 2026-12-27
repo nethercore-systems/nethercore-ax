@@ -111,9 +111,48 @@ Lay out against `w` and `h` in logical units. The fitted rectangle begins at `c.
 
 By default each view fits separately. With `ax.canvas(w, h, "uniform")`, use the same logical size in each view to get the same scale across this screen. AX fits to the smallest local cell and centers the result in each actual view. For example, four 240×240 canvases in a 1920×1439 grid all use 2× instead of the bottom pair jumping to 3×. At 1920×1440 all four use 3×. Fractional fit also uses the common size. Camera aspect, local seats and remote screens stay independent.
 
-Use `ax.sprite(id, sx, sy, sw, sh, x, y, w, h, rgba[, clip])` and `ax.text(font, string, x, y, rgba[, clip])` with a packed `0xRRGGBBAA` tint. Red, green and blue are **linear** multipliers on the decoded sprite or glyph. Alpha is straight opacity. Each byte runs from 0 to 255. Use `0xffffffff` to keep the source colors and opacity. On opaque white, `0xff766aff` gives about [255, 181, 173, 255] in an sRGB capture. See [check a HUD color](console.md#check-a-hud-color). The CPU rectangle recorder `ax.rect` takes opaque RGB24.
+Use `ax.sprite(id, sx, sy, sw, sh, x, y, w, h, rgba[, clip])` and `ax.text(font, string, x, y, rgba[, clip, align])` with a packed `0xRRGGBBAA` tint. Red, green and blue are **linear** multipliers on the decoded sprite or glyph. Alpha is straight opacity. Each byte runs from 0 to 255. Use `0xffffffff` to keep the source colors and opacity. On opaque white, `0xff766aff` gives about [255, 181, 173, 255] in an sRGB capture. See [check a HUD color](console.md#check-a-hud-color). The CPU rectangle recorder `ax.rect` takes opaque RGB24.
 
 Round projected positions after converting to canvas coordinates. Sprite and text positions and clip edges must be signed 32-bit integers. Sprite source coordinates must be nonnegative integers. Source and destination widths and heights must be positive integers.
+
+### Draw a bitmap font or inline icons
+
+Use a sprite atlas for letters, score digits or icons. The same sheet can supply sprites and several fonts. Try `ax-devkit copy riders race`. The copy already declares atlas 17. Append this to `race/ax.toml`.
+
+```toml
+[fonts.3]
+atlas = 17
+line_height = 11
+baseline = 7
+
+[fonts.3.glyphs]
+" " = [3]
+"◀" = [9, 0, 0, 8, 8, -1, -7]
+"▶" = [11, 8, 0, 8, 8, 2, -5]
+"?" = [8, 8, 0, 8, 8]
+```
+
+After `ax.canvas` in `race/main.luau`, draw the riders in race order. Run `ax-devkit test race --capture` to check the race and its replay.
+
+```luau
+local order = if s.steps[2] > s.steps[1] then "▶ ◀ " else "◀ ▶ "
+local _w, h = ax.text_size(3, order)  -- 26, 11 including the trailing space
+ax.text(3, order, 80, 45, 0xffffffff, {68, 45, 87, 45+h}, "center")
+```
+
+Choose a decimal font ID from 3 up. Map each Unicode character to one of these integer arrays.
+
+| Entry | Meaning |
+| --- | --- |
+| `[advance]` | Move the pen without painting, as for a space. |
+| `[advance, x, y, width, height]` | Copy the atlas rectangle with its bottom on the baseline. |
+| `[advance, x, y, width, height, dx, dy]` | Place its top left at the pen plus `dx` and the baseline plus `dy`. Positive y goes down. |
+
+Atlas coordinates start at zero. Give each font a visible `?` rectangle for missing characters. Advances are nonnegative. Rectangle dimensions and line height must be positive. Measure the baseline down from the top of each line, from zero through the line height. A glyph can overhang its advance.
+
+Both calls run in `draw`. Use `\n` for a new line. The default `"left"` starts each line at x. `"center"` subtracts half the line advance rounded down and `"right"` subtracts the full advance. Pass `nil` for the clip to use alignment alone. Clipping trims the painted pixels and leaves spacing intact.
+
+`ax.text_size` returns the widest line advance and the total height of all lines. An empty string measures 0 × 0. Built-in fonts 1 and 2 advance eight units with line heights 10 and 8 respectively. Each call costs four draw units per Unicode scalar, including spaces and line breaks. These bitmaps follow character order without automatic wrapping, shaping or system fonts.
 
 ### Follow a world point with a label
 

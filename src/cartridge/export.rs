@@ -3,7 +3,7 @@ use super::{
     IdError, Layout, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES,
     MAX_PACKAGED_BYTES,
     budget::{Budgets, Pool, RESIDENT_BYTES},
-    check_id, check_packaged_size, codec, mesh, model,
+    check_id, check_packaged_size, codec, font, mesh, model,
     reader::check_text,
     scene, skin, valid_counts, valid_id, valid_sizes,
 };
@@ -171,6 +171,8 @@ pub struct Report {
     pub atlas_bytes: usize,
     pub atlas_stored: usize,
     pub atlas_pixels: usize,
+    pub font_bytes: usize,
+    pub font_stored: usize,
     pub skies: SkyReport,
     pub scene_bytes: usize,
     pub scene_stored: usize,
@@ -246,6 +248,7 @@ impl Report {
             + self.manifest_bytes
             + self.scene_bytes
             + self.atlas_bytes
+            + self.font_bytes
             + self.skies.directory
             + self.skies.pixels
             + self.trackers.resident
@@ -307,6 +310,13 @@ impl Report {
                 f,
                 "scene ax.toml compiled={0} stored={1} resident={0}",
                 self.scene_bytes, self.scene_stored
+            )?;
+        }
+        if self.font_bytes != 0 {
+            writeln!(
+                f,
+                "fonts stored={} resident={}",
+                self.font_stored, self.font_bytes
             )?;
         }
         if self.atlas_bytes != 0 {
@@ -398,7 +408,9 @@ impl Report {
             - self.scene_stored
             + self.scene_bytes
             - self.atlas_stored
-            + self.atlas_bytes;
+            + self.atlas_bytes
+            - self.font_stored
+            + self.font_bytes;
         for m in &self.meshes {
             packed = packed - m.stored + m.packed;
         }
@@ -437,6 +449,7 @@ impl Report {
                 - self.compressed_bytes
                 - self.scene_stored
                 - self.atlas_stored
+                - self.font_stored
                 - self.skies.stored
                 - self.model_stored
                 - mesh_bytes,
@@ -460,7 +473,8 @@ impl Report {
             .max(self.compressed_bytes)
             .max(mesh_bytes)
             .max(self.skies.stored)
-            .max(self.atlas_stored);
+            .max(self.atlas_stored)
+            .max(self.font_stored);
         if size > MAX_PACKAGED_BYTES && self.model_stored == largest {
             write!(
                 f,
@@ -475,6 +489,8 @@ impl Report {
                 "\nax.toml [skies.{}]: reduce face dimensions of the largest compiled sky or remove unused skies",
                 sky.id
             )?;
+        } else if size > MAX_PACKAGED_BYTES && self.font_stored == largest {
+            write!(f, "\nax.toml [fonts]: remove unused glyphs or faces")?;
         } else if size > MAX_PACKAGED_BYTES && self.atlas_stored == largest {
             write!(
                 f,
@@ -813,15 +829,23 @@ fn limited_input(project: &Path, name: &str, limit: usize) -> Result<String, Dia
     utf8(name, bytes)
 }
 
+#[derive(PartialEq)]
+struct Sheet {
+    id: u32,
+    name: String,
+    // Smallest sheet containing all declared glyphs, across every face.
+    extent: [u32; 2],
+}
+
 fn pack_atlases(
     project: &Path,
-    inputs: &[(u32, String)],
+    inputs: &[Sheet],
     limit: usize,
     mut output: Option<(&mut Vec<u8>, &mut Vec<AtlasCost>)>,
 ) -> Result<usize, Diagnostic> {
     let mut total = 0;
     let memory = workspace();
-    for (id, name) in inputs {
+    for Sheet { id, name, extent } in inputs {
         let bytes = artwork_file(project, name, "atlas", limit)?;
         let mut grid = None;
         let workspace = memory.saturating_sub(total);
@@ -833,6 +857,15 @@ fn pack_atlases(
         )
         .map_err(|e| format!("{name}: {e}"))?;
         let [w, h] = grid.unwrap();
+        if extent[0] > w || extent[1] > h {
+            return Err(Diagnostic::new(
+                "fonts",
+                format!(
+                    "ax.toml [fonts] uses pixels outside atlas {id} ({name}, {w}x{h}). Glyphs need at least {}x{}.",
+                    extent[0], extent[1]
+                ),
+            ));
+        }
         let compiled = pixels.as_flattened().len();
         let cost = AtlasCost {
             id: *id,
@@ -924,6 +957,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         trackers,
         streams,
         atlases,
+        fonts,
         skies,
         mesh,
         scene,
@@ -980,7 +1014,9 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     }
 
     let mut bytes = codec::MAGIC.to_vec();
-    let envelope: u16 = if !environments.is_empty() {
+    let envelope: u16 = if !fonts.is_empty() {
+        12
+    } else if !environments.is_empty() {
         11
     } else if !effects.is_empty() {
         10
@@ -1010,6 +1046,11 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     bytes.extend(expanded);
     bytes.extend_from_slice(&compressed);
 
+    let font_stored = if envelope >= 12 {
+        codec::section(&mut bytes, &fonts)?
+    } else {
+        0
+    };
     if envelope >= 11 {
         bytes.extend(word(environments.len())?);
         bytes.extend(environments);
@@ -1059,6 +1100,8 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         skies,
         atlas_bytes,
         atlas_stored,
+        font_stored,
+        font_bytes: fonts.len(),
         scene_stored,
         primitive_count,
         model_bytes,
@@ -1300,7 +1343,8 @@ struct Prepared {
 struct Declarations {
     preview: Context,
     skies: skies::Inputs,
-    atlases: Vec<(u32, String)>,
+    atlases: Vec<Sheet>,
+    fonts: Vec<u8>,
     trackers: trackers::Inputs,
     streams: streams::Inputs,
     actions: Option<ActionSchema>,
@@ -1386,6 +1430,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 | "meshes"
                 | "models"
                 | "atlases"
+                | "fonts"
                 | "skies"
                 | "mesh_source"
                 | "trackers"
@@ -1526,10 +1571,30 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                     ),
                 ));
             }
-            atlases.push((id, name.to_owned()));
+            atlases.push(Sheet {
+                id,
+                name: name.to_owned(),
+                extent: [0; 2],
+            });
         }
-        atlases.sort_unstable_by_key(|a| a.0);
+        atlases.sort_unstable_by_key(|a| a.id);
     }
+    let fonts = if let Some(input) = root.get("fonts") {
+        let bytes = font::encode(input).map_err(|e| field("fonts", &e))?;
+        font::check(&bytes, |id, size| {
+            let Ok(i) = atlases.binary_search_by_key(&id, |a| a.id) else {
+                return false;
+            };
+            for (extent, needed) in atlases[i].extent.iter_mut().zip(size) {
+                *extent = (*extent).max(needed);
+            }
+            true
+        })
+        .map_err(|e| field("fonts", e))?;
+        bytes
+    } else {
+        Vec::new()
+    };
     let ids: Vec<_> = mesh.iter().map(|m| m.id.as_str()).collect();
     let (scene, fields) = match root.get("scene") {
         Some(item) => scene::encode(item, &ids).map_err(|mut e| {
@@ -1826,6 +1891,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         preview: preview.expect("every validated mode has a layout"),
         skies,
         atlases,
+        fonts,
         actions,
         titled: title.is_some(),
         defaults: !defaults.is_empty(),

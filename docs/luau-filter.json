@@ -75,6 +75,7 @@
       "ax.sprite",
       "ax.stop_music",
       "ax.text",
+      "ax.text_size",
       "ax.view",
       "bit32",
       "bit32.arshift",
@@ -148,7 +149,7 @@
       "error"
     ]
   },
-  "membership_sha256": "805e25e0de2ecda78349e05850519f7286c5d352c3b7b7b3409e7ae529d858ec",
+  "membership_sha256": "5f6900c95752c14394cbc87b3466a5d691797e6dc130ab46ef1d53255427149b",
   "packages": {
     "libm": {
       "checksum": "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981",

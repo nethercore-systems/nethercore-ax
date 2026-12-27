@@ -99,6 +99,7 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `ax.sprite` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
 `ax.stop_music` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
 `ax.text` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
+`ax.text_size` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
 `ax.view` | AX | Yes 18 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
 `bit32` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `bit32.arshift` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4

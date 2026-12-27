@@ -1,21 +1,30 @@
 //! The private paint callback writes final canvas commands directly. The
 //! stable List outlives every draw and VM image. No Game value can name it.
 use super::{DrawCall, Meter, State, View, Viewports, charge_draw, ffi};
+use crate::cartridge::{AssetBytes, font::Face};
 use crate::game::MouseMode;
 use ax_graphics::canvas::{Canvas, Image, LABEL_FONT, Quad, Scale};
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 #[derive(Default)]
 pub(super) struct List {
     quads: RefCell<Vec<Quad>>,
     canvas: Cell<(u32, bool)>,
     mouse: Cell<Option<MouseMode>>,
-    pub(super) labels: Option<std::rc::Rc<dyn crate::game::BindingLabels>>,
+    pub(super) labels: Option<Rc<dyn crate::game::BindingLabels>>,
+    fonts: Option<Rc<AssetBytes>>,
     projection: Cell<Option<Projection>>,
     points: Cell<u32>,
 }
 
 impl List {
+    pub(super) fn new(fonts: Option<Rc<AssetBytes>>) -> Self {
+        Self {
+            fonts,
+            ..Self::default()
+        }
+    }
     pub fn usage(&self) -> (usize, usize) {
         let list = self.quads.borrow();
         (list.len(), list.capacity())
@@ -147,6 +156,30 @@ unsafe fn clip(l: State, at: i32) -> [i32; 4] {
     }
 }
 
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+impl Align {
+    unsafe fn read(l: State, at: i32) -> Self {
+        unsafe {
+            if ffi::lua_isnoneornil(l, at) != 0 {
+                return Self::Left;
+            }
+            let mut len = 0;
+            let p = ffi::luaL_checklstring(l, at, &mut len);
+            match std::slice::from_raw_parts(p.cast::<u8>(), len) {
+                b"left" => Self::Left,
+                b"center" => Self::Center,
+                b"right" => Self::Right,
+                _ => ffi::luaL_error(l, c"expected left, center or right".as_ptr()),
+            }
+        }
+    }
+}
+
 pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static str) -> i32 {
     unsafe {
         if kind == "project" {
@@ -196,9 +229,11 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
         } else {
             DrawCall::Text
         };
-        let mut push = |quad| {
+        let mut emit = |quad: Option<Quad>| {
+            // Inkless glyphs and measured text still consume scan work.
+            charge_draw(l, meter, call, (count + 1) as _, View::HUD_QUAD as u32);
+            let Some(quad) = quad else { return };
             count += 1;
-            charge_draw(l, meter, call, count as _, View::HUD_QUAD as u32);
             // No fallible VM calls while borrowing the host list. Capacity
             // counts against this view just like the mesh and rectangle lists.
             list.quads.borrow_mut().push(quad);
@@ -214,19 +249,32 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
                 extent(5) as u32,
                 extent(6) as u32,
             ];
-            push(Quad {
+            emit(Some(Quad {
                 image: Image::Sprite(id, src),
                 dst: [coordinate(7), coordinate(8), extent(9), extent(10)],
                 rgba: word(11),
                 clip: clip(l, 12),
-            });
+            }));
         } else {
             ffi::luaL_checktype(l, 3, ffi::LUA_TSTRING);
-            let x = coordinate(4);
-            let y = coordinate(5);
-            let rgba = word(6);
-            let clip = clip(l, 7);
+            let measure = kind == "text_size";
+            let (x, y, rgba, clip, align) = if measure {
+                (0, 0, 0, [0; 4], Align::Left)
+            } else {
+                (
+                    coordinate(4),
+                    coordinate(5),
+                    word(6),
+                    clip(l, 7),
+                    Align::read(l, 8),
+                )
+            };
+            let face = list
+                .fonts
+                .as_ref()
+                .and_then(|fonts| Face::find(fonts.data(), id));
             let (w, h) = if id == LABEL_FONT { (8, 8) } else { (6, 10) };
+            let height = i64::from(face.as_ref().map_or(h, |f| f.height));
             let mut len = 0;
             let p = ffi::lua_tolstring(l, 3, &mut len);
             // Four bytes per scalar bounds the scan even on a huge string.
@@ -236,19 +284,78 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
             let valid = std::str::from_utf8(bytes);
             let text =
                 valid.unwrap_or_else(|e| std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap());
-            for (i, ch) in text.chars().enumerate() {
-                let Some(x) = x.checked_add(i as i32 * 8) else {
-                    ffi::luaL_error(l, c"text exceeds coordinate range".as_ptr());
+            let mut widest = 0;
+            let mut lines = 0;
+            // The bounded scalar count times any i32 advance or offset fits i64.
+            for line in text.split('\n') {
+                if lines != 0 {
+                    emit(None);
+                }
+                let top = i64::from(y) + lines * height;
+                lines += 1;
+                let advance = |ch| face.as_ref().map_or(8, |f| i64::from(f.glyph(ch).advance));
+                if measure {
+                    let width: i64 = line
+                        .chars()
+                        .map(|ch| {
+                            emit(None);
+                            advance(ch)
+                        })
+                        .sum();
+                    widest = widest.max(width);
+                    continue;
+                }
+                let mut pen = i64::from(x)
+                    - match align {
+                        Align::Left => 0,
+                        Align::Center => line.chars().map(advance).sum::<i64>() / 2,
+                        Align::Right => line.chars().map(advance).sum(),
+                    };
+                let coord = |v| {
+                    i32::try_from(v).unwrap_or_else(|_| {
+                        ffi::luaL_error(l, c"text exceeds coordinate range".as_ptr())
+                    })
                 };
-                push(Quad {
-                    image: Image::Glyph(id, ch as u32),
-                    dst: [x, y, w, h],
-                    rgba,
-                    clip,
-                });
+                for ch in line.chars() {
+                    if let Some(face) = &face {
+                        let glyph = face.glyph(ch);
+                        emit((glyph.src[2] != 0).then(|| Quad {
+                            image: Image::Sprite(face.atlas, glyph.src),
+                            dst: [
+                                coord(pen + i64::from(glyph.offset[0])),
+                                coord(top + i64::from(face.baseline) + i64::from(glyph.offset[1])),
+                                glyph.src[2] as i32,
+                                glyph.src[3] as i32,
+                            ],
+                            rgba,
+                            clip,
+                        }));
+                        pen += i64::from(glyph.advance);
+                    } else {
+                        emit(Some(Quad {
+                            image: Image::Glyph(id, ch as u32),
+                            dst: [coord(pen), coord(top), w, h],
+                            rgba,
+                            clip,
+                        }));
+                        pen += 8;
+                    }
+                }
             }
             if valid.is_err() {
                 ffi::luaL_error(l, c"invalid UTF-8 code".as_ptr());
+            }
+            if measure {
+                ffi::lua_pushnumber(l, widest as f64);
+                ffi::lua_pushnumber(
+                    l,
+                    if text.is_empty() {
+                        0.
+                    } else {
+                        (height * lines) as f64
+                    },
+                );
+                return 2;
             }
         }
         ffi::lua_pushinteger(l, count as _);

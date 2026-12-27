@@ -186,6 +186,10 @@ pub fn inspect_mesh(
             "resident":rom.sky_directory.len()+rom.sky_pixels.len(),
             "planned_gpu":rom.sky_pixels.len(),"assets":assets});
     }
+    if let Some(fonts) = &rom.fonts {
+        report["font_block"] =
+            json!({"stored":rom.font_stored,"decoded":fonts.bytes.len(),"compression":"zstd"});
+    }
     if !rom.atlases.is_empty() {
         report["atlas_block"] =
             json!({"stored":rom.atlas_stored, "decoded":rom.atlases.len(), "compression":"zstd"});

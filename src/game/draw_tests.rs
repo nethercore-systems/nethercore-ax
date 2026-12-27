@@ -498,6 +498,8 @@ fn draw_effects_are_discarded_even_on_error() {
         r"ax.text(2,'A\255',0,0,0)",
         "ax.text(1,'8',0,0,0,{1,2,3,0/0})",
         "ax.text(2,'AB',2147483647,0,0)",
+        "ax.text(1,'1',0,0,0,nil,'middle')",
+        r"ax.text_size(2,'A\255')",
         "for i=1,32 do ax.rect(i,0,1,1,1) end",
         "while true do end",
         "local s='x'; for i=1,24 do s=s..s end",

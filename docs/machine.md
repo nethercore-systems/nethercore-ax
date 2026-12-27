@@ -102,7 +102,7 @@ Use the [VM snapshot matrix](https://github.com/nethercore-systems/nethercore-ax
 
 The early headless duel supplies the workload for this gate; it does not depend on the later playable arena. Repeat qualification with both cartridges on the proposed hardware floor at M8. Asset/GPU budgets remain estimates until decode and rendering measurements exist.
 
-[ADR 0016](adr/0016-text-layout.md) separates bitmap HUD text from scalable labels. Measure and draw from one layout; Editor text entry is not Game input.
+[ADR 0016](adr/0016-text-layout.md) separates bitmap HUD text from scalable labels. [`ax.text_size` and `ax.text`](luau-reference.md#draw-a-bitmap-font-or-inline-icons) share advances, line breaks and fallback glyphs across built-in and authored bitmap fonts. Editor text entry stays separate from Game input.
 
 A match has up to 16 seats. [Each Console](https://github.com/nethercore-systems/nethercore-ax/issues/872#issuecomment-8084812149) supports four gamepads and an optional fifth player on keyboard and mouse if the game allows it. Qualify four-way split play. Additional views in explicit diagnostic previews do not grant additional devices.
 

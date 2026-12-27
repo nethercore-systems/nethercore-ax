@@ -940,6 +940,7 @@ impl Buffer {
             || candidate.mesh != base.mesh
             || candidate.skies != base.skies
             || candidate.atlases != base.atlases
+            || candidate.fonts != base.fonts
             || candidate.trackers != base.trackers
             || candidate.streams != base.streams
             || candidate.actions != base.actions

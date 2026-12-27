@@ -539,9 +539,13 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             assert(hud, "HUD requires draw")
             hud = record("sprite", id, sx, sy, sw, sh, x, y, w, h, rgba, clip)
         end,
-        text = function(font, s, x, y, rgba, clip)
+        text = function(font, s, x, y, rgba, clip, align)
             assert(hud and type(s) == "string", "text requires draw and a string")
-            if #s > 0 then hud = record("text", font, s, x, y, rgba, clip) end
+            if #s > 0 then hud = record("text", font, s, x, y, rgba, clip, align) end
+        end,
+        text_size = function(font, s)
+            assert(hud and type(s) == "string", "text_size requires draw and a string")
+            return record("text_size", font, s)
         end,
         light = function(kind, options)
             assert(meshes, "light requires draw")

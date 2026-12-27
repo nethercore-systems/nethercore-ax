@@ -240,6 +240,103 @@ fn records_survive_failed_alias_writes_and_input_correction() -> Result<(), Stri
 }
 
 #[test]
+fn bitmap_fonts_share_the_uploaded_atlas_and_survive_rom_release() {
+    #[path = "support/frame.rs"]
+    mod frame;
+    use ax_core::cartridge::{
+        budget::{Budgets, CartridgeSlot, Pool},
+        export,
+    };
+    use ax_graphics::canvas::Image;
+    use std::fs;
+
+    let ctx = context(7);
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::copy("examples/pickup/riders.png", dir.join("hud.png")).unwrap();
+    let config = r#"
+contract = 1
+entry = "main.luau"
+[modes]
+race = [[2]]
+[atlases]
+17 = "hud.png"
+[fonts.9]
+atlas = 17
+line_height = 8
+baseline = 8
+glyphs = { "?" = [8, 0, 0, 8, 8] }
+[fonts.3]
+atlas = 17
+line_height = 10
+baseline = 7
+[fonts.3.glyphs]
+"A" = [6, 0, 0, 4, 5, -1, -5]
+"?" = [8, 8, 0, 8, 8]
+" " = [3]
+"#;
+    fs::write(
+        dir.join("main.luau"),
+        r#"
+local function noop() end
+return { init=noop, update=noop, draw=function()
+    local s = "A ♥ \n?"
+    local w,h=ax.text_size(3,s)
+    assert(w==20 and h==20)
+    ax.text(3,s,50,20,0xffffffff,nil,"center")
+    ax.text(9,"?",13,20,0xff00ffff,{5,20,11,30},"right")
+end }
+"#,
+    )
+    .unwrap();
+    let build = |s: &str| {
+        fs::write(dir.join("ax.toml"), s).unwrap();
+        export::build(dir)
+    };
+    assert!(
+        build(&config.replace("8, 8, 0, 8, 8", "8, 9, 0, 8, 8"))
+            .err()
+            .unwrap()
+            .contains("outside atlas 17")
+    );
+    let cart = build(config).unwrap();
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(cart.bytes(), None).unwrap();
+    assert_eq!(cart.report().planned_graphics(), 512);
+    assert_eq!(cart.report().resident_bytes(), b.usage(Pool::Resident).live);
+
+    // A valid Zstd frame cannot smuggle an invalid glyph past admission.
+    let at = frame::script_end(cart.bytes()) + 4;
+    for (offset, word) in [(0, u32::MAX), (20, 999), (44, 0xd800), (44 + 32 + 8, 9)] {
+        let mut bad = cart.bytes().to_vec();
+        frame::edit(&mut bad, at, |raw| {
+            raw[offset..offset + 4].copy_from_slice(&word.to_le_bytes())
+        });
+        assert!(slot.read_rom(&bad[..], None).is_err());
+    }
+    let mut game = Game::from_rom(slot.installed().unwrap(), &ctx, Delivery::Live).unwrap();
+    let (sound, mut art) = slot.take_media().unwrap();
+    art.finish_upload();
+    drop((sound, art));
+    assert_eq!(b.usage(Pool::Resident).live, cart.report().font_bytes);
+    let view = game.draw(&[Some(1)]).unwrap().pop().unwrap();
+    assert_eq!(
+        view.hud.iter().map(|q| q.dst).collect::<Vec<_>>(),
+        [
+            [39, 22, 4, 5],
+            [49, 19, 8, 8],
+            [46, 29, 8, 8],
+            [5, 20, 8, 8]
+        ]
+    );
+    assert_eq!(view.hud[1].image, Image::Sprite(17, [8, 0, 8, 8]));
+    assert_eq!(view.hud[3].clip, [5, 20, 11, 30]);
+    drop(game);
+    assert_eq!(b.usage(Pool::Resident).live, 0);
+}
+
+#[test]
 fn ordered_actions_reach_update_and_corrected_replay() {
     let entry = r#"
         local travel, wheel, previous

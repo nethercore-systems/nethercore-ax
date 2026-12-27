@@ -141,6 +141,7 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
             b"canvas" => return hud::record(l, &list.hud, meter, "canvas"),
             b"sprite" => return hud::record(l, &list.hud, meter, "sprite"),
             b"text" => return hud::record(l, &list.hud, meter, "text"),
+            b"text_size" => return hud::record(l, &list.hud, meter, "text_size"),
             _ => ffi::lua_error(l),
         };
         let mut work = fields as u32 + 1;
@@ -358,7 +359,10 @@ impl Vm {
             l,
             arena: arena.clone(),
             meter: Box::default(),
-            paint: Box::default(),
+            paint: Box::new(Paint {
+                hud: hud::List::new(rom.and_then(|r| r.fonts.clone())),
+                ..Paint::default()
+            }),
             models: rom.and_then(|r| r.models.clone()),
             _skins: rom.and_then(|r| r.skins.clone()),
             _animations: rom.and_then(|r| r.animations.clone()),

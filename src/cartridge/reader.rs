@@ -104,6 +104,10 @@ pub(crate) struct AssetBytes {
 }
 
 impl AssetBytes {
+    pub(crate) fn data(&self) -> &[u8] {
+        &self.bytes
+    }
+
     fn trim(&mut self, len: usize) {
         self.bytes.truncate(len);
         self.bytes.shrink_to_fit();
@@ -202,6 +206,8 @@ pub struct Rom<'a> {
     scene: Vec<u8>,
     scene_stored: usize,
     atlas_stored: usize,
+    font_stored: usize,
+    pub(crate) fonts: Option<std::rc::Rc<AssetBytes>>,
     scene_work: u32,
     _scene_charge: Reservation<'a>,
     modes_end: usize,
@@ -847,6 +853,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 streams,
                 samples,
                 skies,
+                fonts,
                 atlases,
                 scene,
                 mesh,
@@ -862,7 +869,10 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 title_start,
             } = check_manifest(manifest, schema, session, budgets)?;
             let start = HEADER + manifest.len() + if expanded.is_some() { 4 } else { 0 };
-            let sky_at = start + entry.len() + 4;
+            let font_at = start + entry.len() + 4;
+            let font_stored = fonts.len();
+            let font_len = section_size(fonts, font_at)?;
+            let sky_at = font_at + font_stored + 4 * usize::from(envelope >= 12);
             let sample_at = sky_at + skies.len() + 4 * usize::from(envelope >= 11);
             let stream_at = sample_at + samples.len() + 4 * usize::from(envelope >= 10);
             let tracker_at = stream_at + streams.len() + 4 * usize::from(envelope >= 6);
@@ -1082,6 +1092,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 .and_then(|n| n.checked_add(mesh_len))
                 .and_then(|n| n.checked_add(model_len))
                 .and_then(|n| n.checked_add(atlas_len))
+                .and_then(|n| n.checked_add(font_len))
                 .and_then(|n| n.checked_add(sky.directory.len()))
                 .and_then(|n| n.checked_add(sky.pixels))
                 .and_then(|n| n.checked_add(mesh::directory_bytes(count)))
@@ -1120,6 +1131,33 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 atlas_count += 1;
                 material_upload += image.pixels.len();
             }
+            let fonts = if fonts.is_empty() {
+                None
+            } else {
+                let _resident = budgets.hold_resident(font_len).map_err(resident_error)?;
+                let bytes = decode_section(fonts, font_len, font_at)?;
+                // Only admission needs the sheet dimensions. Reuse the validated
+                // ID order, so many faces on one atlas never rescan its pixels.
+                let _index = budgets
+                    .reserve(Pool::Temporary, atlas_count * size_of::<[u32; 3]>())
+                    .map_err(temporary)?;
+                let mut sizes = Vec::new();
+                sizes
+                    .try_reserve_exact(atlas_count)
+                    .map_err(|_| ALLOCATION)?;
+                let mut images = atlases.as_slice();
+                for _ in 0..atlas_count {
+                    let image = atlas(&mut images).expect("validated atlas");
+                    sizes.push([image.id, image.size[0], image.size[1]]);
+                }
+                super::font::check(&bytes, |id, [w, h]| {
+                    sizes
+                        .binary_search_by_key(&id, |s| s[0])
+                        .is_ok_and(|i| w <= sizes[i][1] && h <= sizes[i][2])
+                })
+                .map_err(|e| invalid(font_at, e))?;
+                Some(std::rc::Rc::new(AssetBytes { bytes, _resident }))
+            };
             bank.decode(samples, pcm_bytes)
                 .map_err(|e| e.in_rom(sample_at))?;
             drop(_sample_work);
@@ -1283,6 +1321,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     + mesh.capacity()
                     + models.as_ref().map_or(0, |m| m.bytes.capacity())
                     + atlases.capacity()
+                    + fonts.as_ref().map_or(0, |f| f.bytes.capacity())
                     + sky_directory.capacity()
                     + sky_pixels.capacity()
                     + rest.capacity() * size_of::<mesh::Entry>()
@@ -1304,6 +1343,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 scene,
                 scene_stored,
                 atlas_stored,
+                font_stored,
+                fonts,
                 scene_work,
                 _scene_charge: scene_charge,
                 modes_end,
@@ -1426,6 +1467,7 @@ fn atlas<'a>(bytes: &mut &'a [u8]) -> Option<ax_graphics::canvas::Atlas<'a>> {
 }
 
 struct Sections<'a> {
+    fonts: &'a [u8],
     skies: &'a [u8],
     atlases: &'a [u8],
     envelope: u16,
@@ -1481,8 +1523,8 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let envelope = u16::from_le_bytes(header[4..6].try_into().unwrap());
     let compressed = match envelope {
         1 if !release => false,
-        2..=11 if release => true,
-        2..=11 => return Err(invalid(4, "development ROM. Re-export with this DevKit")),
+        2..=12 if release => true,
+        2..=12 => return Err(invalid(4, "development ROM. Re-export with this DevKit")),
         _ => return Err(invalid(4, "unsupported envelope")),
     };
     let schema = u16::from_le_bytes(header[6..8].try_into().unwrap());
@@ -1521,6 +1563,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
     let mut scene = &[][..];
     let mut trackers = &[][..];
     let mut streams = &[][..];
+    let mut fonts = &[][..];
     let mut skies = &[][..];
     let mut samples = &[][..];
     let mut atlases = &[][..];
@@ -1545,6 +1588,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
             section = tail;
             Ok::<_, RomError>(block)
         };
+        fonts = take(12, "missing font length", "invalid font length")?;
         skies = take(11, "missing sky length", "invalid sky length")?;
         samples = take(10, "missing sample length", "invalid sample length")?;
         streams = take(6, "missing stream length", "invalid stream length")?;
@@ -1562,6 +1606,7 @@ fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
         return Err(invalid(12, "source length must fill the remaining file"));
     }
     Ok(Sections {
+        fonts,
         skies,
         atlases,
         envelope,
