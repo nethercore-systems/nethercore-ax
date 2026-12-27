@@ -13,6 +13,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread::JoinHandle,
 };
@@ -407,6 +408,103 @@ pub enum Access {
 
 pub struct Project(Rc<RefCell<Buffer>>);
 
+fn project_root(path: &Path) -> Result<PathBuf, Diagnostic> {
+    path.canonicalize()
+        .map_err(|_| Diagnostic::new("io", "cannot open project"))
+}
+
+/// The worker owns file reads and conversion. Only the caller can place a
+/// mesh or bind the finished document. Neither a VM nor a GPU crosses threads.
+pub struct Opening<T> {
+    ready: Receiver<super::Prepared>,
+    resume: Option<SyncSender<()>>,
+    stop: Arc<AtomicBool>,
+    task: Option<JoinHandle<Result<Buffer, Diagnostic>>>,
+    assets: Vec<T>,
+}
+
+impl<T> Opening<T> {
+    pub fn start(
+        path: &Path,
+        sources: SourceLimits,
+        history_bytes: usize,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, Diagnostic> {
+        let path = path.to_owned();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = stop.clone();
+        let (send, ready) = sync_channel(1);
+        let (resume, placed) = sync_channel(1);
+        let task = std::thread::Builder::new()
+            .spawn(move || {
+                Buffer::load(
+                    project_root(&path)?,
+                    sources,
+                    history_bytes,
+                    Some(cancel),
+                    |mesh| {
+                        send.send(mesh).map_err(|_| "Open cancelled.")?;
+                        wake();
+                        // Do not start the next conversion while this one's
+                        // prepared bytes are still live on the display thread.
+                        placed.recv().map_err(|_| "Open cancelled.".into())
+                    },
+                )
+            })
+            .map_err(|e| Diagnostic::new("io", e.to_string()))?;
+        Ok(Self {
+            ready,
+            resume: Some(resume),
+            stop,
+            task: Some(task),
+            assets: Vec::new(),
+        })
+    }
+
+    pub fn cancel(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.resume.take();
+    }
+
+    /// Call once per event-loop turn. Keep the old project until this and
+    /// the new Editor binding both succeed. Drop the job on any error.
+    pub fn poll(
+        &mut self,
+        place: impl FnOnce(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
+    ) -> Result<Option<(Project, Vec<T>)>, Diagnostic> {
+        let task = self.task.as_ref().ok_or("Open already finished.")?;
+        if let Some(resume) = &self.resume
+            && let Ok(mesh) = self.ready.try_recv()
+        {
+            self.assets.push(mesh.visit(place)?);
+            drop(mesh);
+            resume.send(()).map_err(|_| "Project reader stopped.")?;
+        }
+        if !task.is_finished() {
+            return Ok(None);
+        }
+        let result = self.task.take().unwrap().join();
+        if self.resume.is_none() {
+            return Err(Diagnostic::new("cancelled", "Open cancelled."));
+        }
+        let document = result.map_err(|_| "Project reader stopped.")??;
+        document.unchanged()?;
+        Ok(Some((
+            Project(Rc::new(RefCell::new(document))),
+            std::mem::take(&mut self.assets),
+        )))
+    }
+}
+
+impl<T> Drop for Opening<T> {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            self.cancel();
+            let _ = task.join();
+        }
+    }
+}
+
 /// Host-only lease. Dropping it revokes even a cached guest function.
 #[must_use]
 pub struct Grant {
@@ -578,58 +676,45 @@ impl Work<'_> {
     }
 }
 
-impl Buffer {
-    fn visit_meshes<T>(
+impl super::Prepared {
+    fn visit<T>(
         &self,
-        mut visit: impl FnMut(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
-    ) -> Result<(Vec<T>, Option<String>), Diagnostic> {
-        let limit = self.sources.artwork_bytes;
-        let mut warning = None;
-        let meshes = self
-            .declarations
-            .mesh
-            .iter()
-            .map(|mesh| {
-                check_root(&self.root)?;
-                let prepared = mesh.prepare(&self.root, limit)?;
-                if warning.is_none() {
-                    warning = prepared.warning;
-                }
-                let model = (!prepared.directory.is_empty())
-                    .then(|| super::model::Model::read(&mut prepared.directory.as_slice()))
-                    .transpose()?;
-                let mut parts = Vec::with_capacity(prepared.parts.len());
-                for (i, bytes) in prepared.parts.iter().enumerate() {
-                    let mut part =
-                        crate::cartridge::StaticMesh::layout(bytes)?.link_rig(model, i)?;
-                    if model.is_some_and(|m| m.rig.is_some()) {
-                        part.validate_weights()?;
-                    }
-                    if let Some(owner) = model.and_then(|m| m.paint(i)) {
-                        part = part.with_paint(
-                            crate::cartridge::StaticMesh::layout(&prepared.parts[owner])?,
-                            i - owner,
-                        )?;
-                    } else if part.missing_layers() {
-                        return Err("missing material layers".into());
-                    }
-                    parts.push(part);
-                }
-                if let Some(rig) = model.and_then(|m| m.rig) {
-                    rig.check_geometry(|i| parts[i].has_weights())?;
-                }
-                visit(crate::cartridge::MeshAsset::new(parts, model)).map_err(Diagnostic::from)
-            })
-            .collect::<Result<_, Diagnostic>>()?;
-        Ok((meshes, warning))
+        visit: impl FnOnce(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
+    ) -> Result<T, Diagnostic> {
+        let model = (!self.directory.is_empty())
+            .then(|| super::model::Model::read(&mut self.directory.as_slice()))
+            .transpose()?;
+        let mut parts = Vec::with_capacity(self.parts.len());
+        for (i, bytes) in self.parts.iter().enumerate() {
+            let mut part = crate::cartridge::StaticMesh::layout(bytes)?.link_rig(model, i)?;
+            if model.is_some_and(|m| m.rig.is_some()) {
+                part.validate_weights()?;
+            }
+            if let Some(owner) = model.and_then(|m| m.paint(i)) {
+                part = part.with_paint(
+                    crate::cartridge::StaticMesh::layout(&self.parts[owner])?,
+                    i - owner,
+                )?;
+            } else if part.missing_layers() {
+                return Err("missing material layers".into());
+            }
+            parts.push(part);
+        }
+        if let Some(rig) = model.and_then(|m| m.rig) {
+            rig.check_geometry(|i| parts[i].has_weights())?;
+        }
+        visit(crate::cartridge::MeshAsset::new(parts, model)).map_err(Diagnostic::from)
     }
+}
 
-    fn load<T>(
+impl Buffer {
+    fn load(
         root: PathBuf,
         sources: SourceLimits,
         history_bytes: usize,
-        visit: impl FnMut(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
-    ) -> Result<(Self, Vec<T>), Diagnostic> {
+        cancel: Option<Arc<AtomicBool>>,
+        mut visit: impl FnMut(super::Prepared) -> Result<(), Diagnostic>,
+    ) -> Result<Self, Diagnostic> {
         let sources = sources.bounded();
         let limits = Limits {
             input_bytes: sources.input_bytes,
@@ -651,16 +736,31 @@ impl Buffer {
         };
         // Observe exact inputs, including sidecars chosen by glTF. WAV
         // validation visits only the headers. Export checks the full file.
-        let ((meshes, warning), inputs) = Inputs::record(&buffer.root, None, || {
+        let (warning, inputs) = Inputs::record(&buffer.root, cancel.clone(), || {
             let limit = sources.artwork_bytes;
             super::skies::pack(&buffer.root, &buffer.declarations.skies, limit, None)?;
             super::pack_atlases(&buffer.root, &buffer.declarations.atlases, limit, None)?;
-            buffer.recordings(Work::default())?;
-            buffer.visit_meshes(visit)
+            buffer.recordings(Work {
+                cancel: cancel.as_deref(),
+                meter: None,
+            })?;
+            let mut warning = None;
+            for mesh in &buffer.declarations.mesh {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(Diagnostic::new("cancelled", "Open cancelled."));
+                }
+                check_root(&buffer.root)?;
+                let mut prepared = mesh.prepare(&buffer.root, limit)?;
+                if warning.is_none() {
+                    warning = prepared.warning.take();
+                }
+                visit(prepared)?;
+            }
+            Ok(warning)
         })?;
         buffer.dependencies = inputs;
         buffer.opening_warning = warning;
-        Ok((buffer, meshes))
+        Ok(buffer)
     }
 
     // Each list, edit and undo reopens the declared regular files. Reuse
@@ -934,14 +1034,6 @@ impl Project {
         (value.span()? == (2..text.len())).then(|| super::scene::number(value))?
     }
 
-    /// Borrow the same validated geometry used for export without loading Game source.
-    pub fn visit_meshes<T>(
-        &self,
-        visit: impl FnMut(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
-    ) -> Result<Vec<T>, Diagnostic> {
-        Ok(self.0.borrow().visit_meshes(visit)?.0)
-    }
-
     /// First notice from opening the document. Export reports list all affected materials.
     pub fn opening_warning(&self) -> Option<String> {
         self.0.borrow().opening_warning.clone()
@@ -992,22 +1084,10 @@ impl Project {
         sources: SourceLimits,
         history_bytes: usize,
     ) -> Result<Self, Diagnostic> {
-        Ok(Self::open_with_meshes(root, sources, history_bytes, |_| Ok(()))?.0)
-    }
-
-    /// Place each validated mesh during the initial read. The host controls
-    /// what to retain, and an error drops all provisional placements.
-    pub fn open_with_meshes<T>(
-        root: &Path,
-        sources: SourceLimits,
-        history_bytes: usize,
-        visit: impl FnMut(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
-    ) -> Result<(Self, Vec<T>), Diagnostic> {
-        let root = root
-            .canonicalize()
-            .map_err(|_| Diagnostic::new("io", "cannot open project"))?;
-        let (document, meshes) = Buffer::load(root, sources, history_bytes, visit)?;
-        Ok((Self(Rc::new(RefCell::new(document))), meshes))
+        let document = Buffer::load(project_root(root)?, sources, history_bytes, None, |mesh| {
+            mesh.visit(|_| Ok(()))
+        })?;
+        Ok(Self(Rc::new(RefCell::new(document))))
     }
 
     /// Deliberate host reconciliation. Failed reload leaves the dirty session intact.
@@ -1017,9 +1097,9 @@ impl Project {
             b.root.clone(),
             b.sources,
             b.limits.history_bytes,
-            |_| Ok(()),
-        )?
-        .0;
+            None,
+            |mesh| mesh.visit(|_| Ok(())),
+        )?;
         Ok(())
     }
 

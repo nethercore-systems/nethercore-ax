@@ -94,6 +94,84 @@ fn copy_room(root: &Path) -> Result<()> {
 }
 
 #[test]
+fn cancel_or_replace_during_open() -> Result<()> {
+    use std::time::Duration;
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("room");
+    copy_room(&root)?;
+    let manifest = root.join("ax.toml");
+    let saved = fs::read(&manifest)?;
+    let old = App::start(Some(&root))?;
+    old.click("node:plinth")?;
+    for case in ["click", "escape", "placement", "manifest", "sidecar"] {
+        let (send, ready) = std::sync::mpsc::channel();
+        let mut job = Opening::start(&root, SOURCES, 2 << 20, move || {
+            let _ = send.send(());
+        })
+        .map_err(|e| e.detail)?;
+        ready.recv_timeout(Duration::from_secs(10))?;
+        // The reader must wait for the first placement, even when the
+        // window has been idle. A cancel must also release this wait.
+        old.state.set("opening", true)?;
+        old.highlighted("cancelOpen", [560, 540])?;
+        match case {
+            "click" | "escape" => {
+                if case == "click" {
+                    old.click("cancelOpen")?;
+                } else {
+                    old.dispatch("Escape", "", [0.; 2], SIZE)?;
+                }
+                old.check("s.request=='cancelOpen' and s.opening=='stopping'")?;
+                old.state.set("request", mlua::Nil)?;
+                job.cancel();
+            }
+            "manifest" => fs::write(&manifest, [saved.as_slice(), b" "].concat())?,
+            "sidecar" => {
+                let path = root.join("block/mesh.json");
+                let bytes = fs::read(&path)?;
+                fs::write(path, [bytes.as_slice(), b" "].concat())?;
+            }
+            _ => (),
+        }
+        let start = Instant::now();
+        let mut placed = 0;
+        let failure = loop {
+            match App::opened(&mut job, |_| {
+                placed += 1;
+                if case == "placement" {
+                    Err("placement refused".into())
+                } else {
+                    Ok(())
+                }
+            }) {
+                Ok(Some(_)) => panic!("opened after {case}"),
+                Err(e) => break e.to_string(),
+                Ok(None) => {
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+        drop(job);
+        match case {
+            "click" | "escape" => {
+                assert_eq!(failure, "Open cancelled.");
+                assert_eq!(placed, 0);
+            }
+            "placement" => assert_eq!(failure, "placement refused"),
+            "manifest" => {
+                assert!(failure.contains("ax.toml changed"), "{failure}");
+                fs::write(&manifest, &saved)?;
+            }
+            _ => assert!(failure.contains("changed"), "{failure}"),
+        }
+        old.state.set("opening", mlua::Nil)?;
+        old.check("s.selected=='plinth' and not d.dirty")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn import_focus() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = scratch.0.join("room");
@@ -4205,7 +4283,6 @@ fn placed_viewport() -> Result<()> {
         .get_texture_format_features(w::TextureFormat::Rgba8Unorm)
         .allowed_usages;
     let dir = materials("viewport")?;
-    let app = App::start(Some(&dir))?;
     let bind = |m: ax_core::cartridge::MeshAsset<'_>| {
         placement(
             &device,
@@ -4216,12 +4293,16 @@ fn placed_viewport() -> Result<()> {
             ax_graphics::Skinning::BindPose,
         )
     };
-    let assets = app
-        .project
-        .as_ref()
-        .unwrap()
-        .visit_meshes(bind)
-        .map_err(|e| e.detail)?;
+    let loaded = |root: &Path| -> Result<_> {
+        let mut job = Opening::start(root, SOURCES, 2 << 20, || {}).map_err(|e| e.detail)?;
+        loop {
+            if let Some(ready) = App::opened(&mut job, bind)? {
+                return Ok(ready);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let (app, assets) = loaded(&dir)?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let blit = Blit::new(&device, format, true);
     let upload = surface::Staging::for_bitmap(&device, &queue, &budgets, [])?;
@@ -4481,19 +4562,17 @@ fn placed_viewport() -> Result<()> {
         .find(|e| e.name == "room")
         .unwrap()
         .copy(&root)?;
-    let open = || -> Result<App> {
-        let room = App::start(Some(&root))?;
+    let open = || -> Result<_> {
+        let (room, props) = loaded(&root)?;
         room.click("node:plinth")?;
         room.click("high")?;
-        Ok(room)
+        Ok((room, props))
     };
-    let room = open()?;
-    let props = room
-        .project
-        .as_ref()
-        .unwrap()
-        .visit_meshes(bind)
-        .map_err(|e| e.detail)?;
+    let reload = || -> Result<_> {
+        let (room, props) = open()?;
+        sample_view(&room, &props, SIZE, None)
+    };
+    let (room, props) = open()?;
     let sample = |app: &App| sample_view(app, &props, SIZE, None);
     let identity = |state: &str| -> Result<()> {
         use sha2::{Digest, Sha256};
@@ -4532,7 +4611,7 @@ fn placed_viewport() -> Result<()> {
     assert_eq!(shifted, [original[0]; 2]);
     room.click("save")?;
     identity("transform")?;
-    assert_eq!(sample(&open()?)?, shifted);
+    assert_eq!(reload()?, shifted);
     room.click("undo")?;
     room.click("node:plinth")?;
     assert_eq!(sample(&room)?, original);
@@ -4552,7 +4631,7 @@ fn placed_viewport() -> Result<()> {
     room.click("redo")?;
     room.click("save")?;
     drop(room);
-    assert_eq!(sample(&open()?)?, wide);
+    assert_eq!(reload()?, wide);
     identity("scale")?;
     drop(props);
     let globe = root.join("globe/mesh.json");
@@ -4565,13 +4644,7 @@ fn placed_viewport() -> Result<()> {
             }
         }
         fs::write(&globe, data.to_string())?;
-        let app = open()?;
-        let fitted = app
-            .project
-            .as_ref()
-            .unwrap()
-            .visit_meshes(bind)
-            .map_err(|e| e.detail)?;
+        let (app, fitted) = open()?;
         app.click("assets")?;
         app.click("nextMesh")?;
         app.click("orbit")?;
@@ -4714,13 +4787,7 @@ fn placed_viewport() -> Result<()> {
     ] {
         fs::write(dir.join("mesh.json"), data)?;
         if case == "dense" {
-            let project = App::start(Some(&dir))?;
-            let props = project
-                .project
-                .as_ref()
-                .unwrap()
-                .visit_meshes(bind)
-                .map_err(|e| e.detail)?;
+            let (project, props) = loaded(&dir)?;
             let size = [1280, 900];
             project.click_at("assets", size)?;
             let pixels = sample_view(&project, &props, size, None)?;

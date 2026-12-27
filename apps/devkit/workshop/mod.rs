@@ -7,7 +7,7 @@ mod source;
 mod tests;
 use ax_core::cartridge::export::{
     SourceLimits,
-    document::{Access, Grant, Project, Save},
+    document::{Access, Grant, Opening, Project, Save},
 };
 use ax_core::{
     cartridge::budget::{Budgets, Pool, Reservation},
@@ -82,6 +82,16 @@ impl App {
             })
             .transpose()?;
         Self::bind(project)
+    }
+
+    fn opened<T>(
+        job: &mut Opening<T>,
+        place: impl FnOnce(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String>,
+    ) -> Result<Option<(Self, Vec<T>)>> {
+        let Some((project, assets)) = job.poll(place).map_err(|e| e.detail)? else {
+            return Ok(None);
+        };
+        Ok(Some((Self::bind(Some(Rc::new(project)))?, assets)))
     }
 
     fn bind(project: Option<Rc<Project>>) -> Result<Self> {
@@ -187,7 +197,7 @@ impl App {
                 .load(include_str!("main.luau"))
                 .set_environment(env)
                 .eval()?;
-            let handler = factory.call((
+            let (handler, issue): (Option<Function>, Option<String>) = factory.call((
                 widgets,
                 state.clone(),
                 preview,
@@ -198,6 +208,8 @@ impl App {
                 projects::catalog(lua)?,
                 projects,
             ))?;
+            let handler =
+                handler.ok_or_else(|| mlua::Error::external(issue.unwrap_or_default()))?;
             Ok((handler, state))
         });
         let (handler, state) = binding.map_err(|error| {
@@ -481,7 +493,14 @@ fn placement<'a>(
     })
 }
 
+enum Wake {
+    Mesh,
+    DeviceFailed,
+}
+
 struct Screen<'a> {
+    events: EventLoopProxy<Wake>,
+    opening: Option<(String, Opening<Placement<'a>>)>,
     save: Option<Save>,
     import: Option<import::Import<'a>>,
     window: Arc<Window>,
@@ -503,7 +522,7 @@ struct Screen<'a> {
 impl<'a> Screen<'a> {
     fn open(
         events: &ActiveEventLoop,
-        errors: EventLoopProxy<()>,
+        wake: EventLoopProxy<Wake>,
         budgets: &'a Budgets,
     ) -> Result<Self> {
         let window = Arc::new(
@@ -515,9 +534,10 @@ impl<'a> Screen<'a> {
             )?,
         );
         let (instance, surface) = surface::create(events, window.clone(), false)?;
+        let errors = wake.clone();
         let (adapter, device, queue) =
             surface::device(&instance, Some(&surface), false, move || {
-                let _ = errors.send_event(());
+                let _ = errors.send_event(Wake::DeviceFailed);
             })?;
         let display = Display::unconfigured(
             &adapter,
@@ -536,6 +556,8 @@ impl<'a> Screen<'a> {
         window.request_redraw();
         let blit = Blit::new(&display.device, display.format(), true);
         let mut screen = Self {
+            events: wake,
+            opening: None,
             import: None,
             save: None,
             window,
@@ -577,10 +599,10 @@ impl<'a> Screen<'a> {
     }
 
     fn load(&mut self, path: &Path, budgets: &'a Budgets) -> Result<()> {
-        if self.save.is_some() {
+        if self.opening.is_some() || self.save.is_some() || self.import.is_some() {
             self.app
                 .state
-                .set("message", "Wait for Save or cancel it.")?;
+                .set("message", "Finish or cancel the current operation first.")?;
             self.window.request_redraw();
             return Ok(());
         }
@@ -610,33 +632,68 @@ impl<'a> Screen<'a> {
             } else {
                 path
             };
-            let display = &self.native.display;
-            let (project, asset) = Project::open_with_meshes(root, SOURCES, 2 << 20, |mesh| {
-                placement(
-                    &display.device,
-                    &display.queue,
-                    self.image_usage,
-                    budgets,
-                    &mesh,
-                    ax_graphics::Skinning::BindPose,
-                )
+            let events = self.events.clone();
+            Opening::start(root, SOURCES, 2 << 20, move || {
+                let _ = events.send_event(Wake::Mesh);
             })
-            .map_err(|e| e.detail)?;
-            Ok((App::bind(Some(Rc::new(project)))?, asset))
+            .map_err(|e| e.detail.into())
         };
         match open() {
-            Ok((app, asset)) => {
-                self.import.take();
-                self.model = None;
-                (self.app, self.assets) = (app, asset);
-                self.title = format!("Nethercore AX DevKit — {}", path.display());
-                self.window.set_title(&self.title);
+            Ok(job) => {
+                self.app.state.set("capture", mlua::Nil)?;
+                self.app.state.set("opening", true)?;
+                self.opening = Some((format!("Nethercore AX DevKit — {}", path.display()), job));
             }
             Err(e) => {
                 self.app.state.set("message", e.to_string())?;
             }
         }
         self.window.request_redraw();
+        Ok(())
+    }
+
+    fn poll_work(&mut self, budgets: &'a Budgets, admission: &Budgets) -> Result<()> {
+        let d = &self.native.display;
+        let place = |mesh: ax_core::cartridge::MeshAsset<'_>| {
+            placement(
+                &d.device,
+                &d.queue,
+                self.image_usage,
+                budgets,
+                &mesh,
+                ax_graphics::Skinning::BindPose,
+            )
+        };
+        if let Some((title, job)) = &mut self.opening {
+            match App::opened(job, place) {
+                Ok(None) => return Ok(()),
+                Ok(Some((app, assets))) => {
+                    (self.app, self.assets) = (app, assets);
+                    self.model = None;
+                    self.compare = None;
+                    self.title = std::mem::take(title);
+                    self.window.set_title(&self.title);
+                }
+                Err(e) => {
+                    self.app.state.set("opening", mlua::Nil)?;
+                    self.app.state.set("capture", mlua::Nil)?;
+                    self.app.state.set("message", e.to_string())?;
+                }
+            }
+            self.opening = None;
+            self.window.request_redraw();
+            return Ok(());
+        }
+        let changed = self
+            .app
+            .poll_import(&mut self.import, &mut self.assets, admission, place)?;
+        if self.app.poll_save(&mut self.save)? || changed {
+            self.window.request_redraw();
+        }
+        if self.app.poll()? {
+            self.compare = None;
+            self.window.request_redraw();
+        }
         Ok(())
     }
 
@@ -729,6 +786,7 @@ impl<'a> Screen<'a> {
         {
             Ok(output) => output,
             Err(_) => {
+                self.opening.take();
                 self.import.take();
                 self.save.take();
                 self.app.restart()?;
@@ -752,6 +810,12 @@ impl<'a> Screen<'a> {
                 self.app.rom = None;
             }
             match self.app.state.get::<Option<String>>("request")?.as_deref() {
+                Some("cancelOpen") => {
+                    self.app.state.set("request", mlua::Nil)?;
+                    if let Some((_, job)) = &mut self.opening {
+                        job.cancel();
+                    }
+                }
                 Some("save" | "cancelSave") => self.app.request_save(&mut self.save)?,
                 Some("romMesh") => self.preview(None, budgets)?,
                 Some("refresh" | "cancelImport" | "export" | "replace" | "cancelExport") => {
@@ -1166,15 +1230,15 @@ struct Host<'a> {
     budgets: &'a Budgets,
     admission: Budgets,
     imports: &'a Budgets,
-    errors: EventLoopProxy<()>,
+    wake: EventLoopProxy<Wake>,
     screen: Option<Screen<'a>>,
     result: Result<()>,
 }
 
-impl ApplicationHandler for Host<'_> {
+impl ApplicationHandler<Wake> for Host<'_> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.screen.is_none() && !events.exiting() {
-            match Screen::open(events, self.errors.clone(), self.budgets) {
+            match Screen::open(events, self.wake.clone(), self.budgets) {
                 Ok(screen) => self.screen = Some(screen),
                 Err(e) => {
                     self.result = Err(e);
@@ -1183,8 +1247,9 @@ impl ApplicationHandler for Host<'_> {
             }
         }
     }
-    fn user_event(&mut self, events: &ActiveEventLoop, (): ()) {
-        if !events.exiting() {
+    fn user_event(&mut self, events: &ActiveEventLoop, event: Wake) {
+        // Mesh notifications wake about_to_wait, which owns all job commits.
+        if matches!(event, Wake::DeviceFailed) && !events.exiting() {
             self.result = Err("graphics device failed".into());
             events.exit()
         }
@@ -1206,45 +1271,25 @@ impl ApplicationHandler for Host<'_> {
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
         if let Some(screen) = &mut self.screen
-            && (screen.app.busy() || screen.import.is_some() || screen.save.is_some())
+            && (screen.app.busy()
+                || screen.import.is_some()
+                || screen.save.is_some()
+                || screen.opening.is_some())
             && !events.exiting()
         {
-            match screen
-                .app
-                .poll_import(
-                    &mut screen.import,
-                    &mut screen.assets,
-                    &self.admission,
-                    |mesh| {
-                        let d = &screen.native.display;
-                        placement(
-                            &d.device,
-                            &d.queue,
-                            screen.image_usage,
-                            self.budgets,
-                            &mesh,
-                            ax_graphics::Skinning::BindPose,
-                        )
-                    },
-                )
-                .and_then(|changed| {
-                    if screen.app.poll_save(&mut screen.save)? || changed {
-                        screen.window.request_redraw();
-                    }
-                    screen.app.poll()
-                }) {
-                Ok(true) => {
-                    screen.compare = None;
-                    screen.window.request_redraw();
-                }
-                Ok(false) => (),
-                Err(error) => {
-                    self.result = Err(error);
-                    events.exit();
-                }
+            if let Err(error) = screen.poll_work(self.budgets, &self.admission) {
+                self.result = Err(error);
+                events.exit();
+                return;
             }
             events.set_control_flow(ControlFlow::wait_duration(
-                std::time::Duration::from_millis(if screen.save.is_some() { 8 } else { 50 }),
+                std::time::Duration::from_millis(
+                    if screen.save.is_some() || screen.opening.is_some() {
+                        8
+                    } else {
+                        50
+                    },
+                ),
             ));
         } else {
             events.set_control_flow(ControlFlow::Wait);
@@ -1253,13 +1298,13 @@ impl ApplicationHandler for Host<'_> {
 }
 
 pub fn run() -> Result<()> {
-    let events = EventLoop::new()?;
+    let events = EventLoop::<Wake>::with_user_event().build()?;
     let budgets = Budgets::new(32 << 20);
     let mut host = Host {
         budgets: &budgets,
         admission: Budgets::new(32 << 20),
         imports: &Budgets::new(import::JOB),
-        errors: events.create_proxy(),
+        wake: events.create_proxy(),
         screen: None,
         result: Ok(()),
     };
