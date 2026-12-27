@@ -150,8 +150,8 @@ Windows x64 release, i9-12900K, 512×512 RGBA8. Medians of 11 runs after one war
 
 | Implementation | Work units | Whole call | Peak reserved host scratch | Framed source | Framed pixels |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Two scanlines | 69,263 | 9.43 ms | 8,390,055 B | 422 B | 885 B |
-| Sampler | 2,654,850 | 89.34 ms | 8,390,969 B | 694 B | 885 B |
-| Deck, seed 7 | 1,606,267 | 96.17 ms | 8,391,329 B | 726 B | 72,595 B |
+| Two scanlines | 73,360 | 9.91 ms | 8,390,117 B | 422 B | 885 B |
+| Sampler | 2,916,995 | 103.33 ms | 8,391,031 B | 694 B | 885 B |
+| Deck, seed 7 | 1,868,412 | 109.22 ms | 8,391,391 B | 726 B | 72,595 B |
 
-The two checker implementations produce identical pixels. Copying two reusable rows saves about 80 ms here. Generating the deck saves more cartridge space. Each call uses a 1 MiB output and one 1 MiB copy into the candidate. The scratch column includes the reserved 8 MiB VM or compiler staging, whichever peaks higher. Including the isolated compiler’s process ceiling gives an upper bound of 142,606,353 bytes, separate from measured process memory and GPU use. The heap, watchdog and work allowances are test inputs.
+The two checker implementations produce identical pixels. Copying two reusable rows saves about 93 ms here. Generating the deck saves more cartridge space. Each call uses a 1 MiB output and one 1 MiB copy into the candidate. The scratch column includes the reserved 8 MiB VM or compiler staging, whichever peaks higher. Including the isolated compiler’s process ceiling gives an upper bound of 142,606,353 bytes, separate from measured process memory and GPU use. The heap, watchdog and work allowances are test inputs.

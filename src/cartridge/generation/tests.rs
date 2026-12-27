@@ -67,6 +67,12 @@ fn layered_replacement() {
 
     // Retain diagnostics over successive failed edits and a successful retry.
     // Neither a compiler reply buffer nor a long Luau error should escape.
+    let callback = r#"
+        local function paint(n)
+            if n > 1 then paint(n - 1) else buffer.create(-1) end
+        end
+        return function() paint(25) end
+    "#;
     let errors = [
         ("generate", "return function(j) j.layers.emissive=nil end"),
         (
@@ -76,6 +82,7 @@ fn layered_replacement() {
         ("generate", "return function() return nil end"),
         ("generate", "return function() ax.save(1,'x') end"),
         ("compiler", "return function(j) end!!!!"),
+        ("generate", callback),
         (
             "module",
             "local a='é' for i=1,16 do a=a..a end error('light '..a)",
@@ -92,7 +99,14 @@ fn layered_replacement() {
         let Problem::Script(message) = err.problem else {
             panic!("{err:?}")
         };
-        assert!(!message.is_empty());
+        let count = message.chars().count();
+        assert!(
+            (1..=crate::game::DIAGNOSTIC_CHARS).contains(&count),
+            "{count} chars"
+        );
+        if bad == callback {
+            assert!(message.contains("expected a nonnegative buffer index"));
+        }
         if bad.contains("light") {
             assert!(message.contains("light"));
         }

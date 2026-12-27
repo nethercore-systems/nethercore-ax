@@ -26,9 +26,9 @@ fn protected(lua: &Lua, entry: Function, args: impl IntoLuaMulti) -> mlua::Resul
         (_, Value::Error(error)) => Err(*error),
         (_, Value::String(message)) => {
             let bytes = message.as_bytes();
-            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4 * DIAGNOSTIC_CHARS)]);
+            let prefix = &bytes[..bytes.len().min(4 * DIAGNOSTIC_CHARS)];
             Err(Error::RuntimeError(
-                text.chars().take(DIAGNOSTIC_CHARS).collect(),
+                String::from_utf8_lossy(prefix).into_owned(),
             ))
         }
         _ => Err(Error::runtime("texture raised a non-string error")),
@@ -143,7 +143,11 @@ impl Load<'_> {
                     Error::RuntimeError(s) => s,
                     other => other.to_string(),
                 };
-                let end = message.floor_char_boundary(4 * DIAGNOSTIC_CHARS);
+                // Bound native tracebacks and authored text by the same character count.
+                let end = message
+                    .char_indices()
+                    .nth(DIAGNOSTIC_CHARS)
+                    .map_or(message.len(), |(i, _)| i);
                 self.failure(stage.get(), Problem::Script(message[..end].to_owned()))
             }
         })
