@@ -34,7 +34,14 @@ local function direction(...)
     assert(select("#", ...) == 3, "expected a tangent normal")
     local x, y, z = ...
     assert(type(x) == "number" and type(y) == "number" and type(z) == "number", "expected three numbers")
-    local len = math.sqrt(x*x + y*y + z*z)
+    local squared = x*x + y*y + z*z
+    if squared < 1e-300 then
+        -- Recover direction when squaring underflows. The smallest binary64
+        -- component then squares normally, and the largest here stays finite.
+        x, y, z = x*1e200, y*1e200, z*1e200
+        squared = x*x + y*y + z*z
+    end
+    local len = math.sqrt(squared)
     assert(len > 0 and math.isfinite(len), "expected a finite nonzero normal")
     return x / len, y / len, z / len
 end

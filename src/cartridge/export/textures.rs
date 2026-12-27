@@ -420,6 +420,9 @@ fn paint_samples() -> Result<()> {
             assert(paint.color(1,0,0,0.5)==0x800000ff and paint.color(0.5,0.5,0.5,1)==0xffbcbcbc)
             assert(paint.orm(0.25,0.5,0.75)==0xffbf8040)
             assert(paint.normal(0,0,1)==0xffff8080)
+            assert(paint.normal(1.7e-162,0,0)==0xff8080ff)
+            assert(paint.normal(0,-1e-300,0)==0xff800080)
+            assert(paint.normal(3e-240,0,-2e-240)==paint.normal(3,0,-2))
             local function u(x,y) return x end
             local function v(x,y) return y end
             local function mirror(x,y) return 1-x end
