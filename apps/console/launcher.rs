@@ -250,6 +250,7 @@ pub struct Launcher<'a> {
     first: usize,
     viewport: [u32; 2],
     selected: Option<Cartridge>,
+    staged_rom: Option<PathBuf>,
     digest: [u8; 32],
     setup: Option<(Context, Table)>,
     preset: Option<Preset>,
@@ -311,6 +312,7 @@ impl<'a> Launcher<'a> {
             first: 0,
             viewport: [480, 270],
             selected: None,
+            staged_rom: None,
             digest: [0; 32],
             setup: None,
             preset: None,
@@ -402,6 +404,15 @@ impl<'a> Launcher<'a> {
         let mut seed = [0; 2];
         getrandom::getrandom(&mut seed).map_err(|_| "Cannot start a new game.")?;
         self.choose(None, u16::from_le_bytes(seed))
+    }
+    // Workshop owns the staged copy until Console exits. Remember any other
+    // game the player opens, even one with the same name or digest.
+    pub(super) fn select_startup(&mut self, path: PathBuf, standalone: bool) -> Result<()> {
+        self.select(path)?;
+        if !standalone {
+            self.staged_rom = self.selected.as_ref().map(|game| game.path.clone());
+        }
+        Ok(())
     }
     fn rom(&self) -> Option<&Rom<'a>> {
         self.inspection.as_ref().map(Selection::rom)
@@ -1152,6 +1163,18 @@ impl<'a> Launcher<'a> {
     }
     fn remember_selection(&mut self, _offered: Option<&[u8]>) {
         if let Some(selected) = self.selected.clone() {
+            if self.staged_rom.as_ref() == Some(&selected.path) {
+                // Keep rematches available in this window. A real library
+                // copy with the same identity always keeps its place.
+                if !self
+                    .recent
+                    .iter()
+                    .any(|game| game.digest == selected.digest)
+                {
+                    self.remember(selected);
+                }
+                return;
+            }
             #[cfg(windows)]
             let selected = if let Some(lib) = &self.library {
                 let Ok(saved) = lib.saved_copy(&selected, _offered, &self.recent) else {

@@ -421,7 +421,9 @@ impl Launcher<'_> {
 
     pub(super) fn remove_game(&mut self, index: usize) -> Result<()> {
         let item = self.recent.get(index).ok_or("Select a game.")?;
-        if let Some(lib) = &self.library {
+        if let Some(lib) = &self.library
+            && self.staged_rom.as_ref() != Some(&item.path)
+        {
             // A locked record must never leave a shortcut to a deleted ROM.
             remove(&lib.path(&item.digest, "game"))
                 .map_err(|_| "Cannot remove this library entry.")?;

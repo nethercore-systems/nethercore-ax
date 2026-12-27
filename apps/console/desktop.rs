@@ -486,7 +486,7 @@ fn pick(_: &Window, _: Choice) -> Result<Option<PathBuf>> {
     Err("Offline play requires Windows.")
 }
 
-fn run(path: Option<PathBuf>, _standalone: bool) -> Result<()> {
+fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
     #[cfg(test)]
     crate::compile_tests::device_boundary();
     let mut events = EventLoop::new().map_err(|_| "event_loop")?;
@@ -504,12 +504,12 @@ fn run(path: Option<PathBuf>, _standalone: bool) -> Result<()> {
         desktop.menu.open_library(std::path::Path::new(&base));
     }
     #[cfg(windows)]
-    if _standalone && desktop.menu.owner == 0 {
+    if standalone && desktop.menu.owner == 0 {
         let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         desktop.menu.progress = Some(crate::launcher::progress::Progress::open(base.as_deref()));
     }
     if let Some(path) = path
-        && let Err(message) = desktop.menu.select(path)
+        && let Err(message) = desktop.menu.select_startup(path, standalone)
     {
         desktop.menu.back(message);
     }

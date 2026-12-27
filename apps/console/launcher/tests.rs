@@ -500,12 +500,39 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     a.publish(&rom).unwrap();
     fs::copy(&rom, &duplicate).unwrap();
     let mut app = open();
+    let stage = tempfile::tempdir().unwrap();
+    let preview = stage.path().join("game.axrom");
+    fs::copy(&rom, &preview).unwrap();
+    app.select_startup(preview.clone(), false).unwrap();
+    app.start().unwrap();
+    app.back("");
+    assert!(open().recent.is_empty());
+    app.click("1", None);
+    assert_eq!(app.selected.as_ref().unwrap().path, preview);
+    app.start().unwrap();
+    app.back("");
+
+    // A second Console can have saved a real shortcut in the meantime.
+    let mut player = open();
+    player.select_startup(rom.clone(), true).unwrap();
+    player.start().unwrap();
+    drop(player);
+    app.remove_game(0).unwrap();
+    assert_eq!(open().recent[0].path, rom);
+
     for path in [&rom, &duplicate] {
         app.select(path.clone()).unwrap();
         app.start().unwrap();
         app.back("");
     }
+    // Reselecting the preview, including the host's confirmed offer,
+    // must not displace the last durable path for the same game.
+    app.select(preview).unwrap();
+    app.remember_selection(Some(a.bytes()));
+    assert_eq!(app.recent.len(), 1);
+    assert_eq!(app.recent[0].path, duplicate);
     drop(app);
+    drop(stage);
     let mut app = open();
     assert_eq!(app.recent.len(), 1);
     assert_eq!(app.recent[0].path, duplicate);
