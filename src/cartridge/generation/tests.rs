@@ -65,20 +65,41 @@ fn layered_replacement() {
     drop(next);
     assert_eq!(live(&pools), before);
 
-    for bad in [
-        "return function(j) j.layers.emissive=nil end",
-        "return function(j) buffer.writeu8(j.layers.normal,68,1) end",
-        "return function() return nil end",
-        "return function() ax.save(1,'x') end",
-        "return function() end!!!",
-    ] {
+    // Retain diagnostics over successive failed edits and a successful retry.
+    // Neither a compiler reply buffer nor a long Luau error should escape.
+    let errors = [
+        ("generate", "return function(j) j.layers.emissive=nil end"),
+        (
+            "generate",
+            "return function(j) buffer.writeu8(j.layers.normal,68,1) end",
+        ),
+        ("generate", "return function() return nil end"),
+        ("generate", "return function() ax.save(1,'x') end"),
+        ("compiler", "return function(j) end!!!!"),
+        (
+            "module",
+            "local a='é' for i=1,16 do a=a..a end error('light '..a)",
+        ),
+        (
+            "generate",
+            "return function(j) local a='a' for i=1,16 do a=a..a end error('light '..a) end",
+        ),
+    ]
+    .map(|(stage, bad)| {
         jobs[1].recipe.source = bad;
         let err = load().generate(&jobs).err().unwrap();
-        assert_eq!(err.record, 1, "{err:?}");
-        assert!(matches!(err.problem, Problem::Script(_)), "{err:?}");
+        assert_eq!((err.record, err.contributor), (1, stage), "{err:?}");
+        let Problem::Script(message) = err.problem else {
+            panic!("{err:?}")
+        };
+        assert!(!message.is_empty());
+        if bad.contains("light") {
+            assert!(message.contains("light"));
+        }
         assert_eq!(live(&pools), before);
         assert_eq!(old.layer(0, Slot::Base).unwrap(), [42; 68]);
-    }
+        message
+    });
     jobs[1].recipe.source = source;
     cancel.store(true, Ordering::Relaxed);
     assert_eq!(
@@ -89,6 +110,13 @@ fn layered_replacement() {
     cancel.store(false, Ordering::Relaxed);
     let new = load().generate(&jobs).unwrap();
     assert_eq!(new.layer(1, Slot::Emissive).unwrap()[1], 255);
+    let capacities = errors.each_ref().map(String::capacity);
+    eprintln!("retained diagnostic capacities {capacities:?}");
+    assert!(
+        capacities
+            .iter()
+            .all(|&n| n <= 4 * crate::game::DIAGNOSTIC_CHARS)
+    );
     drop((old, new));
     assert_eq!(live(&pools), [0; 3]);
 }

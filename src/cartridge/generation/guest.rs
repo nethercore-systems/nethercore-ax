@@ -1,11 +1,39 @@
 //! Isolated, synchronous invocation. Only immutable output bytes outlive the VM.
 use super::{Failure, Image, Load, Param, Pool, Problem, Recipe, Stop, units};
 use crate::{
-    game::{Fault, Game, compile_generator},
+    game::{DIAGNOSTIC_CHARS, Fault, Game, compile_generator},
     host::{Bindings, HostVm},
 };
-use mlua::{Buffer, Error, Function, Lua, StdLib, Table, Value, chunk::ChunkMode};
+use mlua::{
+    Buffer, Error, Function, IntoLuaMulti, Lua, StdLib, Table, Value, chunk::ChunkMode, ffi,
+};
 use std::{cell::Cell, io::Read, rc::Rc};
+
+// Keep guest errors in Luau until we have bounded the diagnostic. A normal
+// Function::call would copy the full message and traceback to the host.
+fn protected(lua: &Lua, entry: Function, args: impl IntoLuaMulti) -> mlua::Result<Value> {
+    let mut status = ffi::LUA_OK;
+    // SAFETY: exec_raw puts entry below its arguments. lua_pcall replaces
+    // them with exactly one result or error and catches Luau exceptions.
+    let value = unsafe {
+        lua.exec_raw((entry, args), |l| {
+            status = ffi::lua_pcall(l, ffi::lua_gettop(l) - 1, 1, 0);
+        })?
+    };
+    match (status, value) {
+        (ffi::LUA_OK, value) => Ok(value),
+        (ffi::LUA_ERRMEM, _) => Err(Error::external(Stop::Memory)),
+        (_, Value::Error(error)) => Err(*error),
+        (_, Value::String(message)) => {
+            let bytes = message.as_bytes();
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4 * DIAGNOSTIC_CHARS)]);
+            Err(Error::RuntimeError(
+                text.chars().take(DIAGNOSTIC_CHARS).collect(),
+            ))
+        }
+        _ => Err(Error::runtime("texture raised a non-string error")),
+    }
+}
 
 impl Load<'_> {
     pub(super) fn invoke(
@@ -60,14 +88,17 @@ impl Load<'_> {
             let job = arguments(lua, recipe, layer_bytes, &native)?;
             let layers: Table = job.raw_get("layers")?;
             stage.set("module");
-            let run: Function = lua
+            let module = lua
                 .load(&code)
                 .set_name("texture")
                 .set_mode(ChunkMode::Binary)
                 .set_environment(env)
-                .eval()?;
+                .into_function()?;
+            let Value::Function(run) = protected(lua, module, ())? else {
+                return Err(Error::runtime("texture module must return a function"));
+            };
             stage.set("generate");
-            call.call::<()>((run, job))?;
+            protected(lua, call, (run, job))?;
             let n = layer_bytes;
             for &slot in recipe.layers {
                 stage.set(slot.name());
@@ -107,7 +138,14 @@ impl Load<'_> {
                 _ => self.failure(stage.get(), Problem::Host(Stop::Memory)),
             },
             Some(stop) => self.failure(stage.get(), Problem::Host(stop)),
-            None => self.failure(stage.get(), Problem::Script(e.to_string())),
+            None => {
+                let message = match e {
+                    Error::RuntimeError(s) => s,
+                    other => other.to_string(),
+                };
+                let end = message.floor_char_boundary(4 * DIAGNOSTIC_CHARS);
+                self.failure(stage.get(), Problem::Script(message[..end].to_owned()))
+            }
         })
     }
 }

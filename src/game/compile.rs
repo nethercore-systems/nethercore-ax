@@ -23,7 +23,7 @@ const EXPORT: &str = "export";
 const GENERATOR: &str = "generator";
 const SYNTAX: i32 = 73;
 const STOPPED: i32 = 5;
-const DIAGNOSTIC_CHARS: usize = 200;
+pub(crate) const DIAGNOSTIC_CHARS: usize = 200;
 // The wrapper length is bounded by the 4 MiB reply. A flagged reply
 // includes a u16 byte length and optional hierarchy reads before the chunks.
 const HAS_READS: u32 = 1 << 31;
@@ -345,9 +345,11 @@ fn worker(source: &str, mode: &str, cancel: Option<&AtomicBool>) -> Result<Chunk
             (Some(SYNTAX), Some(r)) if mode == PLAY && r.is_empty() => {
                 Err(Fault::Invalid("invalid Game source".into()))
             }
-            (Some(SYNTAX), Some(r)) if mode != PLAY && r.len() <= 4 * DIAGNOSTIC_CHARS => Err(
-                Fault::Invalid(String::from_utf8(r).map_err(|_| Fault::Compiler)?),
-            ),
+            (Some(SYNTAX), Some(r)) if mode != PLAY && r.len() <= 4 * DIAGNOSTIC_CHARS => {
+                // A retained message must not keep the entire compiler pipe buffer.
+                let text = str::from_utf8(&r).map_err(|_| Fault::Compiler)?;
+                Err(Fault::Invalid(text.to_owned()))
+            }
             (Some(0), Some(r)) => Ok(r),
             _ => Err(Fault::Compiler),
         }
