@@ -278,15 +278,17 @@ fn word(b: &[u8]) -> u32 {
     u32::from_le_bytes(b[..4].try_into().unwrap())
 }
 
+fn placement(row: &[u8]) -> (usize, Option<usize>) {
+    (
+        word(row) as usize,
+        (word(&row[4..]) as usize).checked_sub(1),
+    )
+}
+
 pub(super) fn placements(
     bytes: &[u8],
 ) -> impl ExactSizeIterator<Item = (usize, Option<usize>)> + '_ {
-    bytes.chunks_exact(8).map(|row| {
-        (
-            word(row) as usize,
-            (word(&row[4..]) as usize).checked_sub(1),
-        )
-    })
+    bytes.chunks_exact(8).map(placement)
 }
 pub(super) fn floats<const N: usize>(b: &[u8]) -> [f32; N] {
     std::array::from_fn(|i| f32::from_bits(word(&b[i * 4..])))
@@ -497,6 +499,11 @@ impl<'a> Skin<'a> {
     /// one weighted draw per primitive, in directory order.
     pub fn placements(self) -> impl ExactSizeIterator<Item = (usize, Option<usize>)> + 'a {
         placements(self.links)
+    }
+
+    /// Index the packed records before decoding so a draw never reads earlier links.
+    pub fn placement(self, index: usize) -> Option<(usize, Option<usize>)> {
+        self.links.chunks_exact(8).nth(index).map(placement)
     }
 
     pub(super) fn validate_placements(self, parts: usize) -> Result<()> {

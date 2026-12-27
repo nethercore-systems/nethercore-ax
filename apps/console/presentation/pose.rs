@@ -420,6 +420,27 @@ fn palette_pressure() {
     drop(pressure);
     assert_eq!(b.usage(Temporary).live, View::RECORDING_BYTES);
     assert_eq!(b.usage(PlannedGraphics).live, 432);
+
+    // Even equal poses must occupy consecutive, independent GPU slices.
+    let times = [None, None, Some(0.25), Some(0.25), Some(0.75)];
+    let mut draw = frame.views[0].meshes[1];
+    let skin = scene.assets[draw.asset].skin.unwrap();
+    frame.views[0].meshes = times
+        .map(|time| {
+            draw.motion = time.map_or(Motion::Rest, |t| Motion::Clip(0, t));
+            draw
+        })
+        .to_vec();
+    let plan = scene
+        .prepare_views(&frame.views, [64, 64], [64, 64], times.len() * 2 * 64)
+        .unwrap();
+    assert_eq!(plan.palettes.len(), times.len() * 2);
+    for (i, time) in times.into_iter().enumerate() {
+        let mut expected = [[0.; 16]; 2];
+        skin.sample(time, &mut expected).unwrap();
+        assert_eq!(plan.commands[i].palette_start as usize, i * 2);
+        assert_eq!(plan.commands[i].pose(&plan.palettes, 2), expected);
+    }
     drop((scene, frame, guard, g));
     drop(art);
     assert_eq!(live(), [0; 3]);

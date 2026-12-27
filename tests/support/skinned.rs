@@ -623,6 +623,11 @@ return {init=function() end, update=function() end, draw=draw}
     let without_geometry = rom.upload_bytes() - mesh.geometry().len();
     let skin = mesh.skin.unwrap();
     let joints = if parts == 3 { 7 } else { 6 };
+    for (index, link) in skin.placements().enumerate() {
+        assert_eq!(skin.placement(index), Some(link));
+    }
+    assert_eq!(skin.placement(skin.placements().len()), None);
+    assert_eq!(skin.placement(usize::MAX), None);
     let mut reference = vec![[0.; 16]; joints];
     skin.sample_clip(0, Some(0.75), &mut reference).unwrap();
     let mut rest = vec![[0.; 16]; joints];

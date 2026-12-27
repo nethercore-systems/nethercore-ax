@@ -20,6 +20,8 @@ pub use coverage::Footprint;
 pub struct Uploaded<'a> {
     pub renderer: MeshRenderer,
     pub weighted: bool,
+    /// The first upload of these vertex and index streams, shared by all aliases.
+    pub geometry_owner: usize,
     pub mesh: Mesh,
     pub footprint: Footprint<'a>,
     image_alpha: Option<Rc<LayerAlpha<'a>>>,
@@ -458,19 +460,20 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         let bytes = asset.geometry();
         let split = asset.vertices().len();
         let first = self.directory.owner(Stream::Geometry(split, bytes));
+        let shared = (first != index).then(|| previous(first));
         let footprint = Footprint::new(
             self.budgets,
             asset,
             skin,
-            (first != index).then(|| &previous(first).footprint),
+            shared.map(|part| &part.footprint),
         )?;
-        let (geometry, upload_bytes) = if first == index {
+        let (geometry, upload_bytes) = if let Some(part) = shared {
+            (Geometry::Shared(&part.mesh), 0)
+        } else {
             let (vertices, indices) = bytes.split_at(split);
             self.mesh_uploads += 1;
             self.mesh_bytes += bytes.len();
             (Geometry::Upload(vertices, indices), bytes.len())
-        } else {
-            (Geometry::Shared(&previous(first).mesh), 0)
         };
         let mut image_alpha = None;
         let images = if let Some(i) = asset.images {
@@ -610,6 +613,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         }
         Ok(Uploaded {
             weighted: asset.has_weights(),
+            geometry_owner: shared.map_or(index, |part| part.geometry_owner),
             renderer,
             mesh,
             footprint,

@@ -127,7 +127,7 @@ def room_landmarks(pixels, width, height, turned=False):
 
 def winding(src, force_float):
     # A legal CCW face rounds to grid points (0,0), (3,2), (2,1): clockwise.
-    # Offscreen faces set unit bounds and make the lossy record smaller.
+    # Offscreen faces set unit bounds for UNORM16 packing.
     points = [[0, 0, 0], [3.49/65535, 1.51/65535, 0], [1.51/65535, 1.49/65535, 0],
               [1, 1, 0], [.5, 1, 0], [.5, .5, 0]]
     for i in range(1, 9):
@@ -147,7 +147,7 @@ end
 ''' + text[text.index('return {sample = duel'):])
 
 
-def check_front(pixels, w, h):
+def check_front(pixels, w, h, force_float):
     for seat in range(2):
         groups = [[], [], []]
         for y in range(h):
@@ -161,7 +161,9 @@ def check_front(pixels, w, h):
         (x, y), (u, v), (s, t) = [tuple(sum(a)/len(a) for a in zip(*g)) for g in groups]
         area = (u-x)*(t-y)-(v-y)*(s-x)
         print('RGB screen area', w, seat+1, area)
-        assert area < 0  # screen Y points down
+        # This tiny face reverses on the UNORM16 grid (+2.92 to -1).
+        # Screen Y points down, so the two signs reverse again.
+        assert area < 0 if force_float else area > 0
 
 
 def room_winner(frame, w, h, seat, winner):
@@ -315,6 +317,7 @@ scale = [6, 4, 1]
             (play / 'seats.json').write_text(json.dumps(seats))
             subprocess.run([exporter, 'export', 'source', 'grid.axrom'], cwd=play, check=True, timeout=45)
             subprocess.run([console, 'check-texture', 'grid.axrom', '--session', 'seats.json',
+                            '--local-slots', ','.join(map(str, seats['slots'])),
                             '--ticks', '2', '--neutral', '--out', 'grid'], cwd=play, check=True, timeout=60)
             grid = json.loads((play / 'grid/report.json').read_bytes())
             assert len(grid['artifacts']) == 4
@@ -346,7 +349,7 @@ scale = [6, 4, 1]
                 assert artifact['frame']['size'] == [w, h] and artifact['frame']['tick'] == n%2
                 pixels = (play / 'check-texture' / artifact['path']).read_bytes()
                 assert len(pixels) == w*h*4 and digest(pixels) == artifact['sha256']
-                check_front(pixels, w, h)
+                check_front(pixels, w, h, case == 'front-float')
             continue
         assert g['format'] == 'Bgra8UnormSrgb' and g['mesh_uploads'] == meshes
         assert g['mesh_assets'] == 2 + animated and g['mesh_pipelines'] == 1 + animated
@@ -425,10 +428,10 @@ scale = [6, 4, 1]
                 w, h = SIZES[n//2]
                 assert a['frame']['views'] == 1 and a['frame']['instances'] == 8 + 28 + animated
                 assert a['frame']['tick'] == (178, 179)[n%2] and a['frame']['size'] == [w, h]
-                # Only the overhead view proves that the blocks and progress
-                # lights after the globe can safely join the first block run.
+                # The base camera culls all 28 lights. From overhead they
+                # join the block run, leaving just blocks, globe and any kite.
                 assert a['frame']['mesh_passes'] == 1
-                assert a['frame']['indexed_draws'] == (3 if case == 'base' else 2 + animated)
+                assert a['frame']['indexed_draws'] == 2 + animated
                 pixels = (play / 'spectator' / a['path']).read_bytes()
                 assert len(pixels) == w*h*4 and digest(pixels) == a['sha256']
                 if case != 'base':

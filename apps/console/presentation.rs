@@ -68,6 +68,45 @@ struct PreparedViews<'a> {
     layers: [ViewLayers; MAX_SLOTS],
 }
 
+fn append_pose(
+    skin: Skin<'_>,
+    draw: &MeshDraw,
+    joints: &[[f32; 16]],
+    palettes: &mut Vec<[f32; 16]>,
+    last: &mut Option<(usize, u8, Option<u32>)>,
+) -> Result<()> {
+    let offset = palettes.len();
+    let joint_count = skin.joint_count();
+    let (clip, seconds) = match draw.motion {
+        Motion::Rest => (0, None),
+        Motion::Clip(clip, t) => (clip, Some(t)),
+        Motion::Joints { start, count } => {
+            // Explicit rows belong to this view, even at an identical offset.
+            *last = None;
+            let start = start as usize;
+            let matrices = joints
+                .get(start..start + count as usize)
+                .filter(|m| m.len() == joint_count)
+                .ok_or_else(|| unsupported("pose_range"))?;
+            palettes.extend_from_slice(matrices);
+            return skin
+                .apply_binds(&mut palettes[offset..])
+                .map_err(|_| unsupported("pose_range"));
+        }
+    };
+    // A repeated sample still owns its own consecutive upload slice.
+    let key = (draw.asset, clip, seconds.map(f32::to_bits));
+    if *last == Some(key) {
+        palettes.extend_from_within(offset - joint_count..);
+    } else {
+        palettes.resize(offset + joint_count, [0.; 16]);
+        skin.sample_clip(clip.into(), seconds, &mut palettes[offset..])
+            .map_err(|_| unsupported("pose_range"))?;
+        *last = Some(key);
+    }
+    Ok(())
+}
+
 impl Recording {
     #[cfg(test)]
     pub(super) fn retained_bytes(&self) -> usize {
@@ -340,17 +379,20 @@ impl<'a> Retained<'a> {
         let Some(skin) = self.skin else {
             return Ok((None, None));
         };
-        let mut links = skin.placements();
-        if links.len() == 0 {
+        let count = skin.placements().len();
+        if count == 0 {
             let first = self.skin_part.unwrap_or(0) == 0;
             return Ok((first.then_some(skin), None));
         }
         let first = *next == 0;
-        let (_, joint) = links
-            .nth(*next)
+        let (_, joint) = skin
+            .placement(*next)
             .filter(|(part, _)| self.skin_part == Some(*part))
             .ok_or_else(|| fault("rig_placement"))?;
-        *next = if links.len() == 0 { 0 } else { *next + 1 };
+        *next += 1;
+        if *next == count {
+            *next = 0;
+        }
         Ok((first.then_some(skin), joint))
     }
 
@@ -375,7 +417,8 @@ impl<'a> Retained<'a> {
 
     fn compatible(&self, other: &Self) -> bool {
         // A shared pose spans separate material draws, even for aliased geometry.
-        self.skin_part.is_none()
+        self.part.geometry_owner == other.part.geometry_owner
+            && self.skin_part.is_none()
             && other.skin_part.is_none()
             && self.part.renderer == other.part.renderer
             && self.joints() == other.joints()
@@ -1116,8 +1159,8 @@ impl<'a> Scene<'a> {
         let mut clusters = std::array::from_fn(|_| None);
         let mut cluster_build = Duration::ZERO;
         let mut layers = [ViewLayers::default(); MAX_SLOTS];
-        let mut palettes = vec![[0.; 16]; palette_bytes / 64];
-        let mut cursor = 0;
+        let mut palettes = Vec::with_capacity(palette_bytes / 64);
+        let mut last_pose = None;
         let mut commands: Vec<Command<'v>> =
             Vec::with_capacity(views.iter().map(|v| v.meshes.len()).sum());
         let layout = Viewports::for_views(views);
@@ -1140,30 +1183,15 @@ impl<'a> Scene<'a> {
             }
             let start = commands.len();
             let mut next = 0;
+            let mut seen = [0u64; 64];
             for draw in &view.meshes {
                 let retained = &self.assets[draw.asset];
                 let (sample, joint) = retained.placement(&mut next)?;
                 if let Some(skin) = sample {
-                    let pose = &mut palettes[cursor..cursor + skin.joint_count()];
-                    cursor += pose.len();
-                    match draw.motion {
-                        Motion::Rest => skin.sample(None, pose),
-                        Motion::Clip(clip, t) => skin.sample_clip(clip.into(), Some(t), pose),
-                        Motion::Joints { start, count } => {
-                            let start = start as usize;
-                            let matrices = view
-                                .joints
-                                .get(start..start + count as usize)
-                                .filter(|m| m.len() == pose.len())
-                                .ok_or_else(|| unsupported("pose_range"))?;
-                            pose.copy_from_slice(matrices);
-                            skin.apply_binds(pose)
-                        }
-                    }
-                    .map_err(|_| unsupported("pose_range"))?;
+                    append_pose(skin, draw, &view.joints, &mut palettes, &mut last_pose)?;
                 }
-                let palette_start =
-                    cursor - retained.skin.map_or(0, |s| s.joint_count()) + joint.unwrap_or(0);
+                let palette_start = palettes.len() - retained.skin.map_or(0, |s| s.joint_count())
+                    + joint.unwrap_or(0);
                 let pose = &palettes[palette_start..][..retained.joints()];
                 let (origin, basis) = retained.transform(draw, &palettes, palette_start);
                 let (camera, coverage) = retained
@@ -1205,7 +1233,14 @@ impl<'a> Scene<'a> {
                 };
                 layers[i].include(command.order);
                 let mut slot = commands.len();
-                if retained.skin.is_none() {
+                // A first use cannot join a run. Aliases share an upload owner.
+                // If two owners share a bit, fall back to the normal scan.
+                let bucket = retained.part.geometry_owner % (64 * seen.len());
+                let bit = 1u64 << (bucket % 64);
+                let word = &mut seen[bucket / 64];
+                let repeated = *word & bit != 0;
+                *word |= bit;
+                if repeated && retained.skin.is_none() {
                     for j in (start..commands.len()).rev() {
                         let prev = &commands[j];
                         if self.compatible(prev, &command) {
