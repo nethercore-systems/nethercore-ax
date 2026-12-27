@@ -442,7 +442,15 @@ The output identifies the delayed slot, tick and number of repeated updates. A r
 
 **Checking a whole match.** A five-minute game at 120 Hz takes 36,000 updates. If it ends on the last one, set `expect.tick` to 35999. To test release and rematch as well, increase `ticks`, add the input changes and check the reset fields after that boundary. The first confirmed result stays at 35999. Leave the Game clock unchanged. Run `ax-devkit test PROJECT --scenario NAME` to compare corrected, replayed and straight play for a delayed case.
 
-To check the winner, set `expect` to the version 1 object with the session seed, zero-based first result tick and ordered seat scores. To test part of a longer game, supply a `replay` with watched values and checks, then omit `expect` or set it to `null`. The game must still be in progress after the last tick. An early finish fails at its first result tick. Every scenario needs a score expectation or replay checks.
+Set `expect` to the first confirmed result. Match the session seed, zero-based tick and the outcome the game passed to `ax.finish_match`. The same object works in a Console `--expect` file.
+
+- `{"version":1,"seed":7,"tick":2,"teams":true,"winners":[1]}` checks a win for team 1.
+- `{"version":1,"seed":7,"tick":2,"winners":[2,4]}` checks a shared win for seats 2 and 4.
+- `{"version":1,"seed":7,"tick":2,"scores":[0,1,0,1]}` checks all four scores in seat order.
+
+List every winning ID exactly once, in any order. For a shared team win, include all winning team IDs from the session and set `"teams":true`. Omit `teams` for seat winners and scores. An incorrect outcome fails even when the tick matches.
+
+To check part of a longer game, supply a `replay` with watched values and checks, then omit `expect` or set it to `null`. The game must still be in progress after the last tick. An early finish fails at its first result tick. Every scenario needs an expected result or replay checks.
 
 ### Players on one Console and in the whole match
 

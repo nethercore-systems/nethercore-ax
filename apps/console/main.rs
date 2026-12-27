@@ -443,14 +443,17 @@ impl<'a> Run<'a> {
         };
         self.identity["effective"] = self.identity["required"].clone();
         let slots = context.teams.len();
-        if let Some((expected, hash)) = &expectation {
+        let wanted = if let Some((expected, hash)) = expectation {
             self.identity["expect_sha256"] = json!(hash);
-            if let Some(expected) = expected
-                && expected.validate(&context, ticks).is_err()
-            {
-                return Err(Failure::input("invalid_expectation", "expect"));
-            }
-        }
+            Some(
+                expected
+                    .map(|e| e.validate(&context, ticks))
+                    .transpose()
+                    .map_err(|_| Failure::input("invalid_expectation", "expect"))?,
+            )
+        } else {
+            None
+        };
         let mut slot = CartridgeSlot::new(budgets);
         let mut reader = files::Hashed(files::open(path, "rom")?, Sha256::new());
         let admission = slot.read_rom(&mut reader, Some(&context));
@@ -852,26 +855,25 @@ impl<'a> Run<'a> {
         if let Some(graphics) = &mut self.graphics {
             graphics["unloaded"] = presentation::usage(budgets);
         }
-        if let Some((expected, _)) = expectation {
-            let wanted = expected.map(|e| e.result());
-            if self.result != wanted {
-                let tick = self
-                    .result
-                    .iter()
-                    .chain(&wanted)
-                    .map(|r| r.tick)
-                    .min()
-                    .expect("different results include at least one finish");
-                if note_difference(&mut self.first_difference, tick, || {
-                    json!({
-                        "expected": wanted.as_ref().filter(|r| r.tick == tick),
-                        "actual": self.result.as_ref().filter(|r| r.tick == tick)
-                    })
-                }) {
-                    return Err(Failure::new(1, "mismatch", "result_mismatch", "result")
-                        .phase("complete")
-                        .at(tick));
-                }
+        if let Some(wanted) = wanted
+            && self.result != wanted
+        {
+            let tick = self
+                .result
+                .iter()
+                .chain(&wanted)
+                .map(|r| r.tick)
+                .min()
+                .expect("different results include at least one finish");
+            if note_difference(&mut self.first_difference, tick, || {
+                json!({
+                    "expected": wanted.as_ref().filter(|r| r.tick == tick),
+                    "actual": self.result.as_ref().filter(|r| r.tick == tick)
+                })
+            }) {
+                return Err(Failure::new(1, "mismatch", "result_mismatch", "result")
+                    .phase("complete")
+                    .at(tick));
             }
         }
         if let Some(diff) = &self.first_difference {

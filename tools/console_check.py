@@ -851,6 +851,19 @@ def check_distribution(bin_dir, root, env):
     spec.write_bytes(saved)
     entry = root / 'edited/main.luau'
     source = entry.read_bytes()
+    # Keep the delayed input and watched scores, change only the declared result.
+    teams = json.loads(saved)
+    outcome = teams['scenarios'][2]['expect']
+    del outcome['scores']
+    outcome.update(teams=True, winners=[2, 1])
+    entry.write_bytes(source.replace(b'{scores = duel.score}', b'{teams = true, winners = {1, 2}}'))
+    spec.write_text(json.dumps(teams))
+    output = run('test edited --scenario late').stdout
+    assert passed(output, b'late') and b'rollback verified' in output
+    outcome['winners'] = [2]
+    spec.write_text(json.dumps(teams))
+    assert b'late failed: tick 179: result_mismatch' in run('test edited --scenario late', 1).stdout
+    spec.write_bytes(saved)
     entry.write_bytes(source.replace(b'local function update()', b'local function update() assert(false)'))
     assert b'late failed: tick 0: guest_error' in run('test edited --scenario late', 1).stdout
     # Fail only the second view of the corrected first tick. Neither

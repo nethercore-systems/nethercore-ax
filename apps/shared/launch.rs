@@ -335,11 +335,40 @@ pub struct Expect {
     pub version: u16,
     pub seed: u16,
     pub tick: u16,
-    pub scores: Vec<i32>,
+    // A null expectation means "still playing". A null field inside a
+    // result is a mistake, so keep it distinct from an omitted key.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    teams: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    winners: Option<Vec<u8>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    scores: Option<Vec<i32>>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 impl Expect {
-    pub fn validate(&self, session: &ax_core::game::Context, ticks: u16) -> Result<(), String> {
+    pub fn validate(
+        &self,
+        session: &ax_core::game::Context,
+        ticks: u16,
+    ) -> Result<ax_core::game::MatchResult, String> {
         if self.version != 1 {
             return Err(format!("expect.version is {}, use 1", self.version));
         }
@@ -355,26 +384,73 @@ impl Expect {
                 self.tick
             ));
         }
-        let slots = session.teams.len();
-        if self.scores.len() != slots {
-            return Err(format!(
-                "expect.scores has {} entries, supply one for each of {slots} seats",
-                self.scores.len()
-            ));
-        }
-        Ok(())
+        self.result(session.teams.len(), Some(&session.teams))
     }
 
-    pub fn result(&self) -> ax_core::game::MatchResult {
+    // A suite knows the number of seats before a session is selected.
+    // The final check uses its actual team IDs, which need not be consecutive.
+    pub fn result(
+        &self,
+        slots: usize,
+        teams: Option<&[Option<u8>]>,
+    ) -> Result<ax_core::game::MatchResult, String> {
         use ax_core::game::{MatchResult, Outcome, OutcomeKind};
-        MatchResult {
+        let outcome = match (&self.scores, &self.winners, self.teams) {
+            (Some(scores), None, None) => {
+                if scores.len() != slots {
+                    return Err(format!(
+                        "expect.scores has {} entries, supply one for each of {slots} seats",
+                        scores.len()
+                    ));
+                }
+                Outcome {
+                    kind: OutcomeKind::Scores,
+                    teams: false,
+                    values: (1u8..).zip(scores.iter().copied()).collect(),
+                }
+            }
+            (None, Some(ids), None | Some(true)) => {
+                let by_team = self.teams.is_some();
+                let mut values = std::collections::BTreeMap::new();
+                if ids.is_empty() {
+                    return Err("expect.winners needs at least one ID".into());
+                }
+                if ids.len() > slots {
+                    return Err(format!(
+                        "expect.winners has more IDs than the {slots} seats"
+                    ));
+                }
+                for &id in ids {
+                    let known = if by_team {
+                        teams.is_none_or(|row| row.contains(&Some(id)))
+                    } else {
+                        usize::from(id) <= slots
+                    };
+                    if id == 0 || !known {
+                        let kind = if by_team { "team" } else { "seat" };
+                        return Err(format!("expect.winners contains unknown {kind} {id}"));
+                    }
+                    if values.insert(id, 1).is_some() {
+                        return Err(format!("expect.winners repeats ID {id}"));
+                    }
+                }
+                Outcome {
+                    kind: OutcomeKind::Winners,
+                    teams: by_team,
+                    values,
+                }
+            }
+            _ => {
+                return Err(
+                    "use expect.scores or expect.winners. Add teams:true only for team winners"
+                        .into(),
+                );
+            }
+        };
+        Ok(MatchResult {
             tick: self.tick.into(),
-            outcome: Outcome {
-                kind: OutcomeKind::Scores,
-                teams: false,
-                values: (1u8..).zip(self.scores.iter().copied()).collect(),
-            },
-        }
+            outcome,
+        })
     }
 }
 

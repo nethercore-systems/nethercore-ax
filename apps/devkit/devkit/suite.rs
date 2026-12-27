@@ -344,15 +344,13 @@ fn specification(
                 launch::SCRIPT_TICKS
             )));
         }
-        if !(1..=MAX_SLOTS).contains(&case.held.len())
-            || case
-                .expect
-                .as_ref()
-                .is_some_and(|Object(e)| case.held.len() != e.scores.len())
-        {
-            return Err(invalid(&format!(
-                "held and scores must cover the same 1–{MAX_SLOTS} slots"
-            )));
+        if !(1..=MAX_SLOTS).contains(&case.held.len()) {
+            return Err(invalid(&format!("held must cover 1–{MAX_SLOTS} slots")));
+        }
+        if let Some(Object(expect)) = &case.expect {
+            expect
+                .result(case.held.len(), None)
+                .map_err(|rule| invalid(&rule))?;
         }
         if case.changes.windows(2).any(|w| w[0].0 >= w[1].0)
             || case
@@ -966,14 +964,14 @@ pub fn execute(
     // any starting saves, goes through Console admission for each case.
     let session = serde_json::from_slice::<Object<launch::Session>>(&tests.session)
         .ok()
-        .map(|Object(s)| (s.seed, u64::from(s.player_count)));
+        .map(|Object(s)| (s.seed, u64::from(s.player_count), s.teams));
     for (index, Object(case)) in suite.scenarios.iter().enumerate() {
         let output = |e| Error::Output(case.name.clone(), e);
         if selected.is_some_and(|s| s != case.name) {
             continue;
         }
-        if let Some((_, slots)) = session {
-            case.check_players(slots)?;
+        if let Some((_, slots, _)) = &session {
+            case.check_players(*slots)?;
         }
         let start_case = run.files.len();
         let window = case.window();
@@ -983,7 +981,14 @@ pub fn execute(
         // A staged null asserts the match is still running. Omitting --expect
         // would let an early finish pass, including on detached replay.
         let expected = serde_json::to_vec(&case.expect).unwrap();
-        let result = json!(case.expect.as_ref().map(|Object(e)| e.result()));
+        let teams = session.as_ref().map(|(_, _, teams)| teams.as_slice());
+        let result = json!(
+            case.expect
+                .as_ref()
+                .map(|Object(e)| e.result(case.held.len(), teams))
+                .transpose()
+                .map_err(|rule| Error::Stage(format!("tests.json: {}: {rule}", case.name)))?
+        );
         let inputs = format!("inputs-{index}.bin");
         let expect = format!("expect-{index}.json");
 
@@ -1203,7 +1208,9 @@ pub fn execute(
                 && id["player_sha256"] == console
                 && id["inputs_sha256"] == hash(bytes)
                 && id["expect_sha256"] == hash(&expected)
-                && session.is_some_and(|(seed, _)| id["seed"] == seed)
+                && session
+                    .as_ref()
+                    .is_some_and(|(seed, _, _)| id["seed"] == *seed)
                 && case
                     .expect
                     .as_ref()
