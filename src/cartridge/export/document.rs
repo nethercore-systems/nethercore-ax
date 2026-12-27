@@ -942,8 +942,9 @@ impl Buffer {
     fn validate(&mut self, source: &str, work: Work, saving: bool) -> Result<(), Diagnostic> {
         let candidate = encode_manifest(source)?;
         let base = &self.declarations;
-        // A record grant cannot rewrite its own schema, asset ID or Game contract.
+        // Edits can bind declared assets and use the existing field and generator schemas.
         if candidate.fields != base.fields
+            || !candidate.materials.same_generators(&base.materials)
             || candidate.mesh != base.mesh
             || candidate.skies != base.skies
             || candidate.atlases != base.atlases
@@ -1063,23 +1064,35 @@ fn input(root: &Path, name: &str, limits: Limits) -> Result<String, Diagnostic> 
 }
 
 // Copy only the already validated authoring tree, not flattened Game transforms.
-fn copy_scene(lua: &Lua, item: &Item) -> mlua::Result<Value> {
+fn copy_item(lua: &Lua, item: &Item, canonical_zero: bool) -> mlua::Result<Value> {
+    let scalar = |v: &toml_edit::Value| -> mlua::Result<Value> {
+        if let Some(s) = v.as_str() {
+            Ok(Value::String(lua.create_string(s)?))
+        } else if let Some(b) = v.as_bool() {
+            Ok(Value::Boolean(b))
+        } else {
+            let n = super::scene::number(v).expect("validated number");
+            Ok(Value::Number(if canonical_zero && n == 0. {
+                0.
+            } else {
+                n
+            }))
+        }
+    };
     if let Some(t) = item.as_table_like() {
         let out = lua.create_table()?;
         for (key, child) in t.iter() {
-            out.raw_set(key, copy_scene(lua, child)?)?;
+            out.raw_set(key, copy_item(lua, child, canonical_zero)?)?;
         }
         Ok(Value::Table(out))
     } else if let Some(a) = item.as_array() {
-        Ok(Value::Table(lua.create_sequence_from(a.iter().map(
-            |v| super::scene::number(v).expect("validated transform"),
-        ))?))
-    } else if let Some(s) = item.as_str() {
-        Ok(Value::String(lua.create_string(s)?))
+        let out = lua.create_table_with_capacity(a.len(), 0)?;
+        for (i, v) in a.iter().enumerate() {
+            out.raw_set(i + 1, scalar(v)?)?;
+        }
+        Ok(Value::Table(out))
     } else {
-        Ok(Value::Number(
-            super::scene::number(item.as_value().unwrap()).expect("validated number"),
-        ))
+        scalar(item.as_value().unwrap())
     }
 }
 
@@ -1315,8 +1328,19 @@ impl Project {
                                 t.set("revision", b.revision.as_str())?;
                                 t.set("dirty", source != &b.saved)?;
                                 let doc = Document::parse(&**source).expect("validated document");
-                                if let Some(scene) = doc.as_table().get("scene") {
-                                    t.set("scene", copy_scene(lua, scene)?)?;
+                                for key in ["scene", "generators", "materials"] {
+                                    if let Some(item) = doc.as_table().get(key) {
+                                        // Canonicalize material settings only. Scene data retains its sign.
+                                        t.set(key, copy_item(lua, item, key != "scene")?)?;
+                                    }
+                                }
+                                if let Some(materials) = t.get::<Option<Table>>("materials")? {
+                                    for row in materials.pairs::<Value, Table>() {
+                                        let (_, row) = row?;
+                                        if !row.contains_key("mode")? {
+                                            row.raw_set("mode", super::materials::DEFAULT_MODE)?;
+                                        }
+                                    }
                                 }
                                 Value::Table(t)
                             }

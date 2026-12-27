@@ -25,6 +25,7 @@ use toml_edit::{Array, Document, Item};
 
 pub mod document;
 mod gltf;
+pub(super) mod materials;
 mod memory;
 pub use memory::import_memory;
 use memory::workspace;
@@ -1012,8 +1013,12 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         skies,
         mesh,
         scene,
+        materials,
         ..
     } = encode_manifest(&config).map_err(|e| e.detail)?;
+    if let Some(issue) = materials.unresolved {
+        return Err(issue.detail);
+    }
     let (source, original_source_bytes, compiled_bytes, source_map) =
         modules::link(project, limits.code_bytes, None)?;
     let word = |n| {
@@ -1415,6 +1420,7 @@ struct Declarations {
     mesh: Vec<MeshInput>,
     scene: Vec<u8>,
     fields: scene::Schema,
+    materials: materials::Catalog,
 }
 
 fn manifest_line(text: &str, span: Option<Range<usize>>) -> usize {
@@ -1500,11 +1506,10 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 | "streams"
                 | "samples"
                 | "scene"
+                | "generators"
+                | "materials"
         ) {
-            return Err(field(
-                name,
-                "unknown field; only Game declarations are supported",
-            ));
+            return Err(field(name, "unknown field"));
         }
     }
     let solo = !root.contains_key("modes");
@@ -1677,12 +1682,18 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
     } else {
         Vec::new()
     };
+    let mut materials = materials::Catalog::read(root)?;
     let ids: Vec<_> = mesh.iter().map(|m| m.id.as_str()).collect();
     let (scene, fields) = match root.get("scene") {
-        Some(item) => scene::encode(item, &ids).map_err(|mut e| {
-            e.detail = detail(e.scene_span(item), &format!("scene: {}", e.detail));
-            e
-        })?,
+        Some(item) => {
+            let locate = |mut e: Diagnostic| {
+                e.detail = detail(e.scene_span(item), &format!("scene: {}", e.detail));
+                e
+            };
+            let encoded = scene::encode(item, &ids, &mut materials).map_err(locate)?;
+            materials.unresolved = materials.unresolved.map(locate);
+            encoded
+        }
         None => Default::default(),
     };
     let mut trackers = trackers::Inputs::new();
@@ -2033,5 +2044,6 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
         mesh,
         scene,
         fields,
+        materials,
     })
 }

@@ -303,6 +303,206 @@ fn catalog_console(source: &str) -> String {
 }
 
 #[test]
+fn shared_material_document() {
+    use ax_core::cartridge::export::{build, validate};
+    let c = Case::new("material-document");
+    let dir = &c.cwd;
+    let path = dir.join("ax.toml");
+    fs::write(&path, RECORDS).unwrap();
+    fs::write(dir.join("main.luau"), RULES).unwrap();
+    fs::write(dir.join("mesh.json"), MESH).unwrap();
+    let ordinary = build(dir).unwrap();
+    let schema = r#"
+[generators.tiles]
+version = 1
+dependencies = ["sample"]
+[generators.tiles.params]
+columns = { type="integer", default=2, min=1, max=256 }
+light = { type="integer", default=[255, 0, 188, 0], min=0, max=255 }
+
+[generators.deck]
+version = 1
+seeded = true
+[generators.deck.params]
+worn = { type="boolean", default=false }
+gain = { type="number", default=0.5 }
+"#;
+    fs::write(&path, format!("{RECORDS}{schema}")).unwrap();
+    // No generator is required to open the project, even after binding it.
+    let project = Project::open(dir, LIMITS).unwrap();
+    let (vm, _lease) = project.grant(Access::EditAndSave).unwrap();
+    run(&vm, READ);
+    run(
+        &vm,
+        r#"
+        function edit(source)
+            assert(project.edit(name, read().revision, source))
+            return read()
+        end
+        function save() assert(project.save(name, read().revision)) end
+        function check_pair(east, west)
+            local d = read()
+            local function columns(r)
+                assert(r.mesh == "pickup")
+                return d.materials[r.materials["1"]].params.columns
+            end
+            assert(columns(d.scene.records.east) == east and columns(d.scene.records.west) == west)
+            assert(d.materials.landing.mode == "load" and d.materials.landing.last_bake == nil)
+            return d
+        end
+        edit(read().source .. [[
+
+[materials.landing]
+generator = "tiles"
+version = 1
+width = 512
+height = 512
+layers = { base = "rgba8" }
+params = { columns = 2 }
+[materials.deck]
+generator = "deck"
+version = 1
+width = 16
+height = 8
+seed = 4294967295
+params = { worn = true, gain = 0.25 }
+layers = { orm="rgba8", normal="rgba8", emissive="rgba8", specular="rgba8", transmission="rgba8" }
+]])
+        save()
+    "#,
+    );
+    // An unbound recipe never participates in ordinary export or loads a script.
+    fs::write(dir.join("tiles.luau"), "this is not a module").unwrap();
+    assert_eq!(build(dir).unwrap().bytes(), ordinary.bytes());
+    run(
+        &vm,
+        r#"
+        local bound, n = read().source:gsub('mesh = "pickup"\ntranslation',
+            'mesh = "pickup"\nmaterials = { 1 = "landing" }\ntranslation')
+        assert(n == 2)
+        assert(read().generators.tiles.params.light.default[1] == 255)
+        edit(bound:gsub("255, 0, 188", "232, -0.0, 188"))
+        edit(check_pair(2, 2).source:gsub("columns = 2", "columns = 4"))
+        check_pair(4, 4)
+        save()
+    "#,
+    );
+    project.reload().unwrap();
+    run(
+        &vm,
+        r#"
+        local shared = check_pair(4, 4)
+        assert(not shared.dirty and shared.generators.tiles.dependencies[1] == "sample")
+        local light = shared.generators.tiles.params.light.default
+        assert(light[1] == 232 and light[2] == 0 and 1 / light[2] > 0 and light[3] == 188)
+        assert(shared.source:find("-0.0", 1, true))
+        local deck = shared.materials.deck
+        assert(deck.seed == 4294967295 and deck.params.worn and deck.params.gain == 0.25)
+        shared.materials.landing.params.columns = 17
+        check_pair(4, 4)
+        local _, start = shared.source:find("[materials.landing]", 1, true)
+        local finish = shared.source:find("[materials.deck]", start + 1, true)
+        copy = shared.source:gsub('1 = "landing"', '1 = "west-tile"', 1)
+            .. "\n[materials.west-tile]" .. shared.source:sub(start + 1, finish - 1)
+            .. 'mode = "bake"\nlast_bake = "landing-r3"\n'
+        local fork = edit(copy)
+        pending = edit(copy:gsub("columns = 4 }\nmode", "columns = 8 }\nmode"))
+        check_pair(4, 8)
+        save()
+        assert(project.undo(name, read().revision))
+        local split = check_pair(4, 4)
+        assert(split.source == fork.source and split.dirty)
+        reject("stale", project.edit(name, fork.revision, shared.source))
+        assert(project.undo(name, split.revision))
+        local undone = check_pair(4, 4)
+        assert(undone.source == shared.source and not undone.materials["west-tile"])
+        assert(project.redo(name, undone.revision))
+    "#,
+    );
+    run(
+        &vm,
+        r#"
+        local before = read()
+        local function bad(find, replacement, code)
+            local i, j = copy:find(find, 1, true)
+            assert(i, find)
+            local candidate = copy:sub(1, i-1) .. replacement .. copy:sub(j+1)
+            return reject(code or "invalid", project.edit(name, before.revision, candidate))
+        end
+        bad("version = 1", "version = 2")
+        bad("version = 1\nwidth", "version = 2\nwidth")
+        bad('["sample"]', '["sample", "sample"]')
+        bad('["sample"]', '["tiles"]')
+        bad('generator = "tiles"', 'generator = "missing"')
+        bad('mesh = "pickup"\nmaterials', "materials")
+        bad('1 = "landing"', '0 = "landing"')
+        bad('1 = "landing"', '1 = "missing"')
+        bad('base = "rgba8"', 'unknown = "rgba8"')
+        bad('base = "rgba8"', 'base = "rgba"')
+        bad("seed = 4294967295", "")
+        bad("seed = 4294967295", "seed = 4294967296")
+        bad("width = 512", "width = 512\nseed = 0")
+        bad("width = 512", "width = 0")
+        bad("width = 512\nheight = 512", "width = 4294967295\nheight = 4294967295")
+        bad('mode = "bake"', 'mode = "auto"')
+        bad('mode = "bake"', 'pixels = [32, 64, 96]')
+        bad('last_bake = "landing-r3"', 'last_bake = 3')
+        bad("max=256", "max=257", "scope")
+        bad("[232, -0.0, 188, 0]", "[232, 188]", "scope")
+        bad("default=2,", "default=0,")
+        bad("worn = true", "worn = 1")
+        bad("gain = 0.25", "gain = inf")
+        bad("columns = 4", "light = [1, 2, 3]")
+        bad("columns = 4", "light = [1, 2, 3, 256]")
+        bad("columns = 4", "columns = 2.5")
+        local err = bad("columns = 4", "columns = 257")
+        assert(err.context == "materials" and err.record == "landing" and err.field == "columns")
+        reject("invalid", project.edit(name, before.revision, copy .. "\n[materials.landing]\n"))
+        assert(read().source == copy and read().revision == before.revision)
+        assert(project.redo(name, before.revision))
+        assert(read().source == pending.source and not read().dirty)
+        assert(project.undo(name, read().revision))
+    "#,
+    );
+    project.reload().unwrap();
+    run(
+        &vm,
+        r#"
+        local d = check_pair(4, 8)
+        local west = d.materials["west-tile"]
+        assert(not d.dirty and west.mode == "bake" and west.last_bake == "landing-r3")
+        reject("history_empty", project.undo(name, d.revision))
+        reject("history_empty", project.redo(name, d.revision))
+    "#,
+    );
+    let error = build(dir).err().unwrap();
+    assert!(
+        error.starts_with("ax.toml:")
+            && error.contains("landing (load)")
+            && error.contains("slot 1"),
+        "{error}"
+    );
+    let check = validate(dir, None, false).project.unwrap();
+    assert_eq!(check.issues.len(), 1);
+    assert_eq!(check.issues[0].detail, error);
+    // Reopen in a fresh Editor. Clearing the last binding restores ordinary export.
+    let reopened = Project::open(dir, LIMITS).unwrap();
+    let (editor, _grant) = reopened.grant(Access::EditAndSave).unwrap();
+    run(&editor, READ);
+    run(
+        &editor,
+        r#"
+        local d = read()
+        assert(d.materials["west-tile"].last_bake == "landing-r3")
+        local clear, n = d.source:gsub("materials = { 1 = [^}]+}", "materials = {}")
+        assert(n == 2 and project.edit(name, d.revision, clear))
+        assert(project.save(name, read().revision))
+    "#,
+    );
+    assert_eq!(build(dir).unwrap().bytes(), ordinary.bytes());
+}
+
+#[test]
 fn records_document_round_trip() {
     let c = Case::new("document");
     let dir = c.root.join("source");

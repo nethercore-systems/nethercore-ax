@@ -128,7 +128,11 @@ fn field(item: &Item) -> Result<Field, &'static str> {
     Ok(Field { tag, bounds })
 }
 
-pub(super) fn encode(scene: &Item, mesh: &[&str]) -> Result<(Vec<u8>, Schema), Diagnostic> {
+pub(super) fn encode(
+    scene: &Item,
+    mesh: &[&str],
+    materials: &mut super::export::materials::Catalog,
+) -> Result<(Vec<u8>, Schema), Diagnostic> {
     let scene = scene
         .as_table_like()
         .ok_or_else(|| Diagnostic::located("root", None, "scene", "expected a scene table"))?;
@@ -169,7 +173,14 @@ pub(super) fn encode(scene: &Item, mesh: &[&str]) -> Result<(Vec<u8>, Schema), D
         if let Some((key, _)) = node.iter().find(|&(k, _)| {
             !matches!(
                 k,
-                "kind" | "mesh" | "parent" | "translation" | "rotation" | "scale" | "properties"
+                "kind"
+                    | "mesh"
+                    | "parent"
+                    | "translation"
+                    | "rotation"
+                    | "scale"
+                    | "properties"
+                    | "materials"
             )
         }) {
             return Err(Diagnostic::at("record", id, key, "unknown record field"));
@@ -268,6 +279,9 @@ pub(super) fn encode(scene: &Item, mesh: &[&str]) -> Result<(Vec<u8>, Schema), D
                 .filter(|m| mesh.binary_search(m).is_ok())
                 .ok_or_else(|| Diagnostic::at("record", id, "mesh", "unknown mesh"))?,
         };
+        if let Some(slots) = node.get("materials") {
+            materials.bind(id, asset, slots)?;
+        }
         text(&mut out, asset)?;
         let world = worlds[id].to_cols_array().map(|n| n as f32);
         if !valid_world(&world) {

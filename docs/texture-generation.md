@@ -46,26 +46,37 @@ Reserve validated output sizes first. Account for all records before deduplicati
 
 ## What a project saves
 
-The [proposed project record](https://github.com/nethercore-systems/nethercore-ax/issues/373) would look like this. Current DevKits reject this syntax.
+AX can save shared recipes in `ax.toml` and edit them through the existing [project grant](console.md). **Bound materials cannot yet ship.** Validation and export identify the placement, slot, material and mode instead of silently using the mesh's original paint. Unbound recipes have no effect on the ROM. Opening, editing and saving need no generator installation, preview or bake.
+
+For the [Pickup scene](../examples/pickup/records.toml), add this declaration and recipe. On each of the existing `east` and `west` records add `materials = { 1 = "landing" }` next to `mesh = "pickup"`. Slots are one-based and may be sparse. Leave a slot out to keep its imported material.
 
 ```toml
+[generators.tiles]
+version = 1
+dependencies = ["sample"]
+
+[generators.tiles.params]
+columns = { type = "integer", default = 2, min = 1, max = 256 }
+rows = { type = "integer", default = 2, min = 1, max = 256 }
+light = { type = "integer", default = [255, 0, 188, 0], min = 0, max = 255 }
+dark = { type = "integer", default = [10, 11, 128, 255], min = 0, max = 255 }
+
 [materials.landing]
-mode = "load"
 generator = "tiles"
 version = 1
 width = 512
 height = 512
 layers = { base = "rgba8" }
-params = { columns = 2, rows = 2 }
+params = { columns = 4 }
 ```
 
-Store the typed field schema and versioned defaults with the generator declaration. A stable material ID binds a mesh material slot at a placement. Keep placements, sampling and factors out of the generated image identity. Preview pixels and pending jobs are disposable.
+The ID `tiles` names the root [tiles.luau](../authoring/textures/tiles.luau). The optional `dependencies` snapshot lists the other modules it imports, here [sample](../authoring/textures/sample.luau). The linker follows the actual imports. A difference means the snapshot is stale. Follow the `--@import` headers through each module and update the list in `ax.toml` or omit it. Neither step runs a script. Matching IDs alone cannot prove unchanged contents or qualify a build. Missing files leave the snapshot and mode intact. You can still edit defaults and overrides.
 
-1. In the [pickup scene](../examples/pickup/records.toml) let east and west reference the same pickup mesh and bind its first material slot to `landing`. Change columns to 4. Save and reopen. Both now use 4. The default for eligible recipes is load. No preview image or previous bake is required.
-2. **Make Unique** on west copies the definition to a new ID and changes just west's binding. Edit that copy to 8. East stays at 4. Undo the edit and the copy to restore one shared definition. A normal mesh with no override keeps its imported material.
-3. For **Bake**, retain the editable definition. Generate into a fresh revision, validate every layer plus [provenance](adr/0015-generated-assets.md), then publish all of them by switching one manifest reference. Publish the mode and reference together. An error writing layer two, cancellation or a stale edit leaves the previous complete revision in place. Existing readers finish with their old reference. If the edited source no longer matches it, export reports a stale bake and how to renew it. A clean build with a current bake needs no generator and packages ordinary mesh layers. PNG intermediates are optional.
+Use `boolean` for flags. A `number` or `integer` default sets the shape to a scalar or a vector of two through four finite components. Optional inclusive bounds apply to each component. Editing a default affects every recipe that omits that setting. Override only declared settings. When a generator declares `seeded = true`, supply an unsigned 32-bit `seed` on every material using it. Otherwise omit the seed. Declare positive integer width and height and at least one `rgba8` output from `base`, `orm`, `normal`, `emissive`, `specular` and `transmission`.
 
-[project.edit](../examples/pickup/edit.luau) can already share a declared mesh. [Buffer::validate and commit](../src/cartridge/export/document.rs) restrict changes to records and publish one document through [replace](../src/cartridge/export/publication.rs). Add typed material definitions, placement references and catalog validation there. Keep a narrowly scoped host operation for staging a whole bake and publishing the checked reference with revision checks. Giving document scripts arbitrary file writes would lose that boundary. No new project store, forced rewrite of old projects or independent save per image.
+Both placements now use four columns. To make west unique, copy `landing` to `[materials.west-tile]` and change only west's slot to `"west-tile"` in the same edit. Set the copy's columns to 8. Undo twice to restore sharing. The [headless check](../tests/support/document.rs) exercises this through `project.edit`, save and reopen. Run `cargo test --locked --test console document::shared_material_document -- --exact`.
+
+The default `mode = "load"` needs no pixels. Explicit `mode = "bake"` keeps the recipe too. An optional `last_bake = "landing-r3"` identifies the last complete revision independently of mode and subsequent edits. It confers no evidence of freshness. [Bake publication](https://github.com/nethercore-systems/nethercore-ax/issues/396) must stage a fresh revision, validate every layer and its [provenance](adr/0015-generated-assets.md), then publish by switching one reference with the mode. Cancellation, a stale edit or an error on layer two must leave the old revision intact for existing readers. A stale bake must refuse export. No PNG intermediate is required.
 
 ## Deciding what can ship
 

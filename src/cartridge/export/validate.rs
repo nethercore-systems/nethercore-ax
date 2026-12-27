@@ -36,6 +36,7 @@ fn declarations(
     let config = limited_input(root, "ax.toml", limits.input_bytes)?;
     let data = encode_manifest(&config)?;
     let mut issues = Vec::new();
+    issues.extend(data.materials.unresolved);
     let mut warnings = Vec::new();
     let session = session.unwrap_or(data.preview);
     if let Err(e) = super::super::reader::check_manifest(
