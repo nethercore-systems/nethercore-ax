@@ -207,7 +207,7 @@ impl<'a> Launcher<'a> {
             return Ok(());
         }
         self.bindings
-            .request(&op, request, self.slot.installed().map(|r| &**r))
+            .request(&op, request, self.inspection.as_ref().map(|s| &**s.rom()))
     }
     pub(crate) fn listening(&self) -> bool {
         self.bindings.listening()

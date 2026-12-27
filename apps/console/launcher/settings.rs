@@ -151,7 +151,7 @@ impl Launcher<'_> {
 
     pub(super) fn choose(&mut self, index: Option<usize>, seed: u16) -> Result<()> {
         let schema = self.schema()?;
-        let rom = self.slot.installed().unwrap();
+        let rom = self.rom().unwrap();
         let (preset, mut ctx) = Preset::read(rom, index, seed)?;
         if index.is_some() && self.preset.is_some() {
             ctx.params
@@ -194,12 +194,7 @@ impl Launcher<'_> {
                 if action == "remove" {
                     ctx.params.remove(&name);
                     self.schema()?;
-                    ctx = self
-                        .slot
-                        .installed()
-                        .unwrap()
-                        .resolve_params(&ctx)
-                        .into_owned();
+                    ctx = self.rom().unwrap().resolve_params(&ctx).into_owned();
                 } else {
                     let value = field("value")?
                         .parse()

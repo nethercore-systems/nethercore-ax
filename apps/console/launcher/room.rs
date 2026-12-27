@@ -239,8 +239,7 @@ impl Lobby {
             Page::Host => {
                 if let Some(game) = &menu.selected {
                     let name = menu
-                        .slot
-                        .installed()
+                        .rom()
                         .and_then(|rom| rom.title())
                         .map(|t| t.trim().chars().take(48).collect())
                         .unwrap_or_else(|| game.room_name());
@@ -434,8 +433,8 @@ impl<'a> Launcher<'a> {
     fn offer(&mut self, previous: bool) -> Result<()> {
         let l = &mut self.lobby;
         let ip = *l.addresses.first().ok_or(RETRY)?;
-        self.slot.unload();
         let (game, installation) = if previous {
+            self.inspection = None;
             let game = l.last.clone().ok_or(RETRY)?;
             let installation = game.reinstall(self.budgets).map_err(|e| message(&e))?;
             (game, installation)
@@ -443,8 +442,15 @@ impl<'a> Launcher<'a> {
             let selected = self.selected.as_ref().ok_or(RETRY)?;
             let source = file(&selected.path, "axrom")?;
             let context = &self.setup.as_ref().ok_or(RETRY)?.0;
-            let mut pair = Game::read(self.budgets, &l.storage, source, context, &self.owners)
-                .map_err(|e| message(&e))?;
+            let mut pair = Game::read(
+                self.budgets,
+                &l.storage,
+                source,
+                context,
+                &self.owners,
+                self.inspection.take(),
+            )
+            .map_err(|e| message(&e))?;
             if pair.0.digest != self.digest {
                 return Err("Cartridge changed. Open it again.");
             }

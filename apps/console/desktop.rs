@@ -445,10 +445,6 @@ fn run(path: Option<PathBuf>, _standalone: bool) -> Result<()> {
     #[cfg(windows)]
     if let Some(base) = std::env::var_os("LOCALAPPDATA") {
         desktop.menu.open_library(std::path::Path::new(&base));
-        let proxy = events.create_proxy();
-        desktop.menu.check_library(move || {
-            let _ = proxy.send_event(());
-        });
     }
     #[cfg(windows)]
     if _standalone && desktop.menu.owner == 0 {
@@ -459,6 +455,13 @@ fn run(path: Option<PathBuf>, _standalone: bool) -> Result<()> {
         && let Err(message) = desktop.menu.select(path)
     {
         desktop.menu.back(message);
+    }
+    #[cfg(windows)]
+    {
+        let proxy = events.create_proxy();
+        desktop.menu.check_library(move || {
+            let _ = proxy.send_event(());
+        });
     }
     loop {
         desktop.play = false;

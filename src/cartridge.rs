@@ -20,7 +20,7 @@ pub use mesh::{
     TextureTransforms, Transmission,
 };
 pub use model::{MeshAsset, Placement};
-pub use reader::{Artwork, Rom, RomError, SoundBank, Track, inspect_mesh};
+pub use reader::{Artwork, Rom, RomError, SoundBank, Track, inspect_mesh, library_digest};
 pub use skin::Skin;
 #[cfg(test)]
 mod reader_tests;

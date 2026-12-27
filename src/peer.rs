@@ -2,7 +2,7 @@
 use crate::{
     InputSession, MAX_PREDICTION,
     cartridge::{
-        Artwork, Rom, SoundBank,
+        Artwork, Rom, RomError, SoundBank,
         budget::{Budgets, CartridgeSlot, Package},
     },
     game::{Checkpoint, Context, Delivery, Fault, Game},
@@ -69,6 +69,52 @@ fn check_roster(context: &Context, seats: &[(u8, u8)], local: Endpoint) -> Resul
     Ok(())
 }
 
+/// The exact file inspected by the launcher, before a session is chosen.
+/// Neither the charged slot nor its identity can be replaced independently.
+pub struct Selection<'a> {
+    cart: CartridgeSlot<'a, Rom<'a>>,
+    digest: [u8; 32],
+}
+
+impl<'a> Selection<'a> {
+    pub fn inspect(budgets: &'a Budgets, input: impl Read) -> Result<Self, RomError> {
+        Self::read(budgets, input, None)
+    }
+
+    fn read(
+        budgets: &'a Budgets,
+        input: impl Read,
+        context: Option<&Context>,
+    ) -> Result<Self, RomError> {
+        let mut cart = CartridgeSlot::new(budgets);
+        let mut reader = Hashed(input, Sha256::new());
+        cart.read_rom(&mut reader, context)?;
+        Ok(Self {
+            cart,
+            digest: reader.1.finalize().into(),
+        })
+    }
+
+    pub fn rom(&self) -> &Rom<'a> {
+        self.cart.installed().unwrap()
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub fn into_media(mut self) -> (SoundBank<'a>, Artwork) {
+        self.cart.take_media().unwrap()
+    }
+
+    pub fn admit(self, context: &Context) -> Result<Installation<'a>, String> {
+        self.rom()
+            .check_session(context)
+            .map_err(|e| e.to_string())?;
+        Installation::admitted(self.cart, context, self.digest)
+    }
+}
+
 /// Admitted local bytes, before a transport assigns owners. No Game or
 /// offer exists until the trusted endpoint and roster are supplied.
 pub struct Installation<'a> {
@@ -80,11 +126,8 @@ pub struct Installation<'a> {
 
 impl<'a> Installation<'a> {
     pub fn read(budgets: &'a Budgets, input: impl Read, context: &Context) -> Result<Self, String> {
-        let mut cart = CartridgeSlot::new(budgets);
-        let mut reader = Hashed(input, Sha256::new());
-        cart.read_rom(&mut reader, Some(context))
-            .map_err(|e| e.to_string())?;
-        Self::admitted(cart, context, reader.1.finalize().into())
+        let file = Selection::read(budgets, input, Some(context)).map_err(|e| e.to_string())?;
+        Self::admitted(file.cart, context, file.digest)
     }
 
     /// Admit an already staged playtest cartridge. No caller-provided hash is trusted.

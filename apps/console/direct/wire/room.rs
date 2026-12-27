@@ -125,13 +125,16 @@ impl Game {
         file: File,
         context: &Context,
         owners: &[u8],
+        selected: Option<direct::Selection<'a>>,
     ) -> Result<(Self, Installation<'a>)> {
         if !direct::valid_owners(owners, context.teams.len(), crate::input::MAX_LOCAL) {
             return Err(invalid());
         }
         let rom = package(storage, file)?;
-        let installation =
-            Installation::staged(budgets, &rom, context).map_err(direct::admission)?;
+        let installation = match selected {
+            Some(selected) => direct::reuse(selected, &rom[..], context)?,
+            None => Installation::staged(budgets, &rom, context).map_err(direct::admission)?,
+        };
         direct::check_seats(owners, &installation)?;
         let game = Self {
             title: title(&installation).unwrap_or_else(|| context.mode.clone()),
@@ -676,6 +679,7 @@ fn changed_offer_stops_before_pairing_and_allows_retry() {
         File::open(&file).unwrap(),
         &context,
         &[0, 1],
+        None,
     )
     .unwrap();
     let (host, first) = Host::open(Ipv4Addr::LOCALHOST).unwrap();

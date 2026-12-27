@@ -646,6 +646,17 @@ impl Rom<'_> {
         self.modes_end != self.declarations_end
     }
 
+    /// Selection happened before the host chose a session. Reuse the same
+    /// admission rules, including the combined parameter count after defaults.
+    pub(crate) fn check_session(&self, context: &Context) -> Result<(), RomError> {
+        let _scratch = self
+            .budgets
+            .reserve(Pool::Temporary, scratch())
+            .map_err(temporary)?;
+        check_manifest(&self.manifest, self.schema, Some(context), self.budgets)?;
+        Ok(())
+    }
+
     /// Display help is borrowed from the cartridge, independent of session bindings.
     pub fn action_description(&self, row: usize) -> Option<&str> {
         self.art.action_description(row)
@@ -732,14 +743,6 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
         self.replace(|budgets| {
             let (package, staging) = package(budgets)?;
             let bytes = package.as_ref();
-            check_packaged_size(bytes).map_err(|_| {
-                RomError(
-                    MAX_PACKAGED_BYTES,
-                    "exceeds 16777216 bytes",
-                    "reduce the package",
-                    Cause::Rom,
-                )
-            })?;
             let Sections {
                 envelope,
                 manifest,
@@ -1259,6 +1262,19 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
 
 // Pass only a bounded slice to Read, never a growable Vec. Initialize in blocks
 // so a short or malformed input doesn't require touching the full ceiling.
+/// A library hint only. Check the envelope and declarations, then fingerprint
+/// the complete file without decoding assets. None means no control layout.
+/// Opening a game still requires full admission from the chosen file.
+pub fn library_digest(budgets: &Budgets, input: impl Read) -> Result<Option<[u8; 32]>, RomError> {
+    let _charge = budgets
+        .reserve(Pool::Temporary, ACQUISITION + scratch())
+        .map_err(temporary)?;
+    let bytes = acquire(input)?;
+    let file = sections(&bytes)?;
+    let index = check_manifest(file.manifest, file.schema, None, budgets)?;
+    Ok((index.modes_end != index.declarations_end).then(|| Sha256::digest(&bytes).into()))
+}
+
 fn acquire(mut input: impl Read) -> Result<Vec<u8>, RomError> {
     let mut bytes = Vec::new();
     bytes
@@ -1353,6 +1369,14 @@ fn decode_section(frame: &[u8], len: usize, at: usize) -> Result<Vec<u8>, RomErr
 }
 
 fn sections(bytes: &[u8]) -> Result<Sections<'_>, RomError> {
+    check_packaged_size(bytes).map_err(|_| {
+        RomError(
+            MAX_PACKAGED_BYTES,
+            "exceeds 16777216 bytes",
+            "reduce the package",
+            Cause::Rom,
+        )
+    })?;
     let (header, body) = bytes
         .split_at_checked(HEADER)
         .ok_or(invalid(0, "truncated header"))?;

@@ -8,7 +8,7 @@ use ax_core::{
     MAX_PREDICTION,
     game::Context,
     input::MAX_SLOTS,
-    peer::{Endpoint, Installation, Peers, Setup, TICK_PACKET},
+    peer::{Endpoint, Installation, Peers, Selection, Setup, TICK_PACKET},
 };
 use ggrs::SessionState;
 use release::Build;
@@ -800,6 +800,7 @@ pub(super) fn execute<'a>(
                 files::open(path, "rom")?,
                 &context,
                 owners.as_deref().unwrap(),
+                None,
             )?;
             let (host, listener) = match advertise {
                 Some(endpoint) => room::Host::single_port(
@@ -915,6 +916,22 @@ impl Round<'_> {
 fn admission(e: String) -> Failure {
     Failure::input("peer_admission", "session").detail(e)
 }
+
+// The file can change after selection. Verify the exact bytes being offered
+// before moving the original, charged installation into the chosen session.
+pub(super) fn reuse<'a>(
+    selected: Selection<'a>,
+    file: impl std::io::Read,
+    context: &Context,
+) -> Result<Installation<'a>> {
+    let digest = launch::file_hash(file.take(MAX_PACKAGED_BYTES as u64 + 1))
+        .map_err(|_| Failure::host("read_failed", "rom"))?;
+    if digest[..] != selected.digest() {
+        return Err(Failure::input("changed_rom", "rom"));
+    }
+    selected.admit(context).map_err(admission)
+}
+
 pub(super) fn load<'a>(
     budgets: &'a Budgets,
     file: impl std::io::Read,

@@ -416,6 +416,18 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         line('remove_game', if owned then 'Delete game' else 'Forget game', 180)
         rows[rows.n][6] = 0x612835ff
     else
+        -- A check may hide a row between pointer down and up, or before Enter.
+        if event ~= 'paint' then
+            local previous = state.checking
+            state.checking = if room.checking then room.builds else nil
+            if previous then
+                if previous[state.capture] ~= room.builds[state.capture] then state.capture = nil end
+                if previous[state.focus] ~= room.builds[state.focus] then
+                    state.focus = 'open'
+                    if event == 'Enter' then return nil end
+                end
+            end
+        end
         local unavail = room.unavailable or 0
         if room.total > 6 then
             widgets.row(rows, 'prev_games', 'Previous', 12, 12, 112, 20, 468, 270)
@@ -424,9 +436,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         else
             line(nil, if invited then 'Join as Console '..(owner+1)..' - Local cartridges' else 'My games', 12)
             if not invited and #names == 0 then
-                if room.checking then
-                    line(nil, 'Checking saved games...', 86)
-                elseif unavail > 0 then
+                if unavail > 0 then
                     line(nil, 'No playable games.', 86)
                     line(nil, 'Open Fix or remove to review unavailable files.', 112)
                 else
@@ -465,6 +475,8 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     if message ~= '' then line(nil, message, 225) end
     if room.libraryWarning then
         line(nil, room.libraryWarning, 246)
+    elseif room.checking and not selected and not room.mode and not state.remove then
+        line(nil, 'Checking saved games...  You can choose one now.', 246)
     elseif windows then
         line(nil, if waiting and not room.mode then 'Enter / Esc Cancel' else 'Up / Down   Enter Select   Esc Back', 246)
     end

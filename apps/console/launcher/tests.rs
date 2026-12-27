@@ -679,6 +679,32 @@ fn same_named_downloads_are_distinct_across_pages() {
     drop(busy);
     menu.open_library(dir.path());
     assert!(!menu.shows("could not be read") && menu.recent.len() == 7);
+
+    // An unavailable game ahead of a pressed row must not redirect the click to
+    // the next build. All seven rows are usable before the one worker reply.
+    let busy = File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&first.path)
+        .unwrap();
+    let (wake, events) = std::sync::mpsc::channel();
+    menu.check_library(move || wake.send(()).unwrap());
+    assert!(menu.shows("Checking saved games") && menu.listing().count() == 7);
+    let row = menu.button("2").unwrap();
+    let point = [
+        row.get::<f64>(1).unwrap() + 5.,
+        row.get::<f64>(2).unwrap() + 5.,
+    ];
+    menu.action("down", point, |_| unreachable!()).unwrap();
+    events
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(menu.poll_library() && menu.checks.is_none());
+    assert_eq!(menu.listing().count(), 6);
+    menu.action("up", point, |_| unreachable!()).unwrap();
+    assert!(menu.selected.is_none());
+    drop(busy);
+    menu.open_library(dir.path());
     inspect_library(&mut menu);
     for game in [&first, &last] {
         if game.digest == last.digest {
@@ -1409,6 +1435,7 @@ fn retry_before_publication() {
             (false, "Check the cartridge and session.")
         );
         click(&mut menu, "session", Some(session));
+        assert!(menu.inspection.is_some());
         fs::write(&cart, changed.bytes()).unwrap();
         assert_eq!(
             click(&mut menu, start, None),
@@ -1446,7 +1473,7 @@ fn retry_before_publication() {
         fs::write(&recording, [0; 2 * crate::Sample::BYTE_LEN]).unwrap();
         click(&mut menu, start, None);
         assert!(menu.waiting && menu.pending.is_some() && (menu.owner != 0) == invited);
-        assert!(budgets.usage(Pool::Temporary).live > 0 && menu.slot.installed().is_none());
+        assert!(budgets.usage(Pool::Temporary).live > 0 && menu.inspection.is_none());
         fs::remove_file(&recording).unwrap();
         fs::write(&cart, changed.bytes()).unwrap();
         menu.cancel("");
@@ -1475,7 +1502,7 @@ fn retry_before_publication() {
             menu.start().err(),
             Some("Cartridge changed. Open it again.")
         );
-        assert!(menu.slot.installed().is_none());
+        assert!(menu.inspection.is_none());
         fs::write(&cart, &original).unwrap();
         assert_eq!(menu.start().unwrap().0.frame(), 0);
         menu.back("");

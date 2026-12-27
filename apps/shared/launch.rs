@@ -82,11 +82,22 @@ pub fn file_hash(file: impl io::Read) -> io::Result<sha2::digest::Output<Sha256>
 }
 
 pub fn current_hash() -> io::Result<sha2::digest::Output<Sha256>> {
+    // Cache only the running image. Leave a failed read retryable.
+    static HASH: std::sync::Mutex<Option<sha2::digest::Output<Sha256>>> =
+        std::sync::Mutex::new(None);
+    let mut cache = HASH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(hash) = *cache {
+        return Ok(hash);
+    }
     #[cfg(target_os = "linux")]
     let exe = fs::File::open("/proc/self/exe")?;
     #[cfg(not(target_os = "linux"))]
     let exe = fs::File::open(std::env::current_exe()?)?;
-    file_hash(exe)
+    let hash = file_hash(exe)?;
+    *cache = Some(hash);
+    Ok(hash)
 }
 
 /// One set of command forms feeds both the command index and focused help.

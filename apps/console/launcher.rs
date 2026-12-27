@@ -1,9 +1,10 @@
 //! Host-owned local files. Only a bundled System handler can return a request.
-use super::{Budgets, CartridgeSlot, Delivery, Game, input, launch, rows};
+use super::{Budgets, Delivery, Game, input, launch, rows};
 use ax_core::{
     cartridge::{Rom, budget::Reservation},
     game::Context,
     host::HostVm,
+    peer::Selection,
 };
 use ax_graphics::canvas::Quad;
 use mlua::{Function, Table, Value};
@@ -120,6 +121,14 @@ enum Problem {
 }
 
 impl Problem {
+    fn cartridge(error: ax_core::cartridge::RomError) -> Self {
+        if error.is_host_error() {
+            Self::Unreadable("Check file access or free memory and retry.")
+        } else {
+            Self::Invalid
+        }
+    }
+
     fn access(error: std::io::Error) -> Self {
         match error.kind() {
             std::io::ErrorKind::NotFound => Self::Missing,
@@ -179,26 +188,6 @@ struct Cartridge {
 }
 
 impl Cartridge {
-    fn inspect<'a>(
-        slot: &mut CartridgeSlot<'a, Rom<'a>>,
-        path: &Path,
-    ) -> Result<[u8; 32], Problem> {
-        use sha2::Digest;
-        let mut stream = super::files::Hashed(regular_file(path, "axrom")?, sha2::Sha256::new());
-        slot.read_rom(&mut stream, None).map_err(|e| {
-            if e.is_host_error() {
-                Problem::Unreadable("Check file access or free memory and retry.")
-            } else {
-                Problem::Invalid
-            }
-        })?;
-        if !slot.installed().unwrap().has_actions() {
-            slot.unload();
-            return Err(Problem::Unsupported);
-        }
-        Ok(stream.1.finalize().into())
-    }
-
     fn library_label(&self, games: &[Self], managing: bool) -> String {
         let label = self.label.trim();
         if managing
@@ -221,7 +210,7 @@ impl Cartridge {
 pub struct Launcher<'a> {
     handler: Function,
     vm: std::rc::Rc<HostVm>,
-    slot: CartridgeSlot<'a, Rom<'a>>,
+    inspection: Option<Selection<'a>>,
     recent: Vec<Cartridge>,
     managing: bool,
     #[cfg(windows)]
@@ -257,7 +246,6 @@ pub struct Launcher<'a> {
     invitation: super::direct::Invitation,
     #[cfg(windows)]
     lobby: room::Lobby,
-    #[cfg(windows)]
     budgets: &'a Budgets,
     #[cfg(windows)]
     pending: Option<Pending<'a>>,
@@ -280,7 +268,7 @@ impl<'a> Launcher<'a> {
         Ok(Self {
             handler,
             vm: std::rc::Rc::new(vm),
-            slot: CartridgeSlot::new(budgets),
+            inspection: None,
             recent: vec![],
             managing: false,
             #[cfg(windows)]
@@ -317,7 +305,6 @@ impl<'a> Launcher<'a> {
             invitation,
             #[cfg(windows)]
             lobby: Default::default(),
-            #[cfg(windows)]
             budgets,
             #[cfg(windows)]
             pending: None,
@@ -326,7 +313,7 @@ impl<'a> Launcher<'a> {
         })
     }
     pub fn back(&mut self, message: &'static str) {
-        self.slot.unload();
+        self.inspection = None;
         self.selected = None;
         self.managing = false;
         self.first = 0;
@@ -353,7 +340,7 @@ impl<'a> Launcher<'a> {
             && item.downloaded
             && loaded.as_ref().ok() != Some(&item.digest)
         {
-            self.slot.unload();
+            self.inspection = None;
             self.library_warning = Some("Open a good copy to repair it, or rejoin.");
             return Err(loaded.err().unwrap_or(Problem::Changed.message()));
         }
@@ -366,7 +353,7 @@ impl<'a> Launcher<'a> {
         }
         let label = label(
             &path,
-            self.slot.installed().and_then(Rom::title).or_else(|| {
+            self.rom().and_then(Rom::title).or_else(|| {
                 remembered
                     .filter(|p| p.digest == self.digest)
                     .map(|p| p.label.as_str())
@@ -390,8 +377,20 @@ impl<'a> Launcher<'a> {
         getrandom::getrandom(&mut seed).map_err(|_| "Cannot start a new game.")?;
         self.choose(None, u16::from_le_bytes(seed))
     }
+    fn rom(&self) -> Option<&Rom<'a>> {
+        self.inspection.as_ref().map(Selection::rom)
+    }
+
     fn load(&mut self, path: &Path) -> Result<[u8; 32]> {
-        let result = Cartridge::inspect(&mut self.slot, path);
+        let result = regular_file(path, "axrom").and_then(|file| {
+            let selected = Selection::inspect(self.budgets, file).map_err(Problem::cartridge)?;
+            if !selected.rom().has_actions() {
+                return Err(Problem::Unsupported);
+            }
+            let digest = selected.digest();
+            self.inspection = Some(selected);
+            Ok(digest)
+        });
         #[cfg(windows)]
         if let Some(item) = self.recent.iter_mut().find(|c| c.path == path) {
             // Hide a superseded export immediately. Only playing the new
@@ -405,7 +404,7 @@ impl<'a> Launcher<'a> {
         self.recent.iter().enumerate().filter(|(_, c)| {
             #[cfg(windows)]
             if c.problem == Some(Problem::Checking) {
-                return false;
+                return true;
             }
             self.managing || c.problem.is_none()
         })
@@ -437,12 +436,7 @@ impl<'a> Launcher<'a> {
             self.bindings.profile = self.load_profile(&self.digest, &schema);
         }
         let local_limit = input::local_limit(&schema);
-        let ctx = self
-            .slot
-            .installed()
-            .unwrap()
-            .resolve_params(&ctx)
-            .into_owned();
+        let ctx = self.rom().unwrap().resolve_params(&ctx).into_owned();
         let setup = self
             .vm
             .run(|lua| {
@@ -507,8 +501,14 @@ impl<'a> Launcher<'a> {
                     .take(if self.selected.is_none() { 6 } else { 0 });
                 #[cfg(windows)]
                 {
-                    self.bindings
-                        .view(lua, &lobby, self.slot.installed().map(|r| &**r))?;
+                    // A background result may hide a row between pointer down and up.
+                    lobby.set(
+                        "builds",
+                        page.clone()
+                            .map(|c| super::files::hex(&c.digest))
+                            .collect::<Vec<_>>(),
+                    )?;
+                    self.bindings.view(lua, &lobby, self.rom().map(|r| &**r))?;
                     self.video.view(&lobby)?;
                     if self.owner == 0
                         && self.preset.is_some()
@@ -705,7 +705,7 @@ impl<'a> Launcher<'a> {
                 #[cfg(windows)]
                 b"manage" if self.selected.is_none() => {
                     self.managing = !self.managing;
-                    let problem = self.listing().position(|(_, c)| c.problem.is_some());
+                    let problem = self.listing().position(|(_, c)| c.failure().is_some());
                     if let Some(row) = problem {
                         self.first = row / 6 * 6;
                     } else if !self.managing {
@@ -931,9 +931,12 @@ impl<'a> Launcher<'a> {
             (None, None)
         };
         let rom = file(&self.selected.as_ref().unwrap().path, "axrom")?;
-        self.slot.unload();
-        let installation = super::direct::load(budgets, rom, &self.setup.as_ref().unwrap().0)
-            .map_err(|e| peer_message(&e))?;
+        let context = &self.setup.as_ref().unwrap().0;
+        let installation = match self.inspection.take() {
+            Some(selected) => super::direct::reuse(selected, rom, context),
+            None => super::direct::load(budgets, rom, context),
+        }
+        .map_err(|e| peer_message(&e))?;
         let round = super::direct::prepare(
             installation,
             recording
@@ -1026,7 +1029,7 @@ impl<'a> Launcher<'a> {
     fn schema(&mut self) -> Result<super::ActionSchema> {
         // A local upload or a peer attempt consumes the inspection slot.
         // Reopen only at setup and require the exact selection.
-        if self.slot.installed().is_none() {
+        if self.inspection.is_none() {
             let path = self
                 .selected
                 .as_ref()
@@ -1034,12 +1037,11 @@ impl<'a> Launcher<'a> {
                 .path
                 .clone();
             if self.load(&path)? != self.digest {
-                self.slot.unload();
+                self.inspection = None;
                 return Err("Cartridge changed. Open it again.");
             }
         }
-        self.slot
-            .installed()
+        self.rom()
             .ok_or("Choose a cartridge.")?
             .actions()
             .map_err(|_| "Cannot load controls.")?
@@ -1053,7 +1055,7 @@ impl<'a> Launcher<'a> {
                 .map_err(|e| play_message(&e))?;
         }
         let (context, _) = self.setup.as_ref().ok_or("Choose a cartridge.")?;
-        let rom = self.slot.installed().ok_or("Choose a cartridge.")?;
+        let rom = self.inspection.as_ref().ok_or("Choose a cartridge.")?.rom();
         let launch = || Game::from_rom(rom, context, Delivery::Live);
         #[cfg(windows)]
         let game = if self.owner == 0
@@ -1115,7 +1117,7 @@ impl<'a> Launcher<'a> {
         ax_core::cartridge::SoundBank<'a>,
         ax_core::cartridge::Artwork,
     ) {
-        self.slot.take_media().unwrap()
+        self.inspection.take().unwrap().into_media()
     }
 }
 #[cfg(windows)]
