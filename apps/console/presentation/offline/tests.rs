@@ -629,10 +629,11 @@ fn peer_progress() {
         }),
     };
     let mut elapsed = Duration::ZERO;
+    let mut last_pad_tick = None;
     while !display.finished(&current, peer.end_frame) {
         if !display.required {
             let batch = peer
-                .advance(current.tick + 1, elapsed, &mut seats)
+                .advance(current.tick + 1, elapsed, &mut seats, &mut last_pad_tick)
                 .unwrap()
                 .unwrap();
             if display.advance(&scene.generation, &mut current, screen, batch) {
@@ -755,6 +756,25 @@ fn peer_progress() {
     };
     assert!(pixels(7) != pixels(0), "frozen seat view");
 }
+
+#[test]
+fn pad_reads_follow_input_boundaries_while_one_row_waits() {
+    let mut last = None;
+    // Repeated retries, then a gap over a whole interval. Resume once at
+    // 42 ms and keep the next boundary at 50 ms.
+    let reads: Vec<_> = [
+        8_333_334, 8_333_334, 9_333_334, 16_666_666, 16_666_667, 24_999_999, 25_000_000,
+        42_000_000, 49_999_999, 50_000_000,
+    ]
+    .into_iter()
+    .filter(|&ns| pad_read_due(&mut last, ns))
+    .collect();
+    assert_eq!(
+        reads,
+        [8_333_334, 16_666_667, 25_000_000, 42_000_000, 50_000_000]
+    );
+}
+
 #[test]
 fn every_redraw() {
     use ax_core::input::{
@@ -844,12 +864,14 @@ fn every_redraw() {
         let mut redraws = 0;
         let mut replacements = 0;
         let mut offset = Duration::ZERO;
+        let mut last_pad_tick = None;
         while tick < count {
             let start = tick;
             elapsed =
                 elapsed.max(offset + Duration::from_nanos(crate::tick_deadline_ns(tick as u32)));
-            let Some((frame, step, draw)) =
-                peer.advance(tick, elapsed - offset, &mut seats).unwrap()
+            let Some((frame, step, draw)) = peer
+                .advance(tick, elapsed - offset, &mut seats, &mut last_pad_tick)
+                .unwrap()
             else {
                 assert_eq!(tick, 2);
                 elapsed += Duration::from_millis(1);
@@ -904,6 +926,7 @@ fn every_redraw() {
             }
         }
         drop(peer);
+        assert_eq!(last_pad_tick.is_some(), !recorded);
         assert_eq!(calls, tick);
         assert_eq!(replacements, usize::from(multi && !recorded));
         assert_eq!(waits, 3 * replacements);

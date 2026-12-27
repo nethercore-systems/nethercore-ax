@@ -2557,6 +2557,8 @@ struct Host<'a> {
     #[cfg(windows)]
     peer: Option<Peer<'a>>,
     #[cfg(windows)]
+    last_pad_tick: Option<u64>,
+    #[cfg(windows)]
     display: PeerDisplay,
     asset: Option<(&'a mut Artwork, Generation)>,
     budgets: &'a Budgets,
@@ -2594,6 +2596,8 @@ impl<'a> Host<'a> {
             sound: None,
             #[cfg(windows)]
             peer: None,
+            #[cfg(windows)]
+            last_pad_tick: None,
             #[cfg(windows)]
             display: PeerDisplay::default(),
             active: None,
@@ -2725,16 +2729,6 @@ impl<'a> Host<'a> {
         let (origin, seats) = self.local.as_mut().unwrap();
         let peer = self.peer.as_mut().unwrap();
         let current = &mut self.frames[0];
-        let size = window.inner_size().into();
-        let visible = self.display.visible(size, window.is_minimized());
-        let screen = if visible {
-            Screen {
-                size,
-                scale: scene.scale,
-            }
-        } else {
-            current.screen
-        };
         if !self.display.required
             && let Some(route) = peer.ready_route
             && let Some(prompt) = &mut scene.prompt
@@ -2760,9 +2754,14 @@ impl<'a> Host<'a> {
             seats.title_change(true, false);
             window.set_title(&seats.peer_title(peer.slots, false));
         }
-        if !self.display.required {
+        let deadline = |origin: Instant, tick: i32| {
+            origin + Duration::from_nanos(crate::tick_deadline_ns(tick as u32))
+        };
+        let batch = if self.display.required {
+            None
+        } else {
             let tick = current.tick + 1;
-            let due = *origin + Duration::from_nanos(crate::tick_deadline_ns(tick as u32));
+            let due = deadline(*origin, tick);
             if Instant::now() < due {
                 events.set_control_flow(ControlFlow::WaitUntil(due));
                 return Ok(());
@@ -2771,13 +2770,17 @@ impl<'a> Host<'a> {
                 .monitor
                 .as_ref()
                 .is_some_and(monitor::Monitor::waiting);
-            let batch = peer.advance(tick, origin.elapsed(), seats)?;
+            let batch = peer.advance(tick, origin.elapsed(), seats, &mut self.last_pad_tick)?;
             let changed = scene
                 .monitor
                 .as_mut()
                 .is_some_and(|m| m.wait_changed(waiting));
             let Some(batch) = batch else {
-                if changed && visible {
+                if changed
+                    && self
+                        .display
+                        .visible(window.inner_size().into(), window.is_minimized())
+                {
                     window.request_redraw();
                 }
                 events.set_control_flow(ControlFlow::WaitUntil(
@@ -2787,8 +2790,22 @@ impl<'a> Host<'a> {
             };
             if let Some(start) = peer.realign.take() {
                 *origin = start;
+                self.last_pad_tick = None;
                 seats.realign();
             }
+            Some(batch)
+        };
+        let size = window.inner_size().into();
+        let visible = self.display.visible(size, window.is_minimized());
+        let screen = if visible {
+            Screen {
+                size,
+                scale: scene.scale,
+            }
+        } else {
+            current.screen
+        };
+        if let Some(batch) = batch {
             let redraw = self
                 .display
                 .advance(&scene.generation, current, screen, batch);
@@ -2824,7 +2841,9 @@ impl<'a> Host<'a> {
         if self.display.finished(current, peer.end_frame) {
             events.exit();
         } else {
-            events.set_control_flow(ControlFlow::Poll);
+            // Use the clock after any realignment. An overdue deadline
+            // gives the next catch-up burst an immediate turn.
+            events.set_control_flow(ControlFlow::WaitUntil(deadline(*origin, current.tick + 1)));
         }
         Ok(())
     }

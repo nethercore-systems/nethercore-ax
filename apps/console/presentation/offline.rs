@@ -151,6 +151,13 @@ fn redraw(tick: i32, elapsed: Duration, spent: Duration, required: bool) -> Opti
     }
 }
 
+// A blocked tick retries the same sealed row, but WinRT reports current
+// state. Still sample once per elapsed input interval for later rows.
+fn pad_read_due(last: &mut Option<u64>, ns: u64) -> bool {
+    let tick = ax_core::input::tick_at(ns, crate::TICK_HZ);
+    last.replace(tick) != Some(tick)
+}
+
 impl Peer<'_> {
     // Keep the last committed tick when the next tick in a catch-up burst
     // has to wait. Seats::row retains that tick's exact sample for the retry.
@@ -159,10 +166,12 @@ impl Peer<'_> {
         first: i32,
         elapsed: Duration,
         seats: &mut Seats<Id>,
+        last_pad_tick: &mut Option<u64>,
     ) -> Result<Option<(i32, Inspection, Paint)>> {
         let start = Instant::now();
-        if self.samples.is_empty() {
-            seats.poll_pads(elapsed.as_nanos() as u64)?;
+        let ns = elapsed.as_nanos() as u64;
+        if self.samples.is_empty() && pad_read_due(last_pad_tick, ns) {
+            seats.poll_pads(ns)?;
         }
         let mut tick = first;
         let mut latest = None;
