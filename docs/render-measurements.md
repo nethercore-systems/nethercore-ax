@@ -35,6 +35,56 @@ Use a 320x180 logical canvas. Fog has ten columns and six rows of 48x48 sprites 
 
 Use release builds. Separate first preparation, warm reuse and changes of key. Exclude five warmups from each set of 100 timed submissions. Keep raw samples and report nearest-rank p50, p95 and p99. CPU submission ends at queue return. Device timestamps bracket the Bitmap pass. Drain outside both intervals. Record host ledger usage before load, peak, live and after teardown, and identify any unobserved allocations. A missing timestamp is **NOT RUN**. These measurements do not qualify hardware or live pacing.
 
+#### Reproduce the Canvas checks
+
+Use the Linux CPU Vulkan setup in [Renderer regression](canvas-shaders.md#renderer-regression). Run from the checkout and retain stdout with the revision. A missing software adapter fails the two ignored checks. No live window is needed.
+
+```sh
+git rev-parse HEAD
+cargo test --locked --release -p ax-core --lib --test game_host shader
+cargo test --locked --release -p ax-graphics --lib canvas::
+cargo test --locked --release -p ax-core --bin ax-console presentation::shaders:: -- --ignored --nocapture --test-threads=1
+```
+
+Require two passing renderer tests. `software_vulkan` compares 14 draws, including unchanged clipped text, changed values and a different atlas on the same pipeline. It checks that a cached key still needs validation workspace. `canvas_work_v1` prints the ROM hash, installation times, clipped pixel counts, refusals, pool usage and raw `[CPU, device]` pairs in nanoseconds. Each timed case reuses the recorded, uploaded input. CPU time includes encoder creation, target clear, Bitmap passes, optional timestamp resolution and queue submission. Device timestamps surround only the Bitmap passes. Report nulls as **NOT RUN**. Sort each series independently and read samples 50, 95 and 99, counting from one.
+
+#### What the host meters
+
+These are **revisable qualification settings** for the [Canvas hooks](canvas-shaders.md#workload-checks). Neither the ROM nor the Game chooses them. Revisit them with ordinary attached effects, a representative texture library and the named hardware profiles.
+
+* **Build and load.** Count the validated Naga functions in dependency order. Each non-emit statement costs one unit. Expressions in an emit range, inputs available at function entry and locals cost at least one unit each, rounded up per 16 bytes of result or storage. Include the called helper at each call, sum both branch bodies and all switch arms, multiply nested loops using the proven unsigned upper bounds and include the final guard. Unknown bounds fail. Arithmetic saturates. Each additional texture load also counts once against the sample allowance. The two stages have separate budgets. A future per-light hook must multiply both quantities by the full supported light count. The arithmetic control charges 512 operations and 128 samples for 128 calls at four units and one read each. Canvas has no per-light stage.
+* **Installation.** Permit eight simultaneous pipeline keys per installed cache, one synchronous compile, no queue and 16 attempts including failures. This leaves room for one complete device rebuild without repeated eviction. A hit still rechecks the source and the material. A failed candidate leaves the working keys installed. The cache borrows one ROM and stores no generated text. Unload drops it. The trusted caller prepares and uploads before submitting. Frame size, tick, parameter values and texture selections never select a pipeline.
+* **One frame across views.** Charge only groups with an active hook. Count each submitted quad, including clipped ones, up to 4,096. The existing 40,000-unit Game meter applies separately per view. For example, 8,192 ordinary characters in a Frames draw spent 32,768 text units per view. Ordinary sprites and text never spend shader units.
+* **Coverage.** One logical canvas costs 921,600 units (1280 × 720). For each quad clip in logical coordinates and round its fraction of the area up to whole units. For view-local pixels before a canvas declaration, intersect with the clip and positive axes. Divide each span by the larger of the view extent and that span’s far edge. This includes some offscreen work so a larger window revealing an existing sprite cannot increase the charge. Scaling the entire scene and view together preserves the fraction. Count overlaps, and count both triangles if a vertex hook could fold them. Charge each vertex hook six times per quad. Scale fragment operations and samples by the coverage units. Allow four canvases of coverage. For work and samples, allow the equivalent of 128 operations and four additional reads per reference pixel across the whole frame.
+* **Refusal.** Check the combined totals before appending geometry or material data. Return the first crossed quantity, requested amount and allowance. The test caller uses the original Bitmap for that group and preserves order, clip, target size and gameplay. A shader estimate never rejects the game or changes its resolution.
+
+#### Canvas v1 measurements
+
+Linux x86-64, Vulkan, Mesa 21.2.6 llvmpipe (LLVM 12.0.0, 256 bits). Release build of the implementation under test, [workload source](../apps/console/presentation/shaders/workload.rs) Git blob `b5a0bddc4a77`, exported ROM SHA-256 `8384e51fe3bbe12246d064f4a01328b8ce9c8ff66699776a134d3ff5c326bd14`. Each cell gives p50 / p95 / p99 in milliseconds. **Device** means real Vulkan timestamps on this software adapter. Both columns use the same CPU.
+
+| Workload | CPU submission | Device |
+| --- | --- | --- |
+| Ordinary layers, 320×180 | 0.071 / 0.131 / 0.141 | 2.357 / 2.703 / 2.874 |
+| Custom layers, 320×180 | 0.085 / 0.132 / 0.146 | 3.082 / 3.491 / 3.566 |
+| Custom layers, 1280×720 | 0.102 / 0.146 / 0.194 | 13.343 / 17.983 / 19.167 |
+| Custom layers, 1920×1080 | 0.102 / 0.158 / 0.163 | 26.386 / 30.843 / 33.578 |
+| Custom layers, 3840×2160 | 0.124 / 0.174 / 0.197 | 100.739 / 136.856 / 149.151 |
+| 4,096 tiles, one batch | 0.124 / 0.188 / 0.235 | 3.917 / 5.374 / 6.034 |
+| Same tiles, 4,096 batches | 0.547 / 0.843 / 0.892 | 6.930 / 9.316 / 10.190 |
+| Identity after a failed replacement, 160×90 region | 0.115 / 0.160 / 0.215 | 1.280 / 1.703 / 1.856 |
+| 512 fragment units, 160×90 region | 0.125 / 0.181 / 0.204 | 1.670 / 2.294 / 2.401 |
+| Full declarations, 159×90 region | 0.095 / 0.151 / 0.197 | 1.216 / 1.698 / 1.835 |
+
+**Choosing the starting values.** The last five rows use a 320×180 target. Changing clips alone made 4,096 batches cost 3.8 times as much CPU submission time at p99 as one batch. Use the 64×64 tile field as the initial bound on submitted custom quads. Quad 4,097 in another view failed before append. Four logical canvases fit the dense fog and sparks at the 290 edge, already 33,079,680 native pixels of overlap at 4K. Increasing the clip to 291 cost 3,689,664 reference units against 3,686,400 allowed. The test replaced just the second effect with ordinary sprites at 291 and 304. It checked black neighbors and the ordered half-alpha interior (green with the effect, blue on fallback, tolerance two channel steps). The Frames game ran 60 neutral ticks and two with both buttons held, seed 2. Its confirmed input digest and tick-61 match result agreed with the control.
+
+The 512-unit setting fits a 44-iteration helper with arithmetic and the aggregate allowance permits that work on a quarter canvas. Eight reads fit a nested 2×4 loop. Four extra reads per reference pixel permit those reads on half a canvas. The vertex case also charges for possible triangle overlap. Its extra 42 reads rejected the full quarter-canvas case and a one-column reduction restored it. A 1 KiB payload leaves room for 64 four-component values. Fifteen texture declarations leave a slot for the sprite in a 16-texture stage. Only the host can change its five interpolant locations. A sixth generated location failed on the CPU. The asset test checks the first representable excess at export and independent ROM load for the other quantities.
+
+**Cache and recovery.** Eight first preparations took 1.697–8.228 ms each, 24.751 ms total. A repeated hit with full revalidation took 0.381 / 0.457 / 0.508 ms. The two effects needed a total of two compile attempts across all sizes. The ninth key failed before compilation. Keeping eight accommodates this mix while bounding setup and retained pipelines. On a new installation one good preparation and 15 failed integer-format attempts exhausted the allowance. The failures cost 13.322 ms total. Attempt 17 stopped before compilation. The installed identity still drew, then a different valid ROM loaded with a fresh miss. Limits bound the burst of setup work without spending the same allowance every frame.
+
+**Memory in bytes.** All four host pools started at zero and returned to zero on both unload checks. The installed ROM used 19,005 resident and 12,692 planned graphics bytes at peak. Temporary memory peaked at 16,932,063 during load. Live temporary and display estimates were 29,280 and 33,552 in the layer case, 344,112 and 393,288 with the tile field. The second view brought display peak to 393,456. The fixed host cache occupied 592 bytes outside those pools. These figures omit process overhead, test targets, repeated fixture atlas uploads, Naga internals and opaque driver allocations. Planned graphics bytes are estimates.
+
+**Remaining gaps.** Integrated, discrete and handheld hardware, live presentation, human visual acceptance and Game-attached hooks are **NOT RUN**. Submitting the same logical content at a larger native resolution still costs more. Rounding, helper lanes, divergence, filtering, caches, compiler transformations, resource contention and driver scheduling can all change actual time. This policy bounds estimated work and outstanding requests. It provides no GPU or driver time guarantee.
+
 ## Frame costs and reuse (#759)
 
 In a temporary directory with the release pair on PATH, compare the same cartridge, seats, inputs, size and ticks across builds. For an animated shared view, use the packaged Winch game.
