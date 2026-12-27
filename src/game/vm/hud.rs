@@ -224,14 +224,28 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
             // Text may emit several quads. Mark the actual boundary in this list.
             return canvas_transform(l, list, count as u32);
         }
-        let call = if kind == "sprite" {
+        let sprite = kind == "sprite";
+        let measure = kind == "text_size";
+        let ink = if sprite {
             DrawCall::Sprite
         } else {
             DrawCall::Text
         };
+        let scan = if measure {
+            DrawCall::TextSize
+        } else {
+            DrawCall::TextAdvance
+        };
+        let mut character = 0;
         let mut emit = |quad: Option<Quad>| {
-            // Inkless glyphs and measured text still consume scan work.
-            charge_draw(l, meter, call, (count + 1) as _, View::HUD_QUAD as u32);
+            // A measurement or inkless advance consumes work but has no HUD row.
+            character += 1;
+            let (call, row) = if quad.is_some() {
+                (ink, (count + 1) as i64)
+            } else {
+                (scan, character)
+            };
+            charge_draw(l, meter, call, row, View::HUD_QUAD as u32);
             let Some(quad) = quad else { return };
             count += 1;
             // No fallible VM calls while borrowing the host list. Capacity
@@ -242,7 +256,7 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
         let coordinate = |i| integer(l, i, i32::MIN.into(), i32::MAX.into()) as i32;
         let extent = |i| integer(l, i, 1, i32::MAX.into()) as i32;
         let id = word(2);
-        if call == DrawCall::Sprite {
+        if sprite {
             let src = [
                 integer(l, 3, 0, i32::MAX.into()) as u32,
                 integer(l, 4, 0, i32::MAX.into()) as u32,
@@ -257,7 +271,6 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
             }));
         } else {
             ffi::luaL_checktype(l, 3, ffi::LUA_TSTRING);
-            let measure = kind == "text_size";
             let (x, y, rgba, clip, align) = if measure {
                 (0, 0, 0, [0; 4], Align::Left)
             } else {

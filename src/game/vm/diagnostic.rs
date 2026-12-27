@@ -69,6 +69,8 @@ pub(super) enum DrawCall {
     Project,
     Sprite,
     Text,
+    TextAdvance,
+    TextSize,
 }
 
 enum Operation {
@@ -100,7 +102,7 @@ unsafe fn record(l: State, operation: Operation, cost: u32, remaining: u32) {
                 DrawCall::Binding => &mut view.binding,
                 DrawCall::Project => &mut view.project,
                 DrawCall::Sprite => &mut view.sprite,
-                DrawCall::Text => &mut view.text,
+                DrawCall::Text | DrawCall::TextAdvance | DrawCall::TextSize => &mut view.text,
             };
             *units += cost;
         }
@@ -284,6 +286,8 @@ impl Charge {
                     DrawCall::Project => ("project", "point"),
                     DrawCall::Sprite => ("sprite", "HUD quad"),
                     DrawCall::Text => ("text", "HUD quad"),
+                    DrawCall::TextAdvance => ("text", "character"),
+                    DrawCall::TextSize => ("text_size", "character"),
                 };
                 if remaining < cost {
                     format!(
