@@ -35,6 +35,8 @@ mod skies;
 pub use skies::SkyReport;
 mod streams;
 pub use streams::{RecordingCost, SampleCost, SampleReport, StreamReport};
+#[cfg(test)]
+mod textures;
 mod trackers;
 pub use trackers::{Module, TrackerReport};
 mod validate;

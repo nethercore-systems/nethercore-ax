@@ -64,7 +64,7 @@ fn imports<'a>(
     name: &str,
     source: &'a str,
     header: &str,
-    root: bool,
+    optional_header: bool,
     analysis: Option<&mut Vec<AnalysisFile>>,
 ) -> Result<Vec<Import<'a>>, String> {
     // Admit text first, then diagnose declarations before any uses in the body.
@@ -74,7 +74,7 @@ fn imports<'a>(
     // the same whole-chunk source policy before emitting any bytecode.
     let last = match source.rfind("--@") {
         Some(i) => i + 3,
-        None if root => {
+        None if optional_header => {
             if let Some(files) = analysis {
                 files.push(AnalysisFile::new(name, source, 0, &[]));
             }
@@ -100,7 +100,7 @@ fn imports<'a>(
                 "{name}:{at}: unexpected --@module; declare it only on line 1"
             ));
         }
-        if index == 0 && (!root || directive == Some("--@module")) && line != header {
+        if index == 0 && (!optional_header || directive == Some("--@module")) && line != header {
             return Err(format!(
                 "{name}:1: expected {header}; check role and API revision"
             ));
@@ -284,15 +284,35 @@ impl Linker<'_> {
 pub(super) fn link(
     project: &Path,
     limit: usize,
+    analysis: Option<&mut Vec<AnalysisFile>>,
+) -> Result<(String, usize, usize, SourceMap), String> {
+    link_entry(project, "main", GAME, limit, analysis)
+}
+
+const GAME: &str = "--@module game 1";
+
+pub(super) fn link_entry(
+    project: &Path,
+    root: &str,
+    header: &str,
+    limit: usize,
     mut analysis: Option<&mut Vec<AnalysisFile>>,
 ) -> Result<(String, usize, usize, SourceMap), String> {
-    let root = "main";
-    let header = "--@module game 1";
+    if !file_stem(root) {
+        return Err("expected a module ID".into());
+    }
     let name = format!("{root}.luau");
     let limit = limit.min(Game::COMPILER_INPUT);
     let source = limited_input(project, &name, limit).map_err(|e| e.detail)?;
-    let edges = imports(&name, &source, header, true, analysis.as_deref_mut())
-        .map_err(|e| format!("{root}: {e}"))?;
+    // Only a Game entry may omit its module header.
+    let edges = imports(
+        &name,
+        &source,
+        header,
+        header == GAME,
+        analysis.as_deref_mut(),
+    )
+    .map_err(|e| format!("{root}: {e}"))?;
     let original = source.len();
     if edges.is_empty() {
         let compiled = game::validate_entry(&source).map_err(|e| format!("{root}: {name}:{e}"))?;
@@ -311,7 +331,7 @@ pub(super) fn link(
         .visit(project, root, &source, edges, header)
         .map_err(|e| format!("{} -> {e}", linker.chain.join(" -> ")))?;
     // Neither local is in scope inside the factories. Only explicit arguments
-    // cross module boundaries. Values and closure cells live in this Game heap.
+    // cross module boundaries. Values and closure cells stay in the calling VM.
     let footer = format!("return v[{entry}]\n");
     let locals = "}\nlocal v={}\n";
     let length = linker.factories.len() + locals.len() + linker.calls.len() + footer.len();

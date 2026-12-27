@@ -151,7 +151,7 @@ pub enum Profile {
 #[derive(Clone, Copy)]
 pub(crate) enum Bindings {
     Game,
-    Editor,
+    Base,
     Document,
 }
 
@@ -161,7 +161,7 @@ impl Bindings {
     pub(crate) unsafe fn push(self, l: *mut ffi::lua_State) {
         let extra = match self {
             Self::Game => Some(c"select"),
-            Self::Editor => None,
+            Self::Base => None,
             Self::Document => Some(c"next"),
         };
         unsafe {
@@ -224,7 +224,7 @@ impl HostVm {
     pub fn system(source: &str) -> Result<(Self, Function)> {
         let vm = Self::fixture(Profile::System, false)?;
         let handler = vm.run(|lua| {
-            let env = Bindings::Editor.environment(lua)?;
+            let env = Bindings::Base.environment(lua)?;
             env.set_readonly(true);
             lua.load(source)
                 .set_mode(ChunkMode::Text)
@@ -244,7 +244,7 @@ impl HostVm {
         Ok(vm)
     }
 
-    fn new(bytes: usize, work: u32, watchdog: Duration) -> Result<Self> {
+    pub(crate) fn new(bytes: usize, work: u32, watchdog: Duration) -> Result<Self> {
         let lua = Lua::new_with(StdLib::MATH, Default::default())?;
         if bytes < lua.used_memory() {
             return Err(Error::external(Stop::Memory));
@@ -325,7 +325,7 @@ impl Editor {
     pub fn start(source: &str, allow_clock: bool, request_clock: bool) -> Result<Self> {
         let vm = HostVm::fixture(Profile::Editor { allow_clock }, request_clock)?;
         let handler = vm.run(|lua| {
-            let env = Bindings::Editor.environment(lua)?;
+            let env = Bindings::Base.environment(lua)?;
             if let Some(clock) = &vm.clock {
                 let clock = Rc::downgrade(clock);
                 env.set(
