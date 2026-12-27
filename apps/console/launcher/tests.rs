@@ -545,6 +545,29 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     });
     app.click("1", None);
     assert_eq!(app.selected.as_ref().unwrap().path, preview);
+
+    // Re-export twice without restarting this Console. Only the last
+    // build at that path should be in the next player's library.
+    for bytes in [b.bytes(), a.bytes()] {
+        fs::write(&duplicate, bytes).unwrap();
+        app.select(duplicate.clone()).unwrap();
+        app.start().unwrap();
+        let library = open();
+        assert_eq!(library.recent.len(), 1);
+        assert_eq!(library.recent[0].digest, app.digest);
+    }
+    // Another Console moved A's shortcut before we replaced that old path.
+    let mut player = open();
+    player.select(rom.clone()).unwrap();
+    player.start().unwrap();
+    drop(player);
+    fs::write(&duplicate, b.bytes()).unwrap();
+    app.select(duplicate.clone()).unwrap();
+    app.start().unwrap();
+    assert_eq!(open().recent.len(), 2);
+    fs::copy(&rom, &duplicate).unwrap();
+    app.select(duplicate.clone()).unwrap();
+    app.start().unwrap();
     drop(app);
     drop(stage);
     let mut app = open();

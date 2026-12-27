@@ -255,7 +255,7 @@ pub struct Launcher<'a> {
     first: usize,
     viewport: [u32; 2],
     selected: Option<Cartridge>,
-    staged_rom: Option<PathBuf>,
+    preview: Option<Cartridge>,
     digest: [u8; 32],
     setup: Option<(Context, Table)>,
     preset: Option<Preset>,
@@ -317,7 +317,7 @@ impl<'a> Launcher<'a> {
             first: 0,
             viewport: [480, 270],
             selected: None,
-            staged_rom: None,
+            preview: None,
             digest: [0; 32],
             setup: None,
             preset: None,
@@ -415,9 +415,12 @@ impl<'a> Launcher<'a> {
     pub(super) fn select_startup(&mut self, path: PathBuf, standalone: bool) -> Result<()> {
         self.select(path)?;
         if !standalone {
-            self.staged_rom = self.selected.as_ref().map(|game| game.path.clone());
+            self.preview = self.selected.clone();
         }
         Ok(())
+    }
+    fn is_preview(&self, game: &Cartridge) -> bool {
+        self.preview.as_ref().is_some_and(|p| p.path == game.path)
     }
     fn rom(&self) -> Option<&Rom<'a>> {
         self.inspection.as_ref().map(Selection::rom)
@@ -597,14 +600,8 @@ impl<'a> Launcher<'a> {
                     event,
                     x,
                     y,
-                    page.map(|p| {
-                        p.library_label(
-                            &self.recent,
-                            self.managing,
-                            self.staged_rom.as_ref() == Some(&p.path),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
+                    page.map(|p| p.library_label(&self.recent, self.managing, self.is_preview(p)))
+                        .collect::<Vec<_>>(),
                     self.selected.as_ref().map(|p| p.label.as_str()),
                     self.setup.as_ref().map(|s| &s.1),
                     self.slots(),
@@ -1184,13 +1181,13 @@ impl<'a> Launcher<'a> {
                 // A preview can repair an existing download. Otherwise
                 // replay the checked stage in this window only, even if a
                 // stale shortcut with the same digest is still being checked.
-                if saved.is_none() && self.staged_rom.as_ref() == Some(&selected.path) {
+                if saved.is_none() && self.is_preview(&selected) {
                     self.remember(selected);
                     return;
                 }
                 let item = saved.as_ref().unwrap_or(&selected);
                 self.library_warning = lib
-                    .remember(item, &selected.path, &self.recent)
+                    .remember(item, &selected.path, &self.recent, self.preview.as_ref())
                     .is_err()
                     .then_some(library::NOT_SAVED);
                 if saved.is_some() {
