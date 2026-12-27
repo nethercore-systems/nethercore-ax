@@ -83,7 +83,7 @@ struct Voice<'a> {
 }
 
 impl Voice<'_> {
-    fn mix(&mut self, out: &mut [Stereo]) -> bool {
+    fn mix(&mut self, out: &mut [Stereo], render: bool) -> bool {
         let s = &self.sample;
         let range = if self.looping {
             s.loop_frames.clone().unwrap_or(0..s.frames)
@@ -94,21 +94,24 @@ impl Voice<'_> {
         let start = f64::from(range.start) * f64::from(RATE);
         let end = f64::from(range.end) * f64::from(RATE);
         for frame in out {
-            let source = self.cursor / f64::from(RATE);
-            // A fractional position immediately below end can round up on division.
-            let index = (source as usize).min(range.end as usize - 1);
-            let fraction = (source - index as f64) as f32;
-            let next = if index + 1 < range.end as usize {
-                Some(index + 1)
-            } else {
-                self.looping.then_some(range.start as usize)
-            };
-            for (lane, mixed) in frame.iter_mut().enumerate() {
-                let get = |at: usize| f32::from(s.pcm[at * stride + lane.min(stride - 1)]);
-                let a = get(index);
-                let b = next.map_or(0., get);
-                *mixed += (a + (b - a) * fraction) * self.levels[lane];
+            if render {
+                let source = self.cursor / f64::from(RATE);
+                // A fractional position immediately below end can round up on division.
+                let index = (source as usize).min(range.end as usize - 1);
+                let fraction = (source - index as f64) as f32;
+                let next = if index + 1 < range.end as usize {
+                    Some(index + 1)
+                } else {
+                    self.looping.then_some(range.start as usize)
+                };
+                for (lane, mixed) in frame.iter_mut().enumerate() {
+                    let get = |at: usize| f32::from(s.pcm[at * stride + lane.min(stride - 1)]);
+                    let a = get(index);
+                    let b = next.map_or(0., get);
+                    *mixed += (a + (b - a) * fraction) * self.levels[lane];
+                }
             }
+            // Adding pitch once per sample preserves fractional loop boundaries on resume.
             self.cursor += self.step;
             if self.cursor >= end {
                 if !self.looping {
@@ -239,11 +242,15 @@ impl<'a> Mixer<'a> {
         self.stats.peak_voices = self.stats.peak_voices.max(self.voices.len());
     }
 
-    pub fn pull(&mut self, out: &mut [Stereo]) {
+    pub fn pull(&mut self, out: &mut [Stereo], render: bool) {
         self.started |= !out.is_empty();
-        out.fill([0.; 2]);
-        self.voices.retain_mut(|v| v.mix(out));
-        if !self.sfx_gain.is_unity() {
+        if render {
+            out.fill([0.; 2]);
+        }
+        self.voices.retain_mut(|v| v.mix(out, render));
+        if !render {
+            self.sfx_gain.advance(out.len());
+        } else if !self.sfx_gain.is_unity() {
             for frame in out.iter_mut() {
                 let gain = self.sfx_gain.value();
                 frame[0] *= gain;
@@ -251,7 +258,7 @@ impl<'a> Mixer<'a> {
                 self.sfx_gain.advance(1);
             }
         }
-        self.music.pull(out, self.music_gain);
+        self.music.pull(out, self.music_gain, render);
         self.music_gain.advance(out.len());
     }
 }
@@ -267,25 +274,28 @@ fn pulse_motor_survives_partitioned_pulls_and_a_full_mixer() {
     let mut whole = Mixer::new(rom.audio(), None, &budgets).unwrap();
     let mut split = Mixer::new(rom.audio(), None, &budgets).unwrap();
     let motor = rom.samples().position(|s| s.id == "drive").unwrap();
-    let voice = |id| Sound::Voice {
+    let voice = |id, pitch| Sound::Voice {
         id,
         sample: motor,
         looping: true,
         gain: 0.5,
         listener_gain: [1.; ax_core::input::MAX_SLOTS],
-        pitch: 1.,
+        pitch,
         pan: 0.,
         source: None,
     };
     let mut a = [[0.; 2]; FRAMES];
     let mut b = a;
-    // Run past the authored 24 kHz loop point, then fill every free voice.
-    for tick in 0..26 {
-        let sounds = if tick == 25 {
-            (0..=VOICES as u32).map(voice).collect()
-        } else {
-            vec![voice(0)]
+    // Fill every free voice, stop them, then start a motor and resume capture
+    // after a loop with changing pitch. Both mixers see every confirmed row.
+    for tick in 0..54 {
+        let sounds = match tick {
+            0..=24 => vec![voice(0, 1.)],
+            25 => (0..=VOICES as u32).map(|id| voice(id, 1.)).collect(),
+            26 => Vec::new(),
+            _ => vec![voice(1, 0.8171234567 + f64::from(tick) * 0.017)],
         };
+        let capture = !(27..51).contains(&tick);
         let row = AudioTick {
             tick,
             lag: 0,
@@ -294,11 +304,15 @@ fn pulse_motor_survives_partitioned_pulls_and_a_full_mixer() {
         };
         whole.begin(&row, |_, _, _| {});
         split.begin(&row, |_, _, _| {});
-        whole.pull(&mut a);
+        whole.pull(&mut a, true);
         for part in b.chunks_mut(31) {
-            split.pull(part);
+            split.pull(part, capture);
         }
-        assert_eq!(a, b);
+        if capture {
+            assert!(a == b, "different samples at tick {tick}");
+        } else {
+            assert_eq!(whole.voices[0].cursor, split.voices[0].cursor);
+        }
         if tick < 25 {
             assert_eq!(whole.stats.starts, 1);
             let sample = &whole.voices[0].sample;
@@ -306,19 +320,13 @@ fn pulse_motor_survives_partitioned_pulls_and_a_full_mixer() {
                 a[0][0],
                 f32::from(sample.pcm[(tick as usize * FRAMES / 2) % 4800]) / 65536.
             );
+        } else if tick == 26 {
+            for mixer in [&whole, &split] {
+                assert_eq!(mixer.stats.refused, 1);
+                assert_eq!(mixer.stats.starts, VOICES as u64);
+                assert!(mixer.voices.is_empty());
+            }
+            assert_eq!(a, [[0.; 2]; FRAMES]);
         }
     }
-    assert_eq!(whole.stats.refused, 1);
-    assert_eq!(whole.stats.starts, VOICES as u64);
-    whole.begin(
-        &AudioTick {
-            tick: 26,
-            lag: 0,
-            sounds: &[],
-            pending: 1,
-        },
-        |_, _, _| unreachable!(),
-    );
-    whole.pull(&mut a);
-    assert_eq!(a, [[0.; 2]; FRAMES]);
 }

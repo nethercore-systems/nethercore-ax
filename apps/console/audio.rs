@@ -130,7 +130,9 @@ impl<'a> Output<'a> {
             );
         }
         let mut block = [[0.; 2]; FRAMES];
-        self.mixer.pull(&mut block);
+        // Empty stretches before a capture must advance the same confirmed clocks.
+        let render = self.device.is_some() || capture.is_some();
+        self.mixer.pull(&mut block, render);
         if let Some(c) = capture {
             c.append(&block)
         }
@@ -213,7 +215,7 @@ fn cue_desk_can_unload_mid_crossfade_and_play_again() {
     let mut slot = crate::CartridgeSlot::new(&budgets);
     let mut reference = vec![];
     let mut required = 0;
-    for chunk in [FRAMES, 31] {
+    for (chunk, first_audible) in [(FRAMES, 0), (31, 0), (31, 3)] {
         slot.read_rom(cart.bytes(), None).unwrap();
         let rom = slot.installed().unwrap();
         let open = || Output::new(rom.audio(), &budgets, None, Route::Silent);
@@ -253,7 +255,7 @@ fn cue_desk_can_unload_mid_crossfade_and_play_again() {
                 |_, _, _| {},
             );
             for part in song[tick * FRAMES..(tick + 1) * FRAMES].chunks_mut(chunk) {
-                mixer.pull(part);
+                mixer.pull(part, tick >= first_audible);
             }
         }
         assert_eq!(mixer.music.stats.starts, 5);
@@ -265,7 +267,9 @@ fn cue_desk_can_unload_mid_crossfade_and_play_again() {
         if reference.is_empty() {
             reference.extend(song);
         } else {
-            assert!(reference == song);
+            let resume = first_audible * FRAMES;
+            assert!(song[..resume].iter().all(|s| *s == [0.; 2]));
+            assert!(reference[resume..] == song[resume..]);
         }
         drop(output);
         // Start the coin and a song together. Each player control should
@@ -306,10 +310,10 @@ fn cue_desk_can_unload_mid_crossfade_and_play_again() {
                         |_, _, _| {},
                     );
                     let mut samples = [[0.; 2]; 3 * FRAMES];
-                    mix.pull(&mut samples[..FRAMES]);
+                    mix.pull(&mut samples[..FRAMES], true);
                     mix.set_levels(1., 1.);
                     for part in samples[FRAMES..].chunks_mut(31) {
-                        mix.pull(part);
+                        mix.pull(part, true);
                     }
                     assert_eq!(mix.music.stats.errors, 0);
                     samples

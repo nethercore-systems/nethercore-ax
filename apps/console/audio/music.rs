@@ -159,6 +159,7 @@ impl Player<'_> {
         modules: &mut [Module],
         stats: &mut Stats,
         mut music_gain: Level,
+        render: bool,
     ) -> Option<bool> {
         while !out.is_empty() {
             let (pcm, channels, done) = match &mut self.reader {
@@ -193,17 +194,22 @@ impl Player<'_> {
                 }
             };
             let count = pcm.len() / channels;
-            for (dest, sample) in out[..count].iter_mut().zip(pcm.chunks_exact(channels)) {
-                let gain = self.gain.value() / 32768. * music_gain.value();
-                dest[0] += f32::from(sample[0]) * gain;
-                dest[1] += f32::from(sample[channels - 1]) * gain;
-                self.gain.advance(1);
-                music_gain.advance(1);
-                if self.ending && self.gain.left == 0 {
-                    return Some(false);
+            // Opus packets, tracker wraps and decode errors are observable even when silent.
+            if render {
+                for (dest, sample) in out[..count].iter_mut().zip(pcm.chunks_exact(channels)) {
+                    let gain = self.gain.value() / 32768. * music_gain.value();
+                    dest[0] += f32::from(sample[0]) * gain;
+                    dest[1] += f32::from(sample[channels - 1]) * gain;
+                    self.gain.advance(1);
+                    music_gain.advance(1);
+                    if self.ending && self.gain.left == 0 {
+                        break;
+                    }
                 }
+            } else {
+                self.gain.advance(count);
             }
-            if done {
+            if done || (self.ending && self.gain.left == 0) {
                 return Some(false);
             }
             out = &mut out[count..];
@@ -448,9 +454,9 @@ impl<'a> Music<'a> {
         Some(name)
     }
 
-    pub(super) fn pull(&mut self, out: &mut [Stereo], music_gain: Level) {
+    pub(super) fn pull(&mut self, out: &mut [Stereo], music_gain: Level, render: bool) {
         self.players.retain_mut(|p| {
-            p.mix(out, &mut self.modules, &mut self.stats, music_gain)
+            p.mix(out, &mut self.modules, &mut self.stats, music_gain, render)
                 .unwrap_or_else(|| {
                     self.stats.errors += 1;
                     false

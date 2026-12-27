@@ -1,6 +1,6 @@
 # Console: run a cartridge without devices
 
-By default, `ax-console run` runs an exported Game with local seats, silent mixing and no editor, graphics, audio device, controllers or service. It requires `init`, `update` and `draw`, calls `init` once and never draws. It returns the first confirmed `ax.finish_match` outcome, if any, and continues to the requested tick count.
+By default, `ax-console run` runs an exported Game with local seats, silent audio and no editor, graphics, audio device, controllers or service. It requires `init`, `update` and `draw`, calls `init` once and never draws. It returns the first confirmed `ax.finish_match` outcome, if any, and continues to the requested tick count.
 
 For a script-only obstacle sensor, see [Game lane queries](collision-queries.md). The example uses the same two-seat session and one-button schema as the duel below.
 
@@ -634,7 +634,7 @@ To capture the end of a long match, keep `--ticks` unchanged. If the interval is
 - Console remembers both levels and individual mutes across games and launches. **F9** toggles all sound for this session. The mix keeps moving while muted. These settings stay out of other players’ audio, game state, recordings and WAV checks.
 - If the output device drops out, Console tries the default device again. If the game stays silent, connect your device and choose **Reconnect audio device** in **Sound**.
 
-For a command-line run add `--paced` and `--listen`, or use `--listen` with a paced recording. Use `--mute` instead to keep the device closed. The `run` command is silent by default. [Window playback](#watch-a-recording) sends confirmed sound to the default output. With no usable device, playback continues silently and reports `device_unavailable`. The device report separates queue drops, underruns and the driver’s estimated output delay from confirmation lag. These counters cannot prove what someone heard.
+For a command-line run add `--paced` and `--listen`, or use `--listen` with a paced recording. Use `--mute` instead to keep the device closed. The `run` command is silent by default. Without a device, Console mixes samples only for the ticks you capture. Voices, loops, fades and music decoders still advance on each confirmed tick, so a late capture begins at the same point as a full recording. Audio memory requirements and playback statistics still apply. [Window playback](#watch-a-recording) sends confirmed sound to the default output. With no usable device, playback continues silently and reports `device_unavailable`. The device report separates queue drops, underruns and the driver’s estimated output delay from confirmation lag. These counters cannot prove what someone heard.
 
 The current host budgets 128 sample voices, eight concurrent music players including fades, and 27 queued device blocks. When full it keeps playing the existing sources and counts additional refused starts in `audio.mix.refused` for samples and `audio.music.refused` for music. A crossfade needs a free player. `audio.music` also reports starts, seeks, loop wraps, packets decoded, active and peak players, reserved bytes and decoder errors. The compressed packets and seek index stay in the resident cartridge. Each Opus player keeps two decoded packets (7,680 PCM bytes), independent of track length.
 

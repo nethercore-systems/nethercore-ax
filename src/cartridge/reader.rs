@@ -355,20 +355,11 @@ impl<'a> Rom<'a> {
     pub fn sample(&self, id: &str) -> Option<samples::Sample<'_>> {
         self.audio.sample(id)
     }
-    pub fn sample_at(&self, index: usize) -> Option<samples::Sample<'_>> {
-        self.audio.sample_at(index)
-    }
     pub fn samples(&self) -> impl ExactSizeIterator<Item = samples::Sample<'_>> {
         self.audio.samples()
     }
     pub fn stream(&self, id: &str) -> Option<opus::Stream<'_>> {
         self.audio.stream(id)
-    }
-    pub fn streams(&self) -> impl ExactSizeIterator<Item = (&str, opus::Stream<'_>)> {
-        self.audio.streams()
-    }
-    pub fn stream_count(&self) -> usize {
-        self.audio.stream_count()
     }
     pub fn has_audio(&self) -> bool {
         self.audio.has_audio()
