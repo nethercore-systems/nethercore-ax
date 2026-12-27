@@ -2,7 +2,7 @@
 //! so name resolution borrows validated records without rebuilding a heap index.
 mod wgsl;
 pub(super) use wgsl::admit;
-pub use wgsl::{CacheStatus, CanvasCache, CanvasMaterial, ShaderIssue};
+pub use wgsl::{CacheStatus, CanvasCache, CanvasFrame, CanvasMaterial, ShaderIssue, ShaderLimit};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

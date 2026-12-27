@@ -1,5 +1,9 @@
 //! Inspect validated Naga IR. Only AX-generated accessors may touch bindings.
-use super::{Domain, Result, Source, n};
+use super::{
+    Domain, Result, Source,
+    cost::{Stages, Work},
+    n,
+};
 use n::{
     BinaryOperator as Op, Expression as E, Handle, Statement as S, TypeInner as T,
     valid::ShaderStages,
@@ -52,7 +56,7 @@ pub(super) fn check(
     source: &mut Source<'_>,
     m: &n::Module,
     info: &n::valid::ModuleInfo,
-) -> Result<()> {
+) -> Result<Stages> {
     if let Some(ep) = m.entry_points.first() {
         return Err(source.entry_issue(
             "admission",
@@ -101,13 +105,35 @@ pub(super) fn check(
             ));
         }
     }
+    // Validated Naga functions precede their callers. Charge the table
+    // once and never recurse down the call graph or expand a loop.
+    let table_bytes = m.functions.len().saturating_mul(size_of::<Work>());
+    let _table = source
+        .budgets
+        .hold_temporary(table_bytes)
+        .map_err(|_| source.memory_error())?;
+    let mut costs = Vec::new();
+    costs
+        .try_reserve_exact(m.functions.len())
+        .map_err(|_| source.memory_error())?;
+    let mut stages = Stages::default();
     for (h, function) in m.functions.iter() {
         let span = m.functions.get_span(h);
+        let name = function.name.as_deref().unwrap_or("helper");
+        let reject = |at, why| problem(at, name, why);
+        let price = Price {
+            m,
+            f: function,
+            info: &info[h],
+            costs: &costs,
+        };
+        let work = price
+            .total()
+            .map_err(|(at, why)| reject(if at.is_defined() { at } else { span }, why))?;
+        costs.push(work);
         if !source.owned(span) {
             continue;
         }
-        let name = function.name.as_deref().unwrap_or("helper");
-        let reject = |at, why| problem(at, name, why);
         if function.diagnostic_filter_leaf.is_some()
             || function.arguments.iter().any(|a| {
                 matches!(
@@ -197,10 +223,9 @@ pub(super) fn check(
                 ));
             }
         }
-        block(function, &function.body, &mut Vec::new())
-            .map_err(|(span, why)| reject(span, why))?;
+        stages.admit(source, name, span, work)?;
     }
-    Ok(())
+    Ok(stages)
 }
 
 type Counter = Handle<n::LocalVariable>;
@@ -266,22 +291,76 @@ fn iterations(f: &n::Function, body: &n::Block, continuing: &n::Block) -> Option
     .then_some((i, end))
 }
 
-fn block(
-    f: &n::Function,
-    body: &n::Block,
-    counters: &mut Vec<Counter>,
-) -> std::result::Result<(), (n::Span, &'static str)> {
-    for (statement, &span) in body.span_iter() {
+struct Price<'a> {
+    m: &'a n::Module,
+    f: &'a n::Function,
+    info: &'a n::valid::FunctionInfo,
+    costs: &'a [Work],
+}
+
+type Priced = std::result::Result<Work, (n::Span, &'static str)>;
+
+impl Price<'_> {
+    fn expression(&self, work: &mut Work, id: Expr) {
+        let ty = self.info[id].ty.inner_with(&self.m.types);
+        work.units(ty.size(self.m.to_ctx()));
+        if matches!(
+            self.f.expressions[id],
+            E::ImageLoad { .. } | E::ImageSample { .. }
+        ) {
+            work.samples = work.samples.saturating_add(1);
+        }
+    }
+
+    fn total(&self) -> Priced {
+        let mut work = self.block(&self.f.body, &mut Vec::new())?;
+        for (_, local) in self.f.local_variables.iter() {
+            work.units(self.m.types[local.ty].inner.size(self.m.to_ctx()));
+        }
+        for (id, expr) in self.f.expressions.iter() {
+            if expr.needs_pre_emit() {
+                self.expression(&mut work, id);
+            }
+        }
+        Ok(work)
+    }
+
+    fn block(&self, body: &n::Block, counters: &mut Vec<Counter>) -> Priced {
+        let mut work = Work::default();
+        for (statement, &span) in body.span_iter() {
+            work.add(self.statement(statement, span, counters)?);
+        }
+        Ok(work)
+    }
+
+    fn statement(&self, statement: &S, span: n::Span, counters: &mut Vec<Counter>) -> Priced {
+        let mut work = Work::default();
+        if !matches!(statement, S::Emit(_)) {
+            work.units(1);
+        }
         match statement {
-            S::Emit(_) | S::Break | S::Continue | S::Return { .. } | S::Call { .. } => {}
-            S::Block(b) => block(f, b, counters)?,
+            S::Emit(range) => {
+                for id in range.clone() {
+                    self.expression(&mut work, id);
+                }
+            }
+            S::Break | S::Continue | S::Return { .. } => {}
+            S::Call { function, .. } => {
+                work.add(
+                    *self
+                        .costs
+                        .get(function.index())
+                        .ok_or((span, "unknown helper cost"))?,
+                );
+            }
+            S::Block(b) => work.add(self.block(b, counters)?),
             S::If { accept, reject, .. } => {
-                block(f, accept, counters)?;
-                block(f, reject, counters)?;
+                work.add(self.block(accept, counters)?);
+                work.add(self.block(reject, counters)?);
             }
             S::Switch { cases, .. } => {
                 for case in cases {
-                    block(f, &case.body, counters)?;
+                    work.add(self.block(&case.body, counters)?);
                 }
             }
             S::Loop {
@@ -289,18 +368,28 @@ fn block(
                 continuing,
                 break_if: None,
             } => {
-                let Some((i, _)) = iterations(f, body, continuing) else {
+                let Some((i, steps)) = iterations(self.f, body, continuing) else {
                     return Err((span, "use a bounded loop such as for (var i=0u; i<8u; i++)"));
                 };
                 if counters.contains(&i) {
                     return Err((span, "use a separate counter for each loop"));
                 }
                 counters.push(i);
-                block(f, body, counters)?;
+                // Include the last guard evaluation. The guard is the first
+                // non-Emit statement. Later code runs at most steps times.
+                let mut guarded = false;
+                for (s, loc) in body.span_iter() {
+                    let bound = u64::from(steps) + u64::from(!guarded);
+                    guarded |= !matches!(s, S::Emit(_));
+                    let unit = self.statement(s, *loc, counters)?;
+                    work.add(unit.times(bound));
+                }
                 counters.pop();
+                work.add(self.block(continuing, counters)?.times(u64::from(steps)));
             }
             S::Store { pointer, .. } => {
-                if matches!(f.expressions[*pointer],E::LocalVariable(i) if counters.contains(&i)) {
+                if matches!(self.f.expressions[*pointer],E::LocalVariable(i) if counters.contains(&i))
+                {
                     return Err((span, "do not assign to a loop counter in its body"));
                 }
             }
@@ -311,6 +400,6 @@ fn block(
                 ));
             }
         }
+        Ok(work)
     }
-    Ok(())
 }

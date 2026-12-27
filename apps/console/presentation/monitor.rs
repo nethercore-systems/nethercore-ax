@@ -1,76 +1,11 @@
 //! Interactive host measurements. No game data, per-frame logging or extra
 //! waits. Time presentation at present-return, independently of the fixed tick.
-use super::{Completion, Duration, Instant, canvas, map_readback, surface, w};
+use super::{Duration, Instant, canvas, timer::Timer, w};
 use crate::video::{Counters, Level, Live, TickWork};
 use std::collections::VecDeque;
 
 const FRAMES: usize = 120;
 const REFRESH: Duration = Duration::from_millis(250);
-
-struct Timer {
-    set: w::QuerySet,
-    resolve: w::Buffer,
-    read: w::Buffer,
-    pending: Option<Completion>,
-    period: f64,
-}
-
-impl Timer {
-    fn new(device: &w::Device, queue: &w::Queue) -> Option<Self> {
-        if !device
-            .features()
-            .contains(w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
-        {
-            return None;
-        }
-        let buffer = |usage| {
-            device.create_buffer(&w::BufferDescriptor {
-                label: Some("Performance monitor"),
-                size: 16,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        surface::allocate(device, || Self {
-            set: device.create_query_set(&w::QuerySetDescriptor {
-                label: Some("Game rendering"),
-                ty: w::QueryType::Timestamp,
-                count: 2,
-            }),
-            resolve: buffer(w::BufferUsages::QUERY_RESOLVE | w::BufferUsages::COPY_SRC),
-            read: buffer(w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST),
-            pending: None,
-            period: queue.get_timestamp_period().into(),
-        })
-        .ok()
-    }
-
-    fn collect(&mut self) -> Option<f64> {
-        let rx = self.pending.as_ref()?;
-        match rx.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
-            Ok(Ok(())) => (),
-            _ => {
-                self.pending = None;
-                return None;
-            }
-        }
-        self.pending = None;
-        let ticks = self
-            .read
-            .slice(..)
-            .get_mapped_range()
-            .ok()
-            .and_then(|data| {
-                let start = u64::from_le_bytes(data[..8].try_into().unwrap());
-                u64::from_le_bytes(data[8..16].try_into().unwrap()).checked_sub(start)
-            });
-        self.read.unmap();
-        ticks
-            .filter(|t| *t != 0)
-            .map(|t| t as f64 * self.period * 1e-6)
-    }
-}
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct Rendering {
@@ -176,10 +111,7 @@ impl Monitor {
         }
         if let Some(timer) = &mut self.timer {
             self.gpu_ms = timer.collect();
-            if timer.pending.is_none() && index.is_multiple_of(4) {
-                encoder.write_timestamp(&timer.set, 0);
-                self.sampled = true;
-            }
+            self.sampled = index.is_multiple_of(4) && timer.begin(encoder);
         }
     }
 
@@ -187,9 +119,7 @@ impl Monitor {
         if self.sampled
             && let Some(t) = &self.timer
         {
-            encoder.write_timestamp(&t.set, 1);
-            encoder.resolve_query_set(&t.set, 0..2, &t.resolve, 0);
-            encoder.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, 16);
+            t.resolve(encoder);
         }
     }
 
@@ -197,7 +127,7 @@ impl Monitor {
         if self.sampled
             && let Some(t) = &mut self.timer
         {
-            t.pending = Some(map_readback(&t.read));
+            t.submitted();
         }
     }
 

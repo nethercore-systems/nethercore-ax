@@ -9,9 +9,11 @@ use wgpu::naga::{
     valid::{Capabilities, ValidationFlags, Validator},
 };
 
+mod cost;
 mod gpu;
 mod policy;
-pub use gpu::{CacheStatus, CanvasCache, CanvasMaterial};
+pub use cost::ShaderLimit;
+pub use gpu::{CacheStatus, CanvasCache, CanvasFrame, CanvasMaterial};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShaderIssue {
@@ -461,16 +463,10 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         issue
     }
 
-    fn check(mut self) -> Result<Option<Self>> {
+    fn check(mut self) -> Result<Option<(Self, cost::Stages)>> {
         let (module, info) = self.parse().map_err(|issue| self.explain(issue))?;
-        policy::check(&mut self, &module, &info)?;
-        let hook = |name| {
-            module
-                .functions
-                .iter()
-                .any(|(_, f)| f.name.as_deref() == Some(name))
-        };
-        let (vertex, fragment) = (hook("canvas_vertex"), hook("canvas_fragment"));
+        let work = policy::check(&mut self, &module, &info)?;
+        let (vertex, fragment) = (work.vertex.ops != 0, work.fragment.ops != 0);
         if !vertex && !fragment {
             return Ok(None);
         }
@@ -483,6 +479,7 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         self.extend(&stages, self.bindings.len())?;
         let (linked, info) = self.parse().map_err(|issue| self.explain(issue))?;
         policy::check_linkage(&self, &linked)?;
+        cost::varyings(&self, &linked)?;
         // wgpu infers the layout from resources actually used by either stage.
         // Match by binding number, even when an earlier texture is unused.
         let mut used = vec![false; self.bindings.len()];
@@ -495,6 +492,6 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
             }
         }
         self.bindings.retain(|&(slot, _)| used[slot as usize]);
-        Ok(Some(self))
+        Ok(Some((self, work)))
     }
 }

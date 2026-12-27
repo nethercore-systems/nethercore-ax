@@ -540,3 +540,114 @@ fn accept_independent_canvas_stages_and_helpers() {
         assert_eq!(shader.source.trim(), source);
     }
 }
+
+#[test]
+fn active_hook_limits_at_export_and_load() {
+    let root = project();
+    let file = root.path().join("pulse.toml");
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    let mut boundary = |stage: &str, good: String, over: String, reason: &str| {
+        fs::write(&file, &good).unwrap();
+        let cart = export::build(root.path()).unwrap();
+        slot.read_rom(cart.bytes(), None).unwrap();
+        let live = b.usage(Pool::Resident).live;
+        fs::write(&file, &over).unwrap();
+        assert!(export::build(root.path()).err().unwrap().contains(reason));
+        let validation = export::validate(root.path(), None, false).project.unwrap();
+        let author = validation.issues[0].shader.as_ref().unwrap();
+        assert_eq!(author.stage, stage);
+        assert_eq!(author.entry, format!("canvas_{stage}"));
+        assert_eq!(author.phase, "admission");
+        assert_eq!(author.coordinate_space, "file");
+        assert!(author.reason.contains(reason), "{author}");
+
+        // The same declarations are legal for reflection alone. Activate
+        // the hook only in the repacked ROM to test the untrusted reader.
+        fs::write(&file, over.replace("fn canvas_", "fn helper_")).unwrap();
+        let mut bad = export::build(root.path()).unwrap().bytes().to_vec();
+        let at = frame::script_end(&bad) + 4;
+        frame::edit(&mut bad, at, |raw| {
+            let pos = raw.windows(10).position(|s| s == b"fn helper_").unwrap();
+            raw[pos..pos + 10].copy_from_slice(b"fn canvas_");
+        });
+        let error = slot.read_rom(&bad[..], None).unwrap_err();
+        let rom = error.shader_issue().unwrap();
+        assert_eq!(rom.reason, author.reason);
+        assert_eq!(rom.stage, stage);
+        assert_eq!(rom.entry, author.entry);
+        assert_eq!(rom.coordinate_space, "source");
+        assert_eq!(rom.line.map(|n| n + 4), author.line);
+        assert_eq!(rom.column, author.column);
+        assert_eq!(b.usage(Pool::Resident).live, live);
+        assert_eq!(b.usage(Pool::Temporary).live, 0);
+        slot.read_rom(cart.bytes(), None).unwrap();
+    };
+    let identity = definition("fn canvas_fragment(v:Canvas)->vec4f{return v.color;}");
+    // The existing mixed declaration uses 64 value bytes and one texture.
+    let mut values = identity.clone();
+    for i in 0..60 {
+        values.push_str(&format!("v{i}={{default={{vec4=[1.0,0.0,0.0,1.0]}}}}\n"));
+    }
+    boundary(
+        "fragment",
+        values.clone(),
+        values + "extra={default={bool=true}}\n",
+        "parameter bytes (1028 requested, 1024 allowed)",
+    );
+    let mut textures = identity;
+    for i in 0..14 {
+        textures.push_str(&format!("v{i}={{default={{texture2d=17}}}}\n"));
+    }
+    boundary(
+        "fragment",
+        textures.clone(),
+        textures + "extra={default={texture2d=17}}\n",
+        "texture slots (16 requested, 15 allowed)",
+    );
+    for (stage, pad) in [("vertex", 2), ("fragment", 6)] {
+        let hook = |value: &str| {
+            if stage == "vertex" {
+                format!(
+                    "fn canvas_vertex(v:Canvas)->Canvas {{return Canvas(v.position,v.uv,{value});}}"
+                )
+            } else {
+                format!("fn canvas_fragment(v:Canvas)->vec4f {{return {value};}}")
+            }
+        };
+        // Both nested loop multiplicities and the helper's sample matter.
+        let sampled = |value: &str| {
+            let helpers = "fn read_one(p:vec2f)->vec4f {return ax_param_sheet(p);}
+                fn layer(p:vec2f)->vec4f {
+                    var c=vec4f(0.);
+                    for(var i=0u;i<2u;i++) {
+                        for(var j=0u;j<4u;j++) { c+=read_one(p); }
+                    }
+                    return c;
+                }";
+            definition(&format!("{helpers}\n{}", hook(value)))
+        };
+        boundary(
+            stage,
+            sampled("layer(v.uv)"),
+            sampled("layer(v.uv)+read_one(v.uv)"),
+            "stage samples (9 requested, 8 allowed)",
+        );
+        // 44 iterations at 11 units, with 26 vertex or 22 fragment setup
+        // and control units. Each additional abs costs one unit.
+        let arithmetic = |n| {
+            definition(&format!(
+                "fn shade(v:vec4f)->vec4f {{var c=v; for(var i=0u;i<44u;i++){{c=c*0.99;}} return {}c{};}}\n{}",
+                "abs(".repeat(n),
+                ")".repeat(n),
+                hook("shade(v.color)")
+            ))
+        };
+        boundary(
+            stage,
+            arithmetic(pad),
+            arithmetic(pad + 1),
+            "stage operations (513 requested, 512 allowed)",
+        );
+    }
+}

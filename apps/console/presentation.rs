@@ -4,6 +4,8 @@ mod capture;
 #[cfg(windows)]
 mod monitor;
 mod shadows;
+#[cfg(any(windows, test))]
+mod timer;
 use super::surface::{self, Native};
 use super::{Budgets, Failure, Result, Value, View, files, json};
 pub(crate) use capture::Capture;

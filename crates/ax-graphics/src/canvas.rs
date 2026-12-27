@@ -69,6 +69,7 @@ pub struct Canvas {
     // Keep the centered fit exact, including half pixels and fractional texel edges.
     origin: [i128; 2],
     logical: [i128; 2],
+    declared: bool,
     step: i128,
     denominator: i128,
     raster: Option<([u32; 4], [u32; 4])>,
@@ -82,7 +83,9 @@ impl Canvas {
 
     pub fn scaled(view: [u32; 4], logical: Option<[u32; 2]>, scale: Scale) -> Self {
         let size = [view[2], view[3]];
-        Self::fit_within(view, logical.unwrap_or(size), scale, size)
+        let mut canvas = Self::fit_within(view, logical.unwrap_or(size), scale, size);
+        canvas.declared = logical.is_some();
+        canvas
     }
 
     /// Fit to the available area but center in the full view, even on half pixels.
@@ -108,10 +111,35 @@ impl Canvas {
         Self {
             origin: [(2 * x + w) * d - lw * n, (2 * y + h) * d - lh * n],
             logical: [lw, lh],
+            declared: true,
             step: 2 * n,
             denominator: 2 * d,
             raster: None,
         }
+    }
+
+    /// Sum clipped area in fractions of the authored view. A declared
+    /// canvas always clips at its far edges. In native pixels, a larger
+    /// window can reveal more of a sprite. Charge through its far edge
+    /// using the view needed to reveal it. This bounds visible coverage
+    /// without charging more on expansion or proportional resizing.
+    pub fn hook_coverage(&self, draws: &[Quad], units: u64) -> u64 {
+        let axis = |start: i128, end: i128, limit: i128| {
+            let (end, extent) = if self.declared {
+                (end.min(limit), limit)
+            } else {
+                (end, limit.max(end))
+            };
+            ((end - start.max(0)).max(0) as u128, extent.max(1) as u128)
+        };
+        draws.iter().fold(0u64, |sum, q| {
+            let [x, y, w, h] = q.dst.map(i128::from);
+            let [l, t, r, b] = q.clip.map(i128::from);
+            let (dx, width) = axis(x.max(l), (x + w).min(r), self.logical[0]);
+            let (dy, height) = axis(y.max(t), (y + h).min(b), self.logical[1]);
+            let scaled = (dx * dy * u128::from(units)).div_ceil(width * height);
+            sum.saturating_add(scaled as u64)
+        })
     }
 
     /// Exact target transform: (origin + logical * step) / denominator.
@@ -434,10 +462,10 @@ impl Frame {
         draws: &[Quad],
         atlases: &[AtlasInfo],
         words: &[u32],
-    ) {
+    ) -> u64 {
         let base = self.texels.len() as u32;
         self.texels.extend_from_slice(words);
-        self.record(size, canvas, draws, atlases, Some(base));
+        self.record(size, canvas, draws, atlases, Some(base))
     }
 
     fn record(
@@ -447,7 +475,8 @@ impl Frame {
         draws: &[Quad],
         atlases: &[AtlasInfo],
         material: Option<u32>,
-    ) {
+    ) -> u64 {
+        let mut pixels = 0u64;
         let mut previous_clip = None;
         for q in draws {
             let (texture, region) = match q.image {
@@ -537,6 +566,9 @@ impl Frame {
             cuts(1, y, h, sh, y0.max(t), y1.min(b), &mut rows);
             let mut source = sx | (sy << 16);
             if let Some(base) = material {
+                // Native coverage is measured separately from admission.
+                let area = u64::from(x1.min(r) - x0.max(l)) * u64::from(y1.min(b) - y0.max(t));
+                pixels = pixels.saturating_add(area);
                 let index = self.texels.len() as u32;
                 let [u, du] = canvas.local_axis(0, x0, x1, x, w);
                 let [v, dv] = canvas.local_axis(1, y0, y1, y, h);
@@ -556,6 +588,7 @@ impl Frame {
                 _ => self.batches.push(Batch { texture, clip, end }),
             }
         }
+        pixels
     }
 }
 
@@ -969,4 +1002,70 @@ fn pointer_uses_the_same_half_open_view_and_bars() {
     assert_eq!(c.pointer([79., 60.]), None);
     let c = Canvas::new([2, 3, 9, 7], None);
     assert_eq!(c.pointer([10.5, 9.5]), Some([8.5, 6.5]));
+}
+
+#[test]
+fn programmable_work_uses_authored_geometry_across_views_and_backing_sizes() {
+    let q = Quad {
+        dst: [-8, -12, 48, 48],
+        image: Image::Sprite(1, [1, 1, 1, 1]),
+        clip: [16, 10, 304, 170],
+        rgba: u32::MAX,
+    };
+    let clipped = Quad {
+        clip: [40, 0, 80, 180],
+        ..q
+    };
+    let outside = Quad {
+        dst: [2000, 0, 100, 100],
+        clip: [0, 0, 4000, 4000],
+        ..q
+    };
+    for scale in [Scale::Integer, Scale::Fit] {
+        for view in [
+            [0, 0, 1280, 720],
+            [0, 0, 1920, 1080],
+            [0, 0, 3840, 2160],
+            [622, 0, 633, 359],
+        ] {
+            for target in [view, [0, 0, 73, 40]] {
+                let logical = Canvas::scaled(view, Some([320, 180]), scale).on_target(view, target);
+                assert_eq!(
+                    logical.hook_coverage(&[q, q, clipped, outside], 320 * 180),
+                    2 * 24 * 26
+                );
+                let pixels = Canvas::scaled(view, None, scale).on_target(view, target);
+                let [_, _, w, h] = view.map(u64::from);
+                let units = w * h;
+                assert_eq!(
+                    pixels.hook_coverage(&[q, q, clipped, outside], units),
+                    2 * 24 * 26 + (100 * 100 * w).div_ceil(w.max(2100))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn native_pixel_work_scales_with_the_view_and_never_grows_on_reveal() {
+    let rect = |s| Quad {
+        image: Image::Sprite(1, [1, 1, 1, 1]),
+        dst: [12 * s, 0, 8 * s, 20 * s],
+        rgba: u32::MAX,
+        clip: [0, 0, 100 * s, 100 * s],
+    };
+    for s in [1, 4, 6, 12] {
+        // Exact visible fractions grow from zero to 1/5 to 2/5 when
+        // the viewport reveals this rectangle. Admission must not grow.
+        for size in [10, 15, 20] {
+            let n = (s * size) as u32;
+            assert_eq!(
+                Canvas::new([0, 0, n, n], None).hook_coverage(&[rect(s)], 100),
+                40
+            );
+        }
+        let size = [320 * s as u32, 180 * s as u32];
+        let view = Canvas::new([0, 0, size[0], size[1]], None);
+        assert_eq!(view.hook_coverage(&[rect(s)], 320 * 180), 8 * 20);
+    }
 }

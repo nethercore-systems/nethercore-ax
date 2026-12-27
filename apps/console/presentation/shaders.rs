@@ -1,9 +1,10 @@
 //! Explicit, fixed-source hardware qualification. No path from a Game or CLI.
+mod workload;
 use super::*;
 use crate::CartridgeSlot;
 use ax_core::cartridge::{
     export,
-    shader::{CacheStatus, CanvasCache, CanvasMaterial},
+    shader::{CacheStatus, CanvasCache, CanvasFrame, CanvasMaterial},
 };
 use std::fs;
 
@@ -22,7 +23,28 @@ const FRAGMENT: &str = "fn canvas_fragment(v: Canvas) -> vec4f {
     return vec4f(0,0,1,1);
 }";
 
-fn cartridge(source: &str, tint: &str, alpha: f32) -> Vec<u8> {
+const IDENTITY: &str = "fn canvas_fragment(v: Canvas) -> vec4f { return v.color; }";
+const RED: &str = "1.0,0.0";
+
+struct Hook<'a> {
+    name: &'a str,
+    source: &'a str,
+    tint: &'a str,
+    sheet: u32,
+    extra: &'a str,
+}
+
+fn hook<'a>(name: &'a str, source: &'a str) -> Hook<'a> {
+    Hook {
+        name,
+        source,
+        tint: RED,
+        sheet: 17,
+        extra: "",
+    }
+}
+
+fn cartridge(shaders: &[Hook<'_>], alpha: f32) -> Vec<u8> {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     for name in ["main.luau", "mesh.json"] {
@@ -30,12 +52,31 @@ fn cartridge(source: &str, tint: &str, alpha: f32) -> Vec<u8> {
     }
     fs::copy("examples/pickup/riders.png", dir.join("sheet.png")).unwrap();
     let mut config = fs::read_to_string("examples/frames/ax.toml").unwrap();
-    config.push_str("\n[atlases]\n17=\"sheet.png\"\n[shaders.pulse]\nfile=\"pulse.toml\"\n");
-    fs::write(dir.join("ax.toml"), config).unwrap();
-    fs::write(
-        dir.join("pulse.toml"),
-        format!(
-            r#"version=1
+    config.push_str("\n[atlases]\n17=\"sheet.png\"\n");
+    if shaders.iter().any(|s| s.sheet == 18) {
+        let mut image =
+            oxiarc_png::Encoder::new(fs::File::create(dir.join("alternate.png")).unwrap(), 1, 1);
+        image.set_color(oxiarc_png::ColorType::Rgba);
+        let mut writer = image.write_header().unwrap();
+        writer
+            .write_image_data(&[255, 255, 255, if alpha == 0.0 { 255 } else { 0 }])
+            .unwrap();
+        writer.finish().unwrap();
+        config.push_str("18='alternate.png'\n");
+    }
+    for Hook {
+        name,
+        source,
+        tint,
+        sheet,
+        extra,
+    } in shaders
+    {
+        config.push_str(&format!("\n[shaders.{name}]\nfile=\"{name}.toml\"\n"));
+        fs::write(
+            dir.join(format!("{name}.toml")),
+            format!(
+                r#"version=1
 domain="canvas"
 source="""
 {source}
@@ -43,12 +84,15 @@ source="""
 [parameters]
 alpha={{default={{scalar={alpha:?}}}}}
 ignored={{default={{texture2d=17}}}}
-sheet={{default={{texture2d=17}}}}
+sheet={{default={{texture2d={sheet}}}}}
 tint={{default={{color=[{tint},0.0,1.0]}}}}
+{extra}
 "#
-        ),
-    )
-    .unwrap();
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(dir.join("ax.toml"), config).unwrap();
     export::build(dir).unwrap().bytes().to_vec()
 }
 
@@ -57,7 +101,7 @@ fn sample(
     queue: &w::Queue,
     budgets: &Budgets,
     bitmap: &Bitmap,
-    words: Option<&[u32]>,
+    material: Option<&mut CanvasMaterial<'_>>,
     reduced: bool,
     quad: canvas::Quad,
 ) -> Vec<[u8; 4]> {
@@ -66,11 +110,15 @@ fn sample(
     let display = if reduced { [0, 0, 129, 35] } else { target };
     let grid = Canvas::scaled(display, Some([16, 4]), Scale::Fit).on_target(display, target);
     let draws = [quad];
-    let extra = words.map_or(0, |w| w.len() + canvas::Frame::HOOK_WORDS);
+    let extra = material
+        .as_ref()
+        .map_or(0, |m| m.word_count() + canvas::Frame::HOOK_WORDS);
     let (mut frame, _charges) =
         surface::hud_frame(device, budgets, 1, grid.texels(&draws) + extra).unwrap();
-    if let Some(words) = words {
-        frame.view_with_hooks(size, grid, &draws, &[], words);
+    if let Some(material) = material {
+        CanvasFrame::new(size, i32::from(crate::TICK_HZ / 2) - 1)
+            .record(material, &mut frame, grid, &draws, &[])
+            .unwrap();
     } else {
         frame.view(size, grid, &draws);
     }
@@ -129,7 +177,6 @@ fn software_vulkan() -> std::result::Result<(), String> {
     assert_eq!(info.device_type, w::DeviceType::Cpu);
     let b = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&b);
-    let mut cache = CanvasCache::default();
     let mut statuses = vec![];
     let sprite = canvas::Quad {
         image: canvas::Image::Sprite(1, [1, 1, 2, 1]),
@@ -144,13 +191,13 @@ fn software_vulkan() -> std::result::Result<(), String> {
         ..sprite
     };
     let mut draws = 0;
-    let mut draw = |rom: &Rom<'_>, mut material: Option<CanvasMaterial>, reduced, quad| {
+    let mut draw = |rom: &Rom<'_>, mut material: Option<CanvasMaterial<'_>>, reduced, quad| {
         draws += 1;
         let mut upload = surface::Staging::for_bitmap(&device, &queue, &b, rom.atlases()).unwrap();
         let bitmap = match &material {
             None => upload.bitmap(FORMAT, rom.atlases()).unwrap(),
             Some(m) => m
-                .upload(&device, rom.atlases(), |image, pixels| {
+                .upload(&device, |image, pixels| {
                     upload.write_level(image, 0, pixels).map(drop)
                 })
                 .unwrap(),
@@ -160,19 +207,33 @@ fn software_vulkan() -> std::result::Result<(), String> {
             &queue,
             &b,
             &bitmap,
-            material
-                .as_mut()
-                .map(|m| m.words_at(i32::from(crate::TICK_HZ / 2) - 1)),
+            material.as_mut(),
             reduced,
             quad,
         )
     };
-    let identity = "fn canvas_fragment(v: Canvas) -> vec4f { return v.color; }";
-    let red = "1.0,0.0";
-    let bytes = cartridge(identity, red, 0.0);
+    let bytes = cartridge(&[hook("pulse", IDENTITY)], 0.0);
+    slot.read_rom(&bytes[..], None).unwrap();
+    let alpha = f32::from(slot.installed().unwrap().atlases().next().unwrap().pixels[3]) / 255.;
+    let bytes = cartridge(
+        &[
+            hook("pulse", IDENTITY),
+            hook("red", FRAGMENT),
+            Hook {
+                tint: "0.0,1.0",
+                ..hook("green", FRAGMENT)
+            },
+            Hook {
+                sheet: 18,
+                ..hook("other", FRAGMENT)
+            },
+            hook("flip", VERTEX),
+        ],
+        alpha,
+    );
     slot.read_rom(&bytes[..], None).unwrap();
     let rom = slot.installed().unwrap();
-    let alpha = f32::from(rom.atlases().next().unwrap().pixels[3]) / 255.;
+    let mut cache = CanvasCache::new(rom);
     for (reduced, quad) in [
         (false, sprite),
         (true, sprite),
@@ -182,21 +243,34 @@ fn software_vulkan() -> std::result::Result<(), String> {
         let base = draw(rom, None, reduced, quad);
         assert!(base.iter().any(|p| p[3] == 255));
         let material = cache
-            .prepare(rom, "pulse", &device, &info, FORMAT)
+            .prepare("pulse", &device, &info, FORMAT)
             .unwrap()
             .unwrap();
         statuses.push(material.status);
         assert_eq!(draw(rom, Some(material), reduced, quad), base);
     }
+    // Installed code cannot bypass the current source and workspace
+    // checks. A denied hit must neither submit nor spend a compile.
+    {
+        let _full = b
+            .reserve(Pool::Temporary, b.remaining(Pool::Temporary))
+            .unwrap();
+        let error = cache
+            .prepare("pulse", &device, &info, FORMAT)
+            .err()
+            .unwrap();
+        assert_eq!(error.phase, "workspace");
+        assert_eq!((cache.attempts(), cache.variants()), (1, 1));
+    }
     let failure = cache
-        .prepare(rom, "pulse", &device, &info, w::TextureFormat::Rgba8Uint)
+        .prepare("pulse", &device, &info, w::TextureFormat::Rgba8Uint)
         .err()
         .expect("integer target is incompatible");
     assert_eq!(failure.phase, "pipeline");
     println!("{failure}");
     println!("{}", serde_json::to_string(&failure).unwrap());
     let restored = cache
-        .prepare(rom, "pulse", &device, &info, FORMAT)
+        .prepare("pulse", &device, &info, FORMAT)
         .unwrap()
         .unwrap();
     assert_eq!(restored.status, CacheStatus::Hit);
@@ -204,24 +278,19 @@ fn software_vulkan() -> std::result::Result<(), String> {
         draw(rom, Some(restored), false, sprite),
         draw(rom, None, false, sprite)
     );
-    for (source, tint, expected) in [
-        (FRAGMENT, red, [255, 0, 0, 255]),
-        (FRAGMENT, "0.0,1.0", [0, 255, 0, 255]),
-        (VERTEX, red, [128, 128, 128, 255]),
+    for (id, expected) in [
+        ("red", [255, 0, 0, 255]),
+        ("green", [0, 255, 0, 255]),
+        ("other", [0, 0, 255, 255]),
+        ("flip", [128, 128, 128, 255]),
     ] {
-        let bytes = cartridge(source, tint, alpha);
-        slot.read_rom(&bytes[..], None).unwrap();
-        let rom = slot.installed().unwrap();
-        let mat = cache
-            .prepare(rom, "pulse", &device, &info, FORMAT)
-            .unwrap()
-            .unwrap();
+        let mat = cache.prepare(id, &device, &info, FORMAT).unwrap().unwrap();
         statuses.push(mat.status);
         let pixels = draw(rom, Some(mat), true, sprite);
         let row = &pixels[8 * 64..9 * 64];
         assert_eq!(row[20], expected);
         assert_eq!((row[0], row[63]), ([0; 4], [0; 4]));
-        if source == VERTEX {
+        if id == "flip" {
             assert_eq!(row[8], [0; 4]);
             assert_eq!(row[55], [255; 4]);
         }
@@ -232,13 +301,13 @@ fn software_vulkan() -> std::result::Result<(), String> {
         surface::select_device(&instance, None, false, true, generation.failure_callback())
             .unwrap();
     let rebuilt = cache
-        .prepare(slot.installed().unwrap(), "pulse", &other, &info, FORMAT)
+        .prepare("pulse", &other, &info, FORMAT)
         .unwrap()
         .unwrap();
     statuses.push(rebuilt.status);
     assert_eq!(
         statuses,
-        [Miss, Hit, Hit, Hit, Replaced, Hit, Replaced, Replaced]
+        [Miss, Hit, Hit, Hit, Miss, Hit, Hit, Miss, Replaced]
     );
     assert!(!generation.0.load(Ordering::SeqCst));
     println!(
