@@ -1382,7 +1382,7 @@ It closes at the end. Esc stops early. F9 toggles sound. --record also saves run
 With only SCRIPT or --neutral, window shows the final state until you close it.
 --paced spaces the updates. Use window --split-kbm [--mute] on Windows for live play.
 AUDIO is --audio START..END or --audio PLAN.toml for mix.wav and cues.tsv,
---mute to mix silently or --listen for paced playback on the default device.
+--mute for silent play or --listen for paced playback on the default device.
 Try --audio 0..15 for the first 15 ticks. A numeric range takes precedence
 over a file of the same name. Audio capture never opens a device.
 See limits.audio.max_capture_ticks in report.json for this run's audio capacity.
