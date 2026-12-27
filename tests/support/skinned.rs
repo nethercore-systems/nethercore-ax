@@ -1049,13 +1049,26 @@ fn skinned_gltf_refusal_and_recovery() {
         export(&dir, &multi);
         let budgets = Budgets::new(32 << 20);
         let mut slot = CartridgeSlot::new(&budgets);
-        slot.read_rom(fs::File::open(multi).unwrap(), None).unwrap();
+        let multi = fs::File::open(multi).unwrap();
+        let size = multi.metadata().unwrap().len() as usize;
+        let package = ax_core::cartridge::budget::Packages::default()
+            .read(multi, size)
+            .unwrap()
+            .unwrap();
+        slot.read_rom(&package[..], None).unwrap();
         let rom = slot.installed().unwrap();
         let mut assets = rom.assets();
         let rig = assets.next().unwrap();
         assert!(assets.next().is_none());
         assert_eq!(rig.parts.len(), 2);
+        // Workshop displays the bind pose from the same admitted ROM.
+        let mut preview = ax_core::cartridge::Preview::read(&package, 32 << 20).unwrap();
+        let model = preview.next_asset().unwrap();
+        assert_eq!(model.id, rig.id);
+        assert_eq!(model.parts.len(), rig.parts.len());
         for (i, part) in rig.parts.iter().enumerate() {
+            assert_eq!(model.parts[i].skin_part, Some(i));
+            assert_eq!(measured(&model.parts[i], 0, None), measured(part, 0, None));
             assert_eq!(part.skin_part, Some(i));
             for (a, e) in measured(part, 1, Some(0.5))
                 .into_iter()
@@ -1064,6 +1077,7 @@ fn skinned_gltf_refusal_and_recovery() {
                 assert!(a.distance(e) <= METRES);
             }
         }
+        assert!(preview.next_asset().is_none());
         split["meshes"][0]["primitives"][1]["attributes"]
             .as_object_mut()
             .unwrap()

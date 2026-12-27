@@ -199,7 +199,8 @@ fn tagged_master() {
     assert_eq!(plain.bytes(), cart.bytes());
     assert_eq!(cart.report().streams.assets[0].original, padded.len());
     reads.verify(dir, limits).unwrap();
-    reads.verify_for_refresh(dir, limits).unwrap();
+    reads.verify_for_refresh(dir, limits, None).unwrap();
+    reads.recheck_refresh(dir, limits).unwrap();
     // A changed channel count can also invalidate the header. Both callers
     // should still identify the file that changed while the worker ran.
     for at in [22, 44, 58, padded.len() - 1] {
@@ -211,7 +212,9 @@ fn tagged_master() {
                 .unwrap_err()
                 .contains("theme.wav changed")
         );
-        let message = reads.verify_for_refresh(dir, limits).unwrap_err();
+        let message = reads.recheck_refresh(dir, limits).unwrap_err();
+        assert!(message.contains("theme.wav changed"), "{message}");
+        let message = reads.verify_for_refresh(dir, limits, None).unwrap_err();
         assert!(message.contains("theme.wav changed"), "{message}");
         padded[at] ^= 1;
     }

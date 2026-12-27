@@ -504,7 +504,7 @@ struct Screen<'a> {
     events: EventLoopProxy<Wake>,
     opening: Option<(String, Opening<Placement<'a>>)>,
     save: Option<Save>,
-    import: Option<import::Import<'a>>,
+    import: Option<import::Import<'a, Placement<'a>>>,
     window: Arc<Window>,
     title: String,
     deferred: bool,
@@ -1287,15 +1287,24 @@ impl ApplicationHandler<Wake> for Host<'_> {
                 events.exit();
                 return;
             }
-            events.set_control_flow(ControlFlow::wait_duration(
-                std::time::Duration::from_millis(
-                    if screen.save.is_some() || screen.opening.is_some() {
-                        8
-                    } else {
-                        50
-                    },
-                ),
-            ));
+            // Another complete model can be placed on the next event turn.
+            // Polling a child or a source check still sleeps between checks.
+            if screen
+                .import
+                .as_ref()
+                .is_some_and(import::Import::uploading)
+            {
+                events.set_control_flow(ControlFlow::Poll);
+            } else {
+                let delay = if screen.save.is_some() || screen.opening.is_some() {
+                    8
+                } else {
+                    50
+                };
+                events.set_control_flow(ControlFlow::wait_duration(
+                    std::time::Duration::from_millis(delay),
+                ));
+            }
         } else {
             events.set_control_flow(ControlFlow::Wait);
         }

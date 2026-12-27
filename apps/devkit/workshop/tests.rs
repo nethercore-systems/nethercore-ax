@@ -200,7 +200,7 @@ fn import_focus() -> Result<()> {
     let mut app = App::start(Some(&root))?;
     let size = [560, 540];
     let jobs = Budgets::new(import::JOB);
-    let mut slot = None;
+    let mut slot: Option<import::Import<'_>> = None;
     let kit = std::env::current_exe()?;
     let long = format!("{}.axrom", "a".repeat(crate::launch::IDENTIFIER_BYTES - 6));
     fs::write(scratch.0.join(&long), b"keep")?;
@@ -1998,7 +1998,7 @@ fn paired_export() -> Result<()> {
         Ok(())
     };
     let cancel = |app: &mut App, name: &str, submit: bool| -> Result<()> {
-        let mut slot = None;
+        let mut slot: Option<import::Import<'_>> = None;
         app.enter("export", name)?;
         app.request_import(&mut slot, &jobs, &kit, root)?;
         assert!(slot.is_none());
@@ -2009,6 +2009,12 @@ fn paired_export() -> Result<()> {
         }
         app.dispatch("Escape", "", [0.; 2], narrow)?;
         app.request_import(&mut slot, &jobs, &kit, root)?;
+        while slot.is_some() {
+            app.poll_import(&mut slot, &mut Vec::new(), &budgets, |_| {
+                panic!("unexpected upload")
+            })?;
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(slot.is_none() && app.play.is_none());
         painted_text(app, narrow, 8, 490, "Export cancelled.")?;
         Ok(())
@@ -2057,9 +2063,15 @@ fn paired_export() -> Result<()> {
     report(&app, stale, true)?;
     app.click("sceneBack")?;
     refresh(&mut app)?;
-    let mut slot = None;
+    let mut slot: Option<import::Import<'_>> = None;
     app.enter("export", "new.axrom")?;
     app.request_import(&mut slot, &jobs, &root.join("missing.exe"), root)?;
+    while slot.is_some() {
+        app.poll_import(&mut slot, &mut Vec::new(), &budgets, |_| {
+            panic!("unexpected upload")
+        })?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert!(slot.is_none());
     app.click("back")?;
     report(&app, stale, true)?;

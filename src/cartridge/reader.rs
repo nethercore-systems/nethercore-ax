@@ -550,42 +550,147 @@ impl Artwork {
     }
     /// One logical asset per declaration, with the rest-pose placements of its shared meshes.
     pub fn assets(&self) -> impl Iterator<Item = super::MeshAsset<'_>> {
-        let mut meshes = self.meshes();
-        self.groups().map(move |(start, model)| {
-            let parts = meshes.by_ref().take(model.map_or(1, |m| m.parts)).collect();
-            let mut asset = super::MeshAsset::new(parts, model);
-            asset.images = super::ImageScope::preview(start, &asset.parts, |owner| {
-                self.part(owner).images.expect("validated layer source")
-            });
-            asset
-        })
+        self.groups()
+            .map(|(start, model)| asset(start, model, |i| self.entry(i)))
     }
+
+    fn entry(&self, index: usize) -> (mesh::StaticMesh<'_>, mesh::Entry) {
+        (
+            self.part(index),
+            part_range(self.first, &self.rest, index).1,
+        )
+    }
+
     fn entries(&self) -> impl Iterator<Item = (mesh::StaticMesh<'_>, mesh::Entry, usize)> {
         let mut start = 0;
         self.groups()
-            .flat_map(|(base, group)| {
-                (0..group.map_or(1, |m| m.parts)).map(move |i| (base + i, group, i))
+            .flat_map(move |(base, group)| {
+                (0..group.map_or(1, |m| m.parts))
+                    .map(move |i| linked(base, group, i, |p| self.entry(p)))
             })
-            .map(move |(index, group, i)| {
-                let e = if index == 0 {
-                    self.first
-                } else {
-                    self.rest[index - 1]
-                };
-                let mut part = self
-                    .part(index)
-                    .link_rig(group, i)
-                    .expect("validated model");
-                if let Some(owner) = (e.paint as usize).checked_sub(1) {
-                    part = part
-                        .with_paint(self.part(owner), index - owner)
-                        .expect("validated shared material");
-                }
+            .map(move |(part, e)| {
                 let end = (e.end + e.skin_end) as usize;
                 let len = end - start;
                 start = end;
                 (part, e, len)
             })
+    }
+}
+
+fn linked<'a>(
+    base: usize,
+    group: Option<model::Model<'a>>,
+    i: usize,
+    entry: impl Fn(usize) -> (mesh::StaticMesh<'a>, mesh::Entry),
+) -> (mesh::StaticMesh<'a>, mesh::Entry) {
+    let index = base + i;
+    let (part, e) = entry(index);
+    let mut part = part.link_rig(group, i).expect("validated model");
+    if let Some(owner) = (e.paint as usize).checked_sub(1) {
+        part = part
+            .with_paint(entry(owner).0, index - owner)
+            .expect("validated shared material");
+    }
+    (part, e)
+}
+
+fn asset<'a>(
+    start: usize,
+    model: Option<model::Model<'a>>,
+    entry: impl Fn(usize) -> (mesh::StaticMesh<'a>, mesh::Entry),
+) -> super::MeshAsset<'a> {
+    let parts = (0..model.map_or(1, |m| m.parts))
+        .map(|i| linked(start, model, i, &entry).0)
+        .collect();
+    let mut asset = super::MeshAsset::new(parts, model);
+    asset.images = super::ImageScope::preview(start, &asset.parts, |owner| {
+        entry(owner).0.images.expect("validated layer source")
+    });
+    asset
+}
+
+/// One isolated Workshop admission. Transfer only the reader's owned
+/// bind-pose data to the window. There is no running Game or shared VM.
+pub struct Preview {
+    first: mesh::Entry,
+    rest: Vec<mesh::Entry>,
+    mesh: Vec<u8>,
+    rigs: Vec<u8>,
+    models: Vec<u8>,
+    index: usize,
+    directory: usize,
+    next_model: usize,
+}
+
+impl Preview {
+    pub fn read(input: &super::budget::Package, temporary_bytes: usize) -> Result<Self, RomError> {
+        let budgets = Budgets::new(temporary_bytes);
+        let mut slot = CartridgeSlot::new(&budgets);
+        slot.install(|_| Ok((&input[..], None)), None)?;
+        let art = slot.take().expect("just installed").art;
+        // With tight scratch a rig is still inline. Release that alias
+        // before taking the original allocation. Never copy the mesh bank.
+        let rigs = art
+            .skins
+            .and_then(std::rc::Rc::into_inner)
+            .map(|s| s.bytes)
+            .unwrap_or_default();
+        let mesh = std::rc::Rc::into_inner(art.mesh)
+            .expect("private preview")
+            .bytes;
+        let models = art
+            .models
+            .map(|m| std::rc::Rc::into_inner(m).expect("private preview").bytes)
+            .unwrap_or_default();
+        Ok(Self {
+            first: art.first,
+            rest: art.rest,
+            mesh,
+            rigs,
+            models,
+            index: 0,
+            directory: 0,
+            next_model: 0,
+        })
+    }
+
+    /// Each view borrows this admission for one upload. Keep absolute part
+    /// indices so a later declaration can still share an earlier image.
+    pub fn next_asset(&mut self) -> Option<super::MeshAsset<'_>> {
+        let start = self.index;
+        if self.first.end == 0 || start > self.rest.len() {
+            return None;
+        }
+        let model = if start >= self.next_model && self.directory < self.models.len() {
+            let mut bytes = &self.models[self.directory..];
+            let next = model::Model::read(&mut bytes).expect("validated directory");
+            self.next_model = next.first;
+            if next.first == start {
+                self.directory = self.models.len() - bytes.len();
+                Some(next)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.index += model.map_or(1, |m| m.parts);
+        Some(asset(start, model, |i| {
+            (
+                raw_part(&self.mesh, &self.rigs, self.first, &self.rest, i),
+                part_range(self.first, &self.rest, i).1,
+            )
+        }))
+    }
+
+    /// Transfer the retained bytes to the window's dedicated admission
+    /// ledger. Each uploaded model takes a separate viewport reservation.
+    pub fn retain(&self, budgets: &Budgets) -> Result<super::budget::OwnedReservation, RomError> {
+        let bytes = self.mesh.capacity()
+            + self.rigs.capacity()
+            + self.models.capacity()
+            + self.rest.capacity() * size_of::<mesh::Entry>();
+        budgets.hold_resident(bytes).map_err(resident_error)
     }
 }
 
@@ -703,17 +808,6 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
     pub fn take_media(&mut self) -> Option<(SoundBank<'a>, Artwork)> {
         let rom = self.take()?;
         Some((rom.audio, rom.art))
-    }
-
-    /// Consume an inspected installation for editor upload. Each retained
-    /// preview charges its own buffers, replacing the reader's estimate.
-    pub fn into_preview<T>(
-        mut self,
-        visit: impl FnMut(super::MeshAsset<'_>) -> Result<T, String>,
-    ) -> Result<Vec<T>, String> {
-        let mut rom = self.take().ok_or("missing preview ROM")?;
-        rom.art._graphics.take();
-        rom.assets().map(visit).collect()
     }
 
     /// Read from the beginning of a complete stream. Omit the session for inspection.

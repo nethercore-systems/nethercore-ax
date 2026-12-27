@@ -82,6 +82,8 @@ Contributors: [verify a fresh installation](#check-the-distribution) without cop
 4. Check the byte count and compiler report. Only a successful export publishes a ROM. On failure, correct the reported source or choose another destination and retry. For a changed `ax.toml`, reopen the project first. No session or project files are bundled beside the ROM.
 5. Move only `race.axrom` to the player. Open it with Console and choose **Play locally** or customize **Advanced → Match settings**. For Pickup, export an untouched copy, then change `local reward = 1` to `local reward = 2` in the duplicate and export under a second name. Compare the winner’s points in both ROMs with the same session and controls.
 
+During **Refresh** and **Export**, Workshop keeps the last good preview while it checks saved files and prepares one model at a time for display. You can cancel until the final swap. If you change a file during import, refresh again. On storage without reliable file versions, the final check can take longer because Workshop reads the files again.
+
 In `[scene.fields]` in `ax.toml`, use `amount = "number"` for a number without range limits. To constrain it, supply **both** bounds, as in `amount = { type = "number", min = 1, max = 40 }`. Both must be finite and `min` must be less than or equal to `max`. Records can use either endpoint. In this example a value of 1 passes and 0 fails.
 
 ## Give a game a title

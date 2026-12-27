@@ -30,7 +30,7 @@ pub struct Usage {
     pub peak: usize,
 }
 
-/// One room can keep its last playable package while offering a replacement.
+/// A room can offer a replacement and Workshop can stage an imported ROM.
 /// The same allocation travels between the UI and worker, even on cancellation.
 #[derive(Clone, Default)]
 pub struct Packages(Arc<Mutex<Usage>>);

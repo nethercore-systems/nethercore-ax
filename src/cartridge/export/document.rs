@@ -299,9 +299,6 @@ impl Inputs {
         limits: SourceLimits,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), String> {
-        if !self.files.contains_key(Path::new(NAME)) {
-            return Err("Missing project revision".into());
-        }
         self.verify_files(
             root,
             limits,
@@ -309,17 +306,31 @@ impl Inputs {
                 meter: None,
                 cancel,
             },
+            false,
         )
         .map_err(|e| e.detail)
     }
 
-    /// Verify worker output from scratch and keep the local file versions
-    /// observed during that comparison for subsequent in-memory edits.
-    pub fn verify_for_refresh(&mut self, root: &Path, limits: SourceLimits) -> Result<(), String> {
-        let ((), checked) = Self::record(root, None, || self.verify(root, limits))?;
+    /// Compare every byte in the worker's ledger with the source. Only
+    /// this process's file handles can provide version and header hints.
+    pub fn verify_for_refresh(
+        &mut self,
+        root: &Path,
+        limits: SourceLimits,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), String> {
+        let ((), checked) =
+            Self::record(root, None, || self.verify_with_cancel(root, limits, cancel))?;
         self.versions = checked.versions;
         self.headers = checked.headers;
         Ok(())
+    }
+
+    /// Close the gap between the full local comparison and the event-loop
+    /// swap. A missing or changed version always requires another full hash.
+    pub fn recheck_refresh(&self, root: &Path, limits: SourceLimits) -> Result<(), String> {
+        self.verify_files(root, limits, Work::default(), true)
+            .map_err(|e| e.detail)
     }
 
     fn verify_files(
@@ -327,7 +338,11 @@ impl Inputs {
         root: &Path,
         limits: SourceLimits,
         work: Work,
+        recheck: bool,
     ) -> Result<(), Diagnostic> {
+        if !self.files.contains_key(Path::new(NAME)) {
+            return Err("Missing project revision".into());
+        }
         check_root(root)?;
         for (relative, (size, expected)) in &self.files {
             if !relative
@@ -366,13 +381,18 @@ impl Inputs {
                     format!("{name} exceeds the import allowance"),
                 ));
             }
+            if recheck
+                && let Some(Some(previous)) = self.versions.get(relative)
+                && source_version(root, &name)?.as_ref() == Some(previous)
+            {
+                continue;
+            }
             // Header reuse is optional. The full comparison below owns the
             // publication decision and names the changed file even if its
             // replacement is no longer a valid recording.
             if READS.with_borrow(Option::is_some)
                 && super::streams::source_name(&name)
-                && let Ok(Some(headers)) =
-                    super::streams::wav_headers(root, &name, limits, Work::default())
+                && let Ok(Some(headers)) = super::streams::wav_headers(root, &name, limits, work)
             {
                 observe_headers(&name, headers);
             }
@@ -708,12 +728,10 @@ impl super::Prepared {
 }
 
 impl Buffer {
-    fn load(
+    fn manifest(
         root: PathBuf,
         sources: SourceLimits,
         history_bytes: usize,
-        cancel: Option<Arc<AtomicBool>>,
-        mut visit: impl FnMut(super::Prepared) -> Result<(), Diagnostic>,
     ) -> Result<Self, Diagnostic> {
         let sources = sources.bounded();
         let limits = Limits {
@@ -722,7 +740,7 @@ impl Buffer {
         };
         let saved: Arc<str> = input(&root, NAME, limits)?.into();
         let declarations = encode_manifest(&saved)?;
-        let mut buffer = Self {
+        Ok(Self {
             sources,
             dependencies: Inputs::default(),
             opening_warning: None,
@@ -733,7 +751,18 @@ impl Buffer {
             saved,
             cursor: 0,
             revision: revision()?,
-        };
+        })
+    }
+
+    fn load(
+        root: PathBuf,
+        sources: SourceLimits,
+        history_bytes: usize,
+        cancel: Option<Arc<AtomicBool>>,
+        mut visit: impl FnMut(super::Prepared) -> Result<(), Diagnostic>,
+    ) -> Result<Self, Diagnostic> {
+        let mut buffer = Self::manifest(root, sources, history_bytes)?;
+        let sources = buffer.sources;
         // Observe exact inputs, including sidecars chosen by glTF. WAV
         // validation visits only the headers. Export checks the full file.
         let (warning, inputs) = Inputs::record(&buffer.root, cancel.clone(), || {
@@ -1155,6 +1184,20 @@ impl Project {
             |mesh| mesh.visit(|_| Ok(())),
         )?;
         Ok(())
+    }
+
+    /// A successful import has already prepared every dependency. If a
+    /// clean editor needs the new manifest, bind only that exact document.
+    pub fn reopened(&self, checked: &Inputs) -> Result<Self, Diagnostic> {
+        let b = self.0.borrow();
+        let mut document = Buffer::manifest(b.root.clone(), b.sources, b.limits.history_bytes)?;
+        let saved = document.saved.as_bytes();
+        if checked.files.get(Path::new(NAME)) != Some(&(saved.len(), Sha256::digest(saved).into()))
+        {
+            return Err("ax.toml changed. Refresh again.".into());
+        }
+        document.dependencies = checked.clone();
+        Ok(Self(Rc::new(RefCell::new(document))))
     }
 
     /// Adopt a successful import's verified assets without losing live edits.
