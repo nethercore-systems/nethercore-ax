@@ -1234,10 +1234,10 @@ impl Launcher<'_> {
                     .action(event, point, |kind| {
                         assert_eq!(
                             kind,
-                            if id == "session" {
-                                Choice::Session
-                            } else {
-                                Choice::Recording
+                            match id {
+                                "open" => Choice::Cartridge,
+                                "session" => Choice::Session,
+                                _ => Choice::Recording,
                             }
                         );
                         Ok(file.map(PathBuf::from))

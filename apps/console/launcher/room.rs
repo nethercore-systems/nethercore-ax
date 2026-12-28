@@ -245,8 +245,16 @@ impl Lobby {
         Ok(())
     }
 
+    pub(super) fn choosing_offer(&self) -> bool {
+        matches!(self.page, Page::Host)
+    }
+
+    fn active_host(&self) -> Option<&Host> {
+        self.host.as_ref().filter(|h| !h.expired())
+    }
+
     pub(super) fn active_seats(&self) -> &[u8] {
-        if self.host.as_ref().is_some_and(|host| !host.expired())
+        if self.active_host().is_some()
             && let Some(game) = &self.last
         {
             &game.owners
@@ -278,6 +286,9 @@ impl Lobby {
                         .map(|t| t.trim().chars().take(48).collect())
                         .unwrap_or_else(|| game.room_name());
                     data.set("displayName", name)?;
+                    if self.last.is_some() {
+                        digest(&menu.digest)?;
+                    }
                 }
                 "host"
             }
@@ -323,7 +334,7 @@ impl Lobby {
                 }
             }
             data.set("switch", self.addresses.len() > 1)?;
-            data.set("reuse", self.host.as_ref().is_some_and(|h| !h.expired()))?;
+            data.set("reuse", self.active_host().is_some())?;
             if let Some(g) = self.last.as_ref() {
                 data.set("last", files::hex(&g.digest)[..12].to_owned())?;
                 data.set("lastGame", super::settings::view(lua, &g.context)?)?;
@@ -516,8 +527,10 @@ impl<'a> Launcher<'a> {
         .map_err(|e| message(&e))?;
         let pending = self.stage_round(round, None).map_err(|e| message(&e))?;
         let l = &mut self.lobby;
-        let (host, listener) = match &l.host {
-            Some(h) if !h.expired() => (
+        let active = l.active_host();
+        let new_invite = active.is_none() && (l.last.is_some() || l.host.is_some());
+        let (host, listener) = match active {
+            Some(h) => (
                 h.clone(),
                 h.reopen()
                     .map_err(|_| "Cannot reopen. End the room and try again.")?,
@@ -554,6 +567,9 @@ impl<'a> Launcher<'a> {
         l.host = Some(host);
         l.offering = Some(game);
         l.page = Page::Sharing(0);
+        if new_invite {
+            self.message = "New invite. Copy it and share privately.";
+        }
         self.pending = Some(pending);
         self.waiting = true;
         Ok(())
@@ -980,6 +996,10 @@ fn invite_again_after_decline_and_file_replacement() {
         let root = Path::new("examples").join(name);
         let build = build(&root).unwrap();
         std::fs::write(&path, build.bytes()).unwrap();
+        let replace = first.is_some() && !again && yes;
+        if first.is_some() {
+            assert_eq!(host.recent.len(), 1);
+        }
         if first.is_none() {
             host.select(path.clone()).unwrap();
             // Both players bring their first local profile, even with the
@@ -1008,20 +1028,35 @@ fn invite_again_after_decline_and_file_replacement() {
                 winit::keyboard::KeyCode::KeyI,
             ));
             assert!(earlier.local_controls().profile.changed(0));
+        } else if replace {
+            // The old and new games have the same visible filename. Picking a
+            // replacement must not offer it or discard the confirmed build.
+            host.click("lan_resume", None);
+            host.click("open", None);
+            assert!(host.selected.is_none() && host.button("lan_again").is_some());
+            host.click("open", Some(&path));
+            assert!(!host.waiting && host.lobby.task.is_none());
+            assert!(host.shows("Same invite"));
+            let old = host.lobby.last.as_ref().unwrap().digest;
+            assert_ne!(old, host.digest);
+            assert!(host.shows(&format!("Host last build  {}", &files::hex(&old)[..12])));
+            assert!(host.shows(&format!(
+                "Start hosting  {}",
+                &files::hex(&host.digest)[..12]
+            )));
+        } else if host.button("1").is_some() {
+            host.click("1", None);
         } else {
-            assert_eq!(host.recent.len(), 1);
-            if host.button("1").is_some() {
-                host.click("1", None);
-            } else {
-                // Declining the new export leaves the old identity on file.
-                host.click("manage", None);
-                host.click("1", None);
-                assert!(host.shows("Changed"));
-                host.click("retry_game", None);
-            }
-            assert_eq!(host.selected.as_ref().unwrap().path, path);
+            // Declining the new export leaves the old identity on file.
+            host.click("manage", None);
+            host.click("1", None);
+            assert!(host.shows("Changed"));
+            host.click("retry_game", None);
         }
-        host.click("friends", None);
+        assert_eq!(host.selected.as_ref().unwrap().path, path);
+        if !replace {
+            host.click("friends", None);
+        }
         if first.is_none() {
             host.click("seat", None); // Host player 2.
             host.click("settings", None);
@@ -1041,7 +1076,9 @@ fn invite_again_after_decline_and_file_replacement() {
             host.click("players", None);
             super::tests::enter(&mut host, "Sky Pilot");
         }
-        click(&mut host, 300., 117.); // Same network
+        if !replace {
+            click(&mut host, 300., 117.); // Same network
+        }
         assert!(matches!(host.lobby.page, Page::Host));
         assert!(host.shows("Share as   export"));
         assert!(host.shows("Everyone gets your full saves"));

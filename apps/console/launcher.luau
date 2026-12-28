@@ -247,20 +247,24 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             line(if room.switch then 'lan_network' else nil, if room.loopback then 'This PC only'..(if room.switch then '    Change' else '') else 'This PC   '..room.ip..'    Change', 48)
             line(nil, 'For friends elsewhere, go back and use Internet.', 70)
         end
-        if room.internet and not room.endpoint then
+        if not selected then
+            line('open', 'Open replacement...', 116)
+        elseif room.internet and not room.endpoint then
             line(nil, 'Copy the WAN address from your router first.', 116)
-        elseif selected then
-            widgets.row(rows, 'lan_offer', 'Start hosting    '..(consoles-1)..(if consoles == 2 then ' guest' else ' guests'), 12, 116, 272, 20, 468, 270)
-            widgets.row(rows, 'settings', 'Match details...', 288, 116, 180, 20, 468, 270)
         else
-            line(nil, 'Open another game to offer a new build.', 116)
+            local guests = (consoles-1)..(if consoles == 2 then ' guest' else ' guests')
+            widgets.row(rows, 'lan_offer', 'Start hosting  '..(room.build or guests), 12, 116, 272, 20, 468, 270)
+            widgets.row(rows, 'settings', if room.build then 'Match...   '..guests else 'Match details...', 288, 116, 180, 20, 468, 270)
         end
         if room.last and (not room.internet or room.endpoint) then
             widgets.row(rows, 'lan_again', 'Host last build  '..room.last, 12, 138, 272, 20, 468, 270)
             widgets.row(rows, 'previousMatch', 'Last match details...', 288, 138, 180, 20, 468, 270)
         end
         if room.displayName then line(nil, 'Share as   '..room.displayName, 160) end
-        if room.last or room.reuse then line('lan_end', 'End room and clear last build', 182) end
+        if room.last or room.reuse then
+            widgets.row(rows, 'lan_end', 'End room and clear last build', 12, 182, 272, 20, 468, 270)
+            widgets.row(rows, nil, if room.reuse then 'Same invite' else 'New invite needed', 288, 182, 180, 20, 468, 270)
+        end
         widgets.row(rows, 'lan_leave', 'Back', 12, 204, 78, 20, 468, 270)
         widgets.row(rows, nil, 'Friends can keep and share this game.', 96, 204, 372, 20, 468, 270)
     elseif room.mode == 'sharing' then
@@ -279,7 +283,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             end
             line(nil, if room.joined == room.count then 'Everyone joined. Waiting for approval and transfer.' else 'Waiting for friends    '..room.joined..' / '..room.count..' joined', 76)
         end
-        line('lan_copy', 'Copy private invite    Valid for 15 minutes', 100)
+        line('lan_copy', 'Copy private invite    15 minutes from creation', 100)
         line('settings', 'Match details    '..game.name, 122)
         line('build', if state.build then 'Show connection' else 'Check game build...', 144)
         line('lan_stop', 'Stop hosting and keep invite for a retry', 180)
