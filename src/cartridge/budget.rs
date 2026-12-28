@@ -226,6 +226,15 @@ pub struct Charge<L: Deref<Target = Cell<Usage>>> {
 pub type Reservation<'a> = Charge<&'a Cell<Usage>>;
 pub type OwnedReservation = Charge<Rc<Cell<Usage>>>;
 
+impl OwnedReservation {
+    // Move ownership without a gap or a transient double charge.
+    pub(super) fn absorb(&mut self, mut other: Self) {
+        assert!(Rc::ptr_eq(&self.ledger, &other.ledger));
+        self.bytes += other.bytes;
+        other.bytes = 0;
+    }
+}
+
 impl<L: Deref<Target = Cell<Usage>>> Charge<L> {
     /// Release unused headroom once the payload can no longer grow.
     pub fn shrink_to(&mut self, bytes: usize) {

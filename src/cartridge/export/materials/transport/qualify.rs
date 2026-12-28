@@ -103,7 +103,10 @@ impl Selected {
         let jobs = self
             .jobs
             .values()
-            .map(|c| c.call.job(&c.row, &self.roots, linked))
+            .map(|c| {
+                c.call
+                    .job(&c.row, &self.roots, linked[c.call.root as usize].as_str())
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let records: Vec<_> = jobs.iter().map(Job::record).collect();
         let run = || {

@@ -46,8 +46,8 @@ const USAGE: launch::Usage = launch::Usage {
             "qualify",
             &[" PROJECT_DIR"],
             "Run the bound load-time Texture recipes twice and save ax.textureproof if the bytes match.
-Export checks this file without running recipes. Generated ROMs support inspection only in this build.
-For play, choose bake mode and use script --bake.",
+Export checks this file without running recipes. Console builds and verifies the maps before play.
+Use bake mode and script --bake to trade ROM space for a shorter startup.",
         ),
         (
             "script",

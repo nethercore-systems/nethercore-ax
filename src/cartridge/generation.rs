@@ -63,19 +63,22 @@ pub enum Param<'a> {
 
 /// All declared layers are straight RGBA8 and share these dimensions.
 /// Source is the complete linked version 1 module, never a file name.
+pub type Recipe<'a> = Definition<'a, &'a str>;
+pub type Record<'a> = Entry<'a, &'a str>;
+
 #[derive(Clone, Copy, PartialEq)]
-pub struct Recipe<'a> {
-    pub source: &'a str,
+pub struct Definition<'a, S> {
+    pub source: S,
     pub size: [u32; 2],
     pub params: &'a [(&'a str, Param<'a>)],
     pub seed: Option<u32>,
     pub layers: &'a [Slot],
 }
 
-pub struct Record<'a> {
+pub struct Entry<'a, S> {
     /// The caller's canonical identity covers the closure and effective inputs.
     pub identity: [u8; 32],
-    pub recipe: Recipe<'a>,
+    pub recipe: Definition<'a, S>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -102,6 +105,10 @@ pub struct Failure {
 
 impl Failure {
     pub(super) fn describe(&self, id: &str) -> String {
+        format!("{}. {}", self.message(id), self.remedy())
+    }
+
+    pub(super) fn message(&self, id: &str) -> String {
         let reason = match &self.problem {
             Problem::Invalid(why) => why.to_string(),
             Problem::Script(why) => why.clone(),
@@ -114,12 +121,7 @@ impl Failure {
                 limit,
             } => format!("{counter} needs {requested} with {used} already used. Limit {limit}"),
         };
-        format!(
-            "{} failed for {}. {reason}. {}",
-            self.contributor,
-            id,
-            self.remedy()
-        )
+        format!("{} failed for {}. {reason}", self.contributor, id)
     }
 
     pub fn remedy(&self) -> &'static str {
@@ -148,6 +150,16 @@ pub struct Batch {
     _graphics: OwnedReservation,
 }
 
+pub(super) struct Stack {
+    pub owner: usize,
+    pub bytes: Vec<u8>,
+}
+
+pub(super) struct Stacks {
+    pub stacks: Vec<Stack>,
+    _resident: OwnedReservation,
+}
+
 /// One straight, tightly packed RGBA8 map. The batch owns all storage and
 /// its reservations. Consumers can borrow the complete set without copying.
 pub struct Layer {
@@ -157,6 +169,52 @@ pub struct Layer {
 }
 
 impl Batch {
+    // The launch directory already has exactly one row per unique job.
+    // A mesh texture array requires adjacent planes in declared slot order.
+    pub(super) fn into_stacks(
+        mut self,
+        pools: &Budgets,
+    ) -> Result<(Stacks, OwnedReservation), Pool> {
+        let count = self.index.len();
+        let overhead = count * size_of::<Stack>();
+        let _directory = pools.reserve(Pool::Temporary, overhead)?;
+        let mut stored = overhead;
+        let mut stacks = Vec::new();
+        stacks
+            .try_reserve_exact(count)
+            .map_err(|_| Pool::Temporary)?;
+        for range in self.index {
+            let layers = &mut self.images[range];
+            let bytes = if layers.len() == 1 {
+                std::mem::take(&mut layers[0].bytes)
+            } else {
+                let len = layers.len() * layers[0].bytes.len();
+                let _copy = pools.reserve(Pool::Temporary, len)?;
+                let mut buffer = Vec::new();
+                buffer.try_reserve_exact(len).map_err(|_| Pool::Temporary)?;
+                for layer in layers {
+                    buffer.extend_from_slice(&layer.bytes);
+                    layer.bytes = Vec::new();
+                }
+                buffer
+            };
+            stored += bytes.capacity();
+            stacks.push(Stack {
+                owner: usize::MAX,
+                bytes,
+            });
+        }
+        drop(self.images);
+        self._resident.shrink_to(stored);
+        Ok((
+            Stacks {
+                stacks,
+                _resident: self._resident,
+            },
+            self._graphics,
+        ))
+    }
+
     pub fn layers(&self, record: usize) -> Option<&[Layer]> {
         self.images.get(self.index.get(record)?.clone())
     }
@@ -203,6 +261,40 @@ pub(crate) const POLICY: [usize; 6] = [
     VM_START,
 ];
 
+// Prepared chunks come only from the isolated compiler. Both source paths
+// use the same guest, source-length charges and exact-source startup costs.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Source<'s> {
+    Text(&'s str),
+    Compiled {
+        program: usize,
+        length: usize,
+        wrapper: &'s [u8],
+        guest: &'s [u8],
+    },
+}
+
+impl<'s> From<&'s str> for Source<'s> {
+    fn from(text: &'s str) -> Self {
+        Self::Text(text)
+    }
+}
+
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+enum ProgramKey<'s> {
+    Source(&'s str),
+    Index(usize),
+}
+
+impl Source<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Compiled { length, .. } => length,
+        }
+    }
+}
+
 /// Take the unique, key-ordered jobs after resolving material aliases.
 /// Startup costs depend on exact source, never a compiler cache hit or time.
 pub(crate) fn launch(
@@ -210,34 +302,51 @@ pub(crate) fn launch(
     records: &[Record<'_>],
     cancel: Arc<AtomicBool>,
 ) -> Result<(Batch, u32), Failure> {
-    let mut load = Load::new(pools, LAUNCH, cancel);
-    load.launch_base = Some(pools.usage(Pool::Temporary).live);
-    load.charge("VM startup", records.len().saturating_mul(VM_START))?;
-    if records.windows(2).any(|r| r[0].identity >= r[1].identity) {
-        return Err(load.invalid("expected unique jobs in key order"));
+    let mut load = Load::startup(pools, cancel);
+    load.launch(records)
+}
+
+impl<'a> Load<'a> {
+    pub(super) fn startup(pools: &'a Budgets, cancel: Arc<AtomicBool>) -> Self {
+        let mut load = Load::new(pools, LAUNCH, cancel);
+        load.launch_base = Some(pools.usage(Pool::Temporary).live);
+        load
     }
-    {
-        // All Texture 1 programs use the same compiler options.
-        let _index = load.reserve(
-            "programs",
-            Pool::Temporary,
-            records.len() * size_of::<&str>(),
-        )?;
-        let mut sources = Vec::<&str>::new();
-        sources
-            .try_reserve_exact(records.len())
-            .map_err(|_| load.failure("programs", Problem::Host(Stop::Memory)))?;
-        for (i, record) in records.iter().enumerate() {
-            let text = record.recipe.source;
-            if let Err(at) = sources.binary_search(&text) {
-                load.current = i;
-                load.charge("compiler startup", COMPILE_START)?;
-                sources.insert(at, text);
+
+    pub(super) fn launch<'s, S: Into<Source<'s>> + Copy + PartialEq>(
+        &mut self,
+        records: &[Entry<'_, S>],
+    ) -> Result<(Batch, u32), Failure> {
+        self.charge("VM startup", records.len().saturating_mul(VM_START))?;
+        if records.windows(2).any(|r| r[0].identity >= r[1].identity) {
+            return Err(self.invalid("expected unique jobs in key order"));
+        }
+        {
+            // All Texture 1 programs use the same compiler options.
+            let _index = self.reserve(
+                "programs",
+                Pool::Temporary,
+                records.len() * size_of::<ProgramKey<'_>>(),
+            )?;
+            let mut sources = Vec::<ProgramKey<'_>>::new();
+            sources
+                .try_reserve_exact(records.len())
+                .map_err(|_| self.failure("programs", Problem::Host(Stop::Memory)))?;
+            for (i, record) in records.iter().enumerate() {
+                let key = match record.recipe.source.into() {
+                    Source::Text(s) => ProgramKey::Source(s),
+                    Source::Compiled { program, .. } => ProgramKey::Index(program),
+                };
+                if let Err(at) = sources.binary_search(&key) {
+                    self.current = i;
+                    self.charge("compiler startup", COMPILE_START)?;
+                    sources.insert(at, key);
+                }
             }
         }
+        let batch = self.execute(records)?;
+        Ok((batch, self.work()))
     }
-    let batch = load.generate(records)?;
-    Ok((batch, load.work()))
 }
 
 /// The batch owns each generated pixel plane once and one range per job.
@@ -343,7 +452,7 @@ impl<'a> Load<'a> {
         Ok(())
     }
 
-    fn reserve(
+    pub(super) fn reserve(
         &self,
         contributor: &'static str,
         pool: Pool,
@@ -379,9 +488,13 @@ impl<'a> Load<'a> {
         self.failure("descriptor", Problem::Invalid(message))
     }
 
-    fn plan(&self, r: &Recipe<'_>) -> Result<usize, Failure> {
+    fn plan<'s, S: Into<Source<'s>> + Copy>(
+        &self,
+        r: &Definition<'_, S>,
+    ) -> Result<usize, Failure> {
+        let len = r.source.into().len();
         let [w, h] = r.size;
-        if r.layers.is_empty() || w == 0 || h == 0 || r.source.is_empty() {
+        if r.layers.is_empty() || w == 0 || h == 0 || len == 0 {
             return Err(self.invalid("missing source, dimensions or layers"));
         }
         let bytes = (w as usize)
@@ -412,21 +525,15 @@ impl<'a> Load<'a> {
                 return Err(self.invalid("invalid parameter"));
             }
         }
-        self.charge("linked source", units(r.source.len()))?;
+        self.charge("linked source", units(len))?;
         let total = bytes
             .checked_mul(r.layers.len())
             .ok_or_else(|| self.invalid("output byte count overflow"))?;
         if total > self.limits.heap {
             return Err(self.limit("layers", "VM heap", 0, total, self.limits.heap));
         }
-        if r.source.len() > Game::COMPILER_INPUT {
-            return Err(self.limit(
-                "compiler",
-                "source bytes",
-                0,
-                r.source.len(),
-                Game::COMPILER_INPUT,
-            ));
+        if len > Game::COMPILER_INPUT {
+            return Err(self.limit("compiler", "source bytes", 0, len, Game::COMPILER_INPUT));
         }
         Ok(bytes)
     }
@@ -434,6 +541,13 @@ impl<'a> Load<'a> {
     /// Preflight every declaration before allocating a single pixel. Renderer
     /// residency is for the unique payload. Validation is per input record.
     pub fn generate(&mut self, records: &[Record<'_>]) -> Result<Batch, Failure> {
+        self.execute(records)
+    }
+
+    fn execute<'s, S: Into<Source<'s>> + Copy + PartialEq>(
+        &mut self,
+        records: &[Entry<'_, S>],
+    ) -> Result<Batch, Failure> {
         self.current = 0;
         self.check()?;
         let count = records.len();

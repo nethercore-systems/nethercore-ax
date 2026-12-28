@@ -305,6 +305,20 @@ pub struct Images<'a> {
 }
 
 impl<'a> Images<'a> {
+    pub(in crate::cartridge) fn stack(size: [u32; 2], layers: u32, pixels: &'a [u8]) -> Self {
+        debug_assert_eq!(
+            pixels.len(),
+            size[0] as usize * size[1] as usize * 4 * layers as usize
+        );
+        Self {
+            size,
+            layers,
+            pixels,
+            dimensions: &[],
+            sources: &[],
+        }
+    }
+
     pub(in crate::cartridge) fn take(
         bytes: &mut &'a [u8],
         material_layers: u32,

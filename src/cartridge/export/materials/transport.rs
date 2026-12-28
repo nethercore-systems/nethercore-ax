@@ -16,7 +16,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use toml_edit::Document;
 
+mod prepare;
 mod qualify;
+pub(in crate::cartridge) use prepare::{Error as PreparationError, generate};
 pub use qualify::{Qualification, qualify};
 
 #[cfg(test)]
@@ -161,20 +163,20 @@ impl Root {
 
 // Own only the borrowed parameter list and slot order. Qualification and
 // preparation use the same exact values, including f64 vector components.
-struct Job<'a> {
+struct Job<'a, S> {
     identity: Hash,
-    source: &'a str,
+    source: S,
     size: [u32; 2],
     seed: Option<u32>,
     params: Vec<(&'a str, Param<'a>)>,
     layers: Vec<Slot>,
 }
 
-impl Job<'_> {
-    fn record(&self) -> generation::Record<'_> {
-        generation::Record {
+impl<S: Copy> Job<'_, S> {
+    fn record(&self) -> generation::Entry<'_, S> {
+        generation::Entry {
             identity: self.identity,
-            recipe: generation::Recipe {
+            recipe: generation::Definition {
                 source: self.source,
                 size: self.size,
                 seed: self.seed,
@@ -186,12 +188,12 @@ impl Job<'_> {
 }
 
 impl Call {
-    fn job<'a>(
+    fn job<'a, S>(
         &'a self,
         row: &Row,
         roots: &'a [Root],
-        linked: &'a [String],
-    ) -> Result<Job<'a>, &'static str> {
+        source: S,
+    ) -> Result<Job<'a, S>, &'static str> {
         let index = self.root as usize;
         let (size, maps) = Directory::decode(row)?;
         let root = roots.get(index).ok_or("unknown texture root")?;
@@ -200,7 +202,7 @@ impl Call {
         }
         Ok(Job {
             identity: row[9..].try_into().unwrap(),
-            source: linked.get(index).ok_or("missing linked source")?,
+            source,
             size,
             seed: self.seed,
             params: root
@@ -443,7 +445,8 @@ pub(in crate::cartridge) fn inspection(reply: &[u8]) -> Option<Value> {
 // There is no project path, supplied bytecode or generator invocation here.
 pub(crate) fn check_recipes(
     bytes: &[u8],
-    mut validate: impl FnMut(&str) -> Result<usize, String>,
+    prepare: bool,
+    mut validate: impl FnMut(&str) -> Result<(Vec<u8>, Vec<u8>), String>,
 ) -> Result<Vec<u8>, String> {
     let table = Directory::read(bytes)?;
     let output_bytes = table.upload()?;
@@ -469,6 +472,8 @@ pub(crate) fn check_recipes(
         }
     }
     let hex = |digest: Hash| format!("{:x}", sha2::digest::Output::<Sha256>::from(digest));
+    let mut programs = prepare::Programs::default();
+    let mut compiled_sources = BTreeMap::<String, usize>::new();
     let mut keys = Vec::new();
     let mut roots = Vec::new();
     previous = "";
@@ -484,13 +489,16 @@ pub(crate) fn check_recipes(
                 return Err("invalid texture parameter schema".into());
             }
             field = name;
+            if prepare {
+                continue;
+            }
             params.insert(
                 name,
                 json!({"type":param.kind,"default":value(default),
                        "min":param.min.map(f64::to_bits),"max":param.max.map(f64::to_bits)}),
             );
         }
-        let (linked, closure, compiled) = link(
+        let (linked, closure, index) = link(
             &root.id,
             Game::COMPILER_INPUT,
             |id, _| {
@@ -500,20 +508,40 @@ pub(crate) fn check_recipes(
                 *used = true;
                 Ok(Cow::Borrowed(*text))
             },
-            &mut validate,
+            |text| {
+                if let Some(&index) = compiled_sources.get(text) {
+                    return Ok(index);
+                }
+                let (driver, code) = validate(text)?;
+                let index = programs.code.len();
+                if index == 0 {
+                    programs.driver = driver;
+                }
+                programs.code.push((text.len(), code));
+                Ok(index)
+            },
         )?;
         if Sha256::digest(&linked)[..] != root.linked {
             return Err("linked texture digest mismatch".into());
         }
+        let length = linked.len();
+        if index == compiled_sources.len() {
+            compiled_sources.insert(linked, index);
+        }
+        programs.indices.push(index);
         keys.push(root.key(closure));
-        roots.push(json!({"id":root.id,"linked_bytes":linked.len(),"linked_sha256":hex(root.linked),
+        if prepare {
+            continue;
+        }
+        let compiled = programs.code[index].1.len();
+        roots.push(json!({"id":root.id,"linked_bytes":length,"linked_sha256":hex(root.linked),
                           "closure_sha256":hex(closure),"compiled_bytes":compiled,"seeded":root.seeded,"params":params}));
     }
     if modules.values().any(|(_, used)| !used) {
         return Err("unreachable texture module".into());
     }
 
-    let mut seen = vec![false; roots.len()];
+    let mut seen = vec![false; archive.roots.len()];
     let mut recipes = Vec::new();
     for (i, call) in archive.calls.iter().enumerate() {
         let (size, maps) = table.output(i)?;
@@ -535,6 +563,9 @@ pub(crate) fn check_recipes(
         if row != table.rows[i] {
             return Err("texture recipe identity mismatch".into());
         }
+        if prepare {
+            continue;
+        }
         let planes: BTreeMap<_, _> = maps
             .slots()
             .zip(&call.expected)
@@ -551,6 +582,12 @@ pub(crate) fn check_recipes(
     }
     if seen.contains(&false) {
         return Err("unreferenced texture root".into());
+    }
+    // Both export and inspect require a set that fits the same bounded
+    // compiler channel as Play. Only Play receives the private chunks.
+    let prepared = programs.reply(archive.roots, archive.calls)?;
+    if prepare {
+        return Ok(prepared);
     }
     serde_json::to_vec(
         &json!({"schema":VERSION[0],"texture_version":VERSION[1],"roots":roots,"jobs":recipes,

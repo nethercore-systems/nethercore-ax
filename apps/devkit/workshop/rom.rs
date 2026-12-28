@@ -310,8 +310,8 @@ impl App {
         let (report, hash) = crate::devkit::inspect(path, visit)?;
         let count = meshes(&report).chunk_by(|a, b| a["id"] == b["id"]).count();
         s.set("romCount", count)?;
-        // Until #416 the reader reports generation jobs without a playable
-        // installation. Leave the selection empty, even for multiple meshes.
+        // Inspecting a drop never runs Texture code. Mesh browsing would
+        // show the imported paint without the generated placement finishes.
         if report["material_block"]["generation"].is_null() {
             s.set("romIndex", 1)?;
         }

@@ -5,7 +5,9 @@ use super::{
     model_directory, resident_error, scene, temporary, valid_id,
 };
 use crate::cartridge::{
-    budget::OwnedReservation, export::materials::transport::Directory, generation::Slot,
+    budget::OwnedReservation,
+    export::materials::transport::{self, Directory},
+    generation::{Slot, Stacks},
 };
 use std::rc::Rc;
 
@@ -503,6 +505,52 @@ pub(super) struct Materials {
     pub stored: usize,
     pub data: AssetBytes,
     pub plan: MaterialPlan,
+    pub generated: Option<Stacks>,
+}
+
+impl Materials {
+    pub(super) fn prepare(
+        &mut self,
+        budgets: &Budgets,
+        graphics: &mut OwnedReservation,
+        at: usize,
+    ) -> Result<(), RomError> {
+        let Some(payload) = self.plan.recipes(&self.data.bytes) else {
+            return Ok(());
+        };
+        let batch = transport::generate(payload, budgets).map_err(|error| match error {
+            transport::PreparationError::Invalid(why) => {
+                RomError(at, why.into(), "re-export", super::Cause::Rom)
+            }
+            transport::PreparationError::Host(why) => {
+                RomError(at, why.into(), "check host resources", super::Cause::Host)
+            }
+            transport::PreparationError::Runtime(e, id) => {
+                use super::super::generation::Problem;
+                let cause = match e.problem {
+                    Problem::Compiler
+                    | Problem::Host(_)
+                    | Problem::Limit {
+                        counter: "temporary",
+                        ..
+                    } => super::Cause::Host,
+                    _ => super::Cause::Rom,
+                };
+                RomError(at, e.message(&id).into(), e.remedy(), cause)
+            }
+        })?;
+        let (mut prepared, upload) = batch.into_stacks(budgets).map_err(temporary)?;
+        // The first material view that uses this job owns its GPU array.
+        for (i, (_, _, layers)) in self.plan.outputs(&self.data.bytes).enumerate() {
+            if let Layers::Recipe { job, .. } = layers {
+                let row = &mut prepared.stacks[job];
+                row.owner = row.owner.min(i);
+            }
+        }
+        graphics.absorb(upload);
+        self.generated = Some(prepared);
+        Ok(())
+    }
 }
 
 pub(crate) struct Binding<'a> {
@@ -583,8 +631,16 @@ impl Artwork {
                         super::linked(base, model, source - base, |p| self.entry(p));
                     let (_, maps, images) = m.plan.layer(&m.data.bytes, v.output.index as usize);
                     part.material = Some(maps.apply(part.material));
-                    part.images = images.stored();
-                    part.material_back = i - v.output.index as usize;
+                    let mut owner = v.output.index as usize;
+                    part.images = match images {
+                        Layers::Images(stored) => Some(stored),
+                        Layers::Recipe { job, size } => m.generated.as_ref().map(|set| {
+                            let row = &set.stacks[job];
+                            owner = row.owner;
+                            mesh::Images::stack(size, maps.0.count_ones(), &row.bytes)
+                        }),
+                    };
+                    part.material_back = i - owner;
                     (source, part, v.output.opaque)
                 })
             }))

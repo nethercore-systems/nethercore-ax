@@ -1,6 +1,6 @@
 use super::*;
 use crate::cartridge::{
-    budget::{Budgets, CartridgeSlot},
+    budget::{Budgets, CartridgeSlot, Pool},
     export::{Build, bake, build, build_document, encode_manifest, validate},
     generation, inspect_mesh,
 };
@@ -89,9 +89,9 @@ end"#,
     let packed = catalog.verified(root, &config, limits)?;
     check_parameters(&packed.bytes);
     let mut linked = Vec::new();
-    check_recipes(&packed.bytes, |text| {
+    check_recipes(&packed.bytes, false, |text| {
         linked.push(text.to_owned());
-        Ok(0)
+        Ok((vec![], vec![]))
     })?;
     assert_eq!(linked.len(), 2);
     for (id, text) in ["checker", "team"].into_iter().zip(linked) {
@@ -169,7 +169,7 @@ end"#,
         report["compatibility"]
             .as_str()
             .unwrap()
-            .contains("inspection only")
+            .contains("Open in Console")
     );
     let generation = &block["generation"];
     assert_eq!(generation["module_count"], 5);
@@ -205,10 +205,44 @@ end"#,
         cart.report().resident_bytes() - prepared
     );
     assert_eq!(report["planned_gpu"], cart.report().planned_graphics());
-    let before = rom.source().as_ptr();
-    let err = player.read_rom(cart.bytes(), None).err().unwrap();
-    assert!(err.to_string().contains("Bake"));
-    assert_eq!(player.installed().unwrap().source().as_ptr(), before);
+    // Move only the cartridges. The regular Player must recover the same
+    // images whether all, some or none of the finishes were baked.
+    let finishes = |rom: &crate::cartridge::Rom| {
+        rom.draw_meshes()
+            .filter_map(|(part, mesh, opaque)| {
+                mesh.images
+                    .map(|i| (part, opaque, i.size, i.layers, i.pixels.to_vec()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let rom_upload = rom.upload_bytes();
+    let reference = finishes(rom);
+    assert!(!reference.is_empty());
+    for (next, generated) in [(&both, 128), (&cart, 192)] {
+        player.read_rom(next.bytes(), None)?;
+        let admitted = player.installed().unwrap();
+        assert_eq!(finishes(admitted), reference);
+        assert_eq!(pools.usage(Pool::Temporary).live, 0);
+        assert_eq!(
+            pools.usage(Pool::PlannedGraphics).live,
+            next.report().planned_graphics()
+        );
+        assert_eq!(
+            admitted.upload_bytes(),
+            rom_upload + next.report().material_bytes - baked.report().material_bytes + generated
+        );
+    }
+    let (audio, mut artwork) = player.take_media().unwrap();
+    artwork.finish_upload();
+    assert_eq!(artwork.upload_bytes(), 0);
+    assert_eq!(
+        pools.usage(Pool::PlannedGraphics).live,
+        cart.report().planned_graphics()
+    );
+    drop((audio, artwork, player));
+    for pool in [Pool::Resident, Pool::PlannedGraphics, Pool::Temporary] {
+        assert_eq!(pools.usage(pool).live, 0);
+    }
     Ok(())
 }
 
@@ -264,6 +298,48 @@ layers = {{ base = "rgba8" }}
     assert_eq!(packed.indices["y"], 0);
     assert_eq!(packed.bytes, WHITE);
     assert_eq!(Directory::read(WHITE)?.upload()?, 4);
+    let game = build(project)?;
+    let pools = Budgets::new(generation::LAUNCH_TEMPORARY);
+    let mut player = CartridgeSlot::new(&pools);
+    player.read_rom(game.bytes(), None)?;
+    let old = player.installed().unwrap();
+    let old_ptr = old.source().as_ptr();
+    let views = old.draw_meshes().skip(old.mesh_count());
+    let mut first = None;
+    for (_, mesh, _) in views {
+        let bytes = mesh.images.unwrap().pixels;
+        assert_eq!(bytes, &[255; 4]);
+        let owner = first.get_or_insert(bytes.as_ptr());
+        assert_eq!(bytes.as_ptr(), *owner);
+    }
+    assert!(first.is_some());
+
+    // A well-formed container with the wrong expected image passes
+    // declaration inspection. Only actual execution can refute its claim.
+    let raw = game.bytes();
+    let word = |at| u32::from_le_bytes(raw[at..][..4].try_into().unwrap()) as usize;
+    let at = 20 + word(8) + word(12);
+    let after = at + 4 + word(at);
+    let mut data = vec![0; game.report().material_bytes];
+    crate::cartridge::codec::decode(&raw[at + 4..after], &mut data).unwrap();
+    let start = data.windows(WHITE.len()).position(|w| w == WHITE).unwrap();
+    let live =
+        || [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics].map(|p| pools.usage(p).live);
+    let baseline = live();
+    for (offset, why) in [(208, "differs from qualification"), (1, "Texture version")] {
+        data[start + offset] ^= 1;
+        let mut changed = raw[..at].to_vec();
+        crate::cartridge::codec::section(&mut changed, &data)?;
+        changed.extend_from_slice(&raw[after..]);
+        if offset == 208 {
+            inspect_mesh(changed.as_slice(), |_| panic!("must remain inert"))?;
+        }
+        let err = player.read_rom(changed.as_slice(), None).unwrap_err();
+        assert!(err.to_string().contains(why), "{err}");
+        assert_eq!(live(), baseline);
+        assert_eq!(player.installed().unwrap().source().as_ptr(), old_ptr);
+        data[start + offset] ^= 1;
+    }
     // The two aliases share a single digest. A damaged receipt authorizes neither.
     let path = project.join("ax.textureproof");
     let mut bytes = fs::read(&path)?;
@@ -281,7 +357,7 @@ layers = {{ base = "rgba8" }}
     fs::write(&path, bytes)?;
     assert!(build(project).err().unwrap().contains("stale"));
 
-    // Only explicit qualification runs guest code. The import and local here
+    // Only explicit qualification runs guest code during export preparation. The import and local here
     // shadow host names. Computed member reads stay subject to VM grants.
     fs::write(
         project.join("ink.luau"),

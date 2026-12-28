@@ -206,7 +206,7 @@ pub struct Artwork {
     sky_pixels: Vec<u8>,
     atlases: Vec<u8>,
     atlas_count: usize,
-    _graphics: Option<[super::budget::OwnedReservation; 2]>,
+    graphics: super::budget::OwnedReservation,
     _resident: super::budget::OwnedReservation,
 }
 
@@ -452,10 +452,14 @@ impl Artwork {
             + self.atlases.capacity()
             + self.sky_pixels.capacity()
             + rigs
-            + self
-                .materials
-                .as_ref()
-                .map_or(0, |m| m.data.bytes.capacity())
+            + self.materials.as_ref().map_or(0, |m| {
+                m.data.bytes.capacity()
+                    + if m.generated.is_some() {
+                        m.plan.generated_upload
+                    } else {
+                        0
+                    }
+            })
     }
 
     /// A new device needs fresh media from the same verified cartridge.
@@ -1389,6 +1393,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     }
                 }
             }
+            let inspecting = inspection.is_some();
             let materials = if materials.is_empty() {
                 None
             } else {
@@ -1407,17 +1412,23 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     })
                     .map_err(|why| invalid(material_at, why))?;
                 if let Some(payload) = plan.recipes(&bytes) {
-                    let report = inspection.ok_or_else(|| invalid(material_at,
-                        "this Console cannot play load-time texture recipes yet. Bake the materials first"))?;
-                    *report = inspect::recipes(payload, material_at)?;
+                    if let Some(report) = inspection {
+                        *report = inspect::recipes(payload, material_at)?;
+                    } else {
+                        // The generator reserves its own output and passes
+                        // that charge on to the uploaded artwork.
+                        material_upload -= plan.generated_upload;
+                    }
                 }
                 Some(bindings::Materials {
                     stored: materials.len(),
                     data: AssetBytes { bytes, _resident },
                     plan,
+                    generated: None,
                 })
             };
-            let graphics = [base_upload, graphics(material_upload)?];
+            let mut graphics_charge = base_upload;
+            graphics_charge.absorb(graphics(material_upload)?);
             let copy = |bytes: &[u8]| {
                 let mut owned = Vec::new();
                 owned
@@ -1522,7 +1533,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     sky_pixels,
                     atlases,
                     atlas_count,
-                    _graphics: Some(graphics),
+                    graphics: graphics_charge,
                     _resident: art_charge,
                 },
             };
@@ -1541,6 +1552,9 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             drop(_decoder);
             drop(package);
             drop(staging);
+            if !inspecting && let Some(m) = &mut rom.art.materials {
+                m.prepare(budgets, &mut rom.art.graphics, material_at)?;
+            }
             rom.art.detach_rigs(budgets)?;
             rom.art.animations = Animations::prepare(&rom.art, budgets)?;
             Ok(rom)

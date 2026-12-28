@@ -22,6 +22,7 @@ const PLAY: &str = "1";
 const EXPORT: &str = "export";
 const GENERATOR: &str = "generator";
 const RECIPES: &str = "recipes";
+const PREPARE: &str = "prepare";
 const SYNTAX: i32 = 73;
 const STOPPED: i32 = 5;
 pub(crate) const DIAGNOSTIC_CHARS: usize = 200;
@@ -144,15 +145,15 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
         process::exit(STOPPED);
     }
     let mode = env::var_os(MARKER).unwrap();
-    let result = if mode == RECIPES {
+    let result = if mode == RECIPES || mode == PREPARE {
         // One bounded child for the entire set, including import parsing.
         // Never load or run a project chunk while inspecting a cartridge.
         let Ok(grants) = super::source::Grants::texture() else {
             process::exit(STOPPED);
         };
-        crate::cartridge::export::check_recipes(&source, |s| {
+        crate::cartridge::export::check_recipes(&source, mode == PREPARE, |s| {
             match chunks(s, probe, true, Some(&grants)) {
-                Ok(c) => Ok(c.guest.len()),
+                Ok(c) => Ok((c.wrapper, c.guest)),
                 Err(Fault::Invalid(why)) => Err(why),
                 Err(_) => process::exit(STOPPED),
             }
@@ -169,7 +170,7 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
         Err(Fault::Invalid(message)) => {
             // A diagnostic is never a successful reply. Only the authoring
             // host exposes it, with the corresponding local source location.
-            if (mode == EXPORT || mode == GENERATOR || mode == RECIPES)
+            if (mode == EXPORT || mode == GENERATOR || mode == RECIPES || mode == PREPARE)
                 && io::stderr().write_all(message.as_bytes()).is_err()
             {
                 process::exit(STOPPED);
@@ -333,6 +334,10 @@ pub(crate) fn inspect_recipes(data: &[u8]) -> Result<Vec<u8>, Fault> {
     exchange(data, RECIPES, None)
 }
 
+pub(crate) fn prepare_recipes(data: &[u8]) -> Result<Vec<u8>, Fault> {
+    exchange(data, PREPARE, None)
+}
+
 fn exchange(source: &[u8], mode: &str, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, Fault> {
     let args = WORKER_ARGS
         .get()
@@ -363,7 +368,7 @@ fn exchange(source: &[u8], mode: &str, cancel: Option<&AtomicBool>) -> Result<Ve
     let reply = thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
         let sender = thread::Builder::new().spawn_scoped(scope, move || {
-            let mut reply = if mode == GENERATOR {
+            let mut reply = if mode == GENERATOR || mode == PREPARE {
                 Vec::with_capacity(Game::COMPILER_REPLY + 1)
             } else {
                 Vec::new()

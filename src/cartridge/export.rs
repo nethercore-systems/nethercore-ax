@@ -345,7 +345,7 @@ impl Report {
             if self.generated_bytes != 0 {
                 writeln!(
                     f,
-                    "Generated materials need {} more resident bytes at launch. Inspection only. Use Bake to play in this Console.",
+                    "Generation needs {} more resident bytes at launch.",
                     self.generated_bytes
                 )?;
             }

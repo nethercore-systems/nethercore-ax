@@ -1,5 +1,5 @@
 //! Isolated, synchronous invocation. Only immutable output bytes outlive the VM.
-use super::{Failure, Layer, Load, Param, Pool, Problem, Recipe, Stop, units};
+use super::{Definition, Failure, Layer, Load, Param, Pool, Problem, Source, Stop, units};
 use crate::{
     game::{DIAGNOSTIC_CHARS, Fault, Game, compile_generator},
     host::{Bindings, HostVm},
@@ -36,35 +36,43 @@ fn protected(lua: &Lua, entry: Function, args: impl IntoLuaMulti) -> mlua::Resul
 }
 
 impl Load<'_> {
-    pub(super) fn invoke(
+    pub(super) fn invoke<'s, S: Into<Source<'s>> + Copy>(
         &mut self,
-        recipe: Recipe<'_>,
+        recipe: Definition<'_, S>,
         layer_bytes: usize,
         images: &mut Vec<Layer>,
     ) -> Result<(), Failure> {
-        // Includes the parent pipe buffer and the decoded guest at the same
-        // time. The compiler process itself retains its own OS memory guard.
-        self.charge("compiler", 1 + units(recipe.source.len()))?;
-        let mut scratch =
-            self.reserve("compiler", Pool::Temporary, 2 * Game::COMPILER_REPLY + 1)?;
-        self.compiler_peak = self.compiler_peak.max(
-            self.pools
-                .usage(Pool::Temporary)
-                .live
-                .saturating_add(Game::COMPILER_BYTES),
-        );
-        let compiled = compile_generator(recipe.source, &self.cancel);
-        self.check()?;
-        let (wrapper, code) = compiled.map_err(|e| {
-            self.failure(
-                "compiler",
-                match e {
-                    Fault::Invalid(message) => Problem::Script(message),
-                    _ => Problem::Compiler,
-                },
-            )
-        })?;
-        scratch.shrink_to(wrapper.capacity() + code.capacity());
+        let source = recipe.source.into();
+        self.charge("compiler", 1 + units(source.len()))?;
+        let owned;
+        let mut scratch;
+        let (wrapper, code) = match source {
+            Source::Compiled { wrapper, guest, .. } => (wrapper, guest),
+            Source::Text(text) => {
+                // Includes the parent pipe buffer and the decoded guest.
+                scratch =
+                    self.reserve("compiler", Pool::Temporary, 2 * Game::COMPILER_REPLY + 1)?;
+                self.compiler_peak = self.compiler_peak.max(
+                    self.pools
+                        .usage(Pool::Temporary)
+                        .live
+                        .saturating_add(Game::COMPILER_BYTES),
+                );
+                let compiled = compile_generator(text, &self.cancel);
+                self.check()?;
+                owned = compiled.map_err(|e| {
+                    self.failure(
+                        "compiler",
+                        match e {
+                            Fault::Invalid(message) => Problem::Script(message),
+                            _ => Problem::Compiler,
+                        },
+                    )
+                })?;
+                scratch.shrink_to(owned.0.capacity() + owned.1.capacity());
+                (owned.0.as_slice(), owned.1.as_slice())
+            }
+        };
         self.charge("bytecode", units(wrapper.len() + code.len()))?;
         self.charge("setup", 1 + recipe.params.len() + recipe.layers.len())?;
 
@@ -80,7 +88,7 @@ impl Load<'_> {
         let stage = Cell::new("setup");
         let result = vm.run(|lua| {
             let driver = lua
-                .load(&wrapper)
+                .load(wrapper)
                 .set_name("texture call")
                 .set_mode(ChunkMode::Binary)
                 .into_function()?;
@@ -89,7 +97,7 @@ impl Load<'_> {
             let layers: Table = job.raw_get("layers")?;
             stage.set("module");
             let module = lua
-                .load(&code)
+                .load(code)
                 .set_name("texture")
                 .set_mode(ChunkMode::Binary)
                 .set_environment(env)
@@ -185,7 +193,12 @@ impl Native {
     }
 }
 
-fn arguments(lua: &Lua, r: Recipe<'_>, bytes: usize, native: &Native) -> mlua::Result<Table> {
+fn arguments<S>(
+    lua: &Lua,
+    r: Definition<'_, S>,
+    bytes: usize,
+    native: &Native,
+) -> mlua::Result<Table> {
     let [width, height] = r.size;
     let job = lua.create_table_from([("width", width), ("height", height)])?;
     // Parameter equality and the effective inputs must agree, even for -0.

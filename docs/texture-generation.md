@@ -1,6 +1,6 @@
 # Generating a texture in Luau
 
-**Development contract 1.** You can [bake a material](#bake-a-material) for a playable cartridge or [qualify load-time recipes](#qualify-load-time-recipes) for export and inspection. The [Workshop action](https://github.com/nethercore-systems/nethercore-ax/issues/403) and [Player startup](https://github.com/nethercore-systems/nethercore-ax/issues/416) are still in development. Try these [examples](../authoring/textures) locally.
+**Development contract 1.** [Bake a material](#bake-a-material) for a shorter startup or [generate it at launch](#qualify-load-time-recipes) to save ROM space. A cartridge can mix both. Compare the compressed sizes before choosing. Try the [examples](../authoring/textures) with the matching DevKit and Console. The [Workshop authoring action](https://github.com/nethercore-systems/nethercore-ax/issues/403) is still in development.
 
 ```sh
 cargo test --locked --release -p ax-core --lib -- cartridge::export::textures cartridge::export::materials cartridge::generation --test-threads=1 --nocapture
@@ -286,7 +286,7 @@ For Pickup this returns 0.25. To keep the recipe independent of the project, sav
 
 ## Authority and accounting
 
-DevKit runs a bake through the isolated AX Core generator. Opening, saving and exporting projects do not run their scripts. Preview and pre-Game generation will use that same generator. The planned load path runs once per distinct eligible job before **any** Game code. The game keeps `init`, `update` and `draw`. There is no generation on first draw, resize or rollback.
+DevKit and Console use the same isolated Texture environment. Opening, saving, validating and exporting a project do not execute its generators. Console runs each distinct job once per cartridge load before **any** Game code. The game keeps `init`, `update` and `draw`. There is no generation on first draw, resize or rollback.
 
 The [texture invocation](../src/cartridge/generation/guest.rs) installs only `assert`, `error`, `select`, `type`, `math.floor`, `math.isfinite`, `math.lerp`, `math.sqrt`, the [same deterministic `math.pow` as Game](core-vm.md), `buffer.create`, `buffer.writeu8`, `buffer.writeu32`, `buffer.fill` and `buffer.copy`. Use nonnegative integer offsets and lengths. Word writes use Luau’s low bits, so filling with −1 writes 255. The [Luau guard](../src/cartridge/generation/call.luau) rejects nonfinite values and numbers outside the native conversion range. The [linked inventory](luau-profiles.md) and [access check](core-vm.md#check-installed-luau-access-340) distinguish available libraries from these grants. Game state, snapshots, RNG, player input, clock, files, network, project tools and dynamic loading are absent.
 
@@ -330,7 +330,7 @@ The default `mode = "load"` selects generation at launch and ignores any previou
 
 ## Qualify load-time recipes
 
-**Use [Bake](#bake-a-material) to play in this Console.** You can already export a [development cartridge](adr/0004-cartridge-budget-and-export.md#envelope-14-for-placement-materials) and inspect the exact inputs and expected results. [Player startup](https://github.com/nethercore-systems/nethercore-ax/issues/416), [cross-host qualification](https://github.com/nethercore-systems/nethercore-ax/issues/418) and [distribution](https://github.com/nethercore-systems/nethercore-ax/issues/424) remain separate checks.
+Use this workflow with a matching development build. The [cartridge](adr/0004-cartridge-budget-and-export.md#envelope-14-for-placement-materials) carries its own inputs and expected pixel hashes. Older players can reject this format. [Compatibility testing](https://github.com/nethercore-systems/nethercore-ax/issues/418) and [kit distribution](https://github.com/nethercore-systems/nethercore-ax/issues/424) are separate.
 
 1. Run `ax-devkit copy winch game`. Add the [checker](#check-scale-and-seams-on-a-mesh) and [speckle](#chipped-paint-with-a-reusable-noise-sample) TOML examples to `game/ax.toml`. Copy `checker.luau`, `grid.luau`, `rgba8.luau`, `paint.luau`, `speckle.luau` and `white.luau` from [authoring/textures](../authoring/textures) into `game`.
 2. In `[scene.records.left]` add `materials = { 2 = "scale" }`. In `[scene.records.right]` add `materials = { 2 = "enamel" }`. In `game/main.luau`, add `material = stand.material,` beside `materials` in the existing `ax.model` options.
@@ -341,9 +341,14 @@ ax-devkit qualify game
 ax-devkit validate game
 ax-devkit export game winch.axrom
 ax-devkit inspect rom winch.axrom
+ax-devkit test game --scenario crates --capture
 ```
 
-Only `qualify` runs the selected Texture code. It starts two fresh loads, compares every layer byte and records the combined work, peak temporary reservation and output hashes in `game/ax.textureproof`. A failure leaves the previous file intact. Time is advisory. Export checks the file and plans resident and graphics usage. Inspection reads the declarations under `material_block.generation` without allocating the finished layers. Expect two jobs and four 128×128 maps, totaling 262,144 bytes when generated.
+`qualify` starts two fresh loads, compares every layer byte and records the combined work, peak temporary reservation and output hashes in `game/ax.textureproof`. A failure leaves the previous file intact. Time is advisory. Export checks the file and plans resident and graphics usage. Inspection reads the declarations under `material_block.generation` without allocating the finished layers. Expect two jobs and four 128×128 maps, totaling 262,144 bytes when generated.
+
+Move just the `winch.axrom` file to a clean folder. Open it in Console, choose local play and compare the checker on the left crane with the chipped paint on the right. To try a variation, change the enamel seed to 8 and repeat step 3. Only the paint on the right should change. A Workshop drop can show the declarations and open the cartridge in Console. The mesh browser stays off because inspecting a ROM never runs its generators.
+
+Console checks the whole set in one isolated compiler and reuses a compiled program for identical linked source. Each job starts with a fresh VM. If any job stops, exceeds the shared [startup allowance](#whole-load-calibration), or produces unexpected bytes, the load fails before Game starts and leaves an existing installation intact. After CPU admission, a graphics upload can still fail separately. Try a smaller finish for a memory error or [bake](#bake-a-material) an expensive job.
 
 Qualify once per distinct set of load-time jobs. Keep the proof with that project or recreate it locally. Unrelated Game edits, moving the folder and additional placements of identical recipes keep it valid. Change a helper such as `rgba8.luau`, a declared default, an effective setting, a seed, dimensions or layers and you must qualify again. So must a change to the tested Texture implementation, toolchain, grants or meter. The proof grants no permissions and never travels in the ROM.
 

@@ -169,15 +169,15 @@ pub fn inspect_mesh(
             }
         });
     }
-    // #416 will provide complete materials. Do not preview the original
-    // imported paint in place of a declared generated finish.
+    // Inspection is data-only. Showing the imported mesh here would
+    // substitute unmodified paint for the finished placement.
     let declarations_only = !recipes.is_null();
-    let compatibility = if declarations_only {
-        "Bake generated materials to preview or play (inspection only)"
-    } else if actions.is_some() {
-        "reader supported; Console not tested"
-    } else {
+    let compatibility = if actions.is_none() {
         "inspection only; Console requires an action schema"
+    } else if declarations_only {
+        "Open in Console to generate and verify materials before play"
+    } else {
+        "reader supported; Console not tested"
     };
     let title = rom.title();
     let mut defaults = serde_json::Map::new();
