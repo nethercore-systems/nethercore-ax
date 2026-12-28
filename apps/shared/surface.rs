@@ -172,10 +172,19 @@ impl<'b, 'a> Directory<'b, 'a> {
         })
     }
 
-    fn owner(&self, key: Stream<'_>) -> usize {
+    fn owner(&self, index: usize, key: Stream<'_>) -> usize {
         let i = self
             .entries
-            .binary_search_by_key(&key, |e| e.0)
+            .binary_search_by(|&(stream, first)| {
+                // Each part declares one geometry and at most one layer set.
+                // Skip comparing a potentially large upload to itself.
+                if first == index && std::mem::discriminant(&stream) == std::mem::discriminant(&key)
+                {
+                    std::cmp::Ordering::Equal
+                } else {
+                    stream.cmp(&key)
+                }
+            })
             .expect("indexed stream");
         self.entries[i].1
     }
@@ -186,7 +195,10 @@ fn upload_directory_pressure() {
     use Pool::Temporary;
     let geometry = Stream::Geometry(12, &[0; 24]);
     let other = Stream::Geometry(24, &[0; 24]);
-    let entries = || [(geometry, 0), (other, 0), (geometry, 1), (other, 1)].into_iter();
+    let copy = [0; 24];
+    let alias = Stream::Geometry(12, &copy);
+    let changed = Stream::Geometry(12, &[1; 24]);
+    let entries = || [(geometry, 0), (other, 1), (alias, 2), (changed, 3)].into_iter();
     let bytes = 4 * size_of::<(Stream<'_>, usize)>();
     let budgets = Budgets::new(bytes);
     let one = budgets.reserve(Temporary, 1).unwrap();
@@ -199,7 +211,9 @@ fn upload_directory_pressure() {
     let directory = Directory::new(&budgets, entries).unwrap();
     assert_eq!(budgets.usage(Temporary).live, bytes);
     assert_eq!(directory.entries.capacity(), 4);
-    assert_eq!((directory.owner(geometry), directory.owner(other)), (0, 0));
+    for ((stream, index), owner) in entries().zip([0, 1, 0, 3]) {
+        assert_eq!(directory.owner(index, stream), owner);
+    }
     drop(directory);
     assert_eq!(budgets.usage(Temporary).live, 0);
 }
@@ -482,7 +496,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         };
         let bytes = asset.geometry();
         let split = asset.vertices().len();
-        let first = self.directory.owner(Stream::Geometry(split, bytes));
+        let first = self.directory.owner(index, Stream::Geometry(split, bytes));
         let shared = (first != index).then(|| previous(first));
         let footprint = Footprint::new(
             self.budgets,
@@ -507,7 +521,7 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
             {
                 owner
             } else {
-                self.directory.owner(Stream::Layers(i))
+                self.directory.owner(index, Stream::Layers(i))
             };
             if first != index {
                 let owner = previous(first);
