@@ -204,7 +204,18 @@ Budget one reusable RGBA16F copy at the largest view extent, eight bytes per pix
 
 For a surface with local radiance `L`, fog fraction `f`, air color `H` and RGB transmission `T`, the linear result before coverage is `(1−f)L + f(1−T)H + T B`. The background `B` already includes its own fog. Opaque paint has zero transmission. Additive light contributes only `(1−f)L`. No extra scene pass or copy is needed.
 
-Clear views use the original solid and blended pipelines. The first fogged draw for a mesh layout compiles its fogged variant on demand, separately for solid and blended surfaces. This can delay that frame. Compare `frame.mesh_encode_ns` on first use and on a later toggle. Camera motion, fog settings, split views and resizing reuse those variants for the life of the installation. Add `graphics.fog_pipelines` to `mesh_pipelines`, `blend_pipelines` and `shadow_pipelines` for the total mesh pipeline count.
+Clear views use the original solid and blended pipelines. The first fogged draw for each mesh layout can stall while the renderer compiles the pipeline. Solid and blended surfaces each trigger this once, on first use. Camera motion, color and range changes, split views and resizing reuse those variants for the life of the installation. Add `graphics.fog_pipelines` to `mesh_pipelines`, `blend_pipelines` and `shadow_pipelines` for the total mesh pipeline count.
+
+These release measurements used a shared Windows host with an i9-12900K and RTX 3080. Clear setup is the median `graphics.setup_us` from four fresh processes per build in alternating order, with 61.5% mean host CPU use. All four display images matched the pre-fog control on both backends. No fog pipelines were created in the clear runs.
+
+| Backend | Clear setup before fog | Clear setup now | First observed fog draw | Late enable | Repeated enable |
+|---|---:|---:|---:|---:|---:|
+| Vulkan | 22.6 ms | 24.8 ms | 101 ms | 2.97 ms | 0.11 ms |
+| DX12 | 400.7 ms | 401.0 ms | 895 ms | 391 ms | 0.21 ms |
+
+The last three columns measure CPU time in `frame.mesh_encode_ns` at 72% mean host CPU use. Each first draw is a single observation with driver caches left intact. The Vulkan sample came after eight clear 320 × 256 frames. The DX12 sample came from the first frame of the [two-camera Pickup check](../tests/console.rs) at 640 × 256.
+
+For late and repeated use, the table shows medians from three new `check-texture` processes per backend after the first run. Use the same dim red mesh under ambient light and the same unlit token as the two-camera check. After 118 neutral ticks, press and hold Move in both seats. Enable blue fog in both cameras on contact at tick 119. The Console renders ticks 118 and 119 at 640 × 256 and repeats them at 768 × 320. The repeated enable uses the same single fog pipeline.
 
 In [the glass check](../tools/test_gltf_material.py), a cyan pane 2 m away transmits green and blue from a white wall at 4 m. The second view fades from 1 m to 5 m toward `0xff8000`. Its red comes from 25% fog at the pane. Green and blue come from the wall with 75% fog. Compare both views before tone mapping and check the magenta HUD after it.
 
