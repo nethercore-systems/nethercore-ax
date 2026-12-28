@@ -209,6 +209,28 @@ Both calls run in `draw`. Use `\n` for a new line. The default `"left"` starts e
 
 `ax.text_size` returns the widest line advance and the total height of all lines. An empty string measures 0 × 0. Built-in fonts 1 and 2 advance eight units with line heights 10 and 8 respectively. Each call costs four draw units per Unicode scalar, including spaces and line breaks. These bitmaps follow character order without automatic wrapping, shaping or system fonts.
 
+### Fade distant scenery
+
+Pass fog as the last argument to `ax.camera` in `draw`. For a quick comparison, run `ax-devkit copy pickup Ridge` and replace the body of `local function draw()` in `Ridge/main.luau` with this code.
+
+```luau
+ax.view("shared")
+local fog = {color=0x246878, start=15, finish=288}
+ax.camera("perspective", {0,0,0}, {0,0,-1}, math.pi/2, 0.1, 400, fog)
+for i, d in ipairs({9, 36, 144, 288}) do
+    local size = d * 0.44
+    local x = (i - 2.5) * 0.68 * d
+    ax.mesh("pickup", {size,0,0, 0,size,0, 0,0,1, x,0,-d}, 0x102030)
+end
+ax.text(2, "DISTANCE", 8, 8, 0xffffffff)
+```
+
+Run `ax-devkit play Ridge first`. Four diamonds have the same paint and apparent size. The nearest stays clear and the farthest takes on the blue-green air color. Remove `, fog` from the camera call and run `ax-devkit play Ridge second` to see all four in clear air.
+
+`color` uses the same linear RGB24 as a light. Give distances in metres with `0 <= start < finish`. The gap must remain a positive normal number in 32-bit floating point. Surfaces stay clear through `start` and fade linearly to the air color at `finish`. The clipping planes do not set these distances. Perspective measures along the ray from the eye. Orthographic measures forward from the plane through the eye, so a wall facing the camera fades evenly across its width.
+
+Each local view can choose its own fog or omit it. Omission and `nil` both mean clear air. Mesh paint and emission fade before tone mapping. Glass transmits the already fogged scenery. The sky background, sprites and text stay clear. Fog does not affect projection, shadow casting or simulation.
+
 ### Follow a world point with a label
 
 During `draw`, choose the layout and set the camera first. `local x, y = ax.project({wx, wy, wz})` returns fractional pixels from the top left of this view. X increases right and Y increases down. Leave out any split-screen offset. With no custom camera, the call uses the same default camera as the renderer.

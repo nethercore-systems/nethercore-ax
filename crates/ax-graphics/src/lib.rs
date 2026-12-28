@@ -474,7 +474,6 @@ pub struct Lights {
     sky_rgb: [f32; 3],
     sky_id: u32,
     sky_rotation: [f32; 2],
-    _pad: [u32; 2],
 }
 
 impl Lights {
@@ -522,6 +521,14 @@ impl Lights {
     }
 }
 
+/// Linear RGB24 and the clear and fully obscured distances in metres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fog {
+    pub color: u32,
+    pub start: f32,
+    pub finish: f32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Frame {
@@ -529,10 +536,13 @@ struct Frame {
     eye: [f32; 3],
     joints: u32,
     mode: u32,
-    local_words: u32,
+    // The light mask needs one byte (0..4 words). Store RGB24 alongside
+    // it and the two distances in the old padding after sky_rotation.
+    words_rgb: u32,
     shadow_start: u32,
     viewport: u32,
     lights: Lights,
+    fog_range: [f32; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -1265,10 +1275,11 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             eye: view.eye.to_array(),
             joints: 0,
             mode: u32::from(view.lit),
-            local_words: 0,
+            words_rgb: 0,
             shadow_start: 0,
             viewport: 0,
             lights: view.lights,
+            fog_range: [0.; 2],
         };
         Self {
             pass,
@@ -1294,11 +1305,16 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         &mut self,
         clusters: Option<&Clusters>,
         shadows: Option<(&'a ShadowMaps, &ShadowViews)>,
+        fog: Option<Fog>,
     ) {
         debug_assert_eq!(self.stats.draws, 0);
         self.previous = None;
+        if let Some(fog) = fog {
+            self.frame.words_rgb = fog.color << 8;
+            self.frame.fog_range = [fog.start, fog.finish];
+        }
         let lights = clusters.map_or(&[][..], |clusters| {
-            self.frame.local_words = clusters.words;
+            self.frame.words_rgb |= clusters.words;
             clusters.data.as_slice()
         });
         let mut combined;

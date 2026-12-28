@@ -202,9 +202,9 @@ pub(super) const GAME: &[Call] = &[
         path: "ax.camera",
         phase: DRAW,
         forms: &[
-            "(mode: \"perspective\" | \"orthographic\", eye: {number}, target: {number}, vertical: number, near: number, far: number) -> ()",
+            "(mode: \"perspective\" | \"orthographic\", eye: {number}, target: {number}, vertical: number, near: number, far: number, fog: AXFog?) -> ()",
         ],
-        help: "Set one nonvertical camera. Give a vertical angle in radians or vertical span, then 0 < near < far. `ax.camera(\"perspective\", {0,2,4}, {0,0,0}, 1, 0.1, 100)`",
+        help: "Set one nonvertical camera. Give a vertical angle in radians or vertical span, then 0 < near < far. Optional fog fades to linear RGB24 over 0 <= start < finish metres. `ax.camera(\"perspective\", {0,2,4}, {0,0,0}, 1, 0.1, 400, {color=0x246878, start=15, finish=288})`",
     },
     Call {
         path: "ax.project",

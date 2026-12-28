@@ -1,8 +1,8 @@
 struct Directional { toward: vec3f, radiance: vec3f }
 struct Frame {
-    clip: mat4x4f, eye: vec3f, joints: u32, mode: u32, local_words: u32, shadow_start: u32, viewport: u32,
+    clip: mat4x4f, eye: vec3f, joints: u32, mode: u32, words_rgb: u32, shadow_start: u32, viewport: u32,
     ambient: vec3f, count: u32, suns: array<Directional, 4>,
-    sky_rgb: vec3f, sky_id: u32, sky_rotation: vec2f,
+    sky_rgb: vec3f, sky_id: u32, sky_rotation: vec2f, fog_range: vec2f,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> palettes: array<mat4x4f>;
@@ -454,6 +454,17 @@ fn behind(pixel: vec2f, alpha: f32) -> vec3f {
     return sum.rgb / sum.a;
 }
 
+// Fog only the light from this surface. The portion it transmits already
+// includes the air in front of the background. Additive light blocks no air.
+fn fogged(color: vec3f, through: vec3f, metres: f32) -> vec3f {
+    let start = frame.fog_range.x;
+    let finish = frame.fog_range.y;
+    if finish == 0.0 { return color; }
+    let amount = saturate((metres - start) / (finish - start));
+    let air = unpack4x8unorm(frame.words_rgb).wzy;
+    return mix(color, air * (1 - through), amount);
+}
+
 fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, light: vec3f, weight: f32, spec: Settings, front: bool) -> vec4f {
     let base = s.base_metal.rgb * rgba.rgb * select(vec3f(1), s.color.rgb, (f.flags & 1u) != 0u);
     let m = s.base_metal.a * orm.b;
@@ -478,15 +489,27 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     let dx = dpdxFine(unit); let dy = dpdyFine(unit);
     let opacity = coverage(s, f, rgba.a, back);
     if opacity == 0 { discard; }
-    if frame.mode == 0 || s.specular < 0 { return vec4f(s.base_metal.rgb, 1); }
+    // Perspective rays start at the eye. Orthographic rays start on the
+    // eye plane, so moving sideways at fixed depth does not add distance.
+    let parallel = all(vec3f(frame.clip[0].w, frame.clip[1].w, frame.clip[2].w) == vec3f(0));
+    let to_eye = (frame.eye - s.offset_sign.xyz) - s.point;
+    var ray = select(to_eye, -transpose(frame.clip)[2].xyz, parallel);
+    if frame.fog_range.y != 0.0 {
+        // A distant orthographic far plane can make the squared length
+        // vanish. Keep the largest component at one before normalization.
+        let a = abs(ray);
+        ray /= max(max(a.x, a.y), a.z);
+    }
+    let v = normalize(ray);
+    let metres = dot(to_eye, v);
+    if frame.mode == 0 || s.specular < 0 {
+        return vec4f(fogged(s.base_metal.rgb, vec3f(0), metres), 1);
+    }
     if (f.flags & 64u) != 0u {
         let color = min(base * (1 + f.glow), vec3f(65504));
-        return vec4f(color * opacity, opacity);
+        return vec4f(fogged(color, vec3f(0), metres) * opacity, opacity);
     }
     let n = select(unit, face * inverseSqrt(max(dot(face,face), 1e-30)), length2 < 1e-12);
-    // Orthographic rays are parallel even when the view rotates.
-    let parallel = all(vec3f(frame.clip[0].w, frame.clip[1].w, frame.clip[2].w) == vec3f(0));
-    let v = normalize(select((frame.eye - s.offset_sign.xyz) - s.point, -transpose(frame.clip)[2].xyz, parallel));
     let nv = max(dot(n,v), 0.0001);
     let roughness = s.roughness * orm.g;
     let alpha = roughness * roughness;
@@ -508,14 +531,15 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
         let sun = frame.suns[i];
         direct += visibility(s.offset_sign.xyz + s.point, 1u + i) * direct_light(brdf, sun.toward, sun.radiance);
     }
-    if frame.local_words != 0u {
+    let local_words = frame.words_rgb & 255u;
+    if local_words != 0u {
         let params = bitcast<vec4f>(grid[0]);
         let xy = min(vec2u(s.clip.xy * params.xy), vec2u(15,8));
         // Fragment position.w is the reciprocal of interpolated clip W.
         let slice = select((-log2(s.clip.w) - params.w) * params.z, s.clip.z * 24.0, parallel);
         let z = u32(clamp(slice, 0.0, 23.0));
         let ids = grid[1u+xy.x] & grid[17u+xy.y] & grid[26u+z];
-        for (var word = 0u; word < frame.local_words; word++) {
+        for (var word = 0u; word < local_words; word++) {
             var bits = ids[word];
             while bits != 0u {
                 let index = word * 32u + firstTrailingBit(bits);
@@ -539,11 +563,15 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     }
     let indirect_diffuse = irradiance * (1 - fresnel.attenuation) * (1-m) * diffuse;
     var transmitted = vec3f(0);
+    var through = vec3f(0);
     if weight > 0 && m < 1 {
         let reflected = reflected_fraction(fresnel.attenuation, fresnel.f90, sqrt(sqrt(a2)), nv);
+        through = base * (1 - reflected) * (1-m) * weight;
         transmitted = behind(s.clip.xy, alpha) * base * (1 - reflected) * (1-m) * weight;
     }
     // One premultiplied blend equation. Additive light has no coverage.
-    let radiance = min(direct + emission + reflection + ao * indirect_diffuse + transmitted, vec3f(65504));
-    return vec4f(radiance * opacity, select(opacity, 0., (f.flags & 16u) != 0u));
+    let additive = (f.flags & 16u) != 0u;
+    let local = direct + emission + reflection + ao * indirect_diffuse;
+    let radiance = fogged(local, select(through, vec3f(1), additive), metres) + transmitted;
+    return vec4f(min(radiance, vec3f(65504)) * opacity, select(opacity, 0., additive));
 }

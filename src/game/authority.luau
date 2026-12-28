@@ -743,13 +743,23 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             assert(view, "project requires draw")
             return record("project", view.width, view.height, camera, point(at))
         end,
-        camera = function(mode, eye, target, vertical, near, far)
+        camera = function(mode, eye, target, vertical, near, far, fog)
             assert(meshes and not camera, "set one camera per draw")
             assert(mode == "perspective" or mode == "orthographic", "unknown camera projection")
             assert(position(vertical) and vertical > 0 and (mode == "orthographic" or vertical < math.pi))
             assert(position(near) and position(far) and near > 0 and far > near)
             for i = 1, 3 do assert(position(eye[i]) and position(target[i])) end
             assert(eye[1] ~= target[1] or eye[3] ~= target[3], "camera direction must not be parallel to Y")
+            if fog ~= nil then
+                assert(type(fog) == "table", "expected camera fog with color, start and finish")
+                for key in next, fog do
+                    assert(key == "color" or key == "start" or key == "finish", "unknown camera fog option")
+                end
+                assert(integer(fog.color, 0, 0xffffff), "expected a linear RGB24 fog color")
+                assert(position(fog.start) and position(fog.finish) and fog.start >= 0 and fog.start < fog.finish,
+                    "expected fog distances 0 <= start < finish in metres")
+                record("fog", fog.color, fog.start, fog.finish)
+            end
             camera = {eye[1],eye[2],eye[3],target[1],target[2],target[3],if mode == "perspective" then vertical else -vertical,near,far}
         end,
         nodes = function(id)

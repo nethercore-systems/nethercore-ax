@@ -1483,7 +1483,7 @@ impl<'a> Scene<'a> {
                         pass.sky(self.sky_renderer.as_ref().expect("uploaded sky"), map);
                     }
                     if !visible_commands.is_empty() {
-                        pass.lighting(plan.clusters[i].as_ref(), shadow);
+                        pass.lighting(plan.clusters[i].as_ref(), shadow, view.fog);
                     }
                     let mut rows = visible_commands;
                     for batch in retained.into_iter().chain(batches) {

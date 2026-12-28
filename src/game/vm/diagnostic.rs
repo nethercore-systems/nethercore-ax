@@ -62,6 +62,7 @@ struct Capture {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DrawCall {
+    Camera,
     Model,
     SamplePose,
     Mesh,
@@ -101,6 +102,7 @@ unsafe fn record(l: State, operation: Operation, cost: u32, remaining: u32) {
             && let Some(view) = capture.draws.borrow_mut().last_mut()
         {
             let units = match name {
+                DrawCall::Camera => &mut view.fixed,
                 DrawCall::Model | DrawCall::SamplePose => &mut view.model,
                 DrawCall::Mesh => &mut view.mesh,
                 DrawCall::Rect => &mut view.rect,
@@ -289,6 +291,7 @@ impl Charge {
             Operation::Draw(call, row) => {
                 let max = Game::DRAW_WORK;
                 let (call, list) = match call {
+                    DrawCall::Camera => ("camera", "fog setting"),
                     DrawCall::Model => ("model", "model"),
                     DrawCall::SamplePose => ("sample_pose", "sample before mesh"),
                     DrawCall::Mesh => ("mesh", "mesh"),

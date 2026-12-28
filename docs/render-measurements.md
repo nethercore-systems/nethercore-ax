@@ -142,7 +142,7 @@ The CPU `draw` receipt retains the actual allocation for all command vectors unt
 
 ## Daylight and explicit lights (#45)
 
-For the current shader, label runs `daylight-v1` with the underlying workload. Use distinct timing series from the original single-light shader. Each view upload uses 272 bytes including camera, palette stride, mode, ambient RGB, directional count, four padded direction/radiance pairs and the sky selection, tint and rotation. The provisional four-directional budget keeps the list in one uniform and bounds direct evaluations. Compare one through four, the fifth-light diagnostic and recovery. Per-light intensity stops at finite binary16 white. Sum contributions in binary32 before clamping the HDR target.
+For the current shader, label runs `daylight-v1` with the underlying workload. Use distinct timing series from the original single-light shader. Each view upload uses 272 bytes including camera, palette stride, mode, ambient RGB, directional count, four padded direction/radiance pairs and the sky selection, tint and rotation. [Distance fog](luau-reference.md#fade-distant-scenery) shares this upload. The linear RGB24 color fits beside the local light word count. The start and finish distances occupy the eight bytes after the sky rotation. The provisional four-directional budget keeps the list in one uniform and bounds direct evaluations. Compare one through four, the fifth-light diagnostic and recovery. Per-light intensity stops at finite binary16 white. Sum contributions in binary32 before clamping the HDR target.
 
 With no submissions, the two world-space directions toward the sources are (2,6,4) and (−4,2,−0.5). Their linear RGB radiances are (3.5,3.5,3.5) and (0.68,0.76,0.9). Ambient is (0.10,0.12,0.15). Normalize each direction before the GGX evaluation below. Add `ambient × AO × (1−F0) × (1−metallic) × base` and emission once. Ambient represents diffuse irradiance divided by π. See [Game calls](luau-reference.md#light-a-view).
 
@@ -199,6 +199,12 @@ Console and Workshop draw opaque paint and sky, then sort [layers](#smoke-and-sp
 Coverage still controls depth. Opaque and surviving cutout samples write depth. Blends leave it unchanged. Nonzero transmission through the dielectric skips binary shadow casting at that sample. Zero-weight areas and full metal retain the ordinary shadow test. The shared picture cannot show recursive transmission. The closest depth-writing pane wins. Blended objects between panes can be absent from the picture, and intersecting bounds have the usual sorting limitation.
 
 Budget one reusable RGBA16F copy at the largest view extent, eight bytes per pixel in host display memory. Only views with transmitting draws copy and resume. The interactive Console reuses this storage across frames until the target changes. `graphics.last_frame.transmission` reports the extra passes and copy size. `mesh_pass_ns` includes the copy and both passes for each affected camera.
+
+### Distance fog (#890)
+
+For a surface with local radiance `L`, fog fraction `f`, air color `H` and RGB transmission `T`, the linear result before coverage is `(1−f)L + f(1−T)H + T B`. The background `B` already includes its own fog. Opaque paint has zero transmission. Additive light contributes only `(1−f)L`. No extra scene pass or copy is needed.
+
+In [the glass check](../tools/test_gltf_material.py), a cyan pane 2 m away transmits green and blue from a white wall at 4 m. The second view fades from 1 m to 5 m toward `0xff8000`. Its red comes from 25% fog at the pane. Green and blue come from the wall with 75% fog. Compare both views before tone mapping and check the magenta HUD after it.
 
 ## pickup-direct-v1: one directional light (#19)
 

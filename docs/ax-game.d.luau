@@ -65,6 +65,7 @@ export type AXPaint = {
     emission: (number | {number})?, emissive_map: number?, base_map: number?, orm: number?, normal: number?,
 }
 export type AXMeshOptions = {source: {number}?, cast_shadow: boolean?, materials: AXFinishes?}
+export type AXFog = {color: number, start: number, finish: number}
 export type AXAmbient = {color: number?, intensity: number?}
 export type AXDirectional = AXAmbient & {toward: {number}, shadows: boolean?}
 export type AXPoint = AXAmbient & {position: {number}, range: number}
@@ -147,8 +148,8 @@ declare ax: {
     text_size: (font: number, text: string) -> (number, number),
     --- Draw only. Draw bitmap text with linear RGBA tint. Align each line at x. Put an optional Canvas material after alignment. `ax.text(2, "Ready", 6, 4, 0xffffffff)`
     text: (font: number, text: string, x: number, y: number, rgba: number, clip: {number}?, align: ("left" | "center" | "right")?, material: AXShaderInstance?) -> (),
-    --- Draw only. Set one nonvertical camera. Give a vertical angle in radians or vertical span, then 0 < near < far. `ax.camera("perspective", {0,2,4}, {0,0,0}, 1, 0.1, 100)`
-    camera: (mode: "perspective" | "orthographic", eye: {number}, target: {number}, vertical: number, near: number, far: number) -> (),
+    --- Draw only. Set one nonvertical camera. Give a vertical angle in radians or vertical span, then 0 < near < far. Optional fog fades to linear RGB24 over 0 <= start < finish metres. `ax.camera("perspective", {0,2,4}, {0,0,0}, 1, 0.1, 400, {color=0x246878, start=15, finish=288})`
+    camera: (mode: "perspective" | "orthographic", eye: {number}, target: {number}, vertical: number, near: number, far: number, fog: AXFog?) -> (),
     --- Draw only. Project world XYZ to this view’s top-left pixels. Both coordinates are nil outside the camera. `local px, py = ax.project({0,1,0})`
     project: (point: {number}) -> (number?, number?),
     --- Draw only. Use a matching options table such as AXPoint. Only directional and spot lights cast shadows. `ax.light("point", lamp)`

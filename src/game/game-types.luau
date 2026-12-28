@@ -63,6 +63,7 @@ export type AXPaint = {
     emission: (number | {number})?, emissive_map: number?, base_map: number?, orm: number?, normal: number?,
 }
 export type AXMeshOptions = {source: {number}?, cast_shadow: boolean?, materials: AXFinishes?}
+export type AXFog = {color: number, start: number, finish: number}
 export type AXAmbient = {color: number?, intensity: number?}
 export type AXDirectional = AXAmbient & {toward: {number}, shadows: boolean?}
 export type AXPoint = AXAmbient & {position: {number}, range: number}

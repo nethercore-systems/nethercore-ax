@@ -93,6 +93,23 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
             b"material" => diagnostic::model_fault(l, "material"),
             b"saved_material" => diagnostic::model_fault(l, "saved_material"),
             b"visible" => diagnostic::model_fault(l, "visible"),
+            b"fog" => {
+                let start = ffi::lua_tonumber(l, 3) as f32;
+                let finish = ffi::lua_tonumber(l, 4) as f32;
+                if finish - start < f32::MIN_POSITIVE {
+                    ffi::luaL_error(
+                        l,
+                        c"fog distances must stay distinct at render precision".as_ptr(),
+                    );
+                }
+                charge_draw(l, meter, DrawCall::Camera, 1, 3);
+                list.fog.set(Some(ax_graphics::Fog {
+                    color: ffi::lua_tointeger(l, 2) as u32,
+                    start,
+                    finish,
+                }));
+                return 0;
+            }
             b"skinned_nodes" => diagnostic::model_fault(l, "skinned_nodes"),
             b"modulate" => {
                 let caller = if ffi::lua_tointeger(l, 3) == 1 {
@@ -182,6 +199,7 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
 
 #[derive(Default)]
 struct Paint {
+    fog: std::cell::Cell<Option<ax_graphics::Fog>>,
     shaders: Option<Rc<crate::cartridge::AssetBytes>>,
     hud: hud::List,
     effects: std::cell::RefCell<super::ShaderRuns>,
@@ -1049,6 +1067,7 @@ impl Vm {
         });
         // A failed callback may have recorded rows before it stopped.
         self.paint.meshes.take();
+        let fog = self.paint.fog.take();
         let effects = self.paint.effects.take();
         let (hud, canvas_start, uniform_canvas, mouse_mode) = self.paint.hud.take();
         let layout = if tiled { grid } else { split };
@@ -1072,6 +1091,7 @@ impl Vm {
             mouse_mode,
             work_units: Game::DRAW_WORK - self.meter.remaining(),
             camera,
+            fog,
             lights,
             local_lights,
             shadows,

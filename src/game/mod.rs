@@ -267,6 +267,8 @@ pub struct View {
     #[serde(skip)]
     pub camera: Option<[f32; 9]>,
     #[serde(skip)]
+    pub fog: Option<ax_graphics::Fog>,
+    #[serde(skip)]
     pub lights: Option<ax_graphics::Lights>,
     #[serde(skip)]
     pub local_lights: Vec<ax_graphics::LocalLight>,

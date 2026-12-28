@@ -1111,8 +1111,9 @@ def cutout_cells(root, console, exporter):
     # Same white flare, behind cyan glass for seat one and in front for seat two.
     for key in ('samplers', 'textures', 'images'):
         del doc[key]
+    pane = {glass:dict(transmissionFactor=1)}
     doc['materials'] = [dict(pbrMetallicRoughness=dict(baseColorFactor=[0,1,1,1],metallicFactor=0),
-                             extensions={glass:dict(transmissionFactor=1)})]
+                             extensions=pane)]
     (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
     script.write_text(script.read_text().replace(draw, '''ax.light("ambient",{intensity=0})
         ax.camera("orthographic",{0,0,4},{0,0,0},2,.1,10)
@@ -1130,6 +1131,43 @@ def cutout_cells(root, console, exporter):
         for x in (w//4, 3*w//4):
             b,g,r = struct.unpack_from('3B', raw, 4*(w*(h//2)+x))
             assert min(b,g) > 180 and (r == 0 if x < w//2 else r > 180), (b,g,r)
+
+    # A nonreflecting cyan pane blocks red and transmits green and blue.
+    # Only the second camera has fog. Its off-axis pane is 2 m down a
+    # parallel ray (25% fog), and the white wall behind is at 4 m (75%).
+    # On the next tick isolate a single surface. Its distance must survive
+    # a far plane so distant that (1/far) squared underflows.
+    pane[spec] = dict(specularFactor=0)
+    (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
+    draw = '''local v = ax.view()
+        local single = v.sample.score[1] > 0
+        local fog = if v.slot == 2 then {color=0xff8000,start=1,finish=5} else nil
+        ax.camera("orthographic",{0,0,2},{0,0,0},2,.1,if single then 4e20 else 10,fog)
+        ax.light("ambient",{intensity=0})
+        if single then
+            ax.mesh(.75,0,0,{base=0,emission={0,0,2}})
+        else
+            ax.mesh(.75,0,-2,{base=0,emission={2,2,2}})
+            ax.mesh(.75,0,0,nil)
+        end
+        ax.sprite(1,1,1,1,1,0,0,8,8,0xff00ffff)'''
+    script.write_text(pickup_source(PICKUP/'main.luau', DRAW.replace('ax.mesh(0, 0, 0, nil)',draw)))
+    subprocess.run([exporter,'export',source,root/'game.axrom'],check=True)
+    report = run_pickup(console,root,mode='check-texture',out='fog',backend='Vulkan')
+    assert len(report['artifacts']) == 2*len(SIZES)
+    assert [v['fixed'] for v in report['limits']['draw_breakdown']] == [27,30]
+    for item in report['artifacts']:
+        frame = item['frame']
+        w,h = frame['size']
+        hdr = (root/'fog'/frame['hdr']['path']).read_bytes()
+        raw = (root/'fog'/item['path']).read_bytes()
+        centers = [(0,2,2,1),(.25,.5+.75*128/255,.5,1)] if frame['tick'] == 0 else [
+            (0,0,2,1),(.25,32/255,1.5,1)]
+        x = w//4 + 3*h//8
+        for seat,expected in enumerate(centers):
+            rgba = struct.unpack_from('<4e',hdr,8*((seat*h+h//2)*(w//2)+x))
+            assert close(rgba,expected), (seat,rgba,expected)
+            assert raw[2*w*seat:2*w*seat+4] == bytes((255,0,255,255))
 
     # Vertex alpha is one throughout the angled card. A cutoff of exactly
     # one must keep the same pixels as a lower threshold.

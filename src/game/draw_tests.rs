@@ -240,11 +240,56 @@ fn the_game_can_share_a_screen_without_changing_local_input_or_state() {
 }
 
 #[test]
+fn camera_fog_is_copied_per_view_and_discarded_on_failure() {
+    let source = r#"
+        local function noop() end
+        local function draw()
+            local f = {color=0x246878, start=0, finish=288}
+            local v = ax.view()
+            ax.camera("perspective", {0,0,4}, {0,0,0}, 1, .1, 400, if v.slot == 1 then f else nil)
+            f.color, f.start, f.finish = 0, 5, 6
+            local x,y = ax.project({0,0,0})
+            assert(x == v.width/2 and y == v.height/2)
+            if v.slot == 1 and v.local_count == 1 then error("after recording") end
+        end
+        return {init=noop, update=noop, draw=draw}
+    "#;
+    let expected = Some(ax_graphics::Fog {
+        color: 0x246878,
+        start: 0.,
+        finish: 288.,
+    });
+    for delivery in [Delivery::Live, Delivery::OfflineReplay] {
+        let mut game = start(source, delivery);
+        assert!(matches!(
+            game.draw(&[Some(1)]),
+            Err(Fault::Guest("draw", None))
+        ));
+        for slots in [SWAPPED, BOTH] {
+            let views = game.draw(slots).unwrap();
+            assert_eq!(views[0].camera, views[1].camera);
+            for view in views {
+                assert_eq!(view.fog, if view.slot == Some(1) { expected } else { None });
+                assert!(view.lights.is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn local_membership_is_frozen_and_only_visible_in_draw() {
     for bad in [
         "ax.view().local_slots[1] = 2",
         "ax.view().width = 2",
         "ax.project({0,0/0,1})",
+        "ax.camera('perspective',{0,0,4},{0,0,0},1,.1,8,false)",
+        "ax.camera('perspective',{0,0,4},{0,0,0},1,.1,8,{start=0,finish=3})",
+        "ax.camera('perspective',{0,0,4},{0,0,0},1,.1,8,{color=0.5,start=0,finish=3})",
+        "ax.camera('perspective',{0,0,4},{0,0,0},1,.1,8,{color=0,start=-1,finish=3})",
+        "ax.camera('perspective',{0,0,4},{0,0,0},1,.1,8,{color=0,start=3,finish=3})",
+        "ax.camera('perspective',{0,0,4},{0,0,0},1,.1,8,{color=0,start=3,finish=3.00000001})",
+        "ax.camera('perspective',{0,0,4},{0,0,0},1,.1,8,{color=0,start=0,finish=1/0})",
+        "ax.camera('perspective',{0,0,4},{0,0,0},1,.1,8,{color=0,start=0,finish=3,density=2})",
         "ax.canvas(160, 128).scale = 0",
         "ax.is_local(3)",
         "ax.binding(3,'no')",
