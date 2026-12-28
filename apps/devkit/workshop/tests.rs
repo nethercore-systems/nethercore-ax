@@ -2823,6 +2823,10 @@ fn paired_preview() -> Result<()> {
     }
     app.click("stop")?;
     app.serve(root)?;
+    // Reaping a late child must not wait for its shutdown on this poll.
+    assert!(!app.poll()?);
+    assert!(app.busy() && app.play.is_none());
+    assert!(app.labels(SIZE)?.contains("Cancelling"));
     assert_eq!(finish(&mut app)?, "Cancelled");
     assert!(app.play.is_none());
     app.highlighted("check", SIZE)?;

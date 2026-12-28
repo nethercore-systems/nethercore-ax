@@ -172,6 +172,7 @@ pub(super) struct Panel {
 }
 
 enum Completed {
+    Cancelled,
     Preview(std::result::Result<Preview, Error>),
     Reload(std::result::Result<Arc<suite::Tests>, Error>),
     Run {
@@ -345,6 +346,24 @@ impl App {
 
     fn finish_worker(&mut self) -> Result<()> {
         let mut worker = self.worker.take().unwrap();
+        let mut done = worker.thread.take().unwrap().join();
+        if worker.cancel.load(Ordering::Relaxed) {
+            // Cancel can win after admission but before the handoff. Console may
+            // wait for a graceful exit on Windows. Keep the worker slot busy until
+            // both the child and its directory have gone, even on window close.
+            if let Ok(Completed::Preview(Ok(child))) = done
+                && let Ok(thread) = std::thread::Builder::new().spawn(move || {
+                    drop(child);
+                    Completed::Cancelled
+                })
+            {
+                worker.thread = Some(thread);
+                self.worker = Some(worker);
+                return Ok(());
+            }
+            // On thread creation failure the closure drops its child here.
+            done = Ok(Completed::Cancelled);
+        }
         let state = &self.state;
         state.set("capture", Nil)?;
         state.set("running", false)?;
@@ -359,14 +378,9 @@ impl App {
             },
         )?;
         let preview = matches!(worker.focus.as_str(), "run" | "check");
-        if worker.cancel.load(Ordering::Relaxed) {
-            return if preview {
-                self.finish("Cancelled")
-            } else {
-                self.test_report("Cancelled")
-            };
-        }
-        let (mut run, result, checked) = match worker.thread.take().unwrap().join() {
+        let (mut run, result, checked) = match done {
+            Ok(Completed::Cancelled) if preview => return self.finish("Cancelled"),
+            Ok(Completed::Cancelled) => return self.test_report("Cancelled"),
             Err(_) if preview => return self.finish("Preview worker stopped. Try again."),
             Err(_) => return self.test_report("Test worker stopped. Reload tests."),
             Ok(Completed::Preview(Ok(child))) => return self.show_preview(child),
@@ -446,13 +460,14 @@ impl App {
     // Signal a redraw only on worker or child completion, independently of asset imports.
     pub(super) fn poll(&mut self) -> Result<bool> {
         if let Some(worker) = &self.worker {
-            let finished = worker.finished();
-            if finished {
+            if worker.finished() {
                 self.finish_worker()?;
-            } else if let Some(verify) = &worker.verify {
+                return Ok(self.worker.is_none());
+            }
+            if let Some(verify) = &worker.verify {
                 let _ = verify.try_send(());
             }
-            return Ok(finished);
+            return Ok(false);
         }
         let Some(Preview(child, _stage)) = &mut self.play else {
             return Ok(false);
