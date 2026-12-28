@@ -64,6 +64,25 @@ unsafe extern "C-unwind" fn interrupt(l: State, gc: i32) {
     }
 }
 
+// Even offset(s, 0, i) can walk a full run of continuation bytes. Charge
+// before Luau scans the text or coerces either index from a numeric string.
+unsafe extern "C-unwind" fn charge_utf8(l: State) -> i32 {
+    unsafe {
+        let mut bytes = 0;
+        for i in 1..=3 {
+            if ffi::lua_type(l, i) == ffi::LUA_TSTRING {
+                bytes += ffi::lua_objlen(l, i);
+            }
+        }
+        let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
+        if meter.charge(bytes.div_ceil(64) as u32).is_err() {
+            ffi::lua_pushnil(l);
+            ffi::lua_error(l);
+        }
+    }
+    0
+}
+
 unsafe fn charge_draw(l: State, meter: &Meter, name: DrawCall, row: i64, cost: u32) {
     unsafe {
         // Keep the last attempted row too. The interpreter can exhaust the
@@ -559,10 +578,11 @@ impl Vm {
             ffi::lua_pushcfunction(l, crate::collision::game::query);
             ffi::lua_pushcfunction(l, read_input);
             ffi::lua_pushcfunction(l, freeze_tree);
+            ffi::lua_pushcfunction(l, charge_utf8);
             // The loader and authority share only the guest table, never trusted globals.
             Bindings::Game.push(l);
             load(l, c"game", &guest, ffi::lua_gettop(l));
-            guest_call(l, 12, 4);
+            guest_call(l, 13, 4);
             ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
             for (key, name) in [
                 (c"ax.draw", "draw"),

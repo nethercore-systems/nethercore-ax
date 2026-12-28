@@ -56,11 +56,12 @@ local function format(pattern, ...)
     return string.format(pattern, ...)
 end
 
--- Luau 748 casts both slice positions to signed int before clipping.
+-- Luau 748 casts both slice or UTF-8 positions to signed int.
 -- Keep native defaults and coercion, including fractions that truncate in range.
 local INDEX_LO, INDEX_HI = -2147483649, 2147483648
-local function slice(op)
+local function slice(op, scan)
     return function(s, first, last)
+        if scan then scan(s, first, last) end
         -- A missing endpoint uses Luau's default. A failed conversion must not.
         local i = if first == nil then nil else tonumber(first)
         local j = if last == nil then nil else tonumber(last)
@@ -243,7 +244,7 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, assets, assetCount, bank, tracks, skies, query, read_input, freeze_tree, env, guestChunk)
+return function(ctx, records, assets, assetCount, bank, tracks, skies, query, read_input, freeze_tree, charge_utf8, env, guestChunk)
     local defaultID, default = next(assets)
     default = default or {0, 0}
     local camera, lights
@@ -1021,6 +1022,9 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
     env.tostring = scalar_text
     env.string = table.freeze({
         len = string.len, byte = slice(string.byte), sub = slice(string.sub), format = format,
+    })
+    env.utf8 = table.freeze({
+        len = slice(utf8.len, charge_utf8), offset = slice(utf8.offset, charge_utf8),
     })
     -- Primitive method lookup must use exactly the same grants as string.*.
     local methods = getmetatable("")

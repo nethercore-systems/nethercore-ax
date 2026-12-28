@@ -149,7 +149,10 @@
       "table.remove",
       "tostring",
       "type",
-      "typeof"
+      "typeof",
+      "utf8",
+      "utf8.len",
+      "utf8.offset"
     ],
     "System": [
       "assert",

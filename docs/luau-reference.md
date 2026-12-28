@@ -25,6 +25,23 @@ For an ASCII glyph atlas, read each code with `label:byte(i)`. Use `label:sub(i,
 
 Positions start at 1 and the end is inclusive. Negative positions count back from the end. Numeric positions must fit a signed 32-bit integer after truncation. An empty range gives no results for `byte` and `""` for `sub`. Use a loop for long labels because `byte(i, j)` returns one value per byte. These operations can split a UTF-8 character.
 
+Use `utf8.len` and `utf8.offset` to shorten a label at a code point boundary. For example, keep the first 15 code points and add three dots when a label exceeds 18.
+
+```luau
+local count = utf8.len(label)
+if not count then
+    label = "?"
+elseif count > 18 then
+    local cut = assert(utf8.offset(label, 16))
+    label = label:sub(1, cut - 1) .. "..."
+end
+local width = ax.text_size(2, label)
+```
+
+`utf8.len(s [, i [, j]])` counts code points starting in the byte range, including embedded zeros. Malformed text returns `nil` and the first bad byte position. Validate before calling `utf8.offset(s, n [, i])`. Positive n counts forward from byte i (default 1). Negative n counts back from just before i (default `#s + 1`). The result can be one byte past the end, or `nil` beyond that. Use `n = 0` to find the start of the code point containing i. Starting on a continuation byte with nonzero n raises an error.
+
+Both calls charge for the whole input. Reuse the shortened label while the text stays the same. Combining marks can still separate from their base, and the chosen font determines glyphs and width.
+
 For a fixed list of moves, `table.pack` records how many arguments you supplied. Add a move in one place and the menu wraps at the new count.
 
 ```luau

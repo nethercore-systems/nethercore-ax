@@ -352,6 +352,18 @@ fn decision(profile: &str, path: &str) -> Value {
                 "docs/core-vm.md #344",
             )
         }
+        "utf8" if game => (
+            "modified",
+            "utf8",
+            "read-only subset for text length and byte positions",
+            "docs/core-vm.md #344",
+        ),
+        "utf8.len" | "utf8.offset" if game => (
+            "modified",
+            "utf8",
+            "native scans with checked signed indices and prepaid work",
+            "docs/core-vm.md #344",
+        ),
         "tostring" if game => (
             "modified",
             "formatting",
