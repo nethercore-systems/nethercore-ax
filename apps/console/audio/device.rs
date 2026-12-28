@@ -18,11 +18,18 @@ use std::time::{Duration, Instant};
 const BLOCKS: usize = ax_core::MAX_PREDICTION + 1 + 8;
 pub const BUFFER_BYTES: usize = (BLOCKS + 1) * size_of::<Block>();
 
+// Mute consumes samples. A local pause preserves even a partially played block.
+#[derive(Default)]
+struct Switches {
+    muted: AtomicBool,
+    paused: AtomicBool,
+}
+
 #[derive(Default)]
 struct Counters {
     queued: AtomicU64,
     initial_lead: AtomicU64,
-    muted: Arc<AtomicBool>,
+    switches: Arc<Switches>,
     waiting_for_video: AtomicBool,
     ending: AtomicBool,
     drained: AtomicBool,
@@ -45,20 +52,20 @@ enum State {
 }
 
 // The menu cannot hold a stream, the old Game or any queued audio alive.
-// Only master mute needs to cross into the device callback.
+// Only the two switches cross into the device callback.
 #[derive(Clone, Default)]
 pub(crate) struct Playback {
     // Only launcher play attaches preferences. CLI listening and recordings
     // retain their own stream and its original diagnostic counters.
     levels: Rc<Cell<Option<super::Levels>>>,
-    muted: Arc<AtomicBool>,
+    switches: Arc<Switches>,
     #[cfg(windows)]
     state: Rc<Cell<State>>,
 }
 
 impl Playback {
     pub fn toggle(&self) {
-        self.muted.fetch_xor(true, Relaxed);
+        self.switches.muted.fetch_xor(true, Relaxed);
     }
 
     pub fn levels(&self) -> Option<super::Levels> {
@@ -72,7 +79,12 @@ impl Playback {
 
     #[cfg(windows)]
     pub fn muted(&self) -> bool {
-        self.muted.load(Relaxed)
+        self.switches.muted.load(Relaxed)
+    }
+
+    #[cfg(windows)]
+    pub fn set_paused(&self, paused: bool) {
+        self.switches.paused.store(paused, Relaxed);
     }
 
     #[cfg(windows)]
@@ -109,7 +121,7 @@ struct Reconnect {
 impl Device {
     pub fn open(window: usize, waiting_for_video: bool) -> Self {
         let controls = Playback::default();
-        let stream = OutputStream::open(window, waiting_for_video, controls.muted.clone());
+        let stream = OutputStream::open(window, waiting_for_video, controls.switches.clone());
         #[cfg(windows)]
         if stream.is_some() {
             controls.state.set(State::Ready);
@@ -175,10 +187,10 @@ impl Reconnect {
         }
         let (tx, rx) = sync_channel(1);
         let window = self.window;
-        let muted = controls.muted.clone();
+        let switches = controls.switches.clone();
         if std::thread::Builder::new()
             .spawn(move || {
-                let _ = tx.send(OutputStream::open(window, false, muted));
+                let _ = tx.send(OutputStream::open(window, false, switches));
             })
             .is_ok()
         {
@@ -235,6 +247,10 @@ impl Reader {
         self.counters
             .buffer_us
             .store((out.len() / channels) as u64 * 1_000_000 / rate, Relaxed);
+        if self.counters.switches.paused.load(Relaxed) {
+            out.fill(T::EQUILIBRIUM);
+            return;
+        }
         if let Some(window) = self.startup {
             // Keep the correction reserve after the first hardware request.
             // Even locally, the callback can beat the next whole AX tick.
@@ -256,7 +272,7 @@ impl Reader {
                 .store(queued.saturating_sub(1), Relaxed);
             self.startup = None;
         }
-        let muted = self.counters.muted.load(Relaxed);
+        let muted = self.counters.switches.muted.load(Relaxed);
         let mut frames = out.chunks_exact_mut(channels);
         while let Some(frame) = frames.next() {
             while self.phase >= rate {
@@ -320,7 +336,7 @@ impl Reader {
 }
 
 impl OutputStream {
-    fn open(window: usize, waiting_for_video: bool, muted: Arc<AtomicBool>) -> Option<Self> {
+    fn open(window: usize, waiting_for_video: bool, switches: Arc<Switches>) -> Option<Self> {
         #[cfg(test)]
         crate::compile_tests::device_boundary();
         let output = cpal::default_host().default_output_device()?;
@@ -331,7 +347,7 @@ impl OutputStream {
         }
         let (tx, rx) = sync_channel(BLOCKS);
         let counters = Arc::new(Counters {
-            muted,
+            switches,
             waiting_for_video: AtomicBool::new(waiting_for_video),
             ..Counters::default()
         });
@@ -474,7 +490,15 @@ fn resampling_crosses_blocks_and_mute_consumes_in_place() {
         counters.waiting_for_video.store(false, Relaxed);
         let mut at = 0;
         for (frames, muted) in [(263, false), (63, true), (376, false)] {
-            counters.muted.store(muted, Relaxed);
+            counters.switches.muted.store(muted, Relaxed);
+            // Cover startup and a partial block at both sample rates. The
+            // existing ramp below must continue at the exact next sample.
+            counters.switches.paused.store(true, Relaxed);
+            let mut paused = [1i16; 4096];
+            reader.render(&mut paused, config);
+            assert!(paused.iter().all(|&sample| sample == 0));
+            assert_eq!(counters.underruns.load(Relaxed), 0);
+            counters.switches.paused.store(false, Relaxed);
             let mut out = vec![1f32; 2 * frames];
             reader.render(&mut out, config);
             for pair in out.chunks_exact(2) {

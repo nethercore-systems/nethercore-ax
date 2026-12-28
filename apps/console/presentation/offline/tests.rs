@@ -7,6 +7,35 @@ use crate::{
 use ax_core::cartridge::export::build;
 use std::fs;
 
+#[test]
+fn pause_preserves_both_tick_phase_and_existing_debt() {
+    let ns = Duration::from_nanos;
+    let mut clock = ax_core::scheduler::FixedClock::default();
+    let mut pause = Pause::default();
+    let start = Instant::now();
+    let mut origin = start;
+    let wall = |n| start + ns(n);
+    pause.set(true, &mut origin, wall(8_333_333), None);
+    pause.set(true, &mut origin, wall(1_000_000_000), None);
+    assert_eq!(pause.input_time(wall(3_100_000_000)), wall(8_333_333));
+    let active = |p: &Pause, t| ns(t) - p.duration(wall(t));
+    assert_eq!(active(&pause, 3_100_000_000), ns(8_333_333));
+    pause.set(false, &mut origin, wall(3_123_456_789), None);
+    assert_eq!(crate::tick_wait(0, wall(3_123_456_789) - origin), ns(1));
+    assert_eq!(clock.run_due(wall(3_123_456_790) - origin, 8, |_| true), 1);
+    let second = wall(3_265_123_456);
+    assert_eq!(clock.run_due(second - origin, 8, |_| true), 8);
+    pause.set(true, &mut origin, second, None);
+    pause.set(false, &mut origin, wall(6_987_654_321), None);
+    assert_eq!(clock.run_due(wall(6_987_654_322) - origin, 8, |_| true), 8);
+    assert_eq!(clock.run_due(wall(6_987_654_323) - origin, 8, |_| true), 1);
+    assert_eq!(
+        crate::tick_wait(18, wall(6_987_654_323) - origin),
+        ns(8_333_332)
+    );
+    assert_eq!(active(&pause, 6_987_654_323), wall(6_987_654_323) - origin);
+}
+
 fn copy_pickup(root: &Path) -> String {
     let pickup = Path::new("examples/pickup");
     for name in ["ax.toml", "mesh.json"] {

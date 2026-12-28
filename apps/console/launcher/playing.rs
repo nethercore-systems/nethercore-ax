@@ -26,6 +26,7 @@ pub(crate) struct Playing {
     digest: [u8; 32],
     players: Vec<u8>,
     online: bool,
+    paused: bool,
     sound: Option<crate::audio::Playback>,
     device: Option<&'static str>,
     shared: bool,
@@ -73,6 +74,7 @@ impl Launcher<'_> {
             digest,
             library: self.library.clone(),
             online,
+            paused: false,
             players: vec![],
             shared: false,
             sound: None,
@@ -87,6 +89,10 @@ impl Launcher<'_> {
 impl Playing {
     pub fn active(&self) -> bool {
         self.bindings.guide.is_some()
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused
     }
 
     pub fn attach_audio(&mut self, sound: crate::audio::Playback) {
@@ -145,6 +151,7 @@ impl Playing {
                     self.warning.as_ref().and_then(|w| w.get().copied()),
                 )?;
                 p.set("online", self.online)?;
+                p.set("paused", self.paused())?;
                 if let Some(sound) = &self.sound
                     && let Some(levels) = sound.levels()
                 {
@@ -165,6 +172,7 @@ impl Playing {
                     ("f1", KeyCode::F1),
                     ("f3", KeyCode::F3),
                     ("f4", KeyCode::F4),
+                    ("f6", KeyCode::F6),
                 ] {
                     data.set(name, layout.keyboard(key).is_some())?;
                 }
@@ -251,6 +259,11 @@ impl Playing {
             } if focused && event.state.is_pressed() && !event.repeat => match event.physical_key {
                 PhysicalKey::Code(KeyCode::ArrowLeft) => "Left",
                 PhysicalKey::Code(KeyCode::ArrowRight) => "Right",
+                PhysicalKey::Code(KeyCode::F6 | KeyCode::Pause)
+                    if !self.online && !self.bindings.listening() =>
+                {
+                    "pause"
+                }
                 PhysicalKey::Code(KeyCode::F9) if !self.bindings.listening() => {
                     if let Some(sound) = &self.sound {
                         sound.toggle();
@@ -290,7 +303,11 @@ impl Playing {
         };
         self.message = "";
         match op.as_str() {
-            "close" => self.bindings.guide = None,
+            "pause" if !self.online => self.paused = true,
+            "close" => {
+                self.paused = false;
+                self.bindings.guide = None;
+            }
             "show" => {
                 let g = self.bindings.guide.as_mut().unwrap();
                 let seat: usize = request.get("seat").map_err(invalid)?;
@@ -389,6 +406,9 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     };
     assert!(shows(&panel, "Esc Disconnect") && !shows(&panel, "F5") && !shows(&panel, "F9"));
     assert!(shows(&panel, "F3 Connection details"));
+    assert!(!shows(&panel, "Pause"));
+    panel.action("pause", [-1.; 2], &art).unwrap();
+    assert!(!panel.paused() && shows(&panel, "Online match continues"));
     let press = |p: &mut Playing, event| p.action(event, [-1.; 2], &art).unwrap();
     press(&mut panel, "Enter");
     assert!(shows(&panel, "Online controls    P4") && shows(&panel, "Jump the gap"));
@@ -467,5 +487,21 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
         .unwrap();
     let reopened = crate::audio::Playback::default();
     other.attach_audio(reopened.clone());
+    assert!(!reopened.muted() && reopened.levels() == sound.levels());
+
+    other.open(&seats, None, &art).unwrap();
+    assert!(shows(&other, "F6 Pause"));
+    for key in ["Down", "Down", "Enter"] {
+        press(&mut other, key);
+    }
+    press(&mut other, "blur");
+    assert!(shows(&other, "Paused") && !shows(&other, "continues"));
+    press(&mut other, "Escape");
+    assert!(!other.active() && !other.paused());
+    other.open(&seats, None, &art).unwrap();
+    press(&mut other, "pause");
+    assert!(other.paused());
+    click(&mut other, 206., 248.);
+    assert!(!other.active() && !other.paused());
     assert!(!reopened.muted() && reopened.levels() == sound.levels());
 }

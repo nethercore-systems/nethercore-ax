@@ -12,6 +12,51 @@ use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 #[cfg(test)]
 mod tests;
 
+// Input timestamps, fixed steps and the live test watchdog use the same
+// pause interval. Move the origin only on resume so fractional ticks and
+// work due before the pause survive, including across a window resize.
+#[derive(Default)]
+pub(super) struct Pause {
+    since: Option<Instant>,
+    spent: Duration,
+}
+
+impl Pause {
+    pub(super) fn active(&self) -> bool {
+        self.since.is_some()
+    }
+
+    pub(super) fn input_time(&self, now: Instant) -> Instant {
+        self.since.unwrap_or(now)
+    }
+
+    pub(super) fn duration(&self, now: Instant) -> Duration {
+        self.spent + now.duration_since(self.input_time(now))
+    }
+
+    pub(super) fn set(
+        &mut self,
+        paused: bool,
+        origin: &mut Instant,
+        now: Instant,
+        sound: Option<&crate::audio::Playback>,
+    ) {
+        if self.active() == paused {
+            return;
+        }
+        if let Some(start) = self.since.take() {
+            let duration = now.duration_since(start);
+            self.spent += duration;
+            *origin += duration;
+        } else {
+            self.since = Some(now);
+        }
+        if let Some(sound) = sound {
+            sound.set_paused(paused);
+        }
+    }
+}
+
 pub(super) struct Offline<'a> {
     progress: Option<crate::launcher::progress::Sink>,
     sound: Option<crate::audio::Output<'a>>,

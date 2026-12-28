@@ -389,6 +389,8 @@ Any action can have a nonblank, single-line description. Only buttons accept `ke
 - Mouse buttons are Left, Right, Middle, Side1 and Side2. Console routes the mouse to the local seat that owns it.
 - Pad buttons are South, East, West, North, LB, RB, L3, R3, D-up, D-down, D-left, D-right, Menu, View, LT and RT.
 
+For the pad’s **Start** button, declare a button action named `menu` and set `menu = {pad = "Menu"}` under `[controls]`. For **Select**, try a `map` action with `map = {pad = "View"}`. Both are ordinary, remappable game actions. The Console’s [local pause](console.md#pause-a-local-game) leaves both available to your game.
+
 Read prompts in `draw()`. On a shared screen, use the slot for each player whose prompt you draw.
 
 ```luau

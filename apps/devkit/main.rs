@@ -73,7 +73,8 @@ Read the JSON result on stdout. With --cancel-on-eof close stdin to cancel.",
         (
             "play",
             &[" PROJECT_DIR NEW_DIR"],
-            "Open the saved project in a Console window on Windows.",
+            "Open the saved project in a Console window on Windows.
+F6 pauses and resumes the test. Use Ctrl+F6 if the game binds F6.",
         ),
         (
             "test",

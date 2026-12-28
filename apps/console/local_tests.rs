@@ -534,6 +534,72 @@ fn controls_leave_a_sealed_row_alone_and_wait_for_neutral_on_resume() {
 }
 
 #[test]
+fn game_menu_buttons_stay_independent_of_console_pause() {
+    use windows::Gaming::Input::{GamepadButtons as Key, GamepadReading};
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("ax.toml"),
+        concat!(
+            "entry='main.luau'\nactions=[['menu','button'],['map','button']]\n",
+            "[controls]\nmenu={key='F6',pad='Menu'}\nmap={pad='View'}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.luau"),
+        "return {init=function() end,update=function() end,draw=function() end}",
+    )
+    .unwrap();
+    let cart = ax_core::cartridge::export::build(dir.path()).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(cart.bytes(), None).unwrap();
+    let schema = slot.installed().unwrap().actions().unwrap().unwrap();
+    let mut s = Seats::<u8>::local(&schema, 2, 6).unwrap();
+    s.focus(0, true, state(false, false)).unwrap();
+    assert!(s.title().contains("Ctrl+F6: Pause"));
+    assert!(!s.peer_title(&[1, 2], false).contains("Pause"));
+    assert!(!s.monitor_key(KeyCode::F6, |_| false));
+    assert!(s.monitor_key(KeyCode::F6, |vk| vk == VK_LCONTROL));
+    let pad = |buttons| {
+        Some(GamepadReading {
+            Buttons: buttons,
+            ..Default::default()
+        })
+    };
+    s.pad_report(0, 1, Some(GamepadReading::default())).unwrap();
+    s.pad_report(1, 1, pad(Key::Menu)).unwrap();
+    s.device(1, 3, physical(KeyCode::F6, Pressed)).unwrap();
+    let first = s.row(0).unwrap();
+    assert_eq!((first[0].buttons.pressed, first[1].buttons.pressed), (1, 1));
+
+    // A paused interval has no input ticks. Both held buttons must
+    // return to neutral before either can open an in-game menu again.
+    s.open_menu(at(1)).unwrap();
+    for action in [Released, Pressed, Pressed, Released, Pressed] {
+        s.device(at(1), 3, physical(KeyCode::F6, action)).unwrap();
+    }
+    s.resume_with(at(1), &Profile::default(), |l| l.snapshot(false, |_| true))
+        .unwrap();
+    s.pad_report(at(1), 1, pad(Key::Menu | Key::View)).unwrap();
+    assert!(
+        s.row(1)
+            .unwrap()
+            .iter()
+            .all(|r| r.buttons.held == 0 && r.buttons.pressed == 0)
+    );
+    s.device(at(2), 3, physical(KeyCode::F6, Released)).unwrap();
+    s.pad_report(at(2), 1, Some(GamepadReading::default()))
+        .unwrap();
+    s.row(2).unwrap();
+    s.pad_report(at(3), 1, pad(Key::View)).unwrap();
+    s.device(at(3), 3, physical(KeyCode::F6, Pressed)).unwrap();
+    let next = s.row(3).unwrap();
+    assert_eq!((next[0].buttons.pressed, next[1].buttons.pressed), (1, 2));
+}
+
+#[test]
 fn monitor_shortcuts_leave_saved_game_buttons_alone() {
     let mut seats = focused();
     let schema = &seats.layout.schema;

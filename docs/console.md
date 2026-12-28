@@ -717,9 +717,21 @@ After a disconnect the launcher distinguishes leaving locally, a connection clos
 
 ## Local controls on Windows
 
+### Pause a local game
+
+Press **F6** or the **Pause** key during **Play locally**, or open **F1 → Pause game**. If the game uses F6, press **Ctrl+F6**. The Console freezes all local players and game audio together, even when the cartridge has no pause menu. You can resize the window or switch apps and the game stays paused.
+
+Press the shortcut again or press **Esc** to resume. In launcher play you can also click the **Paused** bar. The game continues from the same tick. Time spent paused adds no catch-up steps. Release held controls and center the sticks before using them again. Esc during play returns to the launcher.
+
+**Workshop Run**, **`ax-devkit play`** and live **`window --split-kbm`** accept the same pause keys. Only time you explicitly pause is excluded from the live test watchdog. A 3,600-tick test still gives you 30 seconds of play. Automated tests and recorded playback keep their usual timing.
+
+Online matches keep running. A game can also offer its own menu or pause rules using [Start and Select](luau-reference.md#suggest-controls-and-show-live-prompts).
+
+### Help and bindings
+
 During a game started from the Windows launcher, press **F1** for shortcuts and choose **Controls**. If a game binding uses F1, F3 or F4, hold **Ctrl** with that key to use the Console command. Help shows the shortcuts for this match. You can edit your local players’ buttons after the round starts, including as a guest.
 
-**The match continues** against AI and online. Opening help frees the pointer and releases gameplay input for everyone on this PC. Menu actions stay out of the match. Press **Esc** to back out, then choose **Resume play** or press **Esc** on the shortcut screen. Release held buttons and center the sticks before using the new bindings. Click inside the game or press **F8** to resume captured mouse control. Command-line runs, timed recordings and replays do not open this editor.
+**Opening help leaves the match running**, including against AI and online. It frees the pointer and releases gameplay input for everyone on this PC. Menu actions stay out of the match. Press **Esc** to back out, then choose **Resume play** or press **Esc** on the shortcut screen. Release held buttons and center the sticks before using the new bindings. Click inside the game or press **F8** to resume captured mouse control. Command-line runs, timed recordings and replays do not open this editor.
 
 Open the game in Windows Console and choose **Controls**. Use **Next player** to select a local player and **Next** to see more actions. When the author includes help, select an action to read the full description. For a button, choose an existing control to change or **Add another control**, then press the key, mouse button or assigned controller button. **Esc** cancels. **Backspace** removes the selected binding. A conflict names the other action so you can swap or cancel. **Reset** restores the selected player's defaults. Console warns before reclaiming a default button another player uses. Movement keys and Console shortcuts stay reserved.
 

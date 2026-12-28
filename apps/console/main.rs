@@ -915,6 +915,8 @@ impl<'a> Run<'a> {
         mut sound: Option<&mut audio::Output<'_>>,
     ) -> Result<()> {
         let origin = Instant::now();
+        let paused = std::cell::Cell::new(Duration::ZERO);
+        let elapsed = || origin.elapsed().saturating_sub(paused.get());
         let limit_per_run = work_limit(ticks);
         let playback = matches!(render, Some(Render::Playback(..)));
         let mut saved = replay::Boundaries::default();
@@ -927,7 +929,7 @@ impl<'a> Run<'a> {
             if reason == "watchdog" {
                 failure.detail(format!(
                     "Total drive time {:.3} s reached the {} s limit for the whole run.",
-                    origin.elapsed().as_secs_f64(),
+                    elapsed().as_secs_f64(),
                     timeout.as_secs(),
                 ))
             } else {
@@ -941,14 +943,17 @@ impl<'a> Run<'a> {
                     if self.paired && pipe_bytes(&std::io::stdin()).is_none() {
                         return Err(Failure::host("window_closed", "window"));
                     }
-                    desktop.pump(game, slots)?
+                    let due = desktop.pump(game, slots)?;
+                    paused.set(desktop.paused_for());
+                    due
                 }
-                Feed::Script { paced: true, .. } => origin.elapsed(),
-                Feed::Script { paced: false, .. } => Duration::MAX,
+                Feed::Script { paced: true, .. } => Some(elapsed()),
+                Feed::Script { paced: false, .. } => Some(Duration::MAX),
             };
-            if origin.elapsed() >= timeout {
+            if elapsed() >= timeout {
                 return Err(fail("watchdog", self.forward));
             }
+            let Some(due) = due else { continue };
             let first = self.last_confirmed.map_or(0, |tick| tick + 1);
             let before = self.work.stalls;
             let mut limit = None;
@@ -973,7 +978,7 @@ impl<'a> Run<'a> {
                             info: reason.into(),
                         })
                     };
-                    if origin.elapsed() >= timeout {
+                    if elapsed() >= timeout {
                         return abort("watchdog");
                     }
                     if self.attempts == limit_per_run {
@@ -1094,7 +1099,7 @@ impl<'a> Run<'a> {
             // Desktop already waits in the event pump, which must stay responsive
             // to input and pipe closure. Stalls and overdue frames need no timer.
             if ran == 0 && matches!(feed, Feed::Script { paced: true, .. }) {
-                let wait = tick_wait(self.forward, origin.elapsed());
+                let wait = tick_wait(self.forward, elapsed());
                 if !wait.is_zero() {
                     std::thread::sleep(wait);
                 }
@@ -1352,7 +1357,8 @@ For --replay, add --paced to export media on the recorded clock of a paced run."
             " ROM --replay FILE.axr [--spectator | --local-slots LIST] [--mute] --out NEW_DIR",
             " ROM --session FILE --ticks N SCRIPT --record PLAN [--paced] [--expect FILE] [--spectator | --local-slots LIST] [--mute] --out NEW_DIR",
         ], "INPUT is --neutral, SCRIPT or --split-kbm on Windows. SCRIPT is --input-schema FILE --inputs FILE.
-Use --split-kbm without --paced. F10 toggles canvas scaling and F11 toggles fullscreen."),
+Use --split-kbm without --paced. F6 pauses live play (Ctrl+F6 if bound).
+F10 toggles canvas scaling and F11 toggles fullscreen."),
         ("check-window", &[" ROM --session FILE --ticks N INPUT [--paced] --out NEW_DIR"],
          "INPUT is --neutral or --input-schema FILE --inputs FILE."),
         ("check-texture", &[VIEW_ARGS], VIEW_HELP),

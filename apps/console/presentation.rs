@@ -2645,6 +2645,8 @@ struct Host<'a> {
     frames: &'a mut [Recording],
     #[cfg(windows)]
     local: Option<(Instant, super::local::Seats)>,
+    #[cfg(windows)]
+    pause: offline::Pause,
     proof: Proof<'a>,
     active: Option<(Arc<Window>, Native<'a>, Scene<'a>)>,
     failure: Option<Failure>,
@@ -2668,6 +2670,8 @@ impl<'a> Host<'a> {
             proof,
             #[cfg(windows)]
             local: None,
+            #[cfg(windows)]
+            pause: offline::Pause::default(),
             #[cfg(windows)]
             offline: None,
             #[cfg(windows)]
@@ -2928,69 +2932,109 @@ impl<'a> Host<'a> {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn system_event(&mut self, event: &WindowEvent) -> Result<bool> {
+        use winit::keyboard::{KeyCode, PhysicalKey};
+        let (Some((window, _, scene)), Some((origin, seats))) = (&mut self.active, &mut self.local)
+        else {
+            return Ok(false);
+        };
+        let key = match event {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if window.has_focus() && event.state.is_pressed() && !event.repeat => {
+                Some(event.physical_key)
+            }
+            _ => None,
+        };
+        let toggle = self.peer.is_none()
+            && matches!(key, Some(PhysicalKey::Code(code @ (KeyCode::F6 | KeyCode::Pause))) if seats.system_shortcut(code));
+
+        // Live DevKit tests have a bounded event pump and no launcher VM.
+        let Some(menu) = &mut scene.menu else {
+            let paused = self.pause.active();
+            if !(toggle || paused && key == Some(PhysicalKey::Code(KeyCode::Escape))) {
+                return Ok(false);
+            }
+            let wall = Instant::now();
+            let now = self
+                .pause
+                .input_time(wall)
+                .duration_since(*origin)
+                .as_nanos() as u64;
+            if paused {
+                seats.resume(now, None)?;
+                scene.prompt = None;
+            } else {
+                seats.open_menu(now)?;
+                scene.prompt = Some(Prompt {
+                    text: "Paused    Esc to resume",
+                    players: vec![],
+                    footer: [50, 188, 300, 24],
+                });
+            }
+            self.pause.set(!paused, origin, wall, self.sound.as_ref());
+            window.request_redraw();
+            return Ok(true);
+        };
+
+        let open = !menu.active()
+            && (toggle
+                || key == Some(PhysicalKey::Code(KeyCode::F1))
+                    && seats.system_shortcut(KeyCode::F1));
+        if scene.prompt.is_some() || !(open || menu.active()) {
+            return Ok(false);
+        }
+        let wall = Instant::now();
+        let now = self
+            .pause
+            .input_time(wall)
+            .duration_since(*origin)
+            .as_nanos() as u64;
+        if open {
+            seats.open_menu(now)?;
+            menu.open(seats, self.peer.as_ref().map(|p| p.slots), scene.art)?;
+        }
+        if menu.event(
+            event,
+            window.has_focus(),
+            window.inner_size().into(),
+            scene.art,
+        )? || open
+        {
+            self.pause
+                .set(menu.paused(), origin, wall, self.sound.as_ref());
+            scene.menu_rows = None;
+            if menu.active() {
+                scene.menu_rows = Some(menu.paint(self.budgets, scene.art)?);
+            } else if seats.resume(now, Some(menu.profile()))? {
+                if let Some(peer) = &mut self.peer {
+                    (peer.step)(super::direct::PeerFrame::Labels(seats.labels(peer.slots)))?;
+                } else if let Some(offline) = &mut self.offline {
+                    let slots: Vec<_> = offline.locals.iter().flatten().copied().collect();
+                    offline.game.set_binding_labels(seats.labels(&slots));
+                }
+            }
+            window.request_redraw();
+        }
+        Ok(matches!(
+            event,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::Focused(_)
+        ))
+    }
+
     fn event(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
+        #[cfg(windows)]
+        if !self.proof.check && self.system_event(&event)? {
+            return Ok(());
+        }
         let Some((window, native, scene)) = &mut self.active else {
             return Ok(());
         };
-        #[cfg(windows)]
-        if scene.prompt.is_none()
-            && let Some(menu) = &mut scene.menu
-            && let Some((origin, seats)) = &mut self.local
-        {
-            let active = menu.active();
-            use winit::keyboard::KeyCode;
-            let open = match &event {
-                WindowEvent::KeyboardInput {
-                    event,
-                    is_synthetic: false,
-                    ..
-                } if !active && window.has_focus() => {
-                    event.physical_key == KeyCode::F1
-                        && event.state.is_pressed()
-                        && !event.repeat
-                        && seats.system_shortcut(KeyCode::F1)
-                }
-                _ => false,
-            };
-            if active || open {
-                let now = origin.elapsed().as_nanos() as u64;
-                if open {
-                    seats.open_menu(now)?;
-                    menu.open(seats, self.peer.as_ref().map(|p| p.slots), scene.art)?;
-                }
-                if open
-                    || menu.event(
-                        &event,
-                        window.has_focus(),
-                        window.inner_size().into(),
-                        scene.art,
-                    )?
-                {
-                    scene.menu_rows = None;
-                    if menu.active() {
-                        scene.menu_rows = Some(menu.paint(self.budgets, scene.art)?);
-                    } else if seats.resume(now, menu.profile())? {
-                        if let Some(peer) = &mut self.peer {
-                            (peer.step)(super::direct::PeerFrame::Labels(
-                                seats.labels(peer.slots),
-                            ))?;
-                        } else if let Some(offline) = &mut self.offline {
-                            let slots: Vec<_> = offline.locals.iter().flatten().copied().collect();
-                            offline.game.set_binding_labels(seats.labels(&slots));
-                        }
-                    }
-                    window.request_redraw();
-                }
-                if matches!(
-                    event,
-                    WindowEvent::KeyboardInput { .. }
-                        | WindowEvent::MouseInput { .. }
-                        | WindowEvent::Focused(_)
-                ) {
-                    return Ok(());
-                }
-            }
-        }
         if !self.proof.check
             && let WindowEvent::KeyboardInput {
                 event,
@@ -3064,6 +3108,7 @@ impl<'a> Host<'a> {
             .peer
             .as_ref()
             .is_none_or(|peer| peer.samples.is_empty())
+            && !self.pause.active()
             && let Some((origin, seats)) = &mut self.local
         {
             seats.window(
@@ -3197,7 +3242,12 @@ impl ApplicationHandler for Host<'_> {
                 .peer
                 .as_ref()
                 .is_none_or(|peer| peer.samples.is_empty())
-            && let Err(e) = seats.device(origin.elapsed().as_nanos() as u64, id, event)
+            // Hotplug still arrives while System owns input. Its timestamp
+            // must never jump past the first event after resume.
+            && let Err(e) = seats.device(
+                self.pause.input_time(Instant::now())
+                    .duration_since(*origin).as_nanos() as u64,
+                id, event)
         {
             self.failure = Some(e);
             events.exit();
@@ -3254,6 +3304,10 @@ impl ApplicationHandler for Host<'_> {
             && let Some((origin, seats)) = &mut self.local
             && let Some((window, _, scene)) = &self.active
         {
+            if self.pause.active() {
+                events.set_control_flow(ControlFlow::Wait);
+                return;
+            }
             let begin = Instant::now();
             let tick = offline.game.frame();
             let before = offline.game.work();
@@ -3456,7 +3510,15 @@ impl Desktop<'_> {
         self.host.frames[0].used_standard
     }
 
-    pub fn pump(&mut self, game: &mut super::Game, slots: &[Option<u8>]) -> Result<Duration> {
+    pub fn paused_for(&self) -> Duration {
+        self.host.pause.duration(Instant::now())
+    }
+
+    pub fn pump(
+        &mut self,
+        game: &mut super::Game,
+        slots: &[Option<u8>],
+    ) -> Result<Option<Duration>> {
         let host = &mut self.host;
         let (origin, seats) = host.local.as_mut().unwrap();
         if let Some((window, _, scene)) = &host.active {
@@ -3480,17 +3542,25 @@ impl Desktop<'_> {
                 window.set_title(&seats.title());
             }
         }
-        let wait = super::tick_wait(game.frame(), origin.elapsed());
+        // While stopped keep servicing the window and the parent's pipe.
+        let wait = if host.pause.active() {
+            Duration::from_millis(50)
+        } else {
+            super::tick_wait(game.frame(), origin.elapsed())
+        };
         self.poll(wait)?;
+        if self.host.pause.active() {
+            return Ok(None);
+        }
         if self.host.active.is_none() {
-            return Ok(Duration::ZERO);
+            return Ok(Some(Duration::ZERO));
         }
         let (origin, seats) = self.host.local.as_mut().unwrap();
         let elapsed = origin.elapsed();
         if super::tick_wait(game.frame(), elapsed).is_zero() {
             seats.poll_pads(elapsed.as_nanos() as u64)?;
         }
-        Ok(elapsed)
+        Ok(Some(elapsed))
     }
 
     pub fn finish(mut self) -> Result<(Value, super::local::Seats)> {

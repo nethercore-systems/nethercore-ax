@@ -281,9 +281,13 @@ impl<Id: Copy + Eq> Seats<Id> {
         self.focus(ns, false, snapshot)
     }
 
-    pub fn resume(&mut self, ns: u64, profile: &Profile) -> Result<bool> {
+    pub fn resume(&mut self, ns: u64, profile: Option<&Profile>) -> Result<bool> {
         self.modifiers = SHORTCUTS.map(|(_, vk)| down(vk));
-        self.resume_with(ns, profile, snapshot)
+        if let Some(profile) = profile {
+            return self.resume_with(ns, profile, snapshot);
+        }
+        self.focus(ns, true, snapshot)?;
+        Ok(false)
     }
 
     fn resume_with(
@@ -787,7 +791,7 @@ impl<Id: Copy + Eq> Seats<Id> {
         }
     }
 
-    // Unmodified F1/F3/F4 still belong to the game if a player bound them.
+    // Unmodified F1/F3/F4/F6 still belong to the game if a player bound them.
     // Modified keys already stay out of the raw action stream.
     pub fn system_shortcut(&self, code: KeyCode) -> bool {
         self.monitor_key(code, down)
@@ -906,12 +910,20 @@ impl<Id: Copy + Eq> Seats<Id> {
         } else {
             ""
         };
-        let controls = if self.menu {
-            format!("{} | F5: Reset | Esc: Launcher | ", self.menu_hint())
-        } else if self.live_frame.is_some() {
-            "F5: Reset | Esc: Launcher | ".to_owned()
+        let pause = if self.layout.keyboard(KeyCode::F6).is_some() {
+            "Ctrl+F6: Pause"
         } else {
-            String::new()
+            "F6: Pause"
+        };
+        let controls = if self.menu {
+            format!(
+                "{} | {pause} | F5: Reset | Esc: Launcher | ",
+                self.menu_hint()
+            )
+        } else if self.live_frame.is_some() {
+            format!("{pause} | F5: Reset | Esc: Launcher | ")
+        } else {
+            format!("{pause} | ")
         };
         let keyboard = self.players[0] + 1;
         let second = self.players.get(1).map_or(2, |&i| i as u8 + 1);

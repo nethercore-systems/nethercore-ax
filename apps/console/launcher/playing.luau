@@ -1,4 +1,4 @@
--- System owns this state while Game keeps running. Use the launcher editor
+-- Only a local pause stops Game. Use the launcher editor
 -- with the actual local seat order and no invitation or assignment actions.
 local s
 return function(event, p)
@@ -7,11 +7,23 @@ return function(event, p)
         return
     end
     local rows = {n=0}
-    widgets.row(rows, nil, '', 0, 0, 480, 270, 480, 270)
     local function line(id, text, top, x, w, group)
         widgets.row(rows, id, text, x or 12, top, w or 456, 20, 468, 270, nil, group)
         if id then rows[rows.n][6] = 0x182e45ff end
     end
+    local g = p.bindings
+    local function key(n)
+        return (if g['f'..n] then 'Ctrl+' else '')..'F'..n
+    end
+    if p.paused then
+        line('resume', 'Paused    '..key(6)..' or Esc to resume', 238, 92, 296)
+        if event == 'paint' then return nil, rows end
+        if event == 'pause' or event == 'Escape' or widgets.update(rows, s, event, p.x, p.y) == 'resume' then
+            return {binding='close'}
+        end
+        return
+    end
+    widgets.row(rows, nil, '', 0, 0, 480, 270, 480, 270)
     if s.guide then
         local request = controls(s, p.bindings, p.players, false, line, rows, event, p.x, p.y)
         if event == 'paint' then
@@ -85,10 +97,6 @@ return function(event, p)
         end
         return {binding='levels', levels=sound}
     end
-    local g = p.bindings
-    local function key(n)
-        return (if g['f'..n] then 'Ctrl+' else '')..'F'..n
-    end
     line(nil, 'Console    '..(if p.online then 'Online' else 'Local')..' match continues    Local input off', 4)
     line('controls', 'Controls    View or change player bindings', 29)
     local sound = p.sound
@@ -102,7 +110,13 @@ return function(event, p)
     local extra = if g.f1 or g.f3 or g.f4 then 'F8 Reconnect    ' else ''
     if g.transfer then extra ..= 'F2 Pass right mouse (now P'..g.mouse..')' end
     if extra ~= '' then line(nil, extra, 160 + shift) end
-    line('resume', 'Resume play', if sound and extra ~= '' then 206 else 195)
+    local y = if sound and extra ~= '' then 206 else 195
+    if p.online then
+        line('resume', 'Resume play', y)
+    else
+        line('pause', key(6)..' Pause game', y, 12, 222)
+        line('resume', 'Resume play', y, 246, 222)
+    end
     line(nil, p.warning or 'Up / Down   Enter Select   Esc Resume', 231)
     if event == 'paint' then
         rows[widgets.resolve(rows, s)][6] = 0x154283ff
@@ -116,6 +130,10 @@ return function(event, p)
     if id == 'sound' then
         s = {sound=true, focus='musicDown', group='music'}
         return
+    end
+    if not p.online and (id == 'pause' or event == 'pause') then
+        s = {focus='resume'}
+        return {binding='pause'}
     end
     if id == 'resume' then return {binding='close'} end
 end
