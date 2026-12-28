@@ -42,6 +42,7 @@ struct App {
     rom: Option<rom::Inspection>,
     entry: Option<Rc<String>>,
     play: Option<projects::Preview>,
+    worker: Option<projects::Worker>,
     tests: projects::Panel,
     handler: Function,
     vm: HostVm,
@@ -226,6 +227,7 @@ impl App {
         }
         Ok(Self {
             play: None,
+            worker: None,
             tests: Default::default(),
             destination: None,
             rom: None,

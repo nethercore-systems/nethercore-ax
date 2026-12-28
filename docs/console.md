@@ -77,7 +77,7 @@ Contributors: [verify a fresh installation](#check-the-distribution) without cop
 ## Export from Workshop on Windows
 
 1. Open DevKit from a private writable folder. Drop the project folder or `ax.toml` on the window. For an editable example, open **Examples**, choose **Local play** (Pickup), then **Duplicate**. Enter a new folder name. Tab and Shift+Tab move between actions; Enter activates one.
-2. In **Scene**, save changes first. For a Luau edit, save `main.luau` in your IDE and reopen **Source** to read it. Workshop keeps the saved snapshot on the host and shows a page at a time. **Check** runs the saved project for 14 ticks with neutral inputs. **Run saved** launches a separate Console. Stop it before exporting.
+2. In **Scene**, save changes first. For a Luau edit, save `main.luau` in your IDE and reopen **Source** to read it. Workshop keeps the saved snapshot on the host and shows a page at a time. **Check** runs the saved project for 14 ticks with neutral inputs. **Run saved** launches a separate Console. Both prepare the game in the background. Choose **Cancel** or press Escape during preparation. A large conversion can finish before cancellation takes effect. Once Console starts, use **Stop** before exporting.
 3. Choose **Export** in **Scene** or **Assets**. Wait for any asset refresh to finish or cancel it. Enter a file name such as `race.axrom` in DevKit’s working folder (the same name rules as Duplicate, including the extension in the 128 bytes). Press Enter. If the file exists, check the full name and choose **Replace**. Escape cancels before publication. A completed replacement cannot be undone.
 4. Check the byte count and compiler report. Only a successful export publishes a ROM. On failure, correct the reported source or choose another destination and retry. For a changed `ax.toml`, reopen the project first. No session or project files are bundled beside the ROM.
 5. Move only `race.axrom` to the player. Open it with Console and choose **Play locally** or customize **Advanced → Match settings**. For Pickup, export an untouched copy, then change `local reward = 1` to `local reward = 2` in the duplicate and export under a second name. Compare the winner’s points in both ROMs with the same session and controls.
@@ -445,7 +445,7 @@ Use a new output name on replay. For interactive play use the [Windows launcher]
 
 ## Run project tests
 
-In the editor, open a saved project and choose **Test**. Opening the panel prepares the saved inputs without running the game. Choose **Run suite**, or use **Previous case** / **Next case** and **Run case**. **Cancel** or Escape stops the run; closing DevKit also stops Console.
+In the editor, open a saved project and choose **Test**. Opening the panel prepares the saved inputs without running the game. Choose **Run suite**, or use **Previous case** / **Next case** and **Run case**. **Cancel** or Escape stops the run. Closing DevKit also stops Console. Before showing results, Workshop rechecks the saved sources, selected test plans and output files in the background. If a file changed, reload the tests and run them again.
 
 Workshop and `ax-devkit test` create a fresh `ax-test-*` folder in the working directory. For the same project, a verified pass or completed mismatch replaces the previous complete result, even for one scenario. A game fault, interruption or device error leaves that result intact. The latest incomplete attempt can remain alongside it until the next run reaches staging. Rename or move either folder before retesting to keep it.
 

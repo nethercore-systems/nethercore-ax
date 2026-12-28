@@ -54,6 +54,35 @@ pub(super) fn catalog(lua: &Lua) -> mlua::Result<Table> {
 // Field order matters: reap the process before deleting its working directory.
 pub(super) struct Preview(pub Console, pub Scratch);
 
+enum PreviewSource {
+    Example(&'static examples::Example),
+    Project(PathBuf, super::SourceLimits),
+}
+
+impl PreviewSource {
+    fn build(
+        self,
+        stage: Scratch,
+        window: bool,
+        cancel: Arc<AtomicBool>,
+    ) -> std::result::Result<Preview, Error> {
+        let dir = stage.0.join("run");
+        let job = match self {
+            Self::Example(example) => Job::example(example, &dir, super::INPUT_BYTES)?,
+            Self::Project(root, limit) => {
+                Job::project(&root, &dir, window, Some((limit, cancel.clone())))?
+            }
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Stage("Cancelled".into()));
+        }
+        let child = job
+            .publish()?
+            .ok_or_else(|| Error::Stage("Missing preview".into()))?;
+        Ok(Preview(child, stage))
+    }
+}
+
 fn outcome(path: &Path) -> Result<String> {
     let data: serde_json::Value = serde_json::from_reader(fs::File::open(path)?.take(64 << 10))?;
     Ok(match data["reason"].as_str() {
@@ -140,15 +169,19 @@ pub(super) struct Panel {
     snapshot: Option<Arc<suite::Tests>>,
     failure: Option<suite::Run>,
     pub(super) comparison: Option<suite::Comparison>,
-    worker: Option<Worker>,
 }
 
 enum Completed {
+    Preview(std::result::Result<Preview, Error>),
     Reload(std::result::Result<Arc<suite::Tests>, Error>),
-    Run(Box<suite::Run>, std::result::Result<(), Error>),
+    Run {
+        run: Box<suite::Run>,
+        result: std::result::Result<(), Error>,
+        checked: std::result::Result<(), Error>,
+    },
 }
 
-struct Worker {
+pub(super) struct Worker {
     cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<Completed>>,
     verify: Option<SyncSender<()>>,
@@ -156,6 +189,10 @@ struct Worker {
 }
 
 impl Worker {
+    pub(super) fn finished(&self) -> bool {
+        self.thread.as_ref().unwrap().is_finished()
+    }
+
     fn stop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.verify.take();
@@ -166,7 +203,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
             self.stop();
-            // The suite owns Console. Join only after its normal kill/reap path.
+            // Release any verification wait before joining. A pending preview owns its child.
             let _ = thread.join();
         }
     }
@@ -174,7 +211,7 @@ impl Drop for Worker {
 
 impl App {
     pub(super) fn busy(&self) -> bool {
-        self.play.is_some() || self.tests.worker.is_some()
+        self.play.is_some() || self.worker.is_some()
     }
 
     fn test_project(&self) -> std::result::Result<&Project, Error> {
@@ -228,7 +265,7 @@ impl App {
                 );
                 Completed::Reload(result)
             })?;
-            return self.start_test(op, cancel, thread, Some(verify));
+            return self.start_worker(op, cancel, thread, Some(verify));
         }
         let tests = self.tests.snapshot.clone().ok_or("Reload tests.")?;
         let replay = if op == "replay" {
@@ -251,6 +288,7 @@ impl App {
         }
         let cancel = run.cancel.clone();
         let base = base.to_owned();
+        let (verify, active) = sync_channel(0);
         let thread = std::thread::Builder::new().spawn(move || {
             let result = suite::execute(
                 &mut run,
@@ -262,28 +300,34 @@ impl App {
             );
             // The new run has finished using the previous failure's files.
             drop(replay);
-            // Keep verification and retirement on the cancellable worker.
-            let result = run.finish(&tests, result);
-            Completed::Run(Box::new(run), result)
+            // Verify once after the UI has polled since execution. Stop drops the
+            // sender, but even a partial run still needs its retention pass.
+            let _ = active.recv();
+            let checked = run.finish(&tests, result.is_ok());
+            Completed::Run {
+                run: Box::new(run),
+                result,
+                checked,
+            }
         })?;
-        self.start_test(op, cancel, thread, None)
+        self.start_worker(op, cancel, thread, Some(verify))
     }
 
-    fn start_test(
+    fn start_worker(
         &mut self,
         op: &str,
         cancel: Arc<AtomicBool>,
         thread: JoinHandle<Completed>,
         verify: Option<SyncSender<()>>,
     ) -> Result<()> {
-        self.tests.worker = Some(Worker {
+        self.worker = Some(Worker {
             cancel,
             thread: Some(thread),
             verify,
             focus: op.into(),
         });
         let state = &self.state;
-        state.set("preparing", op == "reload")?;
+        state.set("preparing", matches!(op, "reload" | "run" | "check"))?;
         state.set("running", true)?;
         state.set("focus", "stop")?;
         Ok(())
@@ -299,8 +343,8 @@ impl App {
         Ok(())
     }
 
-    fn finish_test(&mut self) -> Result<()> {
-        let mut worker = self.tests.worker.take().unwrap();
+    fn finish_worker(&mut self) -> Result<()> {
+        let mut worker = self.worker.take().unwrap();
         let state = &self.state;
         state.set("capture", Nil)?;
         state.set("running", false)?;
@@ -314,11 +358,19 @@ impl App {
                 &worker.focus
             },
         )?;
+        let preview = matches!(worker.focus.as_str(), "run" | "check");
         if worker.cancel.load(Ordering::Relaxed) {
-            return self.test_report("Cancelled");
+            return if preview {
+                self.finish("Cancelled")
+            } else {
+                self.test_report("Cancelled")
+            };
         }
-        let (mut run, result) = match worker.thread.take().unwrap().join() {
+        let (mut run, result, checked) = match worker.thread.take().unwrap().join() {
+            Err(_) if preview => return self.finish("Preview worker stopped. Try again."),
             Err(_) => return self.test_report("Test worker stopped. Reload tests."),
+            Ok(Completed::Preview(Ok(child))) => return self.show_preview(child),
+            Ok(Completed::Preview(Err(e))) => return self.finish(&e.to_string()),
             Ok(Completed::Reload(Err(e))) => return self.test_report(&e.to_string()),
             Ok(Completed::Reload(Ok(tests))) => {
                 if let Err(e) = self.test_project() {
@@ -334,11 +386,15 @@ impl App {
                 self.tests.snapshot = Some(tests);
                 return Ok(());
             }
-            Ok(Completed::Run(run, result)) => (*run, result),
+            Ok(Completed::Run {
+                run,
+                result,
+                checked,
+            }) => (*run, result, checked),
         };
         if let Err(e) = self
             .test_project()
-            .and_then(|_| run.verify_inputs(self.tests.snapshot.as_ref().unwrap()))
+            .and(checked)
             .and_then(|_| run.unchanged())
         {
             return self.test_report(&format!("Results discarded: {e}"));
@@ -387,12 +443,12 @@ impl App {
         Ok(())
     }
 
-    // Signal a redraw only on completion, independently of asset imports.
+    // Signal a redraw only on worker or child completion, independently of asset imports.
     pub(super) fn poll(&mut self) -> Result<bool> {
-        if let Some(worker) = &self.tests.worker {
-            let finished = worker.thread.as_ref().unwrap().is_finished();
+        if let Some(worker) = &self.worker {
+            let finished = worker.finished();
             if finished {
-                self.finish_test()?;
+                self.finish_worker()?;
             } else if let Some(verify) = &worker.verify {
                 let _ = verify.try_send(());
             }
@@ -409,6 +465,13 @@ impl App {
         };
         self.finish(&result.unwrap_or_else(|e| e.to_string()))?;
         Ok(true)
+    }
+
+    fn show_preview(&mut self, preview: Preview) -> Result<()> {
+        self.play = Some(preview);
+        self.state.set("running", true)?;
+        self.state.set("focus", "stop")?;
+        Ok(())
     }
 
     fn finish(&mut self, message: &str) -> Result<()> {
@@ -442,34 +505,36 @@ impl App {
                 }
             }
             "leaveTests" => self.tests = Panel::default(),
-            "stop" if self.tests.worker.is_some() => {
-                self.tests.worker.as_mut().unwrap().stop();
+            "stop" if self.worker.is_some() => {
+                self.worker.as_mut().unwrap().stop();
                 self.state.set("stopping", true)?;
             }
             "stop" => self.finish("Stopped")?,
-            "run" | "check" | "console" => {
+            "run" | "check" => {
+                self.finish("")?;
+                let source = if selected.is_some() {
+                    PreviewSource::Example(example.ok_or("Select an example")?)
+                } else {
+                    let (root, limit) = project?.preview_sources().map_err(|e| e.detail)?;
+                    PreviewSource::Project(root, limit)
+                };
+                let window = op == "run";
+                let cancel = Arc::new(AtomicBool::new(false));
+                let stop = cancel.clone();
+                let thread = std::thread::Builder::new().spawn(move || {
+                    let result = Scratch::new()
+                        .map_err(|e| Error::Stage(e.to_string()))
+                        .and_then(|stage| source.build(stage, window, stop));
+                    Completed::Preview(result)
+                })?;
+                self.start_worker(&op, cancel, thread, None)?;
+            }
+            "console" => {
                 self.finish("")?;
                 let stage = Scratch::new()?;
-                let dir = stage.0.join("run");
-                let child = if op == "console" {
-                    let rom = self.rom.as_ref().ok_or("Drop a ROM first")?;
-                    crate::devkit::open_inspected(&stage.0, &rom.path, &rom.hash)?
-                } else {
-                    let job = if selected.is_some() {
-                        Job::example(
-                            example.ok_or("Select an example")?,
-                            &dir,
-                            super::INPUT_BYTES,
-                        )?
-                    } else {
-                        let (root, limit) = project?.preview_sources().map_err(|e| e.detail)?;
-                        Job::project(&root, &dir, op == "run", Some(limit))?
-                    };
-                    job.publish()?.ok_or("Missing preview")?
-                };
-                self.play = Some(Preview(child, stage));
-                self.state.set("running", true)?;
-                self.state.set("focus", "stop")?;
+                let rom = self.rom.as_ref().ok_or("Drop a ROM first")?;
+                let child = crate::devkit::open_inspected(&stage.0, &rom.path, &rom.hash)?;
+                self.show_preview(Preview(child, stage))?;
             }
             "copy" => {
                 if self.state.get::<bool>("dirty")? {

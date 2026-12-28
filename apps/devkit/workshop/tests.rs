@@ -1217,8 +1217,12 @@ fn painted_text(app: &App, size: [u32; 2], left: i32, top: i32, expected: &str) 
 }
 
 fn painted_error(app: &mut App, root: &Path, left: i32, expected: &str) -> Result<()> {
-    let message = app.serve(root).unwrap_err().to_string();
-    assert!(app.play.is_none() && !message.contains("ax-preview-"));
+    let message = match app.serve(root) {
+        Err(e) => e.to_string(),
+        Ok(None) if app.worker.is_some() => wait_for_console(app, 5)?,
+        Ok(_) => panic!("expected refusal"),
+    };
+    assert!(!app.busy() && !message.contains("ax-preview-"));
     app.state.set("message", message.as_str())?;
     for size in [[560, 540], SIZE] {
         painted_text(app, size, left, size[1] as i32 - 24, expected)?;
@@ -1480,7 +1484,12 @@ fn project_input_status() -> Result<()> {
         app.entry.as_deref().unwrap(),
         &fs::read_to_string(dir.join("main.luau"))?
     );
-    crate::devkit::Job::project(&dir, &root.join("retry"), false, Some(INPUT_BYTES.into()))?;
+    crate::devkit::Job::project(
+        &dir,
+        &root.join("retry"),
+        false,
+        Some((INPUT_BYTES.into(), Default::default())),
+    )?;
     Ok(())
 }
 
@@ -1563,14 +1572,11 @@ fn examples_to_source() -> Result<()> {
         original.replace("local reward = 1", "local reward = )"),
     )?;
     fresh.click("run")?;
-    assert!(
-        fresh
-            .serve(root)
-            .unwrap_err()
-            .to_string()
-            .contains("main.luau:2:")
-    );
-    assert!(fresh.play.is_none());
+    fresh.serve(root)?;
+    assert!(fresh.worker.is_some() && fresh.play.is_none());
+    assert!(wait_for_console(&mut fresh, 10)?.contains("main.luau:2:"));
+    assert!(fresh.labels(SIZE)?.contains("main.luau:2:"));
+    assert!(!fresh.busy());
     Ok(())
 }
 
@@ -1785,7 +1791,7 @@ fn preview_input_limits() -> Result<()> {
     project.reload().map_err(|e| e.detail)?;
     let (path, grant) = project.preview_sources().map_err(|e| e.detail)?;
     let preview = root.join("preview");
-    let checked = Job::project(&path, &preview, false, Some(grant))?;
+    let checked = Job::project(&path, &preview, false, Some((grant, Default::default())))?;
     let exported = Job::export(&path, &root.join("saved.axrom"))?;
     assert_eq!(checked.candidate.bytes(), exported.candidate.bytes());
 
@@ -1809,10 +1815,15 @@ fn preview_input_limits() -> Result<()> {
         };
         fs::write(dir.join("main.luau"), format!("{imports}return {{}}"))?;
         fs::write(dir.join(file), vec![b' '; limit + 1])?;
-        let error = Job::project(&dir, &stage, false, Some(limit.into()))
-            .err()
-            .unwrap()
-            .to_string();
+        let error = Job::project(
+            &dir,
+            &stage,
+            false,
+            Some((limit.into(), Default::default())),
+        )
+        .err()
+        .unwrap()
+        .to_string();
         assert!(
             error.contains(file) && error.contains("allowance") && !error.contains("ax-preview-"),
             "{file}: {error}"
@@ -1826,7 +1837,7 @@ fn checked_pickup(root: &Path) -> Result<(App, Vec<u8>)> {
     let mut app = edited_pickup(root)?;
     app.click("check")?;
     app.serve(root)?;
-    let preview = fs::read(app.play.as_ref().unwrap().1.0.join("run/game.axrom"))?;
+    let preview = fs::read(wait_for_preview(&mut app)?.join("run/game.axrom"))?;
     assert_eq!(wait_for_console(&mut app, 30)?, "Run complete");
     Ok((app, preview))
 }
@@ -2178,12 +2189,34 @@ fn paired_export() -> Result<()> {
     Ok(())
 }
 
+fn wait_for_preview(app: &mut App) -> Result<std::path::PathBuf> {
+    let start = Instant::now();
+    assert!(app.worker.is_some() && app.play.is_none());
+    assert!(app.point("restart").is_err());
+    while app.worker.is_some() {
+        assert!(start.elapsed().as_secs() < 30, "preview timed out");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(app.poll()?, app.worker.is_none(), "redraw once at handoff");
+    }
+    let Some(projects::Preview(_, folder)) = &app.play else {
+        return Err(app.state.get::<String>("message")?.into());
+    };
+    assert!(app.point("restart").is_ok());
+    Ok(folder.0.clone())
+}
+
 fn wait_for_console(app: &mut App, seconds: u64) -> Result<String> {
     let start = Instant::now();
     while app.busy() {
         assert!(start.elapsed().as_secs() < seconds, "Console timed out");
         std::thread::sleep(std::time::Duration::from_millis(10));
-        assert_eq!(app.poll()?, !app.busy(), "redraw on completion");
+        let preparing = app.worker.is_some();
+        let redraw = app.poll()?;
+        assert_eq!(
+            redraw,
+            !app.busy() || preparing && app.play.is_some(),
+            "redraw on handoff or completion"
+        );
     }
     assert!(!app.poll()?, "no idle redraw");
     Ok(app.state.get("message")?)
@@ -2623,8 +2656,15 @@ fn paired_preview() -> Result<()> {
     app.click("example:queries")?;
     app.click("run")?;
     app.serve(root)?;
-    let stage = |a: &App| a.play.as_ref().unwrap().1.0.clone();
-    let first = stage(&app);
+    assert!(app.labels(SIZE)?.contains("Preparing game"));
+    app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    app.serve(root)?;
+    assert!(app.labels(SIZE)?.contains("Cancelling"));
+    assert_eq!(wait_for_console(&mut app, 30)?, "Cancelled");
+    app.check("s.dirty and s.focus=='run' and not s.running")?;
+    app.click("run")?;
+    app.serve(root)?;
+    let first = wait_for_preview(&mut app)?;
     assert_eq!(
         fs::read(first.join("run/game.axrom"))?,
         fs::read(root.join("cli/game.axrom"))?
@@ -2637,7 +2677,7 @@ fn paired_preview() -> Result<()> {
     app.click("restart")?;
     app.serve(root)?;
     assert!(!first.exists());
-    let second = stage(&app);
+    let second = wait_for_preview(&mut app)?;
     app.click("stop")?;
     app.serve(root)?;
     assert!(!second.exists());
@@ -2647,6 +2687,7 @@ fn paired_preview() -> Result<()> {
     // An incomplete handoff must not be reported as a missing installation.
     app.dispatch("Enter", "", [0.; 2], SIZE)?;
     app.serve(root)?;
+    wait_for_preview(&mut app)?;
     let receipt = app.play.as_mut().unwrap().0.wait()?;
     fs::remove_file(receipt)?;
     let missing = finish(&mut app)?;
@@ -2679,6 +2720,14 @@ fn paired_preview() -> Result<()> {
         assert_eq!(finish(&mut app)?, expected, "{outcome}");
         app.check("s.dirty and r.training.properties.target==25")?;
     }
+    // Closing the project during preparation cancels and joins the worker.
+    let mut closing = App::start(Some(&root.join("edit")))?;
+    closing.click("source")?;
+    closing.serve(root)?;
+    closing.click("check")?;
+    closing.serve(root)?;
+    assert!(closing.busy() && closing.play.is_none());
+    drop(closing);
     let manifest = root.join("edit/ax.toml");
     let saved = fs::read(&manifest)?;
     let mut padded = saved.clone();
@@ -2690,14 +2739,12 @@ fn paired_preview() -> Result<()> {
     assert_eq!(finish(&mut app)?, "Scores: 9 / 0");
     app.click("check")?;
     app.serve(root)?;
-    let previous = stage(&app);
+    let previous = wait_for_preview(&mut app)?;
     padded.push(b'x');
     fs::write(&manifest, padded)?;
     app.click("restart")?;
-    assert_eq!(
-        app.serve(root).unwrap_err().to_string(),
-        "ax.toml: input exceeds host allowance"
-    );
+    app.serve(root)?;
+    assert_eq!(finish(&mut app)?, "ax.toml: input exceeds host allowance");
     assert!(app.play.is_none() && !previous.exists());
     app.check("not s.running and s.dirty and r.training.properties.target==25")?;
     assert!(kit(&["check", "edit", "larger"])?.status.success());
@@ -2710,8 +2757,9 @@ fn paired_preview() -> Result<()> {
     fs::remove_file(&session)?;
     app.click("check")?;
     app.serve(root)?;
-    let selected: serde_json::Value =
-        serde_json::from_slice(&fs::read(stage(&app).join("run/session.json"))?)?;
+    let selected: serde_json::Value = serde_json::from_slice(&fs::read(
+        wait_for_preview(&mut app)?.join("run/session.json"),
+    )?)?;
     assert_eq!(selected["teams"], serde_json::json!([null, null]));
     assert_eq!(finish(&mut app)?, "Scores: 9 / 0");
     assert!(!session.exists() && app.play.is_none());
@@ -2719,7 +2767,7 @@ fn paired_preview() -> Result<()> {
     fs::write(&session, valid.replace("pickup-duel", "other"))?;
     app.click("check")?;
     app.serve(root)?;
-    let dir = stage(&app).join("run");
+    let dir = wait_for_preview(&mut app)?.join("run");
     let status = Command::new(bin("console"))
         .current_dir(&dir)
         .args([
@@ -2748,15 +2796,11 @@ fn paired_preview() -> Result<()> {
     app.check("s.dirty and r.training.properties.target==25")?;
     app.click("check")?;
     app.serve(root)?;
-    let old = stage(&app);
+    let old = wait_for_preview(&mut app)?;
     fs::write(&entry, "-- external edit\nlocal reward = )")?;
     app.click("restart")?;
-    assert!(
-        app.serve(root)
-            .unwrap_err()
-            .to_string()
-            .contains("main.luau:2:")
-    );
+    app.serve(root)?;
+    assert!(finish(&mut app)?.contains("main.luau:2:"));
     assert!(!old.exists() && app.play.is_none());
     app.check("not s.running and s.dirty and r.training.properties.target==25")?;
     fs::write(
@@ -2771,8 +2815,16 @@ fn paired_preview() -> Result<()> {
     app.highlighted("check", SIZE)?;
     app.click("check")?;
     app.serve(root)?;
+    // Even if the child is already waiting for collection, Cancel must win.
+    let begin = Instant::now();
+    while !app.worker.as_ref().unwrap().finished() {
+        assert!(begin.elapsed().as_secs() < 30);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     app.click("stop")?;
     app.serve(root)?;
+    assert_eq!(finish(&mut app)?, "Cancelled");
+    assert!(app.play.is_none());
     app.highlighted("check", SIZE)?;
     app.click("back")?;
     app.click("test")?;
@@ -2801,17 +2853,22 @@ fn paired_preview() -> Result<()> {
         finish(a)?;
         Ok(a.state.get("report")?)
     };
-    // Wait for Console's published receipt, but leave collection to the next poll.
+    // Leave the result uncollected until a fresh poll authorizes verification.
+    let before_poll = |a: &mut App, op: &str, receipt: &str| -> Result<projects::Scratch> {
+        let stage = projects::Scratch::new()?;
+        a.click(op)?;
+        a.serve(&stage.0)?;
+        let start = Instant::now();
+        while !fs::read_dir(&stage.0)?.any(|d| d.unwrap().path().join(receipt).is_file()) {
+            assert!(start.elapsed().as_secs() < 30, "missing {receipt}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!a.worker.as_ref().unwrap().finished());
+        Ok(stage)
+    };
     let change_before_poll =
         |a: &mut App, op: &str, receipt: &str, path: &Path, action: &str| -> Result<()> {
-            let stage = projects::Scratch::new()?;
-            a.click(op)?;
-            a.serve(&stage.0)?;
-            let start = Instant::now();
-            while !fs::read_dir(&stage.0)?.any(|d| d.unwrap().path().join(receipt).is_file()) {
-                assert!(start.elapsed().as_secs() < 30, "missing {receipt}");
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            let _stage = before_poll(a, op, receipt)?;
             let original = fs::read_to_string(path)?;
             fs::write(path, format!("{original} "))?;
             assert_eq!(report(a)?, format!("Results discarded: {action}"));
@@ -2821,6 +2878,10 @@ fn paired_preview() -> Result<()> {
         };
     let reopen = "ax.toml changed. Reopen the project.";
     let sensor = root.join("cli");
+    let mut closing = play_tests(&sensor, "lanes")?;
+    let stage = before_poll(&mut closing, "case", "case-0/report.json")?;
+    drop(closing); // Joins and releases the verification wait without a poll.
+    drop(stage);
     let mut q = play_tests(&sensor, "lanes")?;
     change_before_poll(
         &mut q,

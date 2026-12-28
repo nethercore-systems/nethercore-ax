@@ -14,6 +14,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, atomic::AtomicBool},
 };
 
 pub(crate) use launch::INPUT_BYTES;
@@ -260,11 +261,12 @@ impl<'a> Job<'a> {
         project: &Path,
         dir: &'a Path,
         window: bool,
-        workshop: Option<SourceLimits>,
+        workshop: Option<(SourceLimits, Arc<AtomicBool>)>,
     ) -> Result<Self, Error> {
         // Workshop previews and exports use the same source grants.
-        let (candidate, limit) = if let Some(grant) = workshop {
-            let (candidate, _) = Inputs::compile(project, grant).map_err(Error::Build)?;
+        let (candidate, limit) = if let Some((grant, cancel)) = workshop {
+            let (candidate, _) =
+                Inputs::compile_with_cancel(project, grant, Some(cancel)).map_err(Error::Build)?;
             (candidate, grant.input_bytes)
         } else {
             (build(project).map_err(Error::Build)?, usize::MAX)

@@ -64,6 +64,9 @@ return function(ui,s,examples,refreshAssets)
                     end
                 end
             end
+        elseif s.running and s.preparing then
+            row('stop','Cancel',8,8,80,32)
+            row(false,s.stopping and 'Cancelling...' or 'Preparing game...',96,8,width-104,32)
         elseif s.running then
             row('stop','Stop',8,8,76,32)
             row('restart','Restart',88,8,84,32)

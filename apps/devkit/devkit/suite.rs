@@ -644,7 +644,10 @@ pub fn run(
         ..Default::default()
     };
     let result = execute(&mut run, &tests, selected, Path::new(""), None, out);
-    run.finish(&tests, result)?;
+    if !run.dir.as_os_str().is_empty() {
+        run.finish(&tests, result.is_ok())?;
+    }
+    result?;
     // Do not print a pass before the project and all staged outputs are verified.
     for (index, name) in tests.names().enumerate() {
         if selected.is_none_or(|s| s == name) {
@@ -702,9 +705,10 @@ impl Run {
         Ok(())
     }
 
-    pub fn finish(&mut self, tests: &Tests, result: Result<(), Error>) -> Result<(), Error> {
+    // Keep the input verdict distinct from a game failure that can be replayed.
+    pub fn finish(&mut self, tests: &Tests, passed: bool) -> Result<(), Error> {
         if self.dir.as_os_str().is_empty() {
-            return result;
+            return self.verify_inputs(tests);
         }
         let start = std::time::SystemTime::now();
         let checked = self.verify().and_then(|()| self.verify_inputs(tests));
@@ -713,11 +717,11 @@ impl Run {
         } else {
             self.failed = None;
         }
-        let complete = checked.is_ok() && (result.is_ok() || self.failed.is_some());
+        let complete = checked.is_ok() && (passed || self.failed.is_some());
         if let Err(e) = self.retain(&tests.root, complete) {
             self.warn(e);
         }
-        checked.and(result)
+        checked
     }
 
     fn warn(&mut self, e: io::Error) {
