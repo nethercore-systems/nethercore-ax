@@ -55,8 +55,9 @@ fn invoke(args: &[OsString]) -> Result<Receipt, Diagnostic> {
     let memory = import_memory()
         .filter(|&n| n > 0)
         .ok_or("Cannot measure available memory.")?;
-    let _worker = ax_core::game::limit_worker(IMPORT_TIMEOUT.as_secs(), memory)
-        .ok_or("Cannot bound the authoring process. Check host resources and retry.")?;
+    let Some(_worker) = ax_core::game::limit_worker(IMPORT_TIMEOUT.as_secs(), memory) else {
+        return Err("Cannot bound the authoring process. Check host resources and retry.".into());
+    };
     Command {
         file: file.to_str().ok_or("Use a UTF-8 tool name.")?,
         memory,
