@@ -27,6 +27,7 @@ pub mod document;
 mod gltf;
 pub(super) mod materials;
 pub use materials::bake;
+pub(crate) use materials::transport::check_recipes;
 mod memory;
 pub use memory::import_memory;
 use memory::workspace;
@@ -1033,6 +1034,17 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
 // The explicit Editor command can check its complete candidate before saving.
 // All code, asset and ROM checks are the same as for a saved project.
 fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<Build, String> {
+    build_selected(project, limits, config, &BTreeMap::new())
+}
+
+// No project admission evidence is implicit. The normal exporter can
+// supply recipes here once it verifies qualification for the current build.
+fn build_selected(
+    project: &Path,
+    limits: SourceLimits,
+    config: &str,
+    evidence: &BTreeMap<String, materials::transport::Evidence>,
+) -> Result<Build, String> {
     let limit = limits.input_bytes;
     let Declarations {
         preview,
@@ -1083,6 +1095,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
     let atlas_bytes = pack_atlases(project, &atlases, artwork, Some((&mut sheets, &mut costs)))
         .map_err(|e| e.detail)?;
 
+    let generated = materials.verified(project, config, limits, evidence)?;
     let baked = materials
         .baked(project, config, limits)
         .map_err(|e| e.detail)?;
@@ -1120,7 +1133,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
         meshes.push(report);
     }
 
-    let finishes = materials.pack(products, primitives.len(), &mut images)?;
+    let finishes = materials.pack(products, &generated, primitives.len(), &mut images)?;
     let mut material_index = 0;
     let mut material_upload = images.costs.bytes;
     if !finishes.is_empty() {
@@ -1138,7 +1151,8 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
             super::reader::MaterialPlan::read(&finishes, &scene, &directory, &ids, &budgets, 0)
                 .map_err(|e| format!("ax.toml [materials]: {e}"))?;
         material_index = plan.index_bytes();
-        material_upload += plan.uniform_bytes(&finishes, |part| uniforms[part]);
+        material_upload +=
+            plan.uniform_bytes(&finishes, |part| uniforms[part]) + plan.generated_upload;
     }
     let mut bytes = codec::MAGIC.to_vec();
     let shader_data =

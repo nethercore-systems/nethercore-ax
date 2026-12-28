@@ -21,6 +21,7 @@ const MARKER: &str = "AX_COMPILER_CHILD";
 const PLAY: &str = "1";
 const EXPORT: &str = "export";
 const GENERATOR: &str = "generator";
+const RECIPES: &str = "recipes";
 const SYNTAX: i32 = 73;
 const STOPPED: i32 = 5;
 pub(crate) const DIAGNOSTIC_CHARS: usize = 200;
@@ -133,26 +134,42 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
     let Some(_limits) = limit_worker(Game::COMPILER_SECONDS, Game::COMPILER_BYTES) else {
         process::exit(STOPPED);
     };
-    let mut source = String::new();
+    let mut source = Vec::new();
     if io::stdin()
         .take(Game::COMPILER_INPUT as u64 + 1)
-        .read_to_string(&mut source)
+        .read_to_end(&mut source)
         .is_err()
         || source.len() > Game::COMPILER_INPUT
     {
         process::exit(STOPPED);
     }
     let mode = env::var_os(MARKER).unwrap();
-    let Chunks {
-        wrapper,
-        guest,
-        reads,
-    } = match chunks(&source, probe, mode == GENERATOR) {
-        Ok(chunks) => chunks,
+    let result = if mode == RECIPES {
+        // One bounded child for the entire set, including import parsing.
+        // Never load or run a project chunk while inspecting a cartridge.
+        let Ok(grants) = super::source::Grants::texture() else {
+            process::exit(STOPPED);
+        };
+        crate::cartridge::export::check_recipes(&source, |s| {
+            match chunks(s, probe, true, Some(&grants)) {
+                Ok(c) => Ok(c.guest.len()),
+                Err(Fault::Invalid(why)) => Err(why),
+                Err(_) => process::exit(STOPPED),
+            }
+        })
+        .map_err(|why| diagnostic(&why))
+    } else {
+        let Ok(text) = str::from_utf8(&source) else {
+            process::exit(STOPPED);
+        };
+        chunks(text, probe, mode == GENERATOR, None).map(frame)
+    };
+    let mut reply = match result {
+        Ok(reply) => reply,
         Err(Fault::Invalid(message)) => {
             // A diagnostic is never a successful reply. Only the authoring
             // host exposes it, with the corresponding local source location.
-            if (mode == EXPORT || mode == GENERATOR)
+            if (mode == EXPORT || mode == GENERATOR || mode == RECIPES)
                 && io::stderr().write_all(message.as_bytes()).is_err()
             {
                 process::exit(STOPPED);
@@ -162,6 +179,23 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
         Err(_) => process::exit(STOPPED),
     };
     // Only this child writes the private reply pipe. stdout belongs to libtest.
+    if reply.len() + 32 > Game::COMPILER_REPLY {
+        process::exit(STOPPED);
+    }
+    reply.extend(Sha256::digest(&reply));
+    if io::stderr().write_all(&reply).is_err() {
+        process::exit(STOPPED);
+    }
+    process::exit(0);
+}
+
+fn frame(
+    Chunks {
+        wrapper,
+        guest,
+        reads,
+    }: Chunks,
+) -> Vec<u8> {
     // Frame both chunks together; never interpret diagnostics as bytecode.
     let mut size = wrapper.len() as u32;
     if !reads.is_empty() {
@@ -174,11 +208,7 @@ fn bootstrap(args: &'static [&'static str], probe: fn(&str, &mlua::chunk::Compil
     }
     reply.extend(wrapper);
     reply.extend(guest);
-    reply.extend(Sha256::digest(&reply));
-    if io::stderr().write_all(&reply).is_err() {
-        process::exit(STOPPED);
-    }
-    process::exit(0);
+    reply
 }
 
 pub(super) struct Chunks {
@@ -187,10 +217,21 @@ pub(super) struct Chunks {
     pub reads: Vec<u8>,
 }
 
+fn diagnostic(message: &str) -> Fault {
+    Fault::Invalid(
+        message
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(DIAGNOSTIC_CHARS)
+            .collect(),
+    )
+}
+
 fn chunks(
     source: &str,
     probe: fn(&str, &mlua::chunk::Compiler),
     generator: bool,
+    grants: Option<&super::source::Grants>,
 ) -> Result<Chunks, Fault> {
     let compiler = compiler();
     let mut reads = if generator {
@@ -201,8 +242,14 @@ fn chunks(
     probe(source, &compiler);
     use super::source::Rejection;
     let mut lengths = super::source::Lengths::default();
-    let status =
-        super::source::parse_with_reads(source, &mut [], &mut reads, generator, Some(&mut lengths));
+    let status = super::source::parse_with_reads(
+        source,
+        &mut [],
+        &mut reads,
+        generator,
+        Some(&mut lengths),
+        grants,
+    );
     match &status {
         Err(Rejection::Stopped) => return Err(Fault::Compiler),
         Err(e @ Rejection::Policy(..)) => return Err(Fault::Invalid(e.to_string())),
@@ -232,13 +279,7 @@ fn chunks(
     let guest = compiler
         .compile(adjusted.as_bytes())
         .map_err(|error| match error {
-            mlua::Error::SyntaxError { message, .. } => Fault::Invalid(
-                message
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(DIAGNOSTIC_CHARS)
-                    .collect(),
-            ),
+            mlua::Error::SyntaxError { message, .. } => diagnostic(&message),
             _ => Fault::Compiler,
         })?;
     let (_, used) = status.map_err(|error| Fault::Invalid(error.to_string()))?;
@@ -266,7 +307,7 @@ pub(crate) fn validate_entry(source: &str) -> Result<usize, String> {
     let result = if WORKER_ARGS.get().is_some() {
         worker(source, EXPORT, None)
     } else {
-        chunks(source, |_, _| {}, false)
+        chunks(source, |_, _| {}, false, None)
     };
     match result {
         Ok(chunks) => Ok(chunks.guest.len()),
@@ -288,7 +329,11 @@ pub(crate) fn compile_generator(
     worker(source, GENERATOR, Some(cancel)).map(|result| (result.wrapper, result.guest))
 }
 
-fn worker(source: &str, mode: &str, cancel: Option<&AtomicBool>) -> Result<Chunks, Fault> {
+pub(crate) fn inspect_recipes(data: &[u8]) -> Result<Vec<u8>, Fault> {
+    exchange(data, RECIPES, None)
+}
+
+fn exchange(source: &[u8], mode: &str, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, Fault> {
     let args = WORKER_ARGS
         .get()
         .ok_or("call game::init_compiler first in main")?;
@@ -323,7 +368,7 @@ fn worker(source: &str, mode: &str, cancel: Option<&AtomicBool>) -> Result<Chunk
             } else {
                 Vec::new()
             };
-            let sent = input.write_all(source.as_bytes());
+            let sent = input.write_all(source);
             drop(input);
             let read = output
                 .take(Game::COMPILER_REPLY as u64 + 1)
@@ -366,7 +411,18 @@ fn worker(source: &str, mode: &str, cancel: Option<&AtomicBool>) -> Result<Chunk
         }
     })?;
     let (data, digest) = reply.split_at(reply.len().saturating_sub(32));
-    if data.len() < 6 || Sha256::digest(data)[..] != *digest {
+    if Sha256::digest(data)[..] != *digest {
+        return Err(Fault::Compiler);
+    }
+    let len = data.len();
+    let mut reply = reply;
+    reply.truncate(len);
+    Ok(reply)
+}
+
+fn worker(source: &str, mode: &str, cancel: Option<&AtomicBool>) -> Result<Chunks, Fault> {
+    let data = exchange(source.as_bytes(), mode, cancel)?;
+    if data.len() < 6 {
         return Err(Fault::Compiler);
     }
     let size = u32::from_le_bytes(data[..4].try_into().unwrap());

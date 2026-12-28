@@ -362,7 +362,7 @@ fn terminal_stops_win_over_an_inner_catch() {
             HostVm::guarded(LIMITS.heap, meter, LIMITS.watchdog, Some(cancel.clone())).unwrap();
         let err = vm
             .run(|lua| {
-                let env = test_environment(lua)?;
+                let env = texture_environment(lua)?;
                 let f: Function = lua
                     .load("return function() buffer.create(65536) end")
                     .set_environment(env)

@@ -3,15 +3,36 @@ use super::{Budgets, CartridgeSlot, Pool, Read, Rom, RomError, opus, tracker};
 use crate::game::{Game, View};
 use serde_json::{Value, json};
 
+fn recipes_error(at: usize) -> RomError {
+    RomError(
+        at,
+        "texture compiler stopped".into(),
+        "check host resources",
+        super::Cause::Host,
+    )
+}
+
+pub(super) fn recipes(bytes: &[u8], at: usize) -> Result<Value, RomError> {
+    let report = crate::game::inspect_recipes(bytes).map_err(|e| match e {
+        crate::game::Fault::Invalid(why) => {
+            RomError(at, why.into(), "re-export", super::Cause::Rom)
+        }
+        _ => recipes_error(at),
+    })?;
+    crate::cartridge::export::materials::transport::inspection(&report)
+        .ok_or_else(|| recipes_error(at))
+}
+
 /// Inspect one complete stream in a fresh admission domain. No session or Game.
-/// Lend the initial logical asset before releasing reservations. The report covers all entries.
+/// Lend the first asset only if its preview is available. Always report all entries.
 pub fn inspect_mesh(
     input: impl Read,
     visit: impl FnOnce(&crate::cartridge::MeshAsset<'_>),
 ) -> Result<Value, RomError> {
     let budgets = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&budgets);
-    slot.read_rom(input, None)?;
+    let mut recipes = Value::Null;
+    slot.read_input(input, None, Some(&mut recipes))?;
     let rom = slot.installed().unwrap();
     let actions = rom.actions()?;
     let mut modes = json!({});
@@ -148,7 +169,12 @@ pub fn inspect_mesh(
             }
         });
     }
-    let compatibility = if actions.is_some() {
+    // #416 will provide complete materials. Do not preview the original
+    // imported paint in place of a declared generated finish.
+    let declarations_only = !recipes.is_null();
+    let compatibility = if declarations_only {
+        "Bake generated materials to preview or play (inspection only)"
+    } else if actions.is_some() {
         "reader supported; Console not tested"
     } else {
         "inspection only; Console requires an action schema"
@@ -191,13 +217,19 @@ pub fn inspect_mesh(
     if let Some(m) = &rom.materials {
         let bytes = &m.data.bytes;
         let mut outputs = json!({});
-        for (id, maps, images) in m.plan.outputs(bytes) {
-            outputs[id] = json!({
-                "slots": maps.slots().map(|s| s.name()).collect::<Vec<_>>(),
-                "size": images.size, "rgba8_bytes": images.pixels.len(),
-                "layer_sources": (0..images.layers as usize).map(|i|
-                    images.source(i).map(|(p,layer)| [p+1,layer+1])).collect::<Vec<_>>()
-            });
+        for (id, maps, layers) in m.plan.outputs(bytes) {
+            use super::bindings::Layers;
+            let slots = maps.slots().map(|s| s.name()).collect::<Vec<_>>();
+            outputs[id] = match layers {
+                Layers::Images(images) => json!({
+                    "slots": slots, "size": images.size, "rgba8_bytes": images.pixels.len(),
+                    "layer_sources": (0..images.layers as usize).map(|i|
+                        images.source(i).map(|(p,layer)| [p+1,layer+1])).collect::<Vec<_>>()
+                }),
+                Layers::Recipe { job, size } => json!({
+                    "slots":slots, "size":size, "rgba8_bytes":0, "recipe":job+1
+                }),
+            };
         }
         let views = rom
             .draw_meshes()
@@ -211,6 +243,9 @@ pub fn inspect_mesh(
             .collect::<Vec<_>>();
         report["material_block"] = json!({"stored":m.stored, "decoded":bytes.len(),
             "prepared":m.plan.index_bytes(), "compression":"zstd", "outputs":outputs, "views":views});
+        if declarations_only {
+            report["material_block"]["generation"] = recipes;
+        }
     }
     if let Some(index) = &rom.animations {
         report["animation_index_bytes"] = json!(index.bytes());
@@ -275,7 +310,7 @@ pub fn inspect_mesh(
         report["samples"] = json!({"stored":rom.sample_stored,"compression":"zstd","codec":"QOA","decoded_pcm":rom.audio.bank.pcm_bytes(),
             "resident":rom.audio.bank.pcm_bytes()+super::samples::directory_bytes(rom.samples().len()),"assets":assets});
     }
-    if let Some(first) = rom.assets().next() {
+    if !declarations_only && let Some(first) = rom.assets().next() {
         visit(&first);
     }
     Ok(report)

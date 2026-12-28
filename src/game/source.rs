@@ -18,7 +18,57 @@ unsafe extern "C" {
         texture: bool,
         record: Option<unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32) -> bool>,
         output: *mut c_void,
+        granted: Option<
+            unsafe extern "C" fn(*const c_void, *const c_char, *const c_char, usize) -> bool,
+        >,
+        grants: *const c_void,
     ) -> i32;
+}
+
+// Take the profile from the real installer once in the isolated worker.
+// Only the fully linked entry has lexical bindings for the imported names.
+#[derive(Default)]
+pub(super) struct Grants(std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>);
+
+impl Grants {
+    pub(super) fn texture() -> mlua::Result<Self> {
+        let lua = mlua::Lua::new_with(mlua::StdLib::MATH, Default::default())?;
+        let env = crate::cartridge::generation::texture_environment(&lua)?;
+        let mut grants = Self::default();
+        env.for_each::<String, mlua::Value>(|key, value| {
+            let names = grants.0.entry(key.into_bytes()).or_default();
+            if let mlua::Value::Table(t) = value {
+                t.for_each::<String, mlua::Value>(|name, _| {
+                    names.push(name.into_bytes());
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })?;
+        Ok(grants)
+    }
+}
+
+unsafe extern "C" fn granted(
+    grants: *const c_void,
+    name: *const c_char,
+    member: *const c_char,
+    len: usize,
+) -> bool {
+    // SAFETY: ax_parse borrows the grant set and parser-owned names for this
+    // call only. A literal index is length-delimited and may contain NUL.
+    unsafe {
+        let grants = &*grants.cast::<Grants>();
+        grants
+            .0
+            .get(CStr::from_ptr(name).to_bytes())
+            .is_some_and(|names| {
+                member.is_null()
+                    || names
+                        .iter()
+                        .any(|n| n == std::slice::from_raw_parts(member.cast::<u8>(), len))
+            })
+    }
 }
 
 #[derive(Debug)]
@@ -129,7 +179,7 @@ pub(crate) fn parse_profile(
     comments: &mut [u32],
     texture: bool,
 ) -> Result<usize, Rejection> {
-    parse_with_reads(source, comments, &mut [], texture, None).map(|(header, _)| header)
+    parse_with_reads(source, comments, &mut [], texture, None, None).map(|(header, _)| header)
 }
 
 pub(super) fn parse_with_reads(
@@ -138,6 +188,7 @@ pub(super) fn parse_with_reads(
     reads: &mut [u8],
     texture: bool,
     lengths: Option<&mut Lengths>,
+    grants: Option<&Grants>,
 ) -> Result<(usize, usize), Rejection> {
     if source.len() > i32::MAX as usize
         || crate::cartridge::check_text(source.as_bytes(), 0).is_err()
@@ -165,6 +216,8 @@ pub(super) fn parse_with_reads(
             texture,
             lengths.is_some().then_some(record),
             lengths.map_or(std::ptr::null_mut(), |s| std::ptr::from_mut(s).cast()),
+            grants.map(|_| granted as _),
+            grants.map_or(std::ptr::null(), |g| std::ptr::from_ref(g).cast()),
         )
     };
     match status {
@@ -192,7 +245,7 @@ pub fn check_source(source: &str) -> mlua::Result<()> {
 fn only_direct_literal_node_reads_can_narrow_the_catalog() {
     let reads = |source: &str| {
         let mut out = [0; 24];
-        let (_, used) = parse_with_reads(source, &mut [], &mut out, false, None).unwrap();
+        let (_, used) = parse_with_reads(source, &mut [], &mut out, false, None, None).unwrap();
         out[..used].to_vec()
     };
     assert_eq!(reads("ax.model(id, world)"), b"\0");
@@ -215,5 +268,7 @@ fn only_direct_literal_node_reads_can_narrow_the_catalog() {
     ] {
         assert!(reads(source).is_empty(), "{source}");
     }
-    assert!(parse_with_reads("return ax.nodes(", &mut [], &mut [0; 24], false, None).is_err());
+    assert!(
+        parse_with_reads("return ax.nodes(", &mut [], &mut [0; 24], false, None, None).is_err()
+    );
 }

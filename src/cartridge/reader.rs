@@ -874,7 +874,17 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
         input: impl Read,
         session: Option<&Context>,
     ) -> Result<(), RomError> {
-        self.install(
+        self.read_input(input, session, None)
+    }
+
+    // Only the declaration inspector owns a private, non-playable slot.
+    fn read_input(
+        &mut self,
+        input: impl Read,
+        session: Option<&Context>,
+        inspection: Option<&mut serde_json::Value>,
+    ) -> Result<(), RomError> {
+        self.admit(
             |budgets| {
                 let staging = budgets
                     .reserve(Pool::Temporary, ACQUISITION)
@@ -882,6 +892,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 Ok((acquire(input)?, Some(staging)))
             },
             session,
+            inspection,
         )
     }
 
@@ -891,6 +902,15 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
         &mut self,
         package: impl FnOnce(&'a Budgets) -> Result<(B, Option<Reservation<'a>>), RomError>,
         session: Option<&Context>,
+    ) -> Result<(), RomError> {
+        self.admit(package, session, None)
+    }
+
+    fn admit<B: AsRef<[u8]>>(
+        &mut self,
+        package: impl FnOnce(&'a Budgets) -> Result<(B, Option<Reservation<'a>>), RomError>,
+        session: Option<&Context>,
+        inspection: Option<&mut serde_json::Value>,
     ) -> Result<(), RomError> {
         self.replace(|budgets| {
             let (package, staging) = package(budgets)?;
@@ -1386,6 +1406,11 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                         )
                     })
                     .map_err(|why| invalid(material_at, why))?;
+                if let Some(payload) = plan.recipes(&bytes) {
+                    let report = inspection.ok_or_else(|| invalid(material_at,
+                        "this Console cannot play load-time texture recipes yet. Bake the materials first"))?;
+                    *report = inspect::recipes(payload, material_at)?;
+                }
                 Some(bindings::Materials {
                     stored: materials.len(),
                     data: AssetBytes { bytes, _resident },

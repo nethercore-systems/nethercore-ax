@@ -797,7 +797,7 @@ fn texture(policy: &Value) -> Surface {
     let vm = HostVm::fixture(crate::host::Profile::System, false).unwrap();
     let env = vm
         .run(|lua| {
-            let env = generation::test_environment(lua)?;
+            let env = generation::texture_environment(lua)?;
             let trusted = lua.globals();
             for (group, names) in [
                 ("math", &["floor", "isfinite", "lerp", "sqrt", "pow"][..]),

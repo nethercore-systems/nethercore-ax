@@ -152,7 +152,7 @@ fn cell_samples() -> Result<()> {
     HostVm::new(HEAP, WORK, FIXTURE_WATCHDOG)?.run(|lua| {
         let white = lua
             .load(link("white"))
-            .set_environment(generation::test_environment(lua)?)
+            .set_environment(generation::texture_environment(lua)?)
             .eval::<Function>()?;
         // Independent integer reference, reducing each step with & 0xffff_ffff.
         let vectors: &[(i32, i32, u32, u32)] = &[
@@ -344,7 +344,7 @@ fn pure_samples() -> Result<()> {
     let sample = link("sample");
     let solid = link("solid");
     HostVm::new(HEAP, 10_000, FIXTURE_WATCHDOG)?.run(|lua| {
-        let env = generation::test_environment(lua)?;
+        let env = generation::texture_environment(lua)?;
         let load = |s: &str| lua.load(s).set_environment(env.clone()).eval::<Function>();
         let checker = load(&sample)?;
         // In texel units this falls exactly on the edge of cell 15.
@@ -402,7 +402,7 @@ fn pure_samples() -> Result<()> {
 
 fn module_samples(name: &str, checks: &str, invalid: &[&str]) -> Result<()> {
     HostVm::new(HEAP, 50_000, FIXTURE_WATCHDOG)?.run(|lua| {
-        let env = generation::test_environment(lua)?;
+        let env = generation::texture_environment(lua)?;
         let module = lua
             .load(link(name))
             .set_environment(env.clone())
@@ -723,7 +723,7 @@ end
 #[test]
 fn paint_samples() -> Result<()> {
     HostVm::new(HEAP, 50_000, FIXTURE_WATCHDOG)?.run(|lua| {
-        let env = generation::test_environment(lua)?;
+        let env = generation::texture_environment(lua)?;
         let module = |name| lua.load(link(name)).set_environment(env.clone()).eval::<mlua::Value>();
         let args = (module("solid")?, module("blend")?, module("paint")?, module("relief")?);
         let run = |s: &str| lua.load(format!("local solid, blend, paint, relief = ...\n{s}"))

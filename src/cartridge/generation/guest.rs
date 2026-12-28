@@ -242,8 +242,7 @@ fn length(buf: &Buffer, start: usize, count: Option<Value>) -> mlua::Result<usiz
     Ok(n)
 }
 
-#[cfg(test)]
-pub(crate) fn test_environment(lua: &Lua) -> mlua::Result<Table> {
+pub(crate) fn texture_environment(lua: &Lua) -> mlua::Result<Table> {
     let driver = lua.load(super::DRIVER).into_function()?;
     Ok(environment(lua, &Rc::default(), driver)?.0)
 }

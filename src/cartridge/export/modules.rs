@@ -1,6 +1,7 @@
 //! Fixed imports are build inputs, never a guest lookup service.
 use super::{check_text, file_stem, limited_input};
 use crate::game::{self, Game};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::ops::Range;
@@ -217,9 +218,9 @@ impl Linker<'_> {
         None
     }
 
-    fn visit(
+    fn visit<'s>(
         &mut self,
-        project: &Path,
+        read: &mut impl FnMut(&str, usize) -> Result<Cow<'s, str>, String>,
         id: &str,
         source: &str,
         edges: Vec<Import<'_>>,
@@ -242,15 +243,10 @@ impl Linker<'_> {
                 }
                 self.chain.push(dep.to_owned());
                 let name = format!("{dep}.luau");
-                let text = limited_input(
-                    project,
-                    &name,
-                    self.limit.min(Game::COMPILER_INPUT - self.original),
-                )
-                .map_err(|e| e.detail)?;
+                let text = read(dep, self.limit.min(Game::COMPILER_INPUT - self.original))?;
                 self.original += text.len();
                 let edges = imports(&name, &text, header, false, self.analysis.as_deref_mut())?;
-                let slot = self.visit(project, dep, &text, edges, header)?;
+                let slot = self.visit(read, dep, &text, edges, header)?;
                 self.chain.pop();
                 slot
             };
@@ -290,20 +286,45 @@ pub(super) fn link(
 }
 
 const GAME: &str = "--@module game 1";
+pub(super) const TEXTURE: &str = "--@module texture 1";
 
 pub(super) fn link_entry(
     project: &Path,
     root: &str,
     header: &str,
     limit: usize,
-    mut analysis: Option<&mut Vec<AnalysisFile>>,
+    analysis: Option<&mut Vec<AnalysisFile>>,
 ) -> Result<(String, usize, usize, SourceMap), String> {
+    link_from(
+        root,
+        header,
+        limit,
+        analysis,
+        |id, limit| {
+            limited_input(project, &format!("{id}.luau"), limit)
+                .map(Cow::Owned)
+                .map_err(|e| e.detail)
+        },
+        game::validate_entry,
+    )
+}
+
+// The project and a closed cartridge use the same imports, traversal and
+// factory numbering. A cartridge reader supplies only its own module table.
+pub(super) fn link_from<'s, T>(
+    root: &str,
+    header: &str,
+    limit: usize,
+    mut analysis: Option<&mut Vec<AnalysisFile>>,
+    mut read: impl FnMut(&str, usize) -> Result<Cow<'s, str>, String>,
+    validate: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<(String, usize, T, SourceMap), String> {
     if !file_stem(root) {
         return Err("expected a module ID".into());
     }
     let name = format!("{root}.luau");
     let limit = limit.min(Game::COMPILER_INPUT);
-    let source = limited_input(project, &name, limit).map_err(|e| e.detail)?;
+    let source = read(root, limit)?;
     // Only a Game entry may omit its module header.
     let edges = imports(
         &name,
@@ -315,9 +336,9 @@ pub(super) fn link_entry(
     .map_err(|e| format!("{root}: {e}"))?;
     let original = source.len();
     if edges.is_empty() {
-        let compiled = game::validate_entry(&source).map_err(|e| format!("{root}: {name}:{e}"))?;
+        let compiled = validate(&source).map_err(|e| format!("{root}: {name}:{e}"))?;
         let map = SourceMap(vec![(1..1 + source.split('\n').count(), name)]);
-        return Ok((source, original, compiled, map));
+        return Ok((source.into_owned(), original, compiled, map));
     }
     let mut linker = Linker {
         analysis,
@@ -328,7 +349,7 @@ pub(super) fn link_entry(
         ..Default::default()
     };
     let entry = linker
-        .visit(project, root, &source, edges, header)
+        .visit(&mut read, root, &source, edges, header)
         .map_err(|e| format!("{} -> {e}", linker.chain.join(" -> ")))?;
     // Neither local is in scope inside the factories. Only explicit arguments
     // cross module boundaries. Values and closure cells stay in the calling VM.
@@ -343,7 +364,7 @@ pub(super) fn link_entry(
     linked.push_str(locals);
     linked.push_str(&linker.calls);
     linked.push_str(&footer);
-    let compiled = game::validate_entry(&linked).map_err(|message| {
+    let compiled = validate(&linked).map_err(|message| {
         let error = format!("linked entry:{message}");
         linker.diagnostic(&error).unwrap_or(error)
     })?;

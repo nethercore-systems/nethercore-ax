@@ -77,9 +77,9 @@ return function(ui,s,examples,refreshAssets)
                 row(false,'ROM / Read only / '..s.romName,8,48,width-16,28,true)
                 top = 80
                 if s.romLine then
-                    row('run','Open in Console',88,8,144,32)
+                    if s.romIndex then row('run','Open in Console',88,8,144,32) end
                     if s.model then row('model',s.showMesh and 'Report' or 'Preview',236,8,88,32) end
-                    if s.romCount>1 then
+                    if s.romIndex and s.romCount>1 then
                         row('previousMesh','Previous mesh',328,8,120,32)
                         row('nextMesh','Next mesh',452,8,96,32)
                         row(false,'Mesh '..s.romIndex..' / '..s.romCount..'   '..s.romMesh,8,top,width-16,28)

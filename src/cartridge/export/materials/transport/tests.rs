@@ -1,0 +1,381 @@
+use super::*;
+use crate::cartridge::{
+    budget::{Budgets, CartridgeSlot},
+    export::{Build, bake, build, build_selected, encode_manifest},
+    generation, inspect_mesh,
+};
+use std::fs;
+
+#[test]
+fn moved_winch_carries_only_the_selected_texture_closures() -> Result<(), Box<dyn std::error::Error>>
+{
+    let project = tempfile::tempdir()?;
+    let root = project.path();
+    let config = super::super::winch_project(root, "scale", "stripes")
+        + r#"
+[generators.unused]
+version = 1
+[generators.checker]
+version = 1
+[generators.checker.params]
+cells = { type = "integer", default = 2, min = 2, max = 64 }
+dark = { type = "integer", default = [18, 24, 40, 255] }
+light = { type = "integer", default = [255, 255, 240, 255] }
+[materials.scale]
+generator = "checker"
+version = 1
+width = 4
+height = 4
+layers = { orm = "rgba8", base = "rgba8" }
+[generators.team]
+version = 1
+seeded = true
+[generators.team.params]
+invert = { type = "boolean", default = true }
+tint = { type = "number", default = -0.0 }
+weight = { type = "number", default = 0.9999999999999999, max = 0.9999999999999999 }
+[materials.stripes]
+generator = "team"
+version = 1
+seed = 7
+width = 4
+height = 4
+layers = { base = "rgba8" }
+"#;
+    fs::write(root.join("ax.toml"), &config)?;
+    fs::write(root.join("unused.luau"), "this is not Luau")?;
+    for id in ["checker", "grid", "paint", "rgba8"] {
+        let name = format!("{id}.luau");
+        fs::copy(Path::new("authoring/textures").join(&name), root.join(name))?;
+    }
+    // The developer and the standard checker share just one palette helper.
+    fs::write(
+        root.join("team.luau"),
+        r#"--@module texture 1
+--@import pack rgba8
+return function(job)
+    local tint = if job.params.weight < 1 then job.params.tint else 1
+    for i = 0, job.width * job.height - 1 do
+        local red = if ((i + job.seed) % 2 == 0) == job.params.invert then 255 else 0
+        buffer.writeu32(job.layers.base, i * 4, pack({red, tint, 30, 255}))
+    end
+end"#,
+    )?;
+
+    let limits = SourceLimits::from(usize::MAX).bounded();
+    let pools = Budgets::new(32 << 20);
+    // Explicit preview supplies known pixels. Ordinary export cannot assume
+    // that they have been qualified on the supported builds.
+    let mut host = generation::Load::new(
+        &pools,
+        generation::Limits {
+            records: 4,
+            work: 1_000_000,
+            heap: 2 << 20,
+            watchdog: crate::host::FIXTURE_WATCHDOG,
+        },
+        Default::default(),
+    );
+    let mut catalog = encode_manifest(&config).unwrap().materials;
+    let selected = catalog.select(root, &config, limits)?;
+    let mut evidence = BTreeMap::new();
+    for (name, candidate) in selected.calls {
+        let preview = bake::prepare(root, &name, limits)
+            .unwrap()
+            .generate(&mut host)
+            .unwrap();
+        let layers = preview.layers(0).unwrap();
+        let outputs = layers
+            .iter()
+            .map(|l| Sha256::digest(&l.bytes).into())
+            .collect();
+        let identity = candidate.identity();
+        evidence.insert(name, Evidence { identity, outputs });
+    }
+    let issue = build(root).err().unwrap();
+    assert!(issue.contains("No verified material output"));
+    let packed = catalog.verified(root, &config, limits, &evidence)?;
+    check_parameters(&packed.bytes);
+    let mut linked = Vec::new();
+    check_recipes(&packed.bytes, |text| {
+        linked.push(text.to_owned());
+        Ok(0)
+    })?;
+    assert_eq!(linked.len(), 2);
+    for (id, text) in ["checker", "team"].into_iter().zip(linked) {
+        let original = modules::link_entry(root, id, modules::TEXTURE, limits.code_bytes, None)?;
+        assert_eq!(original.0, text);
+    }
+
+    let package = |doc: &str| build_selected(root, limits, doc, &evidence);
+    let cart = package(&config)?;
+    let same = config.replace("seed = 7", "seed = 7\nparams = { tint = 0, invert = true }");
+    assert_eq!(cart.bytes(), package(&same)?.bytes());
+    let changed = same.replace("default = -0.0", "default = 1");
+    assert!(package(&changed).err().unwrap().contains("stale"));
+    assert!(encode_manifest(&same.replace("version = 1", "version = 2")).is_err());
+
+    let path = root.join("ax.toml");
+    let mut bake_one = |name: &str| -> Result<(), Box<dyn std::error::Error>> {
+        let doc = fs::read_to_string(&path)?;
+        let header = format!("[materials.{name}]");
+        let doc = doc.replace(&header, &format!("{header}\nmode = \"bake\""));
+        fs::write(&path, doc)?;
+        bake::prepare(root, name, limits).unwrap().bake(&mut host)?;
+        Ok(())
+    };
+    bake_one("stripes")?;
+    let both = package(&fs::read_to_string(&path)?)?;
+    let block = &inspect_mesh(both.bytes(), |_| panic!("partial material preview")).unwrap()["material_block"];
+    assert_eq!(block["generation"]["module_count"], 4);
+    assert_eq!(block["outputs"]["stripes"]["rgba8_bytes"], 64);
+    bake_one("scale")?;
+    let baked = build(root)?;
+    let helper = root.join("rgba8.luau");
+    fs::write(&helper, fs::read_to_string(&helper)? + "\n-- revised")?;
+    assert!(package(&config).err().unwrap().contains("stale"));
+    drop(project);
+
+    let mut player = CartridgeSlot::new(&pools);
+    player.read_rom(baked.bytes(), None).unwrap();
+    let rom = player.installed().unwrap();
+    let crane = rom.assets().next().unwrap();
+    // AXZ1 v14 puts every primitive and model after the material frame.
+    // Compare the actual packed suffix, then check a crossed UV in the bake.
+    fn after_materials(b: &Build) -> &[u8] {
+        let bytes = b.bytes();
+        assert_eq!(&bytes[..6], b"AXZ1\x0e\0");
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let at = 20 + word(8) + word(12);
+        assert_eq!(word(at), b.report().material_stored);
+        &bytes[at + 4 + word(at)..]
+    }
+    assert!(after_materials(&cart) == after_materials(&baked));
+    let parts = crane
+        .parts
+        .iter()
+        .filter(|p| p.has_surface() && !p.has_weights());
+    let mut vertices = parts.flat_map(|p| p.vertices().chunks_exact(mesh::SURFACE));
+    // V=0.5 on the original crane rounds just below row 2 of the 4x4 map.
+    assert!(vertices.any(|v| v[28..32] == 0.49999535f32.to_le_bytes()));
+    let report = inspect_mesh(cart.bytes(), |_| panic!("unsupported preview")).unwrap();
+    assert_eq!(
+        report["meshes"].as_array().unwrap().len(),
+        cart.report().primitive_count
+    );
+    let block = &report["material_block"];
+    assert!(
+        report["compatibility"]
+            .as_str()
+            .unwrap()
+            .contains("inspection only")
+    );
+    let generation = &block["generation"];
+    assert_eq!(generation["module_count"], 5);
+    assert_eq!(generation["planned_rgba8_bytes"], 3 * 4 * 4 * 4);
+    assert_eq!(generation["jobs"].as_array().unwrap().len(), 2);
+    assert_eq!(generation["roots"][0]["params"]["cells"]["default"], 2.0);
+    assert_eq!(generation["roots"][1]["params"]["tint"]["default"], 0.0);
+    let weight = &generation["roots"][1]["params"]["weight"];
+    let team = generation["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["generator"] == "team")
+        .unwrap();
+    for n in [
+        &weight["default"],
+        &weight["max"],
+        &team["params"]["weight"],
+    ] {
+        assert_eq!(n.as_f64().unwrap().to_bits(), 1.0_f64.next_down().to_bits());
+    }
+    assert_eq!(block["outputs"]["scale"]["rgba8_bytes"], 0);
+    assert_eq!(block["outputs"]["stripes"]["size"], json!([4, 4]));
+    assert_eq!(cart.report().final_bytes, cart.bytes().len());
+    assert_eq!(block["decoded"], cart.report().material_bytes);
+    assert_eq!(block["stored"], cart.report().material_stored);
+    assert_eq!(report["resident"], cart.report().resident_bytes());
+    assert_eq!(report["planned_gpu"], cart.report().planned_graphics());
+    let before = rom.source().as_ptr();
+    let err = player.read_rom(cart.bytes(), None).err().unwrap();
+    assert!(err.to_string().contains("Bake"));
+    assert_eq!(player.installed().unwrap().source().as_ptr(), before);
+    Ok(())
+}
+
+fn check_parameters(bytes: &[u8]) {
+    // Checker sorts before team. Its first field is the integer cells.
+    reject_edit(bytes, "parameter schema", |a| {
+        a.roots[0].fields[0].2 = Setting::Number(2.5)
+    });
+    reject_edit(bytes, "parameter schema", |a| a.roots[0].fields.swap(0, 1));
+    for bad in [
+        Setting::Number(f64::NAN),
+        Setting::Number(-0.),
+        Setting::Flag(true),
+    ] {
+        reject_edit(bytes, "effective texture", |a| {
+            let team = a.calls.iter_mut().find(|c| c.seed.is_some()).unwrap();
+            team.values[1] = bad;
+        });
+    }
+    reject_edit(bytes, "effective texture", |a| a.calls.swap(0, 1));
+    reject_edit(bytes, "identity mismatch", |a| {
+        let team = a.calls.iter_mut().find(|c| c.seed.is_some()).unwrap();
+        team.seed = Some(8);
+    });
+}
+
+#[test]
+fn one_pixel_and_its_alias_have_one_versioned_record() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempfile::tempdir()?;
+    let project = temp.path();
+    let mut config = super::super::winch_project(project, "x", "y");
+    config.push_str("\n[generators.ink]\nversion=1\n");
+    for name in ["x", "y"] {
+        config.push_str(&format!(
+            r#"
+[materials.{name}]
+generator = "ink"
+version = 1
+width = 1
+height = 1
+layers = {{ base = "rgba8" }}
+"#
+        ));
+    }
+    let limits = SourceLimits::from(usize::MAX).bounded();
+    let mut catalog = encode_manifest(&config).unwrap().materials;
+    let proofs = |catalog: &Catalog| -> Result<BTreeMap<_, _>, String> {
+        let selected = catalog.select(project, &config, limits)?;
+        let mut map = BTreeMap::new();
+        for (id, job) in selected.calls {
+            let outputs = vec![Sha256::digest([255; 4]).into()];
+            let identity = job.identity();
+            map.insert(id, Evidence { identity, outputs });
+        }
+        Ok(map)
+    };
+    fs::write(project.join("ink.luau"), &WHITE[49..125])?;
+    let mut white = proofs(&catalog)?;
+    let packed = catalog.verified(project, &config, limits, &white)?;
+    assert_eq!(packed.indices["x"], 0);
+    assert_eq!(packed.indices["y"], 0);
+    assert_eq!(packed.bytes, WHITE);
+    assert_eq!(Directory::read(WHITE)?.upload()?, 4);
+    white.get_mut("y").unwrap().outputs[0][0] ^= 1;
+    let err = catalog
+        .verified(project, &config, limits, &white)
+        .err()
+        .unwrap();
+    assert!(err.contains("different outputs"));
+
+    // Only explicit preview runs guest code. The import and local here
+    // shadow host names. Computed member reads stay subject to VM grants.
+    fs::write(
+        project.join("ink.luau"),
+        r#"--@module texture 1
+--@import project helper
+local math = { random = project.read }
+error("not a preview")
+return function(job) buffer[job.op](math.random()) end"#,
+    )?;
+    let helper = "--@module texture 1\nreturn {read = function() return 7 end}";
+    fs::write(project.join("helper.luau"), helper)?;
+    catalog.verified(project, &config, limits, &proofs(&catalog)?)?;
+    Ok(())
+}
+
+// Accepted Texture 1 cartridge payload. Retain this exact dispatch even if
+// future authoring defaults change. Offsets are relative to the schema byte.
+const WHITE: &[u8; 209] = b"\
+    \x01\x01\x01\x00\x00\x00\
+    \x01\x00\x00\x00\x01\x00\x00\x00\x01\
+    \x50\x1f\x55\x0c\xbb\x6c\x69\xad\x1a\xfb\x0c\x18\x0c\x67\x14\x4b\
+    \xd5\x52\xf7\xf6\x37\x64\x4c\x37\x46\xa7\x26\xc1\x15\x57\xf8\xd2\
+    \x01\x4c\
+    --@module texture 1\nreturn function(j) buffer.fill(j.layers.base,0,255) end\n\
+    \x01\x03ink\x01\x03ink\
+    \x00\x29\x7a\x7c\x17\x9b\x41\xe4\x35\xdf\x31\x65\x5d\x3a\x44\xf2\x14\
+    \x59\xc6\xcc\x59\x13\xf4\x41\x04\x93\x56\x88\x56\x34\x2d\x5a\xc4\
+    \x00\x00\x01\x04\x00\x00\x00\x01\x00\
+    \xad\x95\x13\x1b\xc0\xb7\x99\xc0\xb1\xaf\x47\x7f\xb1\x4f\xcf\x26\
+    \xa6\xa9\xf7\x60\x79\xe4\x8b\xf0\x90\xac\xb7\xe8\x36\x7b\xfd\x0e";
+
+fn rejected(bytes: &[u8], reason: &str) {
+    let err = game::inspect_recipes(bytes).unwrap_err();
+    assert!(
+        matches!(&err,game::Fault::Invalid(why) if why.contains(reason)),
+        "{reason}: {err:?}"
+    );
+}
+
+// Mutate a production record after unpacking so the decoder is challenged
+// even when the enclosing compression frame and lengths are well formed.
+fn reject_edit(bytes: &[u8], reason: &str, edit: impl FnOnce(&mut Archive)) {
+    let table = Directory::read(bytes).unwrap();
+    let mut archive: Archive = bitcode::decode(table.archive).unwrap();
+    edit(&mut archive);
+    let mut bad = bytes[..bytes.len() - table.archive.len()].to_vec();
+    bad.extend(bitcode::encode(&archive));
+    rejected(&bad, reason);
+}
+
+#[test]
+fn reject_inconsistent_records_and_undeclared_authority() {
+    crate::ax_compile_worker();
+    game::inspect_recipes(WHITE).unwrap();
+    assert_eq!(Sha256::digest(&WHITE[49..125])[..], WHITE[136..168]);
+    assert_eq!(Sha256::digest([255; 4])[..], WHITE[177..209]);
+    for (offset, value, why) in [
+        (0, 2, "unsupported recipe schema"),
+        (1, 2, "Texture version"),
+        (2, 9, "short recipe directory"),
+        (6, 0, "invalid recipe output"),
+        (14, 64, "invalid recipe output"),
+        (15, 0, "identity mismatch"),
+        (48, 255, "archive"),
+        (49, 0xff, "archive"),
+        (132, b'z', "missing texture module"),
+        (136, 0, "digest mismatch"),
+        (172, 1, "unknown texture root"),
+    ] {
+        let mut bad = *WHITE;
+        bad[offset] = value;
+        rejected(&bad, why);
+    }
+    rejected(&WHITE[..208], "archive");
+    rejected(&[WHITE.as_slice(), &[0]].concat(), "archive");
+    reject_edit(WHITE, "duplicate", |a| a.sources[0].1.push("ink".into()));
+    reject_edit(WHITE, "unreachable", |a| {
+        a.sources[0].1.push("unused".into())
+    });
+
+    reject_edit(WHITE, "expected nonempty text", |a| {
+        a.sources[0].0 = "\0bytecode".into()
+    });
+    reject_edit(WHITE, "check role", |a| {
+        a.sources[0].0 = "--@module editor 1\nreturn 1".into()
+    });
+    reject_edit(WHITE, "API revision", |a| {
+        a.sources[0].0 = "--@module texture 2\nreturn 1".into()
+    });
+    for (body, why) in [
+        ("--@import x absent\nreturn x", "missing texture module"),
+        ("--@import x ink\nreturn x", "cycle"),
+        ("--@import x a\n--@import x b\nreturn x", "ambiguous"),
+        ("return project.read", "Unavailable Texture operation"),
+        ("return ax", "Unavailable Texture global"),
+        (
+            "return (math :: any).random",
+            "Unavailable Texture operation",
+        ),
+        ("return buffer['readu8']", "Unavailable Texture operation"),
+        ("return #{}", "Texture does not support #"),
+    ] {
+        reject_edit(WHITE, why, |a| {
+            a.sources[0].0 = format!("--@module texture 1\n{body}")
+        });
+    }
+}

@@ -1,16 +1,19 @@
 //! Reading a recipe or binding never opens its generator or bake.
 pub mod bake;
+pub(in crate::cartridge) mod transport;
 use super::{Diagnostic, file_stem, mesh, model, scene::number, valid_id};
 use crate::cartridge::{
-    generation::{Layer, Slot},
+    generation::{Layer, Param, Slot},
     reader::MaterialRef,
 };
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use toml_edit::{Item, TableLike};
 
 pub(super) const DEFAULT_MODE: &str = "load";
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, bitcode::Encode, bitcode::Decode, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
 enum Kind {
     Boolean,
     Number,
@@ -18,7 +21,7 @@ enum Kind {
 }
 
 // Keep the schema here. Defaults are editable values in the document itself.
-#[derive(PartialEq)]
+#[derive(Clone, Copy, bitcode::Encode, bitcode::Decode, PartialEq)]
 struct Parameter {
     kind: Kind,
     vector: Option<usize>,
@@ -26,26 +29,79 @@ struct Parameter {
     max: Option<f64>,
 }
 
-impl Parameter {
-    fn accepts(&self, input: &Item) -> bool {
-        if self.kind == Kind::Boolean {
-            return input.as_bool().is_some();
-        }
-        let component = |value| {
-            number(value).is_some_and(|n| {
-                (self.kind != Kind::Integer || n.fract() == 0.)
-                    && self.min.is_none_or(|lo| n >= lo)
-                    && self.max.is_none_or(|hi| n <= hi)
-            })
-        };
-        match self.vector {
-            Some(n) => {
-                (2..=4).contains(&n)
-                    && input
-                        .as_array()
-                        .is_some_and(|a| a.len() == n && a.iter().all(component))
+// Persist exact numeric inputs, including integer-valued doubles. Normalize
+// signed zero as the guest does. Never hash the spelling or order of TOML.
+#[derive(bitcode::Encode, bitcode::Decode, Serialize, PartialEq)]
+enum Setting {
+    Flag(bool),
+    Number(f64),
+    Vector(Vec<f64>),
+}
+
+impl Setting {
+    fn read(item: &Item) -> Option<Self> {
+        let value = |v| number(v).map(|n| n + 0.);
+        Some(if let Some(flag) = item.as_bool() {
+            Self::Flag(flag)
+        } else if let Some(vector) = item.as_array() {
+            if vector.len() > 4 {
+                return None;
             }
-            None => input.as_value().is_some_and(component),
+            Self::Vector(vector.iter().map(value).collect::<Option<_>>()?)
+        } else {
+            Self::Number(value(item.as_value()?)?)
+        })
+    }
+
+    fn param(&self) -> Param<'_> {
+        match self {
+            Self::Flag(b) => Param::Flag(*b),
+            Self::Number(n) => Param::Number(*n),
+            Self::Vector(v) => Param::Vector(v),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Settings {
+    generator: String,
+    size: [u32; 2],
+    seed: Option<u32>,
+    params: BTreeMap<String, Setting>,
+    slots: Vec<&'static str>,
+}
+
+impl Parameter {
+    fn accepts(&self, item: &Item) -> bool {
+        Setting::read(item).is_some_and(|v| self.check(&v))
+    }
+
+    // Use one contract for defaults and overrides in projects and cartridges.
+    fn check(&self, value: &Setting) -> bool {
+        let finite = |n: f64| n.is_finite() && n.to_bits() != (-0.0_f64).to_bits();
+        if !self.min.is_none_or(finite) || !self.max.is_none_or(finite) {
+            return false;
+        }
+        let component = |n: f64| {
+            finite(n)
+                && self.kind != Kind::Boolean
+                && (self.kind != Kind::Integer || n.fract() == 0.)
+                && self.min.is_none_or(|lo| n >= lo)
+                && self.max.is_none_or(|hi| n <= hi)
+        };
+        match value {
+            Setting::Flag(_) => {
+                self.kind == Kind::Boolean
+                    && self.vector.is_none()
+                    && self.min.is_none()
+                    && self.max.is_none()
+            }
+            Setting::Number(n) => self.vector.is_none() && component(*n),
+            Setting::Vector(v) => {
+                (2..=4).contains(&v.len())
+                    && self.vector == Some(v.len())
+                    && v.iter().copied().all(component)
+            }
         }
     }
 }
@@ -142,6 +198,7 @@ fn generator(id: &str, item: &Item) -> Result<Generator, Diagnostic> {
                 .map(|item| {
                     item.as_value()
                         .and_then(number)
+                        .map(|n| n + 0.)
                         .ok_or_else(|| error(name, "expected a finite bound"))
                 })
                 .transpose()
@@ -286,6 +343,35 @@ fn recipe(
     })
 }
 
+fn resolve(
+    item: &Item,
+    generators: &Item,
+    recipe: &Recipe,
+) -> Result<(Settings, Vec<Slot>), Diagnostic> {
+    let generator = item["generator"].as_str().unwrap();
+    let schema = generators[generator].as_table_like().unwrap();
+    let mut params = BTreeMap::new();
+    for (key, field) in entries(schema, "params", Some(generator))? {
+        let value = item
+            .get("params")
+            .and_then(|p| p.get(key))
+            .unwrap_or(&field["default"]);
+        params.insert(
+            key.to_owned(),
+            Setting::read(value).expect("validated setting"),
+        );
+    }
+    let layers: Vec<_> = recipe.maps.slots().collect();
+    let settings = Settings {
+        generator: generator.to_owned(),
+        size: recipe.size,
+        seed: item.get("seed").map(|s| s.as_integer().unwrap() as u32),
+        params,
+        slots: layers.iter().map(|s| s.name()).collect(),
+    };
+    Ok((settings, layers))
+}
+
 pub(super) type Targets = BTreeMap<u32, mesh::Maps>;
 
 pub(super) struct Usage {
@@ -381,6 +467,7 @@ impl Catalog {
     pub(super) fn pack(
         &self,
         products: Products<'_>,
+        generated: &transport::Packed,
         first: usize,
         images: &mut mesh::ImageBank,
     ) -> Result<Vec<u8>, String> {
@@ -402,6 +489,15 @@ impl Catalog {
         let mut indices = BTreeMap::new();
         for (index, id) in ids.into_iter().enumerate() {
             let Recipe { size, maps, .. } = self.recipes[id];
+            indices.insert(id, index);
+            bytes.extend(model::word(id.len())?);
+            bytes.extend_from_slice(id.as_bytes());
+            if let Some(&job) = generated.indices.get(id) {
+                bytes.extend([maps.0, 1]);
+                bytes.extend(model::word(job)?);
+                bytes.extend(size.into_iter().flat_map(u32::to_le_bytes));
+                continue;
+            }
             let product = products
                 .get(id)
                 .ok_or_else(|| format!("missing material output {id}"))?;
@@ -424,9 +520,6 @@ impl Catalog {
             if product.len() != layers.len() {
                 return Err(format!("material {id}: duplicate or undeclared layer"));
             }
-            indices.insert(id, index);
-            bytes.extend(model::word(id.len())?);
-            bytes.extend_from_slice(id.as_bytes());
             bytes.extend([maps.0, 0]); // ordinary RGBA8 layers
             let (_, local) = images
                 .write_header(
@@ -444,6 +537,10 @@ impl Catalog {
                 bytes.extend_from_slice(layer);
             }
         }
+        if !generated.bytes.is_empty() {
+            bytes.extend(model::word(generated.bytes.len())?);
+            bytes.extend_from_slice(&generated.bytes);
+        }
         for (record, slot, id, opaque) in assignments {
             bytes.push(record);
             bytes.extend(slot.to_le_bytes());
@@ -456,19 +553,10 @@ impl Catalog {
     }
 }
 
-#[test]
-fn winch_placements_share_geometry_but_select_their_own_finish() {
-    use crate::{
-        cartridge::{
-            budget::{Budgets, CartridgeSlot, Pool},
-            inspect_mesh,
-        },
-        game::{Delivery, Game},
-    };
+#[cfg(test)]
+fn winch_project(root: &std::path::Path, left: &str, right: &str) -> String {
     use std::{fs, path::Path};
     crate::ax_compile_worker();
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
     let game = Path::new("examples/winch");
     fs::create_dir(root.join("crane")).unwrap();
     fs::create_dir(root.join("lamp")).unwrap();
@@ -487,11 +575,31 @@ fn winch_placements_share_geometry_but_select_their_own_finish() {
         ),
     )
     .unwrap();
-    let source = fs::read_to_string(game.join("ax.toml")).unwrap();
-    let common = source.replace(
-        "mesh = \"crane\"",
-        "mesh = \"crane\"\nmaterials = { 2 = \"red\" }",
-    ) + r#"
+    let mut source = fs::read_to_string(game.join("ax.toml")).unwrap();
+    for (side, id) in [("left", left), ("right", right)] {
+        let header = format!("[scene.records.{side}]");
+        source = source.replace(
+            &header,
+            &format!("{header}\nmaterials = {{ 2 = \"{id}\" }}"),
+        );
+    }
+    source
+}
+
+#[test]
+fn winch_placements_share_geometry_but_select_their_own_finish() {
+    use crate::{
+        cartridge::{
+            budget::{Budgets, CartridgeSlot, Pool},
+            inspect_mesh,
+        },
+        game::{Delivery, Game},
+    };
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let common = winch_project(root, "red", "red")
+        + r#"
 [generators.flags]
 version = 1
 seeded = true
@@ -684,6 +792,7 @@ layers = { base = "rgba8" }
                     ("red".into(), invalid.as_slice()),
                     ("green".into(), batch.layers(1).unwrap()),
                 ]),
+                &transport::Packed::default(),
                 0,
                 &mut mesh::ImageBank::default(),
             )

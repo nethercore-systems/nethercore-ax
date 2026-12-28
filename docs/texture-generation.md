@@ -326,7 +326,7 @@ Use `boolean` for flags. A `number` or `integer` default sets the shape to a sca
 
 Both placements now use four columns. To make west unique, copy `landing` to `[materials.west-tile]` and change only west's slot to `"west-tile"` in the same edit. Set the copy's columns to 8. Undo twice to restore sharing. The [headless check](../tests/support/document.rs) exercises this through `project.edit`, save and reopen. Run `cargo test --locked --test console document::shared_material_document -- --exact`.
 
-The default `mode = "load"` selects generation at load. This path cannot ship yet. AX ignores any previous baked pixels in that mode. Select `mode = "bake"` to export verified layers. Both modes keep the editable recipe and can retain a separate `last_bake` reference.
+The default `mode = "load"` selects generation at load. AX ignores any previous baked pixels in that mode. In a [development cartridge](adr/0004-cartridge-budget-and-export.md#envelope-14-for-placement-materials), `ax-devkit inspect rom` can check the bundled modules and show the settings and expected digests under `material_block.generation` without running them. This checks declarations only. Ordinary export and play still require `mode = "bake"` and an explicit bake. Both modes keep the editable recipe and can retain a separate `last_bake` reference.
 
 ## Bake a material
 

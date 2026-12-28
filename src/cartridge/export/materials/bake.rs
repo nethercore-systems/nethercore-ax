@@ -5,54 +5,14 @@ use super::super::{
     document::{self, Inputs},
     limited_input, modules,
 };
-use super::{Catalog, entries, number};
-use crate::cartridge::generation::{self, Param, Slot};
+use super::{Catalog, Settings, resolve};
+use crate::cartridge::generation::{self, Slot};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 use toml_edit::{Document, Item};
 
 const TOOL: &str = "ax-texture-1";
-
-// Persist exact numeric inputs, including integer-valued doubles. Normalize
-// signed zero as the guest does. Never hash the spelling or order of TOML.
-#[derive(Serialize)]
-enum Setting {
-    Flag(bool),
-    Number(f64),
-    Vector(Vec<f64>),
-}
-
-impl Setting {
-    // Only called after Catalog checks type, finiteness, shape and range.
-    fn read(item: &Item) -> Self {
-        let value = |v| number(v).unwrap() + 0.;
-        if let Some(flag) = item.as_bool() {
-            Self::Flag(flag)
-        } else if let Some(vector) = item.as_array() {
-            Self::Vector(vector.iter().map(value).collect())
-        } else {
-            Self::Number(value(item.as_value().unwrap()))
-        }
-    }
-
-    fn param(&self) -> Param<'_> {
-        match self {
-            Self::Flag(b) => Param::Flag(*b),
-            Self::Number(n) => Param::Number(*n),
-            Self::Vector(v) => Param::Vector(v),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct Settings {
-    generator: String,
-    size: [u32; 2],
-    seed: Option<u32>,
-    params: BTreeMap<String, Setting>,
-    slots: Vec<&'static str>,
-}
 
 /// A single approved module closure and the effective settings of one material.
 pub struct Selection {
@@ -122,7 +82,7 @@ fn select(
         modules::link_entry(
             project,
             generator,
-            "--@module texture 1",
+            modules::TEXTURE,
             limits.code_bytes,
             None,
         )
@@ -143,32 +103,6 @@ fn select(
         inputs,
         identity: Sha256::digest(key).into(),
     })
-}
-
-fn resolve(
-    item: &Item,
-    generators: &Item,
-    recipe: &super::Recipe,
-) -> Result<(Settings, Vec<Slot>), Diagnostic> {
-    let generator = item["generator"].as_str().unwrap();
-    let schema = generators[generator].as_table_like().unwrap();
-    let mut params = BTreeMap::new();
-    for (key, field) in entries(schema, "params", Some(generator))? {
-        let value = item
-            .get("params")
-            .and_then(|p| p.get(key))
-            .unwrap_or(&field["default"]);
-        params.insert(key.to_owned(), Setting::read(value));
-    }
-    let layers: Vec<_> = recipe.maps.slots().collect();
-    let settings = Settings {
-        generator: generator.to_owned(),
-        size: recipe.size,
-        seed: item.get("seed").map(|s| s.as_integer().unwrap() as u32),
-        params,
-        slots: layers.iter().map(|s| s.name()).collect(),
-    };
-    Ok((settings, layers))
 }
 
 // The checked-in object contains a canonical JSON receipt, LF, then the
@@ -461,7 +395,7 @@ impl Catalog {
         let mut remaining = super::super::workspace();
         for (_, _, id) in self.targets.values().flat_map(|usage| &usage.bindings) {
             let recipe = &self.recipes[id];
-            if products.contains_key(id) {
+            if recipe.mode != "bake" || products.contains_key(id) {
                 continue;
             }
             let item = &doc["materials"][id];

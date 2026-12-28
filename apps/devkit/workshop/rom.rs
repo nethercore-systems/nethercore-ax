@@ -310,7 +310,11 @@ impl App {
         let (report, hash) = crate::devkit::inspect(path, visit)?;
         let count = meshes(&report).chunk_by(|a, b| a["id"] == b["id"]).count();
         s.set("romCount", count)?;
-        s.set("romIndex", 1)?;
+        // Until #416 the reader reports generation jobs without a playable
+        // installation. Leave the selection empty, even for multiple meshes.
+        if report["material_block"]["generation"].is_null() {
+            s.set("romIndex", 1)?;
+        }
         // A legal manifest can have 256 x 64 layouts. Copy only visible rows to the metered VM.
         let rows = Rc::new(lines(&report));
         let weak = Rc::downgrade(&rows);

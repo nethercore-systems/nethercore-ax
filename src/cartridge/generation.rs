@@ -5,8 +5,7 @@ mod guest;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-pub(crate) use guest::test_environment;
+pub(crate) use guest::texture_environment;
 pub(crate) const DRIVER: &str = include_str!("generation/call.luau");
 
 use super::budget::{Budgets, OwnedReservation, Pool};

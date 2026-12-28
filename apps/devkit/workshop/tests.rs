@@ -968,6 +968,20 @@ fn room_roms(root: &Path) -> Result<[std::path::PathBuf; 2]> {
 }
 
 #[test]
+fn meshless_cartridge_keeps_console_action() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let path = scratch.0.join("queries.axrom");
+    let cart = ax_core::cartridge::export::build(Path::new("examples/queries"))?;
+    cart.publish(&path)?;
+    let mut app = App::start(None)?;
+    app.inspect(&path, |_| panic!("no mesh"))?;
+    assert_eq!(app.state.get::<usize>("romCount")?, 0);
+    app.click("run")?;
+    assert_eq!(app.state.get::<String>("request")?, "console");
+    Ok(())
+}
+
+#[test]
 fn moved_room() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = &scratch.0;

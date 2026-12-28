@@ -4,7 +4,9 @@ use super::{
     ALLOCATION, Artwork, AssetBytes, Budgets, Pool, RomError, groups, invalid, mesh, model,
     model_directory, resident_error, scene, temporary, valid_id,
 };
-use crate::cartridge::{budget::OwnedReservation, generation::Slot};
+use crate::cartridge::{
+    budget::OwnedReservation, export::materials::transport::Directory, generation::Slot,
+};
 use std::rc::Rc;
 
 type Row = [u8; 9]; // scene ordinal, one-based material slot, output ordinal
@@ -43,9 +45,21 @@ impl MaterialRef {
     }
 }
 
-fn layer_set<'a>(
-    data: &mut &'a [u8],
-) -> Result<(&'a str, mesh::Maps, mesh::Images<'a>), &'static str> {
+pub(super) enum Layers<'a> {
+    Images(mesh::Images<'a>),
+    Recipe { job: usize, size: [u32; 2] },
+}
+
+impl<'a> Layers<'a> {
+    fn stored(self) -> Option<mesh::Images<'a>> {
+        match self {
+            Self::Images(images) => Some(images),
+            Self::Recipe { .. } => None,
+        }
+    }
+}
+
+fn layer_set<'a>(data: &mut &'a [u8]) -> Result<(&'a str, mesh::Maps, Layers<'a>), &'static str> {
     let id = model::name(data)?;
     let (&[bits, kind], tail) = data
         .split_first_chunk::<2>()
@@ -54,14 +68,29 @@ fn layer_set<'a>(
     if !valid_id(id) || bits == 0 || bits >> Slot::ALL.len() != 0 {
         return Err("invalid material ID or layer mask");
     }
-    if kind != 0 {
+    if kind == 1 {
+        let (row, tail) = data
+            .split_first_chunk::<12>()
+            .ok_or("short material recipe")?;
+        let [job, w, h] =
+            std::array::from_fn(|i| u32::from_le_bytes(row[i * 4..][..4].try_into().unwrap()));
+        *data = tail;
+        return Ok((
+            id,
+            mesh::Maps(bits),
+            Layers::Recipe {
+                job: job as usize,
+                size: [w, h],
+            },
+        ));
+    } else if kind != 0 {
         return Err("unknown material source");
     }
     let images = mesh::Images::take(data, bits.count_ones())?;
     if images.layers != bits.count_ones() || images.mixed_sizes() {
         return Err("material layers must match the declared slots and dimensions");
     }
-    Ok((id, mesh::Maps(bits), images))
+    Ok((id, mesh::Maps(bits), Layers::Images(images)))
 }
 
 // Uploaded views borrow their source geometry and rig. The first view of
@@ -95,6 +124,8 @@ pub(crate) struct Remap {
 
 pub(in crate::cartridge) struct MaterialPlan {
     outputs: Vec<u32>,
+    recipes_at: usize,
+    pub(in crate::cartridge) generated_upload: usize,
     rows_at: usize,
     selections: Vec<Selection>,
     views: Vec<View>,
@@ -186,13 +217,46 @@ impl MaterialPlan {
         let output_bytes = hold(count * size_of::<u32>())?;
         let mut outputs = storage(count)?;
         let mut previous = "";
+        let mut generated = false;
         for _ in 0..count {
             outputs.push((bytes.len() - tail.len()) as u32);
-            let (id, _, _) = layer_set(&mut tail).map_err(bad)?;
+            let (id, _, layers) = layer_set(&mut tail).map_err(bad)?;
+            generated |= matches!(layers, Layers::Recipe { .. });
             if id <= previous {
                 return Err(bad("duplicate or unordered material ID"));
             }
             previous = id;
+        }
+        let mut recipes_at = bytes.len() - tail.len();
+        let mut generated_upload = 0;
+        if generated {
+            let payload = model::block(&mut tail).map_err(bad)?;
+            recipes_at += size_of::<u32>();
+            let table = Directory::read(payload).map_err(bad)?;
+            if table.rows.len() > count {
+                return Err(bad("too many recipes for material outputs"));
+            }
+            let _work = budgets
+                .reserve(Pool::Temporary, table.rows.len())
+                .map_err(temporary)?;
+            let mut seen = storage(table.rows.len())?;
+            seen.resize(table.rows.len(), false);
+            for &offset in &outputs {
+                let (_, maps, layers) = layer_set(&mut &bytes[offset as usize..]).map_err(bad)?;
+                if let Layers::Recipe { job, size } = layers {
+                    if table.output(job).map_err(bad)? != (size, maps) {
+                        return Err(bad("inconsistent recipe size or slots"));
+                    }
+                    seen[job] = true;
+                }
+            }
+            if seen.contains(&false) {
+                return Err(bad("unreferenced material recipe"));
+            }
+            generated_upload = table.upload().map_err(bad)?;
+            if generated_upload > budgets.remaining(Pool::PlannedGraphics) {
+                return Err(bad("recipe outputs exceed planned graphics"));
+            }
         }
         let rows_at = bytes.len() - tail.len();
         let (rows, rest) = tail.as_chunks::<9>();
@@ -332,6 +396,8 @@ impl MaterialPlan {
         });
         Ok(Self {
             outputs,
+            recipes_at,
+            generated_upload,
             rows_at,
             selections,
             views,
@@ -347,14 +413,18 @@ impl MaterialPlan {
             + self.remap.parts.len() * 4
     }
 
-    fn layer<'a>(&self, bytes: &'a [u8], index: usize) -> (&'a str, mesh::Maps, mesh::Images<'a>) {
+    pub(super) fn recipes<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
+        (self.recipes_at < self.rows_at).then(|| &bytes[self.recipes_at..self.rows_at])
+    }
+
+    fn layer<'a>(&self, bytes: &'a [u8], index: usize) -> (&'a str, mesh::Maps, Layers<'a>) {
         layer_set(&mut &bytes[self.outputs[index] as usize..]).expect("validated material")
     }
 
     pub(super) fn outputs<'a>(
         &'a self,
         bytes: &'a [u8],
-    ) -> impl Iterator<Item = (&'a str, mesh::Maps, mesh::Images<'a>)> {
+    ) -> impl Iterator<Item = (&'a str, mesh::Maps, Layers<'a>)> {
         (0..self.outputs.len()).map(move |i| self.layer(bytes, i))
     }
 
@@ -388,14 +458,16 @@ impl MaterialPlan {
         first: usize,
         entry: impl Fn(usize) -> (mesh::StaticMesh<'a>, mesh::Entry),
     ) -> Result<usize, &'static str> {
-        let mut upload = 0;
+        let mut upload = self.generated_upload;
         for i in 0..self.outputs.len() {
-            let images = self.layer(bytes, i).2;
+            let Some(images) = self.layer(bytes, i).2.stored() else {
+                continue;
+            };
             images.check_sources(first + i, |source| {
                 if source < first {
                     entry(source).0.images
                 } else {
-                    Some(self.layer(bytes, source - first).2)
+                    self.layer(bytes, source - first).2.stored()
                 }
             })?;
             upload += images.pixels.len();
@@ -450,7 +522,11 @@ impl Binding<'_> {
             let (id, _, images) = m
                 .plan
                 .layer(&m.data.bytes, MaterialRef::read(r).index as usize);
-            (slot(r), id, images.size)
+            let size = match images {
+                Layers::Images(i) => i.size,
+                Layers::Recipe { size, .. } => size,
+            };
+            (slot(r), id, size)
         })
     }
 }
@@ -507,7 +583,7 @@ impl Artwork {
                         super::linked(base, model, source - base, |p| self.entry(p));
                     let (_, maps, images) = m.plan.layer(&m.data.bytes, v.output.index as usize);
                     part.material = Some(maps.apply(part.material));
-                    part.images = Some(images);
+                    part.images = images.stored();
                     part.material_back = i - v.output.index as usize;
                     (source, part, v.output.opaque)
                 })
