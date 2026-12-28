@@ -877,19 +877,14 @@ unsafe fn scan<const N: usize, const K: usize>(
             };
             for row in &mut *rows {
                 if category & row.req.mask != 0 && !excluded[row.excluded.clone()].contains(&id) {
-                    // Only a selected pair needs support. A sweep may use a
-                    // ball on the same list as a ray that excludes it.
                     if let Target::Hull(hull) = &target
                         && !hull.candidate(&row.req.query, &mut hull_bounds, scratch.budget)?
                     {
                         continue;
                     }
-                    let cast = match (row.req.query, &target) {
-                        (Query::Ray { .. }, Target::Body(Body::Ball(_))) => {
-                            return Err(UNSUPPORTED);
-                        }
-                        (Query::Ray { .. }, _) => ray_cost,
-                        (Query::Volume { path, .. }, _) => {
+                    let cast = match row.req.query {
+                        Query::Ray { .. } => ray_cost,
+                        Query::Volume { path, .. } => {
                             if let (Some(path), Some(bounds)) = (path, bounds)
                                 && !path.intersects(bounds)
                             {

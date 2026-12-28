@@ -1,5 +1,5 @@
 //! Matching circles/spheres. Both Parry crates use B relative to A.
-use super::{Hit, INVALID, Result};
+use super::{BoxRay, Hit, INVALID, Result};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Op {
@@ -12,6 +12,29 @@ pub(super) enum Op {
 pub(super) struct Ball {
     pub center: [f32; 3],
     pub radius: f32,
+}
+
+impl Ball {
+    pub(super) fn ray(self, ray: &BoxRay, limit: f32, normal: bool) -> Option<(f32, [f32; 3])> {
+        macro_rules! cast {
+            ($backend:ident, $ray:expr, $($i:literal),+) => {{
+                use $backend::{math::Vector, query::RayCast, shape::Ball};
+                let local = $ray.translate_by(-Vector::new($(self.center[$i]),+));
+                let t = Ball::new(self.radius).cast_local_ray(&local, limit, true)?;
+                // A solid start has no entry face. Even an outside hit can
+                // round to the centre, where a unit normal is undefined.
+                let mut face = [0.0; 3];
+                if normal && t > 0.0 && let Some(n) = local.point_at(t).try_normalize() {
+                    $(face[$i] = n[$i];)+
+                }
+                Some((t, face))
+            }};
+        }
+        match ray {
+            BoxRay::D2(r) => cast!(parry2d, r, 0, 1),
+            BoxRay::D3(r) => cast!(parry3d, r, 0, 1, 2),
+        }
+    }
 }
 
 pub(super) fn hit(

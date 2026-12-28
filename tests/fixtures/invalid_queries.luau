@@ -51,8 +51,10 @@ local batches = {
         balls[1][5] = -1
         reject("invalid",masked)
         balls[1][5],masked[8] = 1,{}
-        reject("unsupported",{reach,masked})
-        reject("unsupported",{masked,reach})
+        rows = assert(ax.query({reach,masked}))
+        assert(rows[1][1][1]==0 and rows[2][1][1]==1)
+        rows = assert(ax.query({masked,reach}))
+        assert(rows[1][1][1]==1 and rows[2][1][1]==0)
         reject("unsupported",{{"sweep",2,o,1,d,q[6],1,{},1}})
         local group = {}
         for i=1,17 do group[i] = q end

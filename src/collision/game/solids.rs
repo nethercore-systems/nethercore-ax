@@ -112,6 +112,7 @@ impl Body {
         use parry2d::query::RayCast as _;
         use parry3d::query::RayCast as _;
         match (self, ray) {
+            (Self::Ball(b), ray) => Ok(b.ray(ray, limit, normal)),
             (Self::Rect(p, b), BoxRay::D2(r)) if !normal => {
                 Ok(b.cast_ray(&p, r, limit, true).map(|t| (t, [0.0; 3])))
             }

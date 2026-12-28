@@ -485,7 +485,7 @@ fn admission_and_recovery() {
 }
 
 #[test]
-fn hull_bounds_work() {
+fn ray_pair_work() {
     // Each of the 32 hulls is decoded and filtered, even when masked.
     // Each selected hull builds bounds once for all 16 requests.
     let body = r#"
@@ -498,8 +498,8 @@ fn hull_bounds_work() {
         local hits = assert(ax.query(rays))
         assert(hits[16][1]==nil)
     "#;
-    let c = Case::new("hull-bounds");
-    let work = |name, body: &str| {
+    let c = Case::new("ray-pair-work");
+    let work = |name: &str, body: &str, points| {
         c.export(
             CART,
             &format!(
@@ -507,20 +507,40 @@ fn hull_bounds_work() {
             ),
         );
         let r = c.run(name, "2", "--neutral", 0);
-        assert_eq!(r["limits"]["query_scratch"]["peak"], 3_328 + 8 * 12);
+        assert_eq!(r["limits"]["query_scratch"]["peak"], 3_328 + points * 12);
         r["limits"]["peak_update_work"].as_u64().unwrap()
     };
-    let masked = work("masked", &body.replace("4,t,1,", "4,t,0,"));
-    let sparse = work("disjoint", body);
-    assert_eq!(sparse - masked, 32 * 8);
-    let near = body.replace("4*i", "4*i-4").replace("==nil", "[2]==1");
-    assert_eq!(work("one", &near) - sparse, 16 * (2 + 2 * 8 + 1));
+    let balls = body.replace(r#""hull",i,1,{0,0,4*i},p"#, r#""ball",i,1,{0,0,4*i},1"#);
+    for (shape, rows, points) in [("hull", body, 8), ("ball", balls.as_str(), 0)] {
+        let masked = work(
+            &format!("{shape}-masked"),
+            &rows.replace("4,t,1,", "4,t,0,"),
+            points,
+        );
+        let sparse = work(&format!("{shape}-miss"), rows, points);
+        let near = rows.replace("4*i", "4*i-4").replace("==nil", "[2]==1");
+        let hit = work(&format!("{shape}-hit"), &near, points);
+        if points != 0 {
+            // Build each bound once, then test only one hull in every row.
+            assert_eq!(sparse - masked, 32 * 8);
+            assert_eq!(hit - sparse, 16 * (2 + 2 * 8 + 1));
+        } else {
+            // Test every selected ball. Each actual hit adds one unit.
+            assert_eq!(sparse - masked, 16 * 32 * 2);
+            assert_eq!(hit - sparse, 16);
+        }
+    }
 }
 
 #[test]
 fn moved_rom_and_deep_correction() {
     ax_compile_worker();
     replay("box-ray-v2", SOURCE, false);
+    replay(
+        "ball-ray-v1",
+        include_str!("../fixtures/round_rays.luau"),
+        false,
+    );
     let lane = include_str!("../../examples/queries/balls.luau");
     replay("ball-v1", lane, true);
     replay("box-sweep-v1", lane, true);

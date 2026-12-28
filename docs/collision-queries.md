@@ -109,7 +109,7 @@ assert(hits, detail or reason)
 -- hits[1].distance is about 0.4 metres. hits[2].fraction is about 0.6.
 ```
 
-Each row applies its own mask and exclusions. A ray can share a list with a box sweep that hits a ball, as long as the ray filters out the ball. If the ray selects it, the whole group returns `unsupported`.
+A sight ray and a box sweep can both hit a round target in the same list. Each row applies its own mask and exclusions.
 
 The whole group succeeds or fails together. A refusal gives `nil`, a stable [reason](#results-and-validation) and a diagnostic string. Show the diagnostic when debugging and use the reason in Game logic. For example, a zero direction in the second ray gives `invalid` and `row 2.direction (invalid)`. A successful retry is independent.
 
@@ -190,7 +190,7 @@ Use two components in 2D, three in 3D. Use dense sequences for vectors, targets 
 
 | Dimension | Operation | Target | Result |
 |---|---|---|---|
-| 2 / 3 | ray, any direction | solid rectangle / box at any orientation | `{distance,id}` or `{distance,id,normal}` |
+| 2 / 3 | ray, any direction | solid circle / sphere, rectangle / box at any orientation | `{distance,id}` or `{distance,id,normal}` |
 | 3 | ray, any direction | solid convex hull | `{distance,id}` or `{distance,id,normal}` |
 | 3 | ball or box overlap / linear sweep | solid convex hull | `{0,id}` / `{fraction,id,normal,A,B}` |
 | 2 / 3 | ball or box overlap | ball or box | `{0,id}` by ID |
@@ -206,7 +206,7 @@ For `ax.query`, success returns a fresh list and nil. No hit is an empty list. R
 - `unsupported` for mixed dimensions, unsupported group operations or shapes or a group hit limit other than 1
 - `budget` for insufficient query scratch this update
 
-Hull sources, hull contact depth, ray/ball, distance, closest points, other shapes and cooked assets remain unavailable. AX validates every target record and ID, then requires pair support only for selected targets. For example, give a wall category 1 and a ground hull category 2. With mask 1 a box can query contact depth against the wall using the same list it uses to sweep against both. Fatal Game work, memory and watchdog stops discard the tick.
+Hull sources, hull contact depth, distance, closest points, other shapes and cooked assets remain unavailable. AX validates every target record and ID, then requires pair support only for selected targets. For example, give a wall category 1 and a ground hull category 2. With mask 1 a box can query contact depth against the wall using the same list it uses to sweep against both. Fatal Game work, memory and watchdog stops discard the tick.
 
 Use [world metres](adr/0017-spatial-conventions.md). AX converts Luau geometry once to scalar binary32, rounds to nearest with ties to even and makes signed zero positive. It rejects nonfinite values and magnitudes above 1,048,576 after conversion. Coordinates, angles, rotations, ray directions and sweep displacements can settle to zero. AX rounds components below the normal binary32 range to positive zero and validates the resulting shape. Ray distance caps and the required zero motion for contacts and overlaps still reject underflow and subnormals. Bounds must increase on every axis. Volume queries convert bounds to centre and half extents in binary32. Half extents must remain normal.
 
@@ -214,7 +214,9 @@ Ray distances must be nonnegative. A ray needs a nonzero direction after convers
 
 A box or hull quaternion must also retain a nonzero component after conversion. AX makes subnormal components positive zero again after normalization. AX divides by the signed largest-magnitude component (first on ties), then normalizes in binary32. A small residual rotation can decay to zero without invalidating a ground sweep.
 
-Parry tests solid, closed slabs. Grazing counts and starting inside or on a boundary hits at +0 even at zero range. The binary32 entry distance must fit the inclusive cap without epsilon. The entry face supplies the outward normal. A simultaneous edge or corner entry can return the opposite normalized ray direction. Interior starts and departures without an entry face omit the normal. An axis-aligned face has exact components on the min/max path. The diagonal corner control checks against the analytic unit vector within 0.000001 per component. Peers and replay must still agree exactly.
+For a circle or sphere use `{"ball", id, category, centre, radius}`. For example, `ax.query({"ray",2,{0,0},{2,0},4,{{"ball",7,1,{5,0},1}},1,{},1,"normal"})` reaches ID 7 at exactly four metres with normal `{-1,0}`. The first entry counts, including a tangent and a hit at the distance cap. Starting on or inside the ball returns positive zero with no entry normal, even at zero range. For a positive hit the normal points away from the centre. If binary32 rounding leaves no direction, the normal is absent.
+
+For boxes Parry tests solid, closed slabs. Grazing counts and starting inside or on a boundary hits at +0 even at zero range. The binary32 entry distance must fit the inclusive cap without epsilon. The entry face supplies the outward normal. A simultaneous edge or corner entry can return the opposite normalized ray direction. Interior starts and departures without an entry face omit the normal. An axis-aligned face has exact components on the min/max path. The diagonal corner control checks against the analytic unit vector within 0.000001 per component. Peers and replay must still agree exactly.
 
 For a hull, Parry uses the extreme point along each search direction. AX sorts local vertices by X, Y and Z before the search, so tied projections always choose the same point. A hull ray starting at distance zero omits its normal. An initially intersecting hull sweep returns zero without witnesses.
 
@@ -246,7 +248,7 @@ Each target costs 10 units to decode a five-field record or 16 for six fields. A
 
 | Work | Units |
 |---|---|
-| Ray against an unposed hull / any six-field target | 2 / 4 |
+| Ray against a ball or unposed hull / any six-field target | 2 / 4 |
 | Ray hit | 1 |
 | Volume test or sweep in 2D / 3D | 6 / 12 |
 | Volume hit in 2D / 3D | 6 / 12 |
@@ -279,10 +281,12 @@ From the repository root run `cargo test --locked --release -p ax-core --test co
 
 The observer reads the whole Luau history without drawing during replay. Per tick the two integer rows encode `[2*d1,id1,2*d2,id2,dimension]` and `[2*d3,id3,maskWinner,exclusionWinner,seventhHitId]`. The last ID is 14. The cart also checks the order, distances and normals of all seven hits. Doubling is exact for these analytic distances; nonintegral values fail the observer. On each update a second, oblique ray hits the same ID after 5/4 of the axial distance and checks the exact outward normal. The cart checks reversed and capped prefixes, miss, positive zero, invalid and unsupported arguments and recovery in the update itself. The first difference check rejects both a deliberately wrong tie and the discarded prediction.
 
+The [round target lane](../tests/fixtures/round_rays.luau) repeats the moving gate with circles and spheres in `ball-ray-v1`. The tied wall and round target both start three metres away. ID 3 wins in either order. The same correction moves gate 9 behind them and produces 48/11.
+
 The same test exports [balls.luau](../examples/queries/balls.luau) as `main.luau` with the queries manifest through DevKit, then runs the moved ROM in fresh Console processes. Gate 9 moves from 4 to 10 m, losing its 1 m penetration and changing the winning fraction from 1/4 to 1/2. Expect 48/10. Rows encode fractions × 8 instead of doubled distances, depth + 1 instead of mask and `1000 + 100*normal + 10*A + B` along the winning axis in place of the seventh hit ID. Luau checks every sweep vector. The separate 3–4–5 impact control allows 0.000001 absolute error per analytic component, never for ranking or peer comparison.
 
 Repeat the same lane with session parameter `crates = 1` for `box-sweep-v1`. Unit boxes take the place of the balls and use the same score and ordering checks. Add `group = 1` for `box-group-v1` to compare both nearest results and every witness component against the exhaustive list, including when gate 9 is excluded. The [Game controls](../tests/fixtures/ball_queries.luau) exercise mixed targets, touch, receding motion, sign-equivalent rotations, error recovery and the f32 sphere/box edge case.
 
-For native build evidence run the [Check workflow's Game step](../.github/workflows/check.yml) with a fresh release target directory. It checks exact locked Parry 0.31.1, target-specific normal/build features (including enhanced determinism and scalar math), and actual release compiler arguments. `--check-cfg` lists possible names, not enabled features. Inspect `query-profile.json` in each copy-floor artifact for rustc, native target defaults and path-redacted arguments, and `axis-box.trace` in each tick-trace artifact for all four profiles' ROM/input identities and observations. Both host oracles and byte comparison must pass on the same candidate. Never upload raw verbose logs.
+For native build evidence run the [Check workflow's Game step](../.github/workflows/check.yml) with a fresh release target directory. It checks exact locked Parry 0.31.1, target-specific normal/build features (including enhanced determinism and scalar math), and actual release compiler arguments. `--check-cfg` lists possible names, not enabled features. Inspect `query-profile.json` in each copy-floor artifact for rustc, native target defaults and path-redacted arguments, and `axis-box.trace` in each tick-trace artifact for all five profiles' ROM/input identities and observations. Both host oracles and byte comparison must pass on the same candidate. Never upload raw verbose logs.
 
 Only the baseline x86-64 Windows MSVC and Linux GNU builds are candidates. Requalify changed flags, versions or numerics; [ADR 0007](adr/0007-deterministic-collision.md) governs. This does not qualify #17's wider matrix, #55's packaged range, a hardware floor or an owner compatibility freeze.
