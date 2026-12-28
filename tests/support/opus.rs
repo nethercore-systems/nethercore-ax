@@ -581,9 +581,19 @@ fn catalog_work() {
                 .exec()
         });
         result.unwrap();
-        // The editor still bounds repeated native calls in a single script.
-        let result = vm.run(|lua| lua.load("for i=1,10 do assert(project.list()) end").exec());
-        assert!(format!("{result:?}").contains("Work"));
+        // Ten small lists fit. With only 2,500 units left, the 2,550
+        // declared stream visits alone exhaust the same callback budget.
+        let repeat = |edges| {
+            vm.run(|lua| {
+                lua.load(format!(
+                    "for i=1,{edges} do end; for i=1,10 do assert(project.list()) end"
+                ))
+                .exec()
+            })
+        };
+        repeat(0).unwrap();
+        let err = repeat(7500).unwrap_err();
+        assert_eq!(err.downcast_ref(), Some(&ax_core::host::Stop::Work));
     }
 }
 

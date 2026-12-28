@@ -334,7 +334,7 @@ fn catalog_work_counts_shared_tracker_sources_once() {
         fs::write(c.root.join(format!("s{i}.it")), it).unwrap();
         config.push_str(&format!("id{i}='s0.it'\n"));
     }
-    let check = |text: &str, input_bytes, ok| {
+    let check = |text: &str, input_bytes, edges, ok| {
         fs::write(c.root.join("ax.toml"), text).unwrap();
         let p = Project::open(
             &c.root,
@@ -346,31 +346,36 @@ fn catalog_work_counts_shared_tracker_sources_once() {
         .unwrap();
         let (vm, _grant) = p.grant(Access::Read).unwrap();
         let list = vm.run(|lua| {
-            lua.load("assert(project.list().assets.id0 == 's0.it')")
-                .exec()
+            lua.load(format!(
+                "for i=1,{edges} do end; assert(project.list().assets.id0 == 's0.it')"
+            ))
+            .exec()
         });
         let read = vm.run(|lua| lua.load("assert(project.read('ax.toml').source)").exec());
-        println!("limit={input_bytes} list={list:?} read={read:?}");
+        println!("limit={input_bytes} edges={edges} list={list:?} read={read:?}");
         assert_eq!((list.is_ok(), read.is_ok()), (ok, ok));
         if !ok {
             assert!(format!("{list:?}").contains("Work"));
         }
     };
-    check(&config, 8192, true);
-    check(config.split_once("id8").unwrap().0, 1 << 20, true);
-    check(&config, 1 << 20, true);
+    check(&config, 8192, 0, true);
+    check(config.split_once("id8").unwrap().0, 1 << 20, 0, true);
+    check(&config, 1 << 20, 0, true);
     // A cached module costs one file check even when 255 IDs share it.
-    check(&config, 4900 * 1024, true);
+    check(&config, 4900 * 1024, 0, true);
     let mut many = config.clone();
     for i in 9..255 {
         many.push_str(&format!("id{i}='s0.it'\n"));
     }
-    check(&many, 4900 * 1024, true);
-    check(&many, 10_001 * 1024, false);
+    check(&many, 4900 * 1024, 0, true);
+    // A larger input grant is free. 300 units still cover 255 IDs and
+    // one cached file check. With 250 units even the IDs cannot fit.
+    check(&many, 10_001 * 1024, 9700, true);
+    check(&many, 10_001 * 1024, 9750, false);
     for i in 1..9 {
         config = config.replace(&format!("id{i}='s0"), &format!("id{i}='s{i}"));
     }
-    check(&config, 1 << 20, true);
+    check(&config, 1 << 20, 0, true);
 }
 
 #[test]
