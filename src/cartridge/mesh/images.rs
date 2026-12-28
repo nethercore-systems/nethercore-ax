@@ -141,13 +141,16 @@ fn channel(m: ImportedMaterial, slot: u32) -> &'static str {
 }
 
 impl ImageBank {
-    pub(in crate::cartridge) fn write(
+    /// Write sizes and references, returning just the pixels owned by this part
+    /// and their combined length. The mesh writer also has to fit inline clips.
+    pub(in crate::cartridge) fn write_header<T: Texels>(
         &mut self,
         bytes: &mut Vec<u8>,
         index: usize,
-        images: ImageSource<impl Texels>,
+        mut images: ImageSource<T>,
         material: Option<ImportedMaterial>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(usize, Vec<T>), &'static str> {
+        let before = self.costs.bytes;
         let count = u32::try_from(images.layers.len()).map_err(|_| "layer count exceeds u32")?;
         let part = u32::try_from(index + 1).map_err(|_| "part index exceeds u32")?;
         let mapped = material.or((count == 3).then_some(ImportedMaterial::THREE_MAPS));
@@ -174,7 +177,11 @@ impl ImageBank {
             if source == [0; 2] {
                 let name = mapped.map_or("rgba", |m| channel(m, layer));
                 let bytes = pixels.bytes().len();
-                self.costs.bytes += bytes;
+                self.costs.bytes = self
+                    .costs
+                    .bytes
+                    .checked_add(bytes)
+                    .ok_or("image size overflow")?;
                 let largest = &mut self.costs.largest;
                 if largest
                     .get(name)
@@ -201,13 +208,10 @@ impl ImageBank {
         );
         if linked {
             bytes.extend(links.iter().flatten().flat_map(|n| n.to_le_bytes()));
+            let mut sources = links.into_iter();
+            images.layers.retain(|_| sources.next() == Some([0; 2]));
         }
-        for (slot, pixels) in images.layers.into_iter().enumerate() {
-            if !linked || links[slot] == [0; 2] {
-                bytes.extend_from_slice(pixels.bytes());
-            }
-        }
-        Ok(())
+        Ok((self.costs.bytes - before, images.layers))
     }
 }
 

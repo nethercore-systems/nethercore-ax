@@ -7,6 +7,7 @@ use super::{
     skin, valid_id,
 };
 use glam::{Mat4, Vec3};
+use images::Texels;
 pub(super) use images::{ImageBank, ImageCosts, ImageSource, Maps, Pixels};
 pub use images::{ImageScope, ImageView, Images};
 use robust::{Coord, orient2d};
@@ -1064,11 +1065,33 @@ pub(super) fn prepare(
     if let Some(m) = material {
         m.write(&mut bytes);
     }
-    if let Some(images) = surface.and_then(|s| s.images) {
-        bank.write(&mut bytes, part, images, material)?;
-    }
+    let (size, layers) = surface
+        .and_then(|s| s.images)
+        .map(|images| bank.write_header(&mut bytes, part, images, material))
+        .transpose()?
+        .unwrap_or_default();
+    // A clip appended to an exactly sized image block can double the entire
+    // mesh allocation. Encode it once, then make room in front of it.
+    let mut pos = bytes.len();
     if let Some(skin::Binding::Inline(skin)) = skin {
         skin.encode(&mut bytes, version >= 8)?;
+    }
+    bytes
+        .try_reserve_exact(size)
+        .map_err(|_| "insufficient host memory for image layers")?;
+    if pos == bytes.len() {
+        for layer in layers {
+            bytes.extend_from_slice(layer.bytes());
+        }
+    } else if size != 0 {
+        let end = bytes.len();
+        bytes.resize(end + size, 0);
+        bytes.copy_within(pos..end, pos + size);
+        for layer in layers {
+            let data = layer.bytes();
+            bytes[pos..pos + data.len()].copy_from_slice(data);
+            pos += data.len();
+        }
     }
     compact::prepare(bytes, &packing)
 }
@@ -1158,23 +1181,44 @@ fn fit_triangle() -> Source {
     s
 }
 
+#[cfg(test)]
+fn painted_triangle(layers: [u8; 3]) -> Source {
+    let mut s = fit_triangle();
+    s.normals = Some(vec![[0., 0., 1.]; 3]);
+    s.surface = Some(Surface {
+        uv: vec![[0.; 2]; 3],
+        tangents: vec![[1., 0., 0., 1.]; 3],
+        colors: None,
+        images: Some(ImageSource {
+            size: [1, 1],
+            layer_sizes: Vec::new(),
+            layers: layers.map(|value| Pixels::from(vec![[value; 4]])).into(),
+        }),
+    });
+    s
+}
+
+#[test]
+fn shared_images_leave_inline_clips_intact() {
+    let mut bank = ImageBank::default();
+    for (part, layers) in [[1, 2, 3], [4, 2, 5], [4, 3, 1]].into_iter().enumerate() {
+        let (bytes, _) = prepare("fit", painted_triangle(layers), part, &mut bank).unwrap();
+        let mesh = StaticMesh::layout(&bytes).unwrap();
+        let images = mesh.images.unwrap();
+        let expected: &[[u8; 4]] = match part {
+            0 => &[[1; 4], [2; 4], [3; 4]],
+            1 => &[[4; 4], [5; 4]],
+            _ => &[],
+        };
+        assert_eq!(images.pixels, expected.as_flattened());
+        assert_eq!(bank.costs.bytes, [12, 20, 20][part]);
+        assert_eq!(mesh.skin.unwrap().clip_count(), 2);
+    }
+}
+
 #[test]
 fn displayed_bounds_both_skin_layouts() {
-    for textured in [false, true] {
-        let mut s = fit_triangle();
-        if textured {
-            s.normals = Some(vec![[0., 0., 1.]; 3]);
-            s.surface = Some(Surface {
-                uv: vec![[0.; 2]; 3],
-                tangents: vec![[1., 0., 0., 1.]; 3],
-                colors: None,
-                images: Some(ImageSource {
-                    size: [1, 1],
-                    layer_sizes: Vec::new(),
-                    layers: vec![Pixels::from(vec![[255; 4]]); 3],
-                }),
-            });
-        }
+    for s in [fit_triangle(), painted_triangle([255; 3])] {
         let (bytes, _) = prepare("fit", s, 0, &mut ImageBank::default()).unwrap();
         let m = StaticMesh::layout(&bytes).unwrap();
         let skin = m.skin.unwrap();

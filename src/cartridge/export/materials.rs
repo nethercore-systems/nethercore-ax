@@ -428,8 +428,8 @@ impl Catalog {
             bytes.extend(model::word(id.len())?);
             bytes.extend_from_slice(id.as_bytes());
             bytes.extend([maps.0, 0]); // ordinary RGBA8 layers
-            images
-                .write(
+            let (_, local) = images
+                .write_header(
                     &mut bytes,
                     first + index,
                     mesh::ImageSource {
@@ -440,6 +440,9 @@ impl Catalog {
                     Some(maps.apply(None)),
                 )
                 .map_err(|why| format!("material {id}: {why}"))?;
+            for layer in local {
+                bytes.extend_from_slice(layer);
+            }
         }
         for (record, slot, id, opaque) in assignments {
             bytes.push(record);
