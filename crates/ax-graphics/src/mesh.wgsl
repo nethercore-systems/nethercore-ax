@@ -193,7 +193,11 @@ fn normal_map(c: vec3f) -> vec3f {
     return vec3f(select(2*c.xy-1, vec2f(0), round(255*c.xy) == vec2f(128)), 2*c.z-1);
 }
 // Thin glass uses linear red, including when it shares the color layer.
-fn transmission(f: Factors) -> f32 { return unpack2x16unorm(f.flags).y; }
+// One choice per installed layout. Color overrides can turn glass off.
+override allows_transmission: bool = true;
+fn transmission(f: Factors) -> f32 {
+    return select(0., unpack2x16unorm(f.flags).y, allows_transmission);
+}
 fn transmission_map(f: Factors) -> u32 { return (f.flags >> 8u) & 15u; }
 fn image_uv(s: Surface, rect: bool) -> vec2f {
     if !rect { return s.uv; }
@@ -260,6 +264,7 @@ fn base_sample(f: Factors, p: Sampling, nearest: bool) -> vec4f {
     return vec4f(1);
 }
 fn transmission_sample(f: Factors, p: Sampling) -> f32 {
+    if !allows_transmission { return 0.; }
     let layer = transmission_map(f);
     if layer == 0u { return transmission(f); }
     return transmission(f) * sample_layer(glass_map, layer, p).r;
@@ -422,17 +427,6 @@ fn local_light(b: Brdf, s: Surface, index: u32) -> vec3f {
     }
     return visibility(-delta, 5u + index) * direct_light(b, l, power.rgb * falloff);
 }
-// Pair adjacent tent weights into one bilinear read. Each tap returns
-// the offset from the pixel center and total weight on that axis.
-fn tent(i: i32, radius: f32) -> vec2f {
-    if i == 0 { return vec2f(0, 1+radius); }
-    let x = f32(2*abs(i)-1);
-    let first = radius-(x-1);
-    let second = max(0., radius-x);
-    let total = first + second;
-    return vec2f(sign(f32(i)) * (x + second/total), total);
-}
-
 // Thin, parallel-sided glass has no displacement. Filter the same view's
 // linear scene before exposure. Clamp samples to the active rectangle.
 fn behind(pixel: vec2f, alpha: f32) -> vec3f {
@@ -440,16 +434,25 @@ fn behind(pixel: vec2f, alpha: f32) -> vec3f {
     let radius = min(4., alpha * extent.y / 540.);
     if radius < 0.001 { return textureLoad(backdrop, vec2i(pixel), 0).rgb; }
     let size = vec2f(textureDimensions(backdrop));
-    let pairs = i32(ceil(radius * 0.5));
+    // A radius up to four needs one or two bilinear pairs per side.
+    // Walk the same 3x3 or 5x5 taps in row order without nested loops.
+    let pairs = select(1, 2, radius > 2.);
+    let taps = select(9, 25, radius > 2.);
     var sum = vec4f(0);
-    for (var y = -pairs; y <= pairs; y++) {
-        let v = tent(y, radius);
-        for (var x = -pairs; x <= pairs; x++) {
-            let u = tent(x, radius);
-            let p = clamp(pixel + vec2f(u.x,v.x), vec2f(0.5), extent-0.5);
-            let color = textureSampleLevel(backdrop, sky_sampler, p/size, 0).rgb;
-            sum += u.y * v.y * vec4f(color, 1);
-        }
+    var ij = vec2i(-pairs);
+    for (var i = 0; i < taps; i++) {
+        let x = vec2f(2*abs(ij)-1);
+        let first = radius-(x-1);
+        let second = max(vec2f(0), radius-x);
+        let total = first + second;
+        // The center has zero offset and a single unpaired weight.
+        let offset = sign(vec2f(ij)) * (x + second/total);
+        let weight = select(total, vec2f(1+radius), ij == vec2i(0));
+        let p = clamp(pixel + offset, vec2f(0.5), extent-0.5);
+        let color = textureSampleLevel(backdrop, sky_sampler, p/size, 0).rgb;
+        sum += weight.x * weight.y * vec4f(color, 1);
+        ij.x++;
+        if ij.x > pairs { ij = vec2i(-pairs, ij.y + 1); }
     }
     return sum.rgb / sum.a;
 }
@@ -537,13 +540,17 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
         // Fragment position.w is the reciprocal of interpolated clip W.
         let slice = select((-log2(s.clip.w) - params.w) * params.z, s.clip.z * 24.0, parallel);
         let z = u32(clamp(slice, 0.0, 23.0));
-        let ids = grid[1u+xy.x] & grid[17u+xy.y] & grid[26u+z];
-        for (var word = 0u; word < local_words; word++) {
-            var bits = ids[word];
-            while bits != 0u {
-                let index = word * 32u + firstTrailingBit(bits);
+        var ids = grid[1u+xy.x] & grid[17u+xy.y] & grid[26u+z];
+        // Consume one light or advance one empty word, in ascending order.
+        var first = 0u;
+        while first < 32u * local_words {
+            if ids.x == 0u {
+                ids = ids.yzwx;
+                first += 32u;
+            } else {
+                let index = first + firstTrailingBit(ids.x);
                 direct += local_light(brdf, s, index);
-                bits &= bits - 1u;
+                ids.x &= ids.x - 1u;
             }
         }
     }
@@ -562,7 +569,7 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     }
     let indirect_diffuse = irradiance * (1 - fresnel.attenuation) * (1-m) * diffuse;
     var transmitted = vec3f(0);
-    if weight > 0 && m < 1 {
+    if allows_transmission && weight > 0 && m < 1 {
         let reflected = reflected_fraction(fresnel.attenuation, fresnel.f90, sqrt(sqrt(a2)), nv);
         // The background already includes its air. Fog only the fraction
         // blocked by the pane, preserving the reflected part.

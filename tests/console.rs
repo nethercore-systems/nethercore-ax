@@ -100,9 +100,13 @@ impl Case {
     }
 
     fn with_project(name: &str, manifest: &str, entry: &str) -> Self {
+        Self::with_sources(name, manifest, entry, &[("mesh.json", MESH.as_bytes())])
+    }
+
+    fn with_sources(name: &str, manifest: &str, entry: &str, files: &[(&str, &[u8])]) -> Self {
         let case = Self::empty(name);
         fs::create_dir(&case.cwd).unwrap();
-        case.export(manifest, entry);
+        case.export_sources(manifest, entry, files);
         assert_eq!(case.cwd.read_dir().unwrap().count(), 1);
         case.put("session.json", SESSION);
         case.put("move.json", SCHEMA);
@@ -120,11 +124,19 @@ impl Case {
     }
 
     fn export_mesh(&self, manifest: &str, entry: &str, mesh: &str) {
+        self.export_sources(manifest, entry, &[("mesh.json", mesh.as_bytes())]);
+    }
+
+    fn export_sources(&self, manifest: &str, entry: &str, files: &[(&str, &[u8])]) {
         let project = self.root.join("source");
         fs::create_dir(&project).unwrap();
         fs::write(project.join("ax.toml"), manifest).unwrap();
         fs::write(project.join("main.luau"), entry).unwrap();
-        fs::write(project.join("mesh.json"), mesh).unwrap();
+        for (name, data) in files {
+            let path = project.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, data).unwrap();
+        }
         let cart = project.join("game.axrom");
         let out = export_command().arg(&project).arg(&cart).output().unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -1342,7 +1354,7 @@ fn moved_mesh_changes_geometry_not_the_rules() {
 
 #[test]
 fn texture_pickup_displays_both_confirmed_pictures() {
-    pickup_pictures(Case::new("texture-pickup"), false);
+    pickup_pictures(Case::new("texture-pickup"), Picture::Clear);
 }
 
 #[test]
@@ -1362,10 +1374,73 @@ fn texture_pickup_switches_fog_between_local_views() {
             "ax.mesh(0.25, 0, 0, 16711680)",
             "ax.mesh(0.25, 0, 0, {base=0x400000})",
         );
-    pickup_pictures(Case::with_project("texture-fog", PROJECT, &entry), true);
+    pickup_pictures(
+        Case::with_project("texture-fog", PROJECT, &entry),
+        Picture::Fog,
+    );
 }
 
-fn pickup_pictures(mut c: Case, swap_fog: bool) {
+#[test]
+fn texture_pickup_filters_fogged_scenery_through_glass() {
+    // Install the ordinary finish first. Both assets share the same layout.
+    let mut doc: Value = serde_json::from_str(&glb::pickup()).unwrap();
+    let mut bin = include_bytes!("../examples/pickup/mesh.bin").to_vec();
+    doc["bufferViews"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"buffer":0,"byteOffset":bin.len(),"byteLength":60}));
+    doc["accessors"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"bufferView":2,"componentType":5126,"count":5,"type":"VEC3"}));
+    for _ in 0..5 {
+        bin.extend([0_f32, 0., 1.].into_iter().flat_map(f32::to_le_bytes));
+    }
+    doc["buffers"][0]["byteLength"] = json!(bin.len());
+    doc["meshes"][0]["primitives"][0]["attributes"]["NORMAL"] = json!(2);
+    doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+    doc["materials"] = json!([{"doubleSided":true,"pbrMetallicRoughness":{
+        "baseColorFactor":[0,1,1,1],"roughnessFactor":0.8,"metallicFactor":0
+    }}]);
+    let back = glb::pack(&doc.to_string(), &bin);
+    doc["extensionsUsed"] = json!(["KHR_materials_transmission"]);
+    doc["materials"][0]["extensions"] =
+        json!({"KHR_materials_transmission":{"transmissionFactor":1}});
+    let pane = glb::pack(&doc.to_string(), &bin);
+    let manifest = PROJECT.replace("mesh = \"pickup\"\n", "")
+        + "\n[meshes]\nback='back/mesh.glb'\npane='pane/mesh.glb'\n";
+    let entry = ENTRY
+        .replace(
+            "local s = view.sample",
+            r#"local s = view.sample
+        local fog = if view.slot == 2 then {color=0xff00ff, start=3.5, finish=4.5} else nil
+        ax.camera("orthographic", {0,0,4}, {0,0,0}, 2, 0.1, 10, fog)
+        ax.light("ambient", {intensity=0})"#,
+        )
+        .replace(
+            "ax.mesh(-0.25, 0, 1, tint)",
+            r#"ax.mesh("pane", {1,0,0,0,1,0,0,0,1,0,0,1})"#,
+        )
+        .replace(
+            "ax.mesh(0.25, 0, 0, 16711680)",
+            r#"ax.mesh("back", {1,0,0,0,1,0,0,0,1,0,0,-1}, 0xffffff)"#,
+        );
+    let c = Case::with_sources(
+        "texture-glass",
+        &manifest,
+        &entry,
+        &[("back/mesh.glb", &back), ("pane/mesh.glb", &pane)],
+    );
+    pickup_pictures(c, Picture::Glass);
+}
+
+enum Picture {
+    Clear,
+    Fog,
+    Glass,
+}
+
+fn pickup_pictures(mut c: Case, picture: Picture) {
     c.command = "check-texture";
     c.put("both.bin", &script(b"PPHHRRPP")[..88 * 2]);
     let child = c.execute("2", &format!("--session session.json --ticks 2 {BOTH}"));
@@ -1398,8 +1473,14 @@ fn pickup_pictures(mut c: Case, swap_fog: bool) {
         assert_eq!(artifact["frame"]["submission"], i + 1);
         assert_eq!(artifact["frame"]["tick"], tick);
         assert_eq!(artifact["frame"]["size"], json!([w, h]));
-        if swap_fog {
-            assert_eq!(artifact["frame"]["standard_draws"], 2);
+        let frame = &artifact["frame"];
+        match picture {
+            Picture::Glass if tick == 0 => {
+                assert_eq!(frame["transmission"]["instances"], json!([1, 1]));
+                assert_eq!(frame["transmission"]["passes"], 2);
+            }
+            Picture::Glass | Picture::Clear => assert!(frame.get("transmission").is_none()),
+            Picture::Fog => assert_eq!(frame["standard_draws"], 2),
         }
         let pixels = fs::read(out.join(format!("frame-{}.raw", i + 1))).unwrap();
         assert_eq!(pixels.len(), w * h * 4);
@@ -1411,10 +1492,12 @@ fn pickup_pictures(mut c: Case, swap_fog: bool) {
             let [b, g, r, a] = pixels[p..p + 4] else {
                 unreachable!()
             };
-            let expected = if swap_fog && seat / 2 == tick {
-                [true, false, false, true]
-            } else {
-                [tick == 0 && seat == 1, tick == 0, tick == 1, true]
+            let expected = match picture {
+                // Cyan glass removes red from white and fogged magenta.
+                // Both backgrounds return on the next tick.
+                Picture::Glass => [true, seat == 1, tick == 1, true],
+                Picture::Fog if seat / 2 == tick => [true, false, false, true],
+                _ => [tick == 0 && seat == 1, tick == 0, tick == 1, true],
             };
             assert_eq!(
                 [b > 150, g > 150, r > 150, a == 255],

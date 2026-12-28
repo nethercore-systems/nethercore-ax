@@ -194,6 +194,8 @@ Static and camera-only frames saved one draw and 272 upload bytes. Lighting stil
 
 The importer validates the [glTF transmission factor and texture](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/KHR_materials_transmission) alongside emission. Inspect the [ROM fields](adr/0004-cartridge-budget-and-export.md) separately from alpha. The GPU takes a UNORM16 factor and an optional layer index in unused instance flag bits. Linear red can share a layer with paint, occlusion, normal or emission. A metallic-roughness image loses its original red when combined with occlusion, so that source can need a separate layer.
 
+At installation, Console and Workshop check every material sharing a mesh layout. If none can transmit, the shader skips the backdrop filter entirely. A glass finish keeps it available for that layout, even if an opaque finish loads first. A color override can still disable transmission for one draw. Check this with [Pickup’s glass test](../tests/console.rs). The cyan pane removes red from a white wall in the clear view and from magenta fog in the other. After contact, both backgrounds return and neither view needs a copy.
+
 Console and Workshop draw opaque paint and sky, then sort [layers](#smoke-and-sparks). Before the farthest transmitting run, copy the active HDR rectangle including farther alpha and additive draws. Resume with color and depth intact. Each glass sample replaces the transmitted fraction of diffuse light with that scene filtered by base color, the nonmetallic fraction and the energy left after reflection. The dielectric reflects at fixed IOR 1.5. Direct highlights, sky reflections and emission remain. A clear sample reads one pixel. Roughness widens a tent filter up to four pixels on either side with at most 25 bilinear reads. Clamp to the active camera even on uneven splits.
 
 Coverage still controls depth. Opaque and surviving cutout samples write depth. Blends leave it unchanged. Nonzero transmission through the dielectric skips binary shadow casting at that sample. Zero-weight areas and full metal retain the ordinary shadow test. The shared picture cannot show recursive transmission. The closest depth-writing pane wins. Blended objects between panes can be absent from the picture, and intersecting bounds have the usual sorting limitation.
@@ -210,10 +212,10 @@ These release measurements used an i9-12900K and RTX 3080 on Windows. The first 
 
 | Backend | Clear setup before fog | Clear setup now | Late switch on demand | Late switch now | Repeat after resize now |
 |---|---:|---:|---:|---:|---:|
-| Vulkan | 23.0 ms | 22.4 ms | 2.48 ms | 0.18 ms | 0.09 ms |
-| DX12 | 320.7 ms | 316.6 ms | 280.39 ms | 0.40 ms | 0.16 ms |
+| Vulkan | 12.5 ms | 14.1 ms | 3.00 ms | 0.26 ms | 0.11 ms |
+| DX12 | 281.5 ms | 192.7 ms | 270.44 ms | 0.59 ms | 0.19 ms |
 
-Use `check-texture` with the [two-camera Pickup check](../tests/console.rs), its dim red material, ambient light and unlit front token. For the late switch, keep both cameras clear until contact. After 118 neutral ticks, press and hold Move in both seats. Enable blue fog in both cameras on contact at tick 119. Compare `frame.mesh_encode_ns` on that tick at 640 × 256 and again at 768 × 320. Use `graphics.setup_us` for setup. Each result is the median of four fresh processes per build in alternating order with normal driver caches. Mean CPU load was 47.6% for clear setup and 42.4% for the late switch.
+Use `check-texture` with the [two-camera Pickup check](../tests/console.rs), its dim red material, ambient light and unlit front token. For the late switch, keep both cameras clear until contact. After 118 neutral ticks, press and hold Move in both seats. Enable blue fog in both cameras on contact at tick 119. Compare `frame.mesh_encode_ns` on that tick at 640 × 256 and again at 768 × 320. Use `graphics.setup_us` for setup. Each result is the median of four fresh processes per build in alternating order with normal driver caches. Mean CPU load was 39.0% for clear setup and 64.8% for the late switch on this shared host.
 
 To check the last local light independently of the fog color, light a white mesh with a green sky and 127 out-of-range point lights. Add a red point light in range as the 128th light and swap partial blue fog between the two cameras. Removing the last light should remove only red. Removing the sky should remove only green from the mesh. Only the fogged seat should add blue. The sky background stays clear.
 
