@@ -1270,7 +1270,7 @@ fn pulse_in_the_offline_launcher() {
     std::fs::remove_file(cart).unwrap();
     assert!(!menu.paint(&budgets).unwrap().0.is_empty());
     assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
-    menu.play(|menu, mut game, schema| {
+    menu.play(|menu, mut game, schema, _| {
         let mut s = Seats::<u8>::local(&schema, menu.slots(), 2).unwrap();
         s.focus(0, true, state(false, false)).unwrap();
         s.pad_report(0, 1, Some(GamepadReading::default())).unwrap();

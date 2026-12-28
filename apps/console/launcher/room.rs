@@ -1244,7 +1244,7 @@ fn invite_again_after_decline_and_file_replacement() {
     let cached = guest.recent[0].path.clone();
     guest.click("1", None);
     assert_eq!(guest.digest, first.unwrap());
-    guest.start().unwrap();
+    guest.play_to_frame();
     guest.back("");
     // Do not play a different valid game under the downloaded identity.
     std::fs::copy(&path, &cached).unwrap();
@@ -1270,7 +1270,7 @@ fn invite_again_after_decline_and_file_replacement() {
     for (target, share) in [(&record, 0), (&cached, 1)] {
         let held = lock(target, share);
         guest.select(good.clone()).unwrap();
-        guest.start().unwrap();
+        guest.play_to_frame();
         guest.back("");
         assert!(guest.shows("repair") && guest.recent[0].path == cached);
         drop(held);
@@ -1285,7 +1285,7 @@ fn invite_again_after_decline_and_file_replacement() {
     assert!(guest.selected.is_none() && guest.shows("rejoin"));
     // Workshop's checked preview can also repair a managed download.
     guest.select_startup(moved.clone(), false).unwrap();
-    guest.start().unwrap();
+    guest.play_to_frame();
     guest.back("");
     assert!(!guest.shows("repair"));
     assert_eq!(guest.recent[0].path, cached);
@@ -1293,7 +1293,7 @@ fn invite_again_after_decline_and_file_replacement() {
     guest.open_library(dir.path());
     guest.click("1", None);
     assert_eq!(guest.digest, first.unwrap());
-    guest.start().unwrap();
+    guest.play_to_frame();
     guest.back("");
     assert!(moved.is_file());
     // Lose the whole library while playing an external copy. Manage must
@@ -1302,7 +1302,7 @@ fn invite_again_after_decline_and_file_replacement() {
     let offline = dir.path().join("offline");
     std::fs::rename(&library, &offline).unwrap();
     guest.select(moved.clone()).unwrap();
-    guest.start().unwrap();
+    guest.play_to_frame();
     guest.back("");
     assert!(guest.library_warning.is_some());
     std::fs::rename(offline, library).unwrap();
@@ -1319,7 +1319,7 @@ fn invite_again_after_decline_and_file_replacement() {
         guest.open_library(dir.path());
         guest.click("1", None);
         assert_eq!(guest.digest, first.unwrap());
-        guest.start().unwrap();
+        guest.play_to_frame();
         guest.back("");
     }
     guest.click("manage", None);

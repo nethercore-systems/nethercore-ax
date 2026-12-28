@@ -1123,14 +1123,20 @@ impl<'a> Launcher<'a> {
     // fresh media after the old window, seats and history have dropped.
     pub fn play(
         &mut self,
-        mut run: impl FnMut(&mut Self, Game, super::ActionSchema) -> Result<bool, PlayError>,
+        mut run: impl FnMut(&mut Self, Game, super::ActionSchema, &mut bool) -> Result<bool, PlayError>,
     ) -> Result<(), PlayError> {
         #[cfg(windows)]
         let mut save_warning = None;
         loop {
+            let mut presented = false;
             let result = self
                 .start()
-                .and_then(|(game, schema)| run(self, game, schema));
+                .and_then(|(game, schema)| run(self, game, schema, &mut presented));
+            // Count a displayed game even when a later frame failed or F5
+            // requested a fresh installation. Never write during the draw.
+            if presented {
+                self.remember_selection(None);
+            }
             #[cfg(windows)]
             if self.preset.is_some()
                 && let Some(progress) = &mut self.progress
@@ -1211,13 +1217,17 @@ impl<'a> Launcher<'a> {
         #[cfg(not(windows))]
         let game = launch();
         let game = game.map_err(super::Failure::from)?;
-        self.remember_selection(None);
         Ok((game, schema))
     }
     fn remember_selection(&mut self, _offered: Option<&[u8]>) {
         if let Some(selected) = self.selected.clone() {
             #[cfg(windows)]
-            let selected = if let Some(lib) = &self.library {
+            let selected = if _offered.is_none() && !selected.matches_file() {
+                // The path may have been re-exported while this game ran.
+                // Never retire an older shortcut for an unplayed replacement.
+                self.library_warning = Some("File changed or unavailable. Game not added.");
+                return;
+            } else if let Some(lib) = &self.library {
                 let Ok(saved) = lib.saved_copy(&selected, _offered, &self.recent) else {
                     self.library_warning =
                         Some("Cannot repair saved copy. Check access and retry.");

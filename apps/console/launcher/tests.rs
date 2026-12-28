@@ -18,6 +18,141 @@ const START_GAME: &str = "return {init=function() end, update=function() end,
             draw=function() ax.text(1,'Start',10,20,0xffffffff) end}";
 
 #[test]
+fn local_history_requires_a_presented_frame() {
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let budget = Budgets::new(32 << 20);
+    let open = || {
+        let mut menu = Launcher::new(&budget).unwrap();
+        menu.open_library(root);
+        menu
+    };
+    fs::write(
+        root.join("ax.toml"),
+        "title='Local Arcade'\nentry='main.luau'\n",
+    )
+    .unwrap();
+    let export = |name: &str, source: String| {
+        let file = root.join(name);
+        fs::write(root.join("main.luau"), source).unwrap();
+        build(root).unwrap().publish(&file).unwrap();
+        file
+    };
+    let first = export("first.axrom", START_GAME.replace("Start", "First"));
+    let second = export("second.axrom", START_GAME.replace("Start", "Second"));
+    let fault = export(
+        "fault.axrom",
+        START_GAME.replace("ax.text", "error('draw fault') ax.text"),
+    );
+    let mut menu = open();
+    for file in [&first, &second, &fault] {
+        menu.click("open", Some(file));
+        assert!(menu.shows("Local Arcade") && key(&mut menu, "Enter"));
+        let result = menu.play(|_, mut game, _, presented| {
+            game.draw(&[Some(1)]).map_err(crate::Failure::from)?;
+            *presented = true;
+            Ok(false)
+        });
+        assert_eq!(result.is_err(), file == &fault);
+        menu.finish_play(result);
+        key(&mut menu, "reset");
+    }
+    assert!(menu.shows("draw"));
+    key(&mut menu, "Escape");
+    assert_eq!(menu.recent.len(), 2);
+    assert_eq!(open().recent.len(), 2);
+    for (id, path) in [("1", &second), ("2", &first)] {
+        let label = menu.button(id).unwrap().get::<String>(5).unwrap();
+        menu.click(id, None);
+        assert_eq!(&menu.selected.as_ref().unwrap().path, path);
+        assert_eq!(
+            label,
+            format!(
+                "Local Arcade   Build {}",
+                crate::files::hex(&menu.digest[..6])
+            )
+        );
+        menu.back("");
+        key(&mut menu, "reset");
+    }
+
+    // A later failure cannot erase play. A reset before the next frame
+    // must not count as a second presentation.
+    menu.select(first.clone()).unwrap();
+    let played = menu.digest;
+    let mut reset = false;
+    let result = menu.play(|_, _, _, presented| {
+        assert!(!*presented);
+        if reset {
+            return Err("Reset failed.".into());
+        }
+        reset = true;
+        *presented = true;
+        Ok(true)
+    });
+    assert!(reset && result.is_err());
+    assert_eq!(menu.recent[0].digest, played);
+    menu.finish_play(result);
+
+    // Closing a re-export before its first frame, or replacing it during play, must not
+    // evict the previous good record at that path.
+    fs::copy(&fault, &first).unwrap();
+    menu.select(first.clone()).unwrap();
+    let result = menu.play(|_, _, _, _| Ok(false));
+    menu.finish_play(result);
+    let old = || {
+        open()
+            .recent
+            .iter()
+            .any(|g| g.path == first && g.digest == played)
+    };
+    assert!(old());
+    fs::copy(&second, &first).unwrap();
+    menu.select(first.clone()).unwrap();
+    menu.play(|_, _, _, presented| {
+        *presented = true;
+        fs::copy(&fault, &first).unwrap();
+        Ok(false)
+    })
+    .unwrap();
+    assert!(old());
+    assert!(open().recent.iter().any(|g| g.path == second));
+}
+
+#[test]
+fn a_presented_preview_repairs_a_download_even_after_a_later_fault() {
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let budget = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budget).unwrap();
+    menu.open_library(root);
+    let preview = root.join("preview.axrom");
+    let game = build(Path::new("examples/pickup")).unwrap();
+    game.publish(&preview).unwrap();
+    menu.select_startup(preview, false).unwrap();
+    let saved = menu
+        .library
+        .as_ref()
+        .unwrap()
+        .save(menu.digest, "Pickup".into(), game.bytes())
+        .unwrap();
+    fs::write(&saved.path, b"damaged").unwrap();
+    menu.play(|_, _, _, _| Ok(false)).unwrap();
+    assert_eq!(fs::read(&saved.path).unwrap(), b"damaged");
+    let result = menu.play(|_, _, _, presented| {
+        *presented = true;
+        Err("Display lost.".into())
+    });
+    menu.finish_play(result);
+    assert_eq!(fs::read(&saved.path).unwrap(), game.bytes());
+    menu.open_library(root);
+    assert_eq!(menu.recent.len(), 1);
+    assert!(menu.recent[0].downloaded && menu.recent[0].path == saved.path);
+}
+
+#[test]
 fn a_three_callback_game_opens_as_solo_with_no_match_files() {
     crate::ax_compile_worker();
     let dir = tempfile::tempdir().unwrap();
@@ -300,7 +435,7 @@ fn renamed_workshop_game_keeps_its_title() {
     assert!(key(&mut menu, "Enter"));
     assert_eq!(menu.slots(), 2);
     assert!(menu.message.is_empty());
-    menu.start().unwrap();
+    menu.play_to_frame();
     menu.back("");
     assert_eq!(row(&menu, 3), "Dusk ROAD");
 }
@@ -568,26 +703,26 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     let preview = stage.path().join("game.axrom");
     fs::copy(&rom, &preview).unwrap();
     app.select_startup(preview.clone(), false).unwrap();
-    app.start().unwrap();
+    app.play_to_frame();
     app.back("");
     assert!(open().recent.is_empty());
     assert!(app.shows("Preview - "));
     app.click("1", None);
     assert_eq!(app.selected.as_ref().unwrap().path, preview);
-    app.start().unwrap();
+    app.play_to_frame();
     app.back("");
 
     // A second Console can have saved a real shortcut in the meantime.
     let mut player = open();
     player.select_startup(rom.clone(), true).unwrap();
-    player.start().unwrap();
+    player.play_to_frame();
     drop(player);
     app.remove_game(0).unwrap();
     assert_eq!(open().recent[0].path, rom);
 
     for path in [&rom, &duplicate] {
         app.select(path.clone()).unwrap();
-        app.start().unwrap();
+        app.play_to_frame();
         app.back("");
     }
     // Reselecting the preview, including the host's confirmed offer,
@@ -604,7 +739,7 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     let mut app = open();
     app.select_startup(preview.clone(), false).unwrap();
     inspect_library(&mut app, |app| {
-        app.start().unwrap();
+        app.play_to_frame();
         app.back("");
     });
     app.click("1", None);
@@ -615,7 +750,7 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     for bytes in [b.bytes(), a.bytes()] {
         fs::write(&duplicate, bytes).unwrap();
         app.select(duplicate.clone()).unwrap();
-        app.start().unwrap();
+        app.play_to_frame();
         let library = open();
         assert_eq!(library.recent.len(), 1);
         assert_eq!(library.recent[0].digest, app.digest);
@@ -623,11 +758,11 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     // Another Console moved A's shortcut before we replaced that old path.
     let mut player = open();
     player.select(rom.clone()).unwrap();
-    player.start().unwrap();
+    player.play_to_frame();
     drop(player);
     fs::write(&duplicate, b.bytes()).unwrap();
     app.select(duplicate.clone()).unwrap();
-    app.start().unwrap();
+    app.play_to_frame();
     assert_eq!(open().recent.len(), 2);
     // A locked old shortcut cannot turn a successful save into a failure.
     use std::os::windows::fs::OpenOptionsExt;
@@ -641,7 +776,7 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
         .share_mode(0)
         .open(index)
         .unwrap();
-    app.start().unwrap();
+    app.play_to_frame();
     assert_eq!(
         app.library_warning,
         Some("Game saved. Check older shortcuts.")
@@ -649,7 +784,7 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     drop(lock);
     fs::copy(&rom, &duplicate).unwrap();
     app.select(duplicate.clone()).unwrap();
-    app.start().unwrap();
+    app.play_to_frame();
     drop(app);
     drop(stage);
     let mut app = open();
@@ -666,7 +801,7 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     app.click("1", None);
     assert!(app.shows("Changed"));
     app.click("retry_game", None);
-    app.start().unwrap();
+    app.play_to_frame();
     drop(app);
     let mut app = open();
     assert_eq!(app.recent.len(), 1);
@@ -709,7 +844,7 @@ fn unavailable_files_are_repairable_outside_the_playable_list() {
     let mut app = Launcher::new(&budget).unwrap();
     app.open_library(dir.path());
     app.select(path.clone()).unwrap();
-    app.start().unwrap();
+    app.play_to_frame();
     app.back("");
     let moved = dir.path().join("Renamed.axrom");
     fs::rename(&path, &moved).unwrap();
@@ -739,7 +874,7 @@ fn unavailable_files_are_repairable_outside_the_playable_list() {
     assert!(app.shows("Missing") && app.shows("Forget game"));
     fs::copy(&moved, &path).unwrap();
     app.click("retry_game", None);
-    app.start().unwrap();
+    app.play_to_frame();
     drop(app);
     let renamed = dir.path().join("Old games");
     fs::rename(&pack, &renamed).unwrap();
@@ -757,7 +892,7 @@ fn unavailable_files_are_repairable_outside_the_playable_list() {
     assert!(app.shows("Unreadable") && !app.shows("Invalid ROM"));
     drop(busy);
     app.click("retry_game", None);
-    app.start().unwrap();
+    app.play_to_frame();
     drop(app);
     fs::write(&path, b"not an AX cartridge").unwrap();
     let mut app = reopen();
@@ -1026,7 +1161,7 @@ fn disconnect_keeps_a_failed_library_write_visible() {
     assert!(!menu.shows("Library unavailable") && menu.recent.is_empty());
     menu.select(rom).unwrap();
     fs::rename(&profile, dir.path().join("unavailable")).unwrap();
-    menu.start().unwrap();
+    menu.play_to_frame();
     assert!(menu.library_warning.is_some());
     menu.back(playtest_disconnect(0, None, "peer_timeout").unwrap());
     assert!(menu.shows("Connection timed out. Open the cartridge to retry."));
@@ -1176,10 +1311,13 @@ fn round_trip() {
     assert!(menu.recent.is_empty());
     menu.click("session", Some(Path::new("examples/pickup/session.json")));
     assert!(key(&mut menu, "Enter"));
-    let (mut game, _) = menu.start().unwrap();
-    assert_eq!(game.frame(), 0);
-    assert_eq!(game.draw(&[Some(1), Some(2)]).unwrap().len(), 2);
-    drop(game);
+    menu.play(|_, mut game, _, presented| {
+        assert_eq!(game.frame(), 0);
+        assert_eq!(game.draw(&[Some(1), Some(2)]).unwrap().len(), 2);
+        *presented = true;
+        Ok(false)
+    })
+    .unwrap();
     menu.back("");
     key(&mut menu, "reset");
     assert_eq!(menu.recent.len(), 1);
@@ -1197,6 +1335,15 @@ fn round_trip() {
 }
 
 impl Launcher<'_> {
+    // Stand in for the desktop's first presentation in library action tests.
+    pub(super) fn play_to_frame(&mut self) {
+        self.play(|_, _, _, presented| {
+            *presented = true;
+            Ok(false)
+        })
+        .unwrap();
+    }
+
     #[cfg(windows)]
     pub(crate) fn check_report_keys(&self) {
         // Check the Luau requests without writing to the system clipboard.
@@ -1342,7 +1489,7 @@ fn peer_actions() {
     );
     // Local play has no published port and must not consume the Join role.
     crate::ax_compile_worker();
-    menu.play(|_, game, _| {
+    menu.play(|_, game, _, _| {
         assert_eq!(game.frame(), 0);
         Ok(false)
     })
@@ -1767,7 +1914,7 @@ fn retry_before_publication() {
         fs::write(&cart, &original).unwrap();
         assert_eq!(budgets.usage(Pool::Temporary).live, 0);
         crate::ax_compile_worker();
-        menu.play(|launcher, game, _| {
+        menu.play(|launcher, game, _, _| {
             assert_eq!(game.frame(), 0);
             let (_, mut art) = launcher.media();
             art.finish_upload();

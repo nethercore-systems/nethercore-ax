@@ -540,23 +540,23 @@ fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
             continue;
         }
         // A local game never published a port. Keep the invitation for return.
-        let result = desktop.menu.play(|menu, game, schema| {
+        let result = desktop.menu.play(|menu, game, schema, presented| {
             #[cfg(windows)]
             {
                 super::presentation::play(
                     &mut events,
                     menu.media(),
                     &budgets,
-                    game,
-                    schema,
+                    (game, schema),
                     menu.slots(),
                     menu.local_player(),
+                    presented,
                 )
                 .map_err(Into::into)
             }
             #[cfg(not(windows))]
             {
-                let _ = (menu, game, schema);
+                let _ = (menu, game, schema, presented);
                 Err("Offline play requires Windows.".into())
             }
         });

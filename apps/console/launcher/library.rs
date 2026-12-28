@@ -211,11 +211,7 @@ impl Library {
         if !saved.downloaded {
             return Ok(None);
         }
-        let unchanged = file(&saved.path, "axrom").is_ok_and(|f| {
-            launch::file_hash(f.take(MAX_PACKAGED_BYTES as u64 + 1))
-                .is_ok_and(|hash| hash[..] == played.digest)
-        });
-        if !unchanged {
+        if !saved.matches_file() {
             publish(&saved.path, |staged| {
                 // A host already holds the admitted bytes. Offline, stream
                 // from disk and check the digest before publishing the file.
@@ -324,6 +320,13 @@ fn remove(path: &Path) -> io::Result<()> {
 pub(super) type Checks = mpsc::Receiver<std::collections::HashMap<[u8; 32], Problem>>;
 
 impl Cartridge {
+    pub(super) fn matches_file(&self) -> bool {
+        file(&self.path, "axrom").is_ok_and(|f| {
+            launch::file_hash(f.take(ax_core::cartridge::MAX_PACKAGED_BYTES as u64 + 1))
+                .is_ok_and(|hash| hash[..] == self.digest)
+        })
+    }
+
     pub(super) fn check(&self, result: Result<[u8; 32], Problem>) -> Option<Problem> {
         match result {
             Err(reason) => Some(reason),

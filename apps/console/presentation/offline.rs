@@ -123,10 +123,10 @@ pub fn play(
     events: &mut EventLoop<()>,
     media: (ax_core::cartridge::SoundBank<'_>, Artwork),
     budgets: &Budgets,
-    game: Game,
-    schema: ActionSchema,
+    (game, schema): (Game, ActionSchema),
     slots: usize,
     player: crate::video::Player<'_>,
+    presented: &mut bool,
 ) -> Result<bool> {
     let players: Vec<_> = (1..=slots as u8).collect();
     let seats = Seats::live(&schema, &players, player.controls, true)?;
@@ -149,7 +149,7 @@ pub fn play(
         &mut art,
         budgets,
         (seats, player.live),
-        Some(offline),
+        Some((offline, presented)),
         None,
         playback,
     )
@@ -267,7 +267,7 @@ fn install<'a>(
     asset: &'a mut Artwork,
     budgets: &'a Budgets,
     (mut seats, mut live): (Seats, crate::video::Live),
-    offline: Option<Offline<'a>>,
+    offline: Option<(Offline<'a>, &mut bool)>,
     peer: Option<Peer<'_>>,
     playback: Option<crate::audio::Playback>,
 ) -> Result<bool> {
@@ -293,6 +293,7 @@ fn install<'a>(
     }
     host.live = Some(live);
     host.sound = playback;
+    let (offline, presented) = offline.unzip();
     host.offline = offline;
     host.display.required = peer.is_some();
     host.peer = peer;
@@ -300,6 +301,11 @@ fn install<'a>(
     let result = events.run_app_on_demand(&mut host);
     // The final live submission can still own staging on reset, exit or failure.
     if let Some((_, _, scene)) = &host.active {
+        // Live local submissions always present a surface. Capture this
+        // before reporting a later event-loop, draw or drain failure.
+        if let Some(presented) = presented {
+            *presented = scene.submissions != 0;
+        }
         scene.drain()?;
     }
     result.map_err(|_| super::unsupported("event_loop"))?;

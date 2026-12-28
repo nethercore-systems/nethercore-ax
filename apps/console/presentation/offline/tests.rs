@@ -78,7 +78,7 @@ fn explain_stopped_pickup_and_play_again() {
         menu.select(rom.clone()).unwrap();
         button(&mut menu, "reset");
         assert!(button(&mut menu, "Enter"));
-        let result = menu.play(|_, game, schema| {
+        let result = menu.play(|_, game, schema, _| {
             let mut seats = Seats::<u8>::new(&schema, 2, 0)?;
             let mut live = Offline::new(game, schema, 2)?;
             if ticks > 0 {
@@ -157,11 +157,12 @@ fn pickup_progress_follows_profiles_and_builds() {
     // Read the actual streak marks presented to the players before any input.
     let play = |menu: &mut Launcher<'_>, rounds: &[[usize; 2]], score: bool| {
         let mut run = 0;
-        menu.play(|menu, game, schema| {
+        menu.play(|menu, game, schema, presented| {
             let mut seats = Seats::<u8>::new(&schema, 2, 0).unwrap();
             let mut live = Offline::new(game, schema, 2).unwrap();
             live.progress = menu.local_player().progress;
             let views = live.game.draw(&[Some(1), Some(2)]).unwrap();
+            *presented = true;
             let mut marks = [0; 2];
             for q in &views[0].hud {
                 if let [x, 36, 6, 3] = q.dst {
@@ -320,7 +321,7 @@ fn room_switch() {
         menu.select(path.clone()).unwrap();
         menu.event("reset", [-1.; 2], |_| unreachable!()).unwrap();
         assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
-        menu.play(|launcher, mut game, _| {
+        menu.play(|launcher, mut game, _, _| {
             let dir = root.join(format!("{i}-{restart}"));
             fs::create_dir(&dir).unwrap();
             let generation = Generation::default();
@@ -518,7 +519,7 @@ fn reset_and_switch() {
         menu.click("session", Some(setup));
         assert!(menu.event("Enter", [-1.; 2], |_| unreachable!()).unwrap());
         let mut launches = 0;
-        menu.play(|menu, game, schema| {
+        menu.play(|menu, game, schema, presented| {
             let mut seats = Seats::<u8>::new(&schema, menu.slots(), 0).unwrap();
             let mut live = Offline::new(game, schema, menu.slots()).unwrap();
             assert_eq!(live.game.frame(), 0);
@@ -526,6 +527,7 @@ fn reset_and_switch() {
             let slots = &[Some(1), Some(2)][..count];
             assert_eq!(live.locals, slots);
             let clean = live.game.draw(slots).unwrap();
+            *presented = true;
             let reference = initial[if sprint { count } else { 0 }].get_or_insert(clean);
             assert_eq!(&live.game.draw(slots).unwrap(), reference);
             seats.queue_sprint();
