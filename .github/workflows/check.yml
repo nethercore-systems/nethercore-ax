@@ -54,11 +54,31 @@ jobs:
           python tools/rom_trace.py production-rom.trace
           sha256sum -c target/report/apps.sha256
           set -o pipefail
+          export AX_PICKUP_TRACE=pickup-races.trace
+          python_cmd=(python)
           if [[ "$RUNNER_OS" == Linux ]]; then
             mkdir target/headless
-            export AX_OFFLINE_REPORT=target/headless/offline.json
+            # Both the offline mix and later graphics check need a device-free /dev.
+            cat > "$RUNNER_TEMP/ax-headless" <<'BASH'
+          set -eu
+          gid=$(id -g)
+          (( UID != 0 && gid != 0 ))
+          # Keep the display and Vulkan checks sensitive to conflicting settings.
+          keep=()
+          for key in DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR XDG_SESSION_TYPE \
+                     VK_DRIVER_FILES VK_ICD_FILENAMES CARGO_HOME RUSTUP_HOME; do
+            if [[ -v $key ]]; then keep+=("$key=${!key}"); fi
+          done
+          exec sudo -n /usr/bin/systemd-run --quiet --wait --pipe --collect --service-type=exec \
+            --uid="$UID" --gid="$gid" --working-directory="$GITHUB_WORKSPACE" \
+            --property=PrivateDevices=yes --property=NoNewPrivileges=yes -- \
+            /usr/bin/env -i HOME="$HOME" PATH="$PATH" LD_LIBRARY_PATH="$pythonLocation/lib" \
+            GITHUB_SHA="$GITHUB_SHA" GITHUB_STEP_SUMMARY="$GITHUB_STEP_SUMMARY" "${keep[@]}" "$@"
+          BASH
+            python_cmd=(bash "$RUNNER_TEMP/ax-headless" AX_OFFLINE_REPORT=target/headless/offline.json
+                        AX_PICKUP_TRACE="$AX_PICKUP_TRACE" "$pythonLocation/bin/python")
           fi
-          AX_PICKUP_TRACE=pickup-races.trace python tools/console_check.py target/release | tee target/report/distribution.log
+          "${python_cmd[@]}" tools/console_check.py target/release | tee target/report/distribution.log
           test -s pickup-races.trace
       - name: Record hot-copy calibration
         run: |
@@ -102,7 +122,8 @@ jobs:
           echo 'Pillow==12.0.0 --hash=sha256:c98fa880d695de164b4135a52fd2e9cd7b7c90a9d8ac5e9e443a24a95ef9248e' |
             python -m pip install --require-hashes --only-binary=:all: --no-deps --target "$RUNNER_TEMP/pillow" -r /dev/stdin
           sha256sum -c target/report/apps.sha256
-          PYTHONPATH="$RUNNER_TEMP/pillow" python tools/direct_check.py --linux-headless target/headless
+          bash "$RUNNER_TEMP/ax-headless" PYTHONPATH="$RUNNER_TEMP/pillow" \
+            "$pythonLocation/bin/python" tools/direct_check.py --linux-headless target/headless
           sha256sum -c target/report/apps.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && runner.os == 'Linux' && hashFiles('target/headless/*.json') != '' }}

@@ -35,6 +35,8 @@ Use only the relevant [change evidence](docs/design-philosophy.md#change-specifi
 
 Use a fresh checkout on an Ubuntu 24.04 x86-64 VM with the build prerequisites above and standard CPython 3.14. Use a host without a display session or access to a physical GPU, audio device or controller. Leave the Vulkan loader variables unset. Run the release distribution once, as in the [Linux job](.github/workflows/check.yml). CPU traces and the Pulse and Cue offline mixes run before graphics setup.
 
+Hosted runners can expose input devices. The Linux job runs both Python checks in transient systemd services with `PrivateDevices=yes`, using the runner’s user and group in the checkout. The host check still rejects an accessible joystick, display session or display socket. The commands below check the VM directly. Record its result separately from the isolated hosted run.
+
 ```sh
 set -eo pipefail
 cargo build --locked --release -p ax-core --bin ax-console --bin ax-devkit
