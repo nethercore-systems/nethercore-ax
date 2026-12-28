@@ -234,6 +234,29 @@ fn source_name(relative: &Path) -> Result<String, Diagnostic> {
         .replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
+// A finished Refresh can sit in an inactive window before the host commits.
+// A change in metadata can veto publication then, but can never replace a
+// content comparison on a drive without reliable file versions.
+pub struct RefreshCheck(Vec<(String, Observation)>);
+
+#[derive(PartialEq)]
+enum Observation {
+    Version(FileVersion),
+    Unversioned(u64, Option<std::time::SystemTime>),
+}
+
+fn observe_file(root: &Path, name: &str, try_version: bool) -> Result<Observation, Diagnostic> {
+    let path = super::source_path(root, name)?;
+    super::with_input(&path, format_args!("{name}:1"), |f| {
+        if try_version && let Some(v) = version(&f) {
+            return Ok(Observation::Version(v));
+        }
+        let stat = f.metadata()?;
+        Ok(Observation::Unversioned(stat.len(), stat.modified().ok()))
+    })
+    .map_err(|e| Diagnostic::new("io", e))
+}
+
 fn source_version(root: &Path, name: &str) -> Result<Option<FileVersion>, Diagnostic> {
     let path = super::source_path(root, name)?;
     super::with_input(&path, format_args!("{name}:1"), |f| Ok(version(&f)))
@@ -315,7 +338,7 @@ impl Inputs {
                 meter: None,
                 cancel,
             },
-            false,
+            None,
         )
         .map_err(|e| e.detail)
     }
@@ -338,8 +361,45 @@ impl Inputs {
     /// Close the gap between the full local comparison and the event-loop
     /// swap. A missing or changed version always requires another full hash.
     pub fn recheck_refresh(&self, root: &Path, limits: SourceLimits) -> Result<(), String> {
-        self.verify_files(root, limits, Work::default(), true)
-            .map_err(|e| e.detail)
+        self.recheck_refresh_until(root, limits, None).map(drop)
+    }
+
+    pub fn recheck_refresh_until(
+        &self,
+        root: &Path,
+        limits: SourceLimits,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<RefreshCheck, String> {
+        let mut check = RefreshCheck(Vec::with_capacity(self.files.len()));
+        self.verify_files(
+            root,
+            limits,
+            Work {
+                meter: None,
+                cancel,
+            },
+            Some(&mut check),
+        )
+        .map_err(|e| e.detail)?;
+        Ok(check)
+    }
+
+    /// Final event-loop guard. The manifest can have been restored after
+    /// Refresh prepared a new editor, so always compare its exact bytes.
+    pub fn confirm_refresh(&self, root: &Path, check: RefreshCheck) -> Result<(), Diagnostic> {
+        check_root(root)?;
+        let (size, digest) = self
+            .files
+            .get(Path::new(NAME))
+            .ok_or("Missing project revision")?;
+        verify_content(&root.join(NAME), NAME, *size, digest, Work::default())?;
+        for (name, before) in check.0 {
+            let versioned = matches!(before, Observation::Version(_));
+            if observe_file(root, &name, versioned)? != before {
+                return Err(format!("{name} changed").into());
+            }
+        }
+        Ok(())
     }
 
     fn verify_files(
@@ -347,13 +407,16 @@ impl Inputs {
         root: &Path,
         limits: SourceLimits,
         work: Work,
-        recheck: bool,
+        mut recheck: Option<&mut RefreshCheck>,
     ) -> Result<(), Diagnostic> {
         if !self.files.contains_key(Path::new(NAME)) {
             return Err("Missing project revision".into());
         }
         check_root(root)?;
         for (relative, (size, expected)) in &self.files {
+            if work.cancelled() {
+                return Err("Source check cancelled".into());
+            }
             if !relative
                 .components()
                 .all(|c| matches!(c, std::path::Component::Normal(_)))
@@ -392,11 +455,16 @@ impl Inputs {
                     format!("{name} exceeds the import allowance"),
                 ));
             }
-            if recheck
-                && let Some(Some(previous)) = self.versions.get(relative)
-                && source_version(root, &name)?.as_ref() == Some(previous)
-            {
-                continue;
+            if let Some(check) = recheck.as_mut() {
+                let current = observe_file(root, &name, true)?;
+                let unchanged = matches!(&current, Observation::Version(v)
+                    if self.versions.get(relative).and_then(Option::as_ref) == Some(v));
+                if name != NAME {
+                    check.0.push((name.clone(), current));
+                }
+                if unchanged {
+                    continue;
+                }
             }
             // Header reuse is optional. The full comparison below owns the
             // publication decision and names the changed file even if its

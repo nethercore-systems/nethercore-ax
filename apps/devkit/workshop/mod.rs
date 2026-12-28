@@ -1307,7 +1307,13 @@ impl ApplicationHandler<Wake> for Host<'_> {
             {
                 events.set_control_flow(ControlFlow::Poll);
             } else {
-                let delay = if screen.save.is_some() || screen.opening.is_some() {
+                let delay = if screen.save.is_some()
+                    || screen.opening.is_some()
+                    || screen
+                        .import
+                        .as_ref()
+                        .is_some_and(import::Import::finalizing)
+                {
                     8
                 } else {
                     50

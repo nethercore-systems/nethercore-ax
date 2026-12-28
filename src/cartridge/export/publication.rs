@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File},
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub(super) fn output_file(output: &Path) -> Result<(), String> {
@@ -27,32 +27,54 @@ pub(super) fn replace<E>(
     error: impl Fn(String) -> E,
     verify: impl FnOnce() -> Result<(), E>,
 ) -> Result<(), E> {
-    let stage = output.with_added_extension("partial");
-    let mut file =
-        File::create_new(&stage).map_err(|e| error(format!("cannot create staging file: {e}")))?;
-    let result = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        if file.metadata()?.len() != bytes.len() as u64 {
-            return Err(io::Error::other("staged length changed"));
+    let staged = Pending::write(output, bytes).map_err(&error)?;
+    verify()?;
+    staged.commit(output, overwrite).map_err(error)
+}
+
+// Workshop can stage on a worker. Only the event loop may commit, and
+// dropping a completed but cancelled job must discard its own staging file.
+pub(super) struct Pending(Option<PathBuf>);
+
+impl Pending {
+    pub(super) fn write(output: &Path, bytes: &[u8]) -> Result<Self, String> {
+        let stage = output.with_added_extension("partial");
+        let mut file =
+            File::create_new(&stage).map_err(|e| format!("cannot create staging file: {e}"))?;
+        let pending = Self(Some(stage));
+        let result = (|| -> io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            if file.metadata()?.len() != bytes.len() as u64 {
+                return Err(io::Error::other("staged length changed"));
+            }
+            Ok(())
+        })();
+        drop(file);
+        result.map_err(|e| format!("cannot publish file: {e}"))?;
+        Ok(pending)
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        self.0.as_deref().unwrap()
+    }
+
+    pub(super) fn commit(mut self, output: &Path, overwrite: bool) -> Result<(), String> {
+        let failed = |e| format!("cannot publish file: {e}");
+        if overwrite {
+            fs::rename(self.path(), output).map_err(failed)?;
+            self.0 = None;
+        } else {
+            fs::hard_link(self.path(), output).map_err(failed)?;
         }
         Ok(())
-    })();
-    drop(file);
-    let failed = |e| error(format!("cannot publish file: {e}"));
-    let result = result
-        .map_err(failed)
-        .and_then(|()| verify())
-        .and_then(|()| {
-            if overwrite {
-                fs::rename(&stage, output)
-            } else {
-                fs::hard_link(&stage, output)
-            }
-            .map_err(failed)
-        });
-    if !overwrite || result.is_err() {
-        let _ = fs::remove_file(stage);
     }
-    result
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if let Some(stage) = &self.0 {
+            let _ = fs::remove_file(stage);
+        }
+    }
 }
