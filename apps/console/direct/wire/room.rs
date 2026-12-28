@@ -212,11 +212,12 @@ fn invalid() -> Failure {
 fn incompatible() -> Failure {
     Failure::input("incompatible_setup", "peer")
 }
+fn transmit(stream: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    stream.write_all(bytes)?;
+    stream.flush()
+}
 fn send(stream: &mut impl Write, bytes: &[u8]) -> Result<()> {
-    stream
-        .write_all(bytes)
-        .and_then(|()| stream.flush())
-        .map_err(lan::io_error)
+    transmit(stream, bytes).map_err(lan::io_error)
 }
 fn read(stream: &mut impl Read, bytes: &mut [u8]) -> Result<()> {
     stream.read_exact(bytes).map_err(lan::io_error)
@@ -443,6 +444,20 @@ where
     }))
 }
 
+// Before the seat reply succeeds, a closed link belongs only to this
+// arrival. Distinguish EOF before it becomes the generic peer_io fault.
+fn arrival_complete(result: io::Result<()>, interactive: bool) -> Result<bool> {
+    let Err(error) = result else {
+        return Ok(true);
+    };
+    let eof = error.kind() == io::ErrorKind::UnexpectedEof;
+    let failure = lan::io_error(error);
+    if interactive && (eof || failure.reason == "peer_disconnected") {
+        return Ok(false);
+    }
+    Err(failure)
+}
+
 impl Host {
     pub fn share(
         &self,
@@ -465,9 +480,13 @@ impl Host {
                 Ok(())
             })?;
             let mut other = [0; 32];
-            read(&mut stream, &mut other)?;
             let mut seat = [0];
-            read(&mut stream, &mut seat)?;
+            let request = stream
+                .read_exact(&mut other)
+                .and_then(|()| stream.read_exact(&mut seat));
+            if !arrival_complete(request, interactive.is_some())? {
+                continue;
+            }
             let next = (1..=remotes as u8).find(|&id| {
                 (seat[0] == 0 || seat[0] == id) && !guests.iter().any(|(n, _, _)| *n == id)
             });
@@ -485,10 +504,12 @@ impl Host {
                 refusal?;
                 return Err(incompatible());
             }
+            if !arrival_complete(transmit(&mut stream, &[id]), interactive.is_some())? {
+                continue;
+            }
             if other != build.local {
                 consoles[1] = other;
             }
-            send(&mut stream, &[id])?;
             stream.sock.wait();
             guests.push((id, addr, stream));
             if let Some(joined) = interactive {
@@ -820,7 +841,7 @@ fn three_seat_offer() -> Game {
 
 #[test]
 fn interactive_room_keeps_the_first_guest_across_a_build_refusal() {
-    use std::{sync::mpsc, thread};
+    use std::{net::Shutdown, sync::mpsc, thread};
 
     let game = three_seat_offer();
     let (host, listener) =
@@ -861,6 +882,15 @@ fn interactive_room_keeps_the_first_guest_across_a_build_refusal() {
         });
         let first = scope.spawn(|| join("First"));
         assert_eq!(arrivals.recv_timeout(WAIT).unwrap(), 1);
+        // Interrupt each read in turn. Wait for the host to drop just
+        // that link before trying the same room again.
+        for sent in [31, 32] {
+            let mut interrupted = invite.join(&stop).unwrap();
+            send(&mut interrupted, &[0; 32][..sent]).unwrap();
+            interrupted.sock.tcp.shutdown(Shutdown::Write).unwrap();
+            let closed = agree(&mut interrupted).unwrap_err();
+            assert!(matches!(closed.reason, "peer_io" | "peer_disconnected"));
+        }
         for disconnect in [true, false] {
             let mut outdated = invite.join(&stop).unwrap();
             // Unknown executable hash, automatic assignment. One guest
@@ -872,11 +902,53 @@ fn interactive_room_keeps_the_first_guest_across_a_build_refusal() {
         }
         let retry = join("Retry");
         let wire = server.join().unwrap().unwrap();
-        assert_eq!(first.join().unwrap().unwrap().1, 1);
-        assert_eq!(retry.unwrap().1, 2);
+        let (first, one) = first.join().unwrap().unwrap();
+        let (retry, two) = retry.unwrap();
+        assert_eq!((one, two), (1, 2));
         assert_eq!(wire.roster, ["", "First", "Retry"]);
+        assert_eq!(first.roster, wire.roster);
+        assert_eq!(retry.roster, wire.roster);
         assert_eq!(arrivals.try_iter().collect::<Vec<_>>(), [2]);
     });
+}
+
+#[test]
+fn arrival_preserves_scripted_and_seated_disconnects() {
+    let game = three_seat_offer();
+    let build = Build::current().unwrap();
+    let stop = Stop::default();
+    for (seated, reason) in [(false, "peer_io"), (true, "peer_disconnected")] {
+        let (host, listener) = Host::open(Ipv4Addr::LOCALHOST).unwrap();
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let joined: &dyn Fn(usize) = &|n| assert_eq!(n, 1);
+                let progress = seated.then_some(joined);
+                host.share(listener, game.clone(), &stop, &[], None, progress)
+            });
+            let mut guest = host.invite.join(&stop).unwrap();
+            send(&mut guest, &build.local).unwrap();
+            if seated {
+                send(&mut guest, &[0]).unwrap();
+                assert!(agree(&mut guest).unwrap());
+            }
+            guest.sock.tcp.shutdown(std::net::Shutdown::Write).unwrap();
+            let failure = server.join().unwrap().err().unwrap();
+            assert_eq!((failure.exit, failure.reason), (5, reason));
+        });
+    }
+}
+
+#[test]
+fn arrival_only_ignores_disconnects() {
+    use io::ErrorKind::{ConnectionReset, InvalidData, TimedOut};
+    let failed = |kind: io::ErrorKind, interactive| arrival_complete(Err(kind.into()), interactive);
+    assert!(!failed(ConnectionReset, true).unwrap());
+    assert_eq!(
+        failed(ConnectionReset, false).unwrap_err().reason,
+        "peer_disconnected"
+    );
+    assert_eq!(failed(TimedOut, true).unwrap_err().reason, "peer_timeout");
+    assert_eq!(failed(InvalidData, true).unwrap_err().reason, "peer_io");
 }
 
 #[test]
