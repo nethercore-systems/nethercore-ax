@@ -184,6 +184,7 @@ local numbers = table.freeze({
     abs = math.abs, ceil = math.ceil, floor = math.floor, round = math.round,
     min = math.min, max = math.max, clamp = math.clamp, sign = math.sign,
     sqrt = math.sqrt, pow = math.pow, deg = math.deg, rad = math.rad, modf = math.modf,
+    lerp = math.lerp, map = math.map, fmod = math.fmod,
     sin = math.sin, cos = math.cos, tan = math.tan,
     asin = math.asin, acos = math.acos, atan = math.atan, atan2 = math.atan2,
     isfinite = math.isfinite, isinf = math.isinf, isnan = math.isnan,

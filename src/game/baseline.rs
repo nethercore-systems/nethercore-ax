@@ -970,6 +970,24 @@ fn game_operations_match_the_linked_interpreter() {
         assert(tiny > 0 and math.sqrt(tiny) > tiny and math.ceil(tiny) == 1)
         local least = tiny / 2251799813685248
         assert(least > 0 and (-least) % 2 == -least)
+        -- Both direct and captured native calls. Rounding after each
+        -- operation matters for these thresholds and the end of a slide.
+        local blend, scale = math.lerp, math.map
+        assert(math.lerp(1, -18, 0.1) < -0.9 and math.map(1, 0, 3, 0, 5) == 5/3)
+        local p = 0.1
+        assert(blend(1, -18, p) == -0.9000000000000001)
+        assert(scale(1, 0, 3, 0, 5) > (1/3)*5)
+        assert(blend(-math.huge, 7, 1) == 7 and 1/blend(1, -0.0, 1) == -math.huge)
+        assert(blend(0, least, 0.5) == 0 and blend(1, 3, 2) == 5)
+        assert(scale(1, 2, 0, 10, 20) == 15 and scale(-1, 0, 1, 10, 20) == 0)
+        assert(math.isnan(scale(0, 0, 0, 0, 1)) and scale(1, 0, 0, 0, 1) == math.huge)
+        assert(scale(1e308, 0, 1e308, 0, 2) == math.huge)
+        local rem = math.fmod
+        assert(math.fmod(-7, 3) == -1 and rem(7, -3) == 1)
+        assert(1 / rem(-6, 3) == -math.huge and rem(-least, 2) == -least)
+        assert(rem(9007199254740992, 3) == 2 and rem(1.7976931348623157e308, least) == 0)
+        assert(rem(-1, math.huge) == -1 and math.isnan(rem(math.huge, 1)))
+        assert(math.isnan(rem(1, 0)) and tostring(rem(0, 0)) == "nan")
         local t, d = {-7}, 3
         t[1] %= d
         assert(t[1] == 2 and '7' % -d == -2 and -7 % -3 == -1)

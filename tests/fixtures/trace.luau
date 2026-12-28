@@ -46,10 +46,15 @@ return {
         local mask = bit32.bor(a, bit32.lshift(b, 1))
         assert(mask == a + 2*b and math.isfinite(mask))
         local heading = math.atan2(-1, 1) + (mask % 2) * math.pi / 2
+        assert(heading == math.lerp(-math.pi / 4, math.pi / 4, mask % 2))
+        assert(math.map(mask, 0, 3, 0, 5) == mask * 5 / 3)
+        assert(math.fmod(-mask, 2) == -(mask % 2))
         assert(math.sin(heading) == (2 * (mask % 2) - 1) * 0.7071067811865475)
         state.heading = heading
         add(math.clamp(mask, 0, 3))
-        random += if state.turn == 2 then math.random(0,65535) else ax.random_u16()
+        -- Each form consumes one word and gives the same inclusive range.
+        random += if state.turn == 1 then math.random(65536) - 1
+            elseif state.turn == 2 then math.random(0,65535) else ax.random_u16()
         if state.turn == 2 and a == 1 then
             local scratch = {}
             for i = 1,64 do scratch[i] = {carry, i} end

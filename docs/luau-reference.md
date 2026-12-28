@@ -60,7 +60,14 @@ ax.model("store", world, {nodes = parts})
 
 These are the only Game operations in `string` and `table`. A copy allocates space for all array and hash slots, including unused capacity. Clearing entries can leave capacity allocated. Prefer a small table of changes when the source is large.
 
-The read-only `math` table includes `abs`, `ceil`, `floor`, `round`, `min`, `max`, `clamp`, `sign`, `sqrt`, `pow`, `modf`, `deg`, `rad`, `isfinite`, `isinf`, `isnan`, `pi`, `tau`, `sqrt2`, `e`, `phi`, `huge` and `nan`. Use numeric arguments. Noise remains unavailable.
+The read-only `math` table includes `abs`, `ceil`, `floor`, `round`, `min`, `max`, `clamp`, `sign`, `sqrt`, `pow`, `modf`, `fmod`, `lerp`, `map`, `deg`, `rad`, `isfinite`, `isinf`, `isnan`, `pi`, `tau`, `sqrt2`, `e`, `phi`, `huge` and `nan`. Use numeric arguments. Noise remains unavailable.
+
+`math.lerp(start, finish, t)` interpolates between two values. `math.map(x, low, high, first, last)` converts between ranges. Both extrapolate. For a progress bar, keep the input range nonempty and clamp the fraction before drawing.
+
+```luau
+local t = math.clamp(math.map(distance, 60, 0, 0, 1), 0, 1)
+local width = math.round(math.lerp(0, 120, t))
+```
 
 Use `math.sin`, `cos`, `tan`, `asin`, `acos`, `atan` and `atan2(y, x)` in radians. Game uses the [same scalar library](core-vm.md#game-numeric-libraries) in `init`, `update` and `draw`. To turn towards a stick with positive Y pointing up, keep your heading when the stick is at rest.
 
@@ -74,7 +81,7 @@ end
 local dx, dy = math.cos(heading), math.sin(heading)
 ```
 
-`%` and `%=` use Luau's floor rule. For example, `-7 % 3` is `2`. [Room](../examples/pickup/room.luau) wraps its camera path with `% 800`. Use a finite, nonzero divisor. A zero divisor gives NaN. Large ratios and fractional periods are subject to binary64 rounding. `math.fmod` uses a different rule and remains unavailable.
+`%` and `%=` use Luau's floor rule. For example, `-7 % 3` is `2`. [Room](../examples/pickup/room.luau) wraps its camera path with `% 800`. Use a finite, nonzero divisor. A zero divisor gives NaN. Large ratios and fractional periods are subject to binary64 rounding. `math.fmod(-7, 3)` gives `-1` because it truncates the quotient toward zero.
 
 `math.random()`, `math.random(upper)` and `math.random(lower, upper)` draw from the same session-seeded stream as `ax.random_u16()`. The first form draws a real. The others draw integers in inclusive ranges starting at 1 or the specified lower bound. Use numeric bounds that truncate to signed 32-bit integers. An empty interval or the entire signed range fails. Only the host can seed the stream. Calls made while drawing are discarded.
 
