@@ -69,6 +69,31 @@ A developer module can import the same preset with `--@import pattern checker`. 
 
 The CPU host lends each consumer the complete set through `Batch::layers(record)`. Each layer carries its slot, dimensions and RGBA8 bytes. The example passes two flags through the ordinary mesh image encoder and loads the cartridge. Both cranes share their geometry. A short final row fails before a replacement can publish. This checks the handoff inside AX Core. Ordinary export still needs a verified bake or a qualified load recipe.
 
+## Lay out lines and gradients
+
+Copy [pattern.luau](../authoring/textures/pattern.luau) beside your generator and add `--@import p pattern` below its module header. Build the samplers once and call them with finite numbers `u` and `v`. This example turns the bands clockwise and fades them along the same axis.
+
+```luau
+local uv = p.transform(1, 1, 1, 0, 0)
+local bars = p.stripes(8, 0, 0.25, 0)
+local fade = p.linear(0, 0, 1, 0)
+
+local function strength(u, v)
+    local x, y = uv(u, v)
+    return bars(x, y) * fade(x, y)
+end
+```
+
+| Sampler | Result and settings |
+| --- | --- |
+| `transform(sx, sy, q, du, dv)` | Scale about (½, ½), rotate clockwise around that centre, then offset. Each scale is positive and at most 256. Use 0–3 integer quarter turns and offsets in [−256, 256]. Returns two coordinates without wrapping. |
+| `grid(n, w, k)` | Repeat `n` cells on each axis. Use 1–256 whole cells and a positive integer `k` dividing `n`. At distances below `w` cells, return 1 for a minor line or 2 for every `k`th line, including zero. Major wins at crossings. Else return 0. Half-width `w` runs from 0 (empty) to just below ½. |
+| `stripes(a, b, duty, phase)` | Return 1 where the fractional part of `a*u + b*v + phase` is below the duty, else 0. Both frequencies are integers in [−256, 256] with at least one nonzero. Duty and phase are in [0, 1]. Phase counts turns. |
+| `linear(ax, ay, bx, by)` | Project onto the line from A to B and clamp to [0, 1]. A is 0 and B is 1. Use distinct endpoints. |
+| `radial(cx, cy, r)` | Return distance from the centre divided by a positive radius, capped at 1. The radius is in UV units. On a rectangular texture the same UV distance covers different texel counts on each axis. |
+
+Use the upper-left texel centres above. The [CPU checks](../src/cartridge/export/textures.rs) require exact matches for the line classes, the quarter-turn examples and the RGBA8 bytes in both scan directions. The radial reference allows 10⁻¹² absolute error. Run `cargo test --locked -p ax-core --lib -- cartridge::export::textures::pattern`.
+
 ## A painted panel with a glowing indicator
 
 [Plate](../authoring/textures/plate.luau) generates base color, ORM, normals and a separate emissive image. The ribs only vary along U, so it shades one row and copies it. The green light needs just two row patterns. In the [CPU check](../src/cartridge/export/textures.rs), use a 16×16 job with `strength = 0.06` and all four layers. At (7, 6) the RGBA bytes are `270000FF`, `FF8040FF`, `B380F4FF` and `00FF00FF`, respectively. Changing the red paint leaves the green light alone. Give the material a nonzero emissive factor to see the light.

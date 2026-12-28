@@ -399,6 +399,141 @@ fn pure_samples() -> Result<()> {
 }
 
 #[test]
+fn pattern_samples() -> Result<()> {
+    HostVm::new(HEAP, 50_000, FIXTURE_WATCHDOG)?.run(|lua| {
+        let env = generation::test_environment(lua)?;
+        let pattern = lua
+            .load(link("pattern"))
+            .set_environment(env.clone())
+            .eval::<mlua::Table>()?;
+        lua.load(
+            r#"
+local p = ...
+local function pair(x, y, u, v)
+    assert(x == u and y == v)
+end
+local identity = p.transform(1, 1, 0, 0, 0)
+pair(1e-30, -2, identity(1e-30, -2))
+local turn = p.transform(1, 1, 1, 0, 0)
+pair(0.125, 0.75, turn(turn(turn(turn(0.125, 0.75)))))
+pair(0.5, 1.5, p.transform(2, 1, 1, 0, 0)(1, 0.5))
+pair(1.5, -0.5, p.transform(2, 1, 1, 1, -2)(1, 0.5))
+pair(-0.5, 0.5, p.transform(2, 1, 2, 0, 0)(1, 0.5))
+pair(0.5, -0.5, p.transform(2, 1, 3, 0, 0)(1, 0.5))
+
+local grid = p.grid(4, 0.125, 2)
+for i = -1, 1 do
+    assert(grid(i, 0.25) == 2 and grid(0.25, i) == 2)
+    assert(grid(i - 1/64, 0.125) == 2 and grid(i + 1/64, 0.125) == 2)
+    assert(grid(i + 0.25, 0.125) == 1 and grid(i + 0.28125, 0.125) == 0)
+end
+assert(p.grid(4, 0, 1)(0, 0) == 0)
+assert(p.grid(1, 1e-20, 1)(-1e-20, 0.25) == 0)
+assert(p.grid(1, 0.25, 1)(4503599627370497, 0.5) == 2)
+
+local bars = p.stripes(2, 1, 0.5, 0)
+assert(bars(0.25, 0) == 0 and bars(0, 0) == 1)
+assert(bars(-0.125, 0) == 0 and bars(2.125, -1) == 1)
+assert(p.stripes(-1, 1, 0.5, 1)(0.25, 0.5) == 1)
+assert(p.stripes(1, -1, 0, 0)(0, 0) == 0)
+assert(p.stripes(1, -1, 1, 0)(-1e-20, 0) == 1)
+assert(p.stripes(1, 1, 0.5, 0.25)(4503599627370496, 0.25) == 0)
+
+local ramp = p.linear(0, 0, 1, 0)
+assert(ramp(0.5, 1) == 0.5 and ramp(-1, 0) == 0 and ramp(2, 0) == 1)
+assert(p.linear(1, 0, 0, 0)(0.25, -1) == 0.75)
+assert(p.linear(0, 0, 1e-200, 0)(5e-201, 0) == 0.5)
+local radial = p.radial(0, 0, 1)
+assert(radial(0, 0) == 0 and radial(0, -1) == 1 and radial(0.8, 0.8) == 1)
+local distance = radial(0.3, 0.4)
+assert(distance >= 0.5 - 1e-12 and distance <= 0.5 + 1e-12)
+"#,
+        )
+        .set_environment(env.clone())
+        .call::<()>(pattern.clone())?;
+
+        for case in [
+            "transform(1,1,0,0)",
+            "transform(0,1,0,0,0)",
+            "transform(1,257,0,0,0)",
+            "transform(1,1,0.5,0,0)",
+            "transform(1,1,4,0,0)",
+            "transform(1,1,0,-257,0)",
+            "transform(256,1,1,0,0)(1e308,0)",
+            "grid(4,0.1,3)",
+            "grid(4,0.1,0)",
+            "grid(4,0.1,2,0)",
+            "grid(4,0.5,2)",
+            "grid(2.5,0,1)",
+            "grid(4,0,1)(1e308,0)",
+            "grid(4,0,1)(1,2,3)",
+            "stripes(0,0,1,0)",
+            "stripes(0,-257,0.5,0)",
+            "stripes(-256,1.5,1,0)",
+            "stripes(1,0,1.1,0)",
+            "stripes(1,1,1,-0.1)",
+            "stripes(1,1,1,0)(1e308,1e308)",
+            "linear(1,1,1,1)",
+            "linear(-1e308,0,1e308,0)",
+            "linear(0,0,1,0)(0/0,1)",
+            "radial(1,1,0)",
+            "radial(0,1,1/0)",
+            "radial(0,0,1)({})",
+            "radial(0,0,1)(1/0,0)",
+        ] {
+            let f = lua
+                .load(format!("local p = ...; return p.{case}"))
+                .set_environment(env.clone())
+                .into_function()?;
+            assert!(f.call::<()>(pattern.clone()).is_err(), "{case}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn pattern_channels() -> std::result::Result<(), Failure> {
+    let sample = r#"
+local uv = pattern.transform(0.75, 1.25, 1, -0.375, 0.25)
+local lines = pattern.grid(4, 3/16, 2)
+local bars = pattern.stripes(-2, 1, 3/8, 1/8)
+local slope = pattern.linear(-0.5, 0.25, 0.75, 1)
+local distance = pattern.radial(0.25, 0.75, 0.75)
+
+return function(job)
+    local w, h, output = job.width, job.height, job.layers.base
+    for y = 0, h - 1 do
+        for x = 0, w - 1 do
+            local u, v = uv((x + 0.5) / w, (y + 0.5) / h)
+            local i = 4 * (y*w + x)
+            buffer.writeu8(output, i, 127 * lines(u, v))
+            buffer.writeu8(output, i + 1, 255 * bars(u, v))
+            buffer.writeu8(output, i + 2, math.floor(slope(u, v)*255 + 0.5))
+            buffer.writeu8(output, i + 3, math.floor(distance(u, v)*255 + 0.5))
+        end
+    end
+end
+"#;
+    let code = format!(
+        "local pattern = (function()\n{}\nend)()\n{sample}",
+        link("pattern")
+    );
+    // 8×4, evaluated independently with rational texel centres and squared
+    // distance comparisons against half-byte thresholds. No rounding ties.
+    let bytes = draw(&code, [8, 4], WORK)?;
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        "c82516f05f3be4384b1bf130558c86d63570eaccac22a1e66962334b3120db6a"
+    );
+    let reverse = code
+        .replace("= 0, w - 1 do", "= w - 1, 0, -1 do")
+        .replace("= 0, h - 1 do", "= h - 1, 0, -1 do");
+    assert_ne!(code, reverse);
+    assert_eq!(draw(&reverse, [8, 4], WORK)?, bytes);
+    Ok(())
+}
+
+#[test]
 fn paint_samples() -> Result<()> {
     HostVm::new(HEAP, 50_000, FIXTURE_WATCHDOG)?.run(|lua| {
         let env = generation::test_environment(lua)?;
