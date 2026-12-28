@@ -24,6 +24,7 @@ pub(super) const CHECKSUM: usize = 32;
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Entry {
+    // Cumulative lengths from opposite ends of the decoded allocation.
     // Both streams together fit the decoded 256 MiB allowance.
     pub end: u32,
     pub skin_end: u32,
@@ -801,26 +802,37 @@ pub(super) fn degenerate(face: [[f32; 3]; 3]) -> bool {
 }
 
 pub(super) fn validate(bytes: &[u8]) -> Result<usize, &'static str> {
-    validate_geometry(bytes, false)
+    validate_geometry(bytes, false).map(|(cost, _)| cost)
 }
 
-pub(super) fn validate_geometry(bytes: &[u8], quantized: bool) -> Result<usize, &'static str> {
+pub(super) fn validate_geometry(
+    bytes: &[u8],
+    quantized: bool,
+) -> Result<(usize, usize), &'static str> {
     let mesh = StaticMesh::layout(bytes)?;
-    if mesh.bounds != bounds(mesh.positions())? {
+    // Most surfaces use one handedness throughout. Check it alongside bounds
+    // so only meshes with mirrored seams need per-corner vertex fetches.
+    let sign = |vertex: &[u8]| f32::from_le_bytes(vertex[44..48].try_into().unwrap());
+    let first = mesh.has_surface().then(|| sign(mesh.vertices()));
+    let mut mixed = false;
+    let positions = mesh.vertices().chunks_exact(mesh.stride).map(|row| {
+        mixed |= first.is_some_and(|s| s != sign(row));
+        point(row)
+    });
+    let vertices = positions.len();
+    if mesh.bounds != bounds(positions)? {
         return Err("invalid mesh bounds");
     }
     let mut indices = mesh.indices();
     while indices.len() != 0 {
-        let mut face = [[0.; 3]; 3];
         let mut handedness = None;
         let corners: [usize; 3] = std::array::from_fn(|_| indices.next().unwrap() as usize);
-        for (p, index) in face.iter_mut().zip(corners) {
-            if index >= mesh.positions().len() {
+        for index in corners {
+            if index >= vertices {
                 return Err("mesh index out of range");
             }
-            let vertex = &mesh.data[index * mesh.stride..];
-            if mesh.has_surface() {
-                let sign = f32::from_le_bytes(vertex[44..48].try_into().unwrap());
+            if mixed {
+                let sign = sign(&mesh.data[index * mesh.stride..]);
                 if handedness
                     .replace(sign)
                     .is_some_and(|previous| previous != sign)
@@ -828,10 +840,13 @@ pub(super) fn validate_geometry(bytes: &[u8], quantized: bool) -> Result<usize, 
                     return Err("split vertices at mirrored tangent seams");
                 }
             }
-            *p = point(vertex);
         }
         let [a, b, c] = corners;
-        if a == b || a == c || b == c || (!quantized && degenerate(face)) {
+        if a == b
+            || a == c
+            || b == c
+            || (!quantized && degenerate(corners.map(|i| point(&mesh.data[i * mesh.stride..]))))
+        {
             return Err("degenerate mesh face");
         }
     }
@@ -873,7 +888,7 @@ pub(super) fn validate_geometry(bytes: &[u8], quantized: bool) -> Result<usize, 
         mesh.validate_weights()?;
         skin.validate()?;
     }
-    Ok(mesh.planned_graphics())
+    Ok((mesh.planned_graphics(), mesh.inline_bytes))
 }
 
 // Optional fields may be absent but not explicitly null.

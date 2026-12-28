@@ -498,33 +498,65 @@ fn pack_vertex(
     Ok(())
 }
 
+// Neighbouring vertices often share a tangent frame even across a UV seam.
+// The sign bit is independent of the two reconstructed directions.
+#[derive(Clone, Copy)]
+struct Directions {
+    packed: (u32, u16),
+    normal: [f32; 3],
+    tangent: [f32; 3],
+}
+
 fn unpack_vertex(
     row: &[u8],
     ranges: &[Range; 5],
-    target: usize,
     colors: bool,
-) -> Result<[u8; SKIN_SURFACE]> {
-    let mut out = [0; SKIN_SURFACE];
+    out: &mut [u8],
+    last: &mut Option<Directions>,
+) -> Result<()> {
+    let target = out.len();
     for (i, r) in ranges[..3].iter().enumerate() {
         out[i * 4..][..4].copy_from_slice(&r.unpack(short(&row[2 * i..]))?.to_le_bytes());
     }
     let mut offset = POSITION;
     if matches!(target, SMOOTH | SURFACE | SKIN_SURFACE) {
-        let n = direction(&row[6..])?;
-        for (dst, value) in out[12..24].chunks_exact_mut(4).zip(n.as_vec3().to_array()) {
+        let code = if target == SMOOTH {
+            0
+        } else {
+            short(&row[14..])
+        };
+        let packed = (word(&row[6..]), code & 0x7fff);
+        let frame = if let Some(frame) = *last
+            && frame.packed == packed
+        {
+            frame
+        } else {
+            let n = direction(&row[6..])?;
+            let tangent = if target == SMOOTH {
+                [0.; 3]
+            } else {
+                let (a, b) = plane(n);
+                let (sin, cos) = libm::sincos(f64::from(packed.1) * TURN);
+                (a * cos + b * sin).as_vec3().to_array()
+            };
+            let frame = Directions {
+                packed,
+                normal: n.as_vec3().to_array(),
+                tangent,
+            };
+            *last = Some(frame);
+            frame
+        };
+        for (dst, value) in out[12..24].chunks_exact_mut(4).zip(frame.normal) {
             dst.copy_from_slice(&value.to_le_bytes());
         }
         if target == SMOOTH {
-            return Ok(out);
+            return Ok(());
         }
         let uv = [
             ranges[3].unpack(short(&row[10..]))?,
             ranges[4].unpack(short(&row[12..]))?,
         ];
-        let code = short(&row[14..]);
-        let (a, b) = plane(n);
-        let (sin, cos) = libm::sincos(f64::from(code & 0x7fff) * TURN);
-        let t = a * cos + b * sin;
         let sign = if code & 0x8000 == 0 { 1. } else { -1. };
         let mut rgba = [1.; 4];
         offset = MATERIAL;
@@ -536,7 +568,7 @@ fn unpack_vertex(
         }
         let components = uv
             .into_iter()
-            .chain(t.as_vec3().to_array())
+            .chain(frame.tangent)
             .chain([sign])
             .chain(rgba);
         for (dst, value) in out[24..64].chunks_exact_mut(4).zip(components) {
@@ -549,7 +581,12 @@ fn unpack_vertex(
         let mut previous = 0;
         for i in 0..4 {
             let start = target - 32 + i * 4;
-            out[start..][..width].copy_from_slice(&ids[i * width..][..width]);
+            let id = match width {
+                1 => u32::from(ids[i]),
+                2 => u32::from(short(&ids[i * 2..])),
+                _ => word(&ids[i * 4..]),
+            };
+            out[start..][..4].copy_from_slice(&id.to_le_bytes());
             let next = if i == 3 {
                 UNIT
             } else {
@@ -561,7 +598,7 @@ fn unpack_vertex(
             previous = next;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 pub(crate) struct Record<'a> {
@@ -710,27 +747,43 @@ impl<'a> Record<'a> {
         }
         let from = self.vertices * self.stride;
         let to = self.vertices * self.target;
-        body.copy_within(
-            from + self.indices * self.width..self.expanded,
-            to + self.indices * 4,
-        );
-        for i in (0..self.indices).rev() {
-            let src = &body[from + self.width * i..];
-            let index = if self.width == 2 {
-                u32::from(short(src))
-            } else {
-                word(src)
-            };
-            body[to + i * 4..][..4].copy_from_slice(&index.to_le_bytes());
+        if self.width == 4 {
+            // Wide indices already have their installed layout.
+            body.copy_within(from..self.expanded, to);
+        } else {
+            body.copy_within(
+                from + self.indices * 2..self.expanded,
+                to + self.indices * 4,
+            );
+            for i in (0..self.indices).rev() {
+                let index = u32::from(short(&body[from + 2 * i..]));
+                body[to + i * 4..][..4].copy_from_slice(&index.to_le_bytes());
+            }
         }
+        // Only the leading rows can overlap their packed inputs. For example,
+        // widening 28 bytes to 44 overlaps at both vertex zero and vertex one.
+        // The widest packed row adds color, four u32 joints and three weights.
+        const MAX_ROW: usize = MATERIAL + 8 + 16 + 6;
+        const { assert!(MAX_ROW + size_of::<Option<Directions>>() <= SKIN_SURFACE) };
+        let mut saved = [0; MAX_ROW];
+        let mut last = None;
         for i in (0..self.vertices).rev() {
-            let v = unpack_vertex(
-                &body[i * self.stride..][..self.stride],
+            let src = i * self.stride;
+            let dst = i * self.target;
+            let (row, output) = if src + self.stride <= dst {
+                let (packed, rest) = body.split_at_mut(dst);
+                (&packed[src..][..self.stride], rest)
+            } else {
+                saved[..self.stride].copy_from_slice(&body[src..][..self.stride]);
+                (&saved[..self.stride], &mut body[dst..])
+            };
+            unpack_vertex(
+                row,
                 &self.ranges,
-                self.target,
                 self.header[2] & COLOR != 0,
+                &mut output[..self.target],
+                &mut last,
             )?;
-            body[i * self.target..][..self.target].copy_from_slice(&v[..self.target]);
         }
         Ok(())
     }
