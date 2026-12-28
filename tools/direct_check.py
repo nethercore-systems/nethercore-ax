@@ -1,4 +1,4 @@
-"""Check direct lighting against CPU images or use --frames for Console captures."""
+"""Check direct lighting, Console captures (--frames) or the Linux job (--linux-headless)."""
 import json
 import math
 from pathlib import Path
@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 
+import linux_support
 from pickup_support import digest, pickup_source, pickup_trace, release_pair, run_pickup, write_pickup_inputs
 from render_support import SIZES, VIEW_BYTES, brdf, close, compare, display_frame
 
@@ -518,5 +519,7 @@ def capture(root, console, exporter, profile='software-vulkan', *, linux=None):
 if __name__ == '__main__':
     if sys.argv[1] == '--frames':
         capture(Path(sys.argv[2]).resolve(), *release_pair())
+    elif sys.argv[1] == '--linux-headless':
+        linux_support.check(Path(sys.argv[2]), capture)
     else:
         main(Path(sys.argv[1]).resolve())

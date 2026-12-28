@@ -8,9 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from console_check import passed
-from direct_check import capture
-from pickup_support import digest, release_pair
+from pickup_support import digest, passed, release_pair
 
 SPHERE = 'sphere_v1'
 MAP = 'presentation::retained_installation'
@@ -205,7 +203,7 @@ def pulse(root, kit, data, dest):
             raise
 
 
-def check(directory):
+def check(directory, capture):
     if not __debug__ or sys.platform != 'linux':
         raise RuntimeError('Use Linux with Python assertions enabled')
     data = {'status': 'failed', 'revision': os.getenv('GITHUB_SHA'), 'offline': None,
@@ -260,7 +258,3 @@ def check(directory):
         if output := os.getenv('GITHUB_STEP_SUMMARY'):
             with Path(output).open('a') as f:
                 print('### Headless Linux\n', summary, file=f)
-
-
-if __name__ == '__main__':
-    check(Path(sys.argv[1]))

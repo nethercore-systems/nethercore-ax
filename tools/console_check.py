@@ -10,7 +10,7 @@ import sys
 import tempfile
 import wave
 
-from pickup_support import SESSION, digest, pickup_trace, recording, write_pickup_inputs
+from pickup_support import SESSION, digest, passed, pickup_trace, recording, write_pickup_inputs
 from render_support import png
 
 
@@ -164,10 +164,6 @@ def check_help(exe, root, env, syntax, error):
         p = cli(exe, root, env, args, error)
         assert not p.stdout and b'--help' in p.stderr, p
         assert set(root.iterdir()) == before
-
-
-def passed(output, name):
-    return any(line.startswith(name + b' passed: ') for line in output.splitlines())
 
 
 def check_mixed(run, root, console, env):

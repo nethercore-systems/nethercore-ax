@@ -45,7 +45,7 @@ sudo apt-get update
 sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers udev
 echo 'Pillow==12.0.0 --hash=sha256:c98fa880d695de164b4135a52fd2e9cd7b7c90a9d8ac5e9e443a24a95ef9248e' |
   python -m pip install --require-hashes --only-binary=:all: --no-deps --target target/pillow -r /dev/stdin
-PYTHONPATH="$PWD/target/pillow" python tools/linux_check.py target/headless
+PYTHONPATH="$PWD/target/pillow" python tools/direct_check.py --linux-headless target/headless
 sha256sum -c target/apps.sha256
 ```
 

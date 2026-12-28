@@ -102,7 +102,7 @@ jobs:
           echo 'Pillow==12.0.0 --hash=sha256:c98fa880d695de164b4135a52fd2e9cd7b7c90a9d8ac5e9e443a24a95ef9248e' |
             python -m pip install --require-hashes --only-binary=:all: --no-deps --target "$RUNNER_TEMP/pillow" -r /dev/stdin
           sha256sum -c target/report/apps.sha256
-          PYTHONPATH="$RUNNER_TEMP/pillow" python tools/linux_check.py target/headless
+          PYTHONPATH="$RUNNER_TEMP/pillow" python tools/direct_check.py --linux-headless target/headless
           sha256sum -c target/report/apps.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && runner.os == 'Linux' && hashFiles('target/headless/*.json') != '' }}

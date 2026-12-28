@@ -5,9 +5,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-import linux_check as linux
+import linux_support as linux
 
 
 class LinuxCheck(unittest.TestCase):
@@ -81,9 +81,11 @@ class LinuxCheck(unittest.TestCase):
               patch.dict(os.environ, {}, clear=True), patch('builtins.print')):
             root = Path(d)
             (root/'offline.json').write_text('{"bank": {}, "encore": {}}')
+            capture = Mock()
             with patch.object(linux, 'check_host') as host, self.assertRaises(AssertionError):
-                linux.check(root)
+                linux.check(root, capture)
             host.assert_not_called()
+            capture.assert_not_called()
             self.assertEqual(json.loads((root/'report.json').read_bytes())['failure']['case'], 'offline sound')
 
     def test_only_failing_tick(self):

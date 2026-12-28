@@ -23,6 +23,10 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def passed(output, name):
+    return any(line.startswith(name + b' passed: ') for line in output.splitlines())
+
+
 def pickup_source(main, draw, *, check_steps=False):
     """Keep Pickup's rules and replace just the draw portion of the Game table."""
     rules, marker, _ = main.read_text().partition('    draw = function()')
