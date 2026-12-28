@@ -398,16 +398,32 @@ fn pure_samples() -> Result<()> {
     })
 }
 
-#[test]
-fn pattern_samples() -> Result<()> {
+fn module_samples(name: &str, checks: &str, invalid: &[&str]) -> Result<()> {
     HostVm::new(HEAP, 50_000, FIXTURE_WATCHDOG)?.run(|lua| {
         let env = generation::test_environment(lua)?;
-        let pattern = lua
-            .load(link("pattern"))
+        let module = lua
+            .load(link(name))
             .set_environment(env.clone())
             .eval::<mlua::Table>()?;
-        lua.load(
-            r#"
+        lua.load(checks)
+            .set_environment(env.clone())
+            .call::<()>(module.clone())?;
+        for case in invalid {
+            let f = lua
+                .load(format!("local p = ...; return p.{case}"))
+                .set_environment(env.clone())
+                .into_function()?;
+            assert!(f.call::<()>(module.clone()).is_err(), "{name}.{case}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn pattern_samples() -> Result<()> {
+    module_samples(
+        "pattern",
+        r#"
 local p = ...
 local function pair(x, y, u, v)
     assert(x == u and y == v)
@@ -459,11 +475,7 @@ assert(radial(0, 0) == 0 and radial(0, -1) == 1 and radial(0.8, 0.8) == 1)
 local distance = radial(0.3, 0.4)
 assert(distance >= 0.5 - 1e-12 and distance <= 0.5 + 1e-12)
 "#,
-        )
-        .set_environment(env.clone())
-        .call::<()>(pattern.clone())?;
-
-        for case in [
+        &[
             "transform(1,1,0,0)",
             "transform(0,1,0,0,0)",
             "transform(1,257,0,0,0)",
@@ -491,15 +503,177 @@ assert(distance >= 0.5 - 1e-12 and distance <= 0.5 + 1e-12)
             "radial(0,1,1/0)",
             "radial(0,0,1)({})",
             "radial(0,0,1)(1/0,0)",
-        ] {
-            let f = lua
-                .load(format!("local p = ...; return p.{case}"))
-                .set_environment(env.clone())
-                .into_function()?;
-            assert!(f.call::<()>(pattern.clone()).is_err(), "{case}");
-        }
-        Ok(())
-    })
+        ],
+    )
+}
+
+#[test]
+fn noise_samples() -> Result<()> {
+    module_samples(
+        "noise",
+        r#"
+local n = ...
+local function near(x, y)
+    assert(x - y < 2e-14 and y - x < 2e-14)
+end
+
+-- Independent integer samples, each divided by 2^32.
+local value = n.value(7)
+assert(value(-1,0) == 2670375079/4294967296)
+near(value(-0.5,0), (2670375079 + 1773460698)/8589934592)
+near(value(0.5,0.5), (1773460698 + 866027650 + 87922323 + 4224358809)/17179869184)
+local periodic = n.value(7,4,3)
+near(periodic(-0.25,1), (5*3335592011 + 27*87922323)/(32*4294967296))
+assert(periodic(-0.25,1) == periodic(3.75,4))
+assert(n.value(7,1,1)(-3.125,4.625) == 1773460698/4294967296)
+assert(n.gradient(7)(-1,2) == 0)
+assert(n.gradient(7)(0.5,0) == -0.25 and n.gradient(8)(0.5,0) == 0.25)
+
+-- Diff the two sides of each seam separately. A repeated edge can still kink.
+local function seam(f, x, y)
+    local h = 1/262144
+    local function at(t)
+        return f(if x == 0 then 0.375 else t, if y == 0 then 0.375 else t)
+    end
+    local length = x + y
+    near(at(-0.125), at(length-0.125))
+    near(at(0), at(length))
+    local jump = (at(h)-at(0))/h - (at(length)-at(length-h))/h
+    assert(jump > -1e-5 and jump < 1e-5)
+end
+local function edges(x, y)
+    local function check(f)
+        seam(f, x, 0)
+        seam(f, 0, y)
+    end
+    check(n.value(7,x,y))
+    check(n.gradient(7,x,y))
+    check(n.cell(7,1,x,y))
+end
+edges(4,3)
+edges(1,1)
+
+local function hit(f, x, y, want, a, b)
+    local distance, i, j = f(x,y)
+    near(distance, want)
+    assert(i == a and j == b)
+end
+local centres = n.cell(7,0)
+hit(centres, 1, 0.5, 0.5, 0, 0)
+hit(centres, 0, 0, math.sqrt(0.5), -1, -1)
+hit(centres, -0.5, 0.5, 0, -1, 0)
+-- Exhaustive independent 9 by 9 search with full jitter.
+hit(n.cell(7,1), -0.001, -0.005, 0.10320897061719272, -1, -1)
+hit(n.cell(7,1,4,3), -1.125, -0.875, 0.7018617914821005, -2, -2)
+
+local calls = 0
+local function ramp(x)
+    calls += 1
+    return x
+end
+near(n.fbm(ramp,2,0.5)(0.25,0), 1/3)
+assert(n.fbm(ramp,6,0)(0.25,0) == 0.25 and n.fbm(ramp,1,1)(0.25,0) == 0.25)
+assert(calls == 2+6+1)
+assert(n.fbm(function() return 0.75 end,6,0.5)(0,0) == 0.75)
+local x, y = n.warp(0,1,-1,0.5,0.25)
+assert(x == -0.25 and y == 1.125)
+local function displaced(x, y, a)
+    return n.warp(x, y, 2*periodic(4*x,3*y)-1, 0.5, a)
+end
+local u, v = displaced(0.25,-0.5,0)
+assert(u == 0.25 and v == -0.5)
+u,v = displaced(0.25,-0.5,1)
+x,y = displaced(1.25,0.5,1)
+near(u+1,x)
+near(v+1,y)
+"#,
+        &[
+            "value(-1)",
+            "value(1.5)",
+            "value(4294967296)",
+            "value(7,2)",
+            "value(7,0,3)",
+            "value(7,1,2.5)",
+            "value(7,2,257)",
+            "value(7)(0/0,1)",
+            "value(7)(1,2,3)",
+            "value(7)(1,2147483647)",
+            "gradient(7)(-2147483649,0)",
+            "cell(7,1.1)",
+            "cell(7,1)(0,-2147483647)",
+            "cell(7,1)(2147483646,0)",
+            "fbm(p.value(7),7,0.5)",
+            "fbm(p.value(7),1.5,0)",
+            "fbm(p.value(7),2,-0.1)",
+            "fbm(p.value(7),2,0.5)(1073741823.5,0)",
+            "fbm(function() return 1 end,2,1)(0,1e308)",
+            "fbm(function() return 1,2 end,2,0)(0,1)",
+            "warp(0,1,1,1,2)",
+            "warp(0,1,1,-2,1)",
+            "warp(1/0,1,1,1,1)",
+        ],
+    )
+}
+
+#[test]
+fn noise_channels() -> std::result::Result<(), Failure> {
+    let panel = r#"
+return function(job)
+    local seed = job.seed
+    local value = noise.value(seed, 4, 3)
+    local gx = noise.gradient(seed, 4, 3)
+    local gy = noise.gradient((seed + 1) % 4294967296, 4, 3)
+    local cells = noise.cell(seed, 1, 4, 3)
+    local rough = noise.fbm(value, 3, 0.5)
+    local function byte(x)
+        return if x > 1 then 255 elseif x < 0 then 0 else math.floor(x*255+0.5)
+    end
+    local pixels = job.layers.base
+    local w, h = job.width, job.height
+    for i = 0, w*h-1 do
+        local u, v = (i%w+.5)/w, (math.floor(i/w)+.5)/h
+        local x, y = 4*u, 3*v
+        local dx, dy = gx(x,y), gy(x,y)
+        local a, b = noise.warp(u,v,dx,dy,.25)
+        local f = cells(x,y)
+        buffer.writeu8(pixels,4*i,byte(value(x,y)))
+        buffer.writeu8(pixels,4*i+1,byte(.5+.5*dx))
+        buffer.writeu8(pixels,4*i+2,byte(f))
+        buffer.writeu8(pixels,4*i+3,byte(rough(4*a,3*b)))
+    end
+end
+"#;
+    let source = format!(
+        "local noise = (function()\n{}\nend)()\n{panel}",
+        link("noise")
+    );
+    // Red is periodic value, green gradient, blue nearest feature and alpha
+    // the warped mean. Expected bytes use integer lattice words, weighted
+    // corner sums, a 9x9 search and a separately normalized octave sum.
+    let image = generate(&source, [16, 8], Some(7), WORK)?;
+    assert_eq!(&image[..8], &[95, 149, 154, 118, 88, 126, 162, 122]);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&image)),
+        "65238e3979950f70f863660df47260aec95fb6f1f61cd7df36684e51ad82a137"
+    );
+    for (octaves, digest) in [
+        (
+            1,
+            "ed0dc32a54a4b9aa6654d6fd940ff04ba8b34b5ffd95f5e178cb60f042fc1ffa",
+        ),
+        (
+            6,
+            "a17d64c312868d26d1637406a07050f518ecdd5738159e27d482f7ed0246710d",
+        ),
+    ] {
+        let changed = source.replace("fbm(value, 3,", &format!("fbm(value, {octaves},"));
+        let other = generate(&changed, [16, 8], Some(7), WORK)?;
+        assert_eq!(format!("{:x}", Sha256::digest(&other)), digest);
+    }
+    let reverse = source.replace("i = 0, w*h-1 do", "i = w*h-1, 0, -1 do");
+    assert_ne!(source, reverse);
+    assert_eq!(generate(&reverse, [16, 8], Some(7), WORK)?, image);
+    Ok(())
 }
 
 #[test]

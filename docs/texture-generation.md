@@ -162,6 +162,34 @@ end
 
 The checks require exact bytes in both traversal orders. The interior unit-slope sample allows absolute error below 1e-14 per normalized component. Use finite numbers and nonzero normals. Overflowing intermediates, mixed shapes, invalid stops and out-of-range channels fail the job before publication.
 
+## Repeat a seeded surface
+
+For a grayscale tile, put this in a texture root with `seeded = true`, seed 7 and a base layer. Copy [noise.luau](../authoring/textures/noise.luau), `white.luau`, `blend.luau`, `rgba.luau`, `solid.luau` and `paint.luau` beside it. Construct the field once per job. The four-by-three repeat spans one UV tile.
+
+```luau
+--@module texture 1
+--@import noise noise
+--@import paint paint
+return function(job)
+    local field = noise.fbm(noise.value(job.seed, 4, 3), 3, 0.5)
+    local w, h = job.width, job.height
+    for y = 0, h-1 do
+        for x = 0, w-1 do
+            local t = field(4*(x+0.5)/w, 3*(y+0.5)/h)
+            buffer.writeu32(job.layers.base, 4*(y*w+x), paint.color(t,t,t,1))
+        end
+    end
+end
+```
+
+- `noise.value(seed)` blends the four [cell samples](#chipped-paint-with-a-reusable-noise-sample) along X then Y with the cubic smooth step. `noise.gradient(seed)` blends signed dot products instead. The top two bits select +X, +Y, −X or −Y. The fade is `t³(10 − 15t + 6t²)`.
+- `noise.cell(seed, jitter)` returns the distance to the nearest point and its two cell coordinates. Zero jitter puts points at cell centres. At one they can move half a cell on each axis. Add `0x9e3779b9` and `0x85ebca6b` to the seed modulo 2³² for X and Y. Ties choose the lower X then lower Y.
+- All three take an optional pair of integer periods (1–256) after their other arguments. Only the lattice lookup wraps. Winning cell coordinates stay in the original space. Repeated fields remember the samples they use, at most one per lattice site per field and seed. Keep every corner in signed 32-bit range, including two neighbours on each side for `cell`.
+- `noise.fbm(field, count, gain)` takes a pure scalar field, 1–6 octaves and gain 0–1. Each octave doubles both coordinates and multiplies the weight by the gain. The result is the weighted mean. Every octave runs, even with zero gain. Use the distance alone when combining cells.
+- `noise.warp(u,v,dx,dy,amount)` returns the point plus the displacement times the amount. Supply offsets in [−1,1] and amount in [0,1]. A repeated source needs a repeating displacement too. The result can leave the original tile.
+
+Use finite values. Compare values and slopes at matching UV positions on opposite edges, away from cell ties. The first and last texel centres are different positions. Run `cargo test --locked -p ax-core --lib -- cartridge::export::textures::noise_ --nocapture` for exact packed bytes in both directions, work counts and scalar probes (absolute error below 2×10⁻¹⁴, one-sided slope difference below 10⁻⁵ at a step of 2⁻¹⁸).
+
 ## Chipped paint with a reusable noise sample
 
 [Speckle](../authoring/textures/speckle.luau) uses [white](../authoring/textures/white.luau) to decide which cells expose metal. One decision writes both the paint color and the matching roughness and metallic values. Keep the files together. The example uses these settings.
