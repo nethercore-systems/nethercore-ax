@@ -33,7 +33,17 @@ impl Pointer {
         self.requested != MouseMode::Free
     }
 
-    pub fn present(&mut self, window: &Arc<Window>, menu: bool) -> Option<&'static str> {
+    pub fn present(
+        &mut self,
+        window: &Arc<Window>,
+        menu: bool,
+        pending: bool,
+    ) -> Option<&'static str> {
+        if pending {
+            // Keep the game's mode and any Ctrl+F8 suspension intact.
+            self.held = None;
+            return Some("New mouse   Press F8 to connect");
+        }
         if !self.wants_grab() || !window.has_focus() {
             return None;
         }

@@ -82,6 +82,14 @@ struct PreviousLayout {
     until: u64,
 }
 
+// A button already down on an arriving device cannot extend a current
+// press or be rearmed by the release of another pointer.
+struct MouseHold<Id> {
+    source: Id,
+    control: u16,
+    active: bool,
+}
+
 pub struct Seats<Id = DeviceId> {
     menu: bool,
     profile: Profile,
@@ -105,7 +113,11 @@ pub struct Seats<Id = DeviceId> {
     owners: [Option<Id>; 2],
     // Windows exposes a single desktop pointer. Keep the individual raw
     // downs until the last source releases each logical button.
-    mouse_holds: Vec<(Id, u16)>,
+    mouse_holds: Vec<MouseHold<Id>>,
+    // A hotplug notification doesn't identify the device class. Keep new
+    // IDs apart from the pointers already present at acquisition. The flag
+    // records whether this arrival has actually sent pointer input.
+    arrivals: Vec<(Id, bool)>,
     modifiers: [bool; SHORTCUTS.len()],
     pending: Vec<TimedDigitalEvent>,
     transfers: VecDeque<u64>,
@@ -222,6 +234,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             enabled: [false; 2],
             owners: [None; 2],
             mouse_holds: Vec::new(),
+            arrivals: Vec::new(),
             modifiers: [false; SHORTCUTS.len()],
             pending: Vec::new(),
             transfers: VecDeque::new(),
@@ -298,6 +311,7 @@ impl<Id: Copy + Eq> Seats<Id> {
             if self.layout.mouse_enabled() != layout.mouse_enabled() {
                 self.enabled[1] = layout.mouse_enabled();
                 self.owners[1] = None;
+                self.arrivals.clear();
             }
             // Even a very short menu must not reinterpret an earlier tap
             // in the same tick. Keep reacquisition and new events together.
@@ -356,12 +370,19 @@ impl<Id: Copy + Eq> Seats<Id> {
         for (i, controls) in [state.keys, state.mouse].into_iter().enumerate() {
             if selected[i] && (i == 0 || self.layout.mouse_enabled()) {
                 self.enabled[i] = true;
-                if i == 1 {
-                    // Acquisition snapshots are aggregate, including at
-                    // the lobby-to-match boundary. Never replay lobby downs.
-                    self.mouse_holds.clear();
-                }
                 for (button, down) in controls {
+                    // F8 also joins new pointers. If we already know
+                    // whose button is down, preserve that source's gate
+                    // without blocking a fresh press on another device.
+                    if i == 1 {
+                        if !down {
+                            self.mouse_holds
+                                .retain(|h| h.active || h.control != button.control);
+                        }
+                        if self.mouse_holds.iter().any(|h| h.control == button.control) {
+                            continue;
+                        }
+                    }
                     self.push(ns, Event::ButtonState(button, down))?;
                 }
             }
@@ -407,12 +428,12 @@ impl<Id: Copy + Eq> Seats<Id> {
     ) -> Result<()> {
         if self.focused && key == KeyCode::F8 {
             self.pointer.resume();
-            // Rejoin only missing devices. Do not reset the other seat's held contribution.
-            self.acquire(
-                ns,
-                state(&self.layout),
-                self.enabled.map(|enabled| !enabled),
-            )?;
+            // An already active touchpad doesn't cover a mouse that
+            // arrived after the last acquisition.
+            let mut join = self.enabled.map(|enabled| !enabled);
+            join[1] |= !self.arrivals.is_empty();
+            self.arrivals.clear();
+            self.acquire(ns, state(&self.layout), join)?;
         } else if self.focused && key == KeyCode::F2 && self.enabled[1] && self.layout.transfer {
             self.room()?;
             self.transfers
@@ -470,7 +491,14 @@ impl<Id: Copy + Eq> Seats<Id> {
                 // Hotplug carries no class. An unclaimed snapshot cannot
                 // authorize a later arrival. Only removal can evict an owner.
                 let removed = matches!(event, DeviceEvent::Removed);
-                let held = removed && self.mouse_holds.iter().any(|&(source, _)| source == id);
+                self.arrivals.retain(|&(source, _)| source != id);
+                if !removed && self.enabled[1] && self.owners[1].is_some() {
+                    self.arrivals.push((id, false));
+                }
+                let held = removed && self.mouse_holds.iter().any(|h| h.active && h.source == id);
+                if removed {
+                    self.mouse_holds.retain(|h| h.source != id);
+                }
                 let lost = (removed && (held || self.owners.contains(&Some(id)))).then_some(id);
                 for i in 0..2 {
                     if self.enabled[i] && (self.owners[i] == lost || (i == 1 && held)) {
@@ -512,14 +540,15 @@ impl<Id: Copy + Eq> Seats<Id> {
                 }
                 (button, key.state)
             }
-            DeviceEvent::Button { button, state }
-                if self.mouse_active()
-                    && (self.pointer.accepts(self.inside) || !state.is_pressed()) =>
-            {
+            DeviceEvent::Button { button, state } if self.mouse_active() => {
                 let Some(button) = self.layout.mouse(button) else {
                     return Ok(());
                 };
-                if !self.mouse_edge(id, button.control, state.is_pressed()) {
+                let joined = self.mouse_joined(id);
+                let down = state.is_pressed();
+                if (joined && down && !self.pointer.accepts(self.inside))
+                    || !self.mouse_edge(id, button.control, down, joined)
+                {
                     return Ok(());
                 }
                 (button, state)
@@ -543,32 +572,52 @@ impl<Id: Copy + Eq> Seats<Id> {
         self.focused && self.enabled[1]
     }
 
-    fn mouse_edge(&mut self, id: Id, control: u16, down: bool) -> bool {
+    fn mouse_joined(&mut self, id: Id) -> bool {
+        if let Some((_, used)) = self.arrivals.iter_mut().find(|(source, _)| *source == id) {
+            *used = true;
+            return false;
+        }
+        true
+    }
+
+    fn mouse_edge(&mut self, id: Id, control: u16, down: bool, joined: bool) -> bool {
         let held = &mut self.mouse_holds;
-        if down {
-            if held.contains(&(id, control)) {
+        let index = held
+            .iter()
+            .position(|h| h.source == id && h.control == control);
+        if let Some(i) = index {
+            if down {
                 return false;
             }
-            let first = !held.iter().any(|&(_, c)| c == control);
-            held.push((id, control));
-            self.owners[1] = Some(id);
-            first
-        } else {
-            if let Some(i) = held.iter().position(|&key| key == (id, control)) {
-                held.swap_remove(i);
-                if let Some(&(source, _)) = held.last() {
-                    self.owners[1] = Some(source);
-                }
+            if held.swap_remove(i).active
+                && let Some(other) = held.iter().find(|h| h.active)
+            {
+                self.owners[1] = Some(other.source);
             }
-            // An unmatched up can also rearm a button seen down only in
-            // the acquisition snapshot. It must never claim the mouse.
-            !held.iter().any(|&(_, c)| c == control)
         }
+        // Only the first down and the last up are logical edges. An
+        // unmatched up can rearm a snapshot, but never claims a device.
+        let edge = joined && !held.iter().any(|h| h.active && h.control == control);
+        if down {
+            held.push(MouseHold {
+                source: id,
+                control,
+                active: joined,
+            });
+            if joined {
+                self.owners[1] = Some(id);
+            }
+        }
+        edge
     }
 
     fn relative(&mut self, ns: u64, id: Id, motion: [i32; 2], wheel: [i32; 2]) -> Result<()> {
-        if self.mouse_active() && self.pointer.accepts(self.inside) && self.layout.deltas {
-            if self.mouse_holds.is_empty() {
+        if self.layout.deltas
+            && self.mouse_active()
+            && self.mouse_joined(id)
+            && self.pointer.accepts(self.inside)
+        {
+            if !self.mouse_holds.iter().any(|h| h.active) {
                 self.owners[1] = Some(id);
             }
             self.push(
@@ -591,7 +640,8 @@ impl<Id: Copy + Eq> Seats<Id> {
         self.pointer
             .request(ax_core::game::MouseMode::requested(views));
         if self.mouse_active() {
-            return self.pointer.present(window, self.menu);
+            let pending = self.arrivals.iter().any(|&(_, used)| used);
+            return self.pointer.present(window, self.menu, pending);
         }
         None
     }
@@ -735,6 +785,8 @@ impl<Id: Copy + Eq> Seats<Id> {
     }
 
     fn begin_with(&mut self, state: impl FnOnce(&Layout) -> Snapshot) -> Result<()> {
+        // Start from the aggregate button snapshot, never from lobby downs.
+        self.mouse_holds.clear();
         self.pending.clear();
         self.transfers.clear();
         for pad in &mut self.pads {

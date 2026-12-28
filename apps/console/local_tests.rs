@@ -854,6 +854,52 @@ fn join_before_arrival_cannot_authorize_a_held_replacement() {
 }
 
 #[test]
+fn touchpad_activity_does_not_authorize_a_returning_mouse() {
+    let mut s = armed(false);
+    s.pointer.request(ax_core::game::MouseMode::Captured);
+    s.device(1, 1, key(Pressed)).unwrap();
+    s.device(2, 2, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['P', 'P']);
+    s.device(at(1), 2, DeviceEvent::Removed).unwrap();
+    assert_eq!(pair(&mut s, 1), ['H', 'R']);
+    s.command(at(2), KeyCode::F8, state(true, false)).unwrap();
+    s.device(at(2), 9, mouse(Pressed)).unwrap();
+    s.device(at(2), 9, mouse(Released)).unwrap();
+    assert_eq!(pair(&mut s, 2), ['H', 'T']);
+    s.device(at(3), 3, DeviceEvent::Added).unwrap();
+    s.device(at(3), 3, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 3), ['H', 'I']);
+    s.command(at(4), KeyCode::F8, state(true, true)).unwrap();
+    // The touchpad still works. Its release cannot rearm the mouse.
+    s.device(at(4), 9, mouse(Pressed)).unwrap();
+    s.device(at(4), 9, mouse(Released)).unwrap();
+    assert_eq!(pair(&mut s, 4), ['H', 'T']);
+    s.device(at(5), 3, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 5), ['H', 'I']);
+    s.device(at(6), 3, mouse(Released)).unwrap();
+    s.device(at(6), 3, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 6), ['H', 'P']);
+}
+
+#[test]
+fn joining_a_held_mouse_does_not_extend_a_touchpad_press() {
+    let mut s = armed(false);
+    s.device(1, 9, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['I', 'P']);
+    s.device(at(1), 3, DeviceEvent::Added).unwrap();
+    s.device(at(1), 3, mouse(Pressed)).unwrap();
+    s.command(at(1), KeyCode::F8, state(false, true)).unwrap();
+    s.device(at(1), 3, mouse(Pressed)).unwrap();
+    s.device(at(1), 9, mouse(Released)).unwrap();
+    assert_eq!(pair(&mut s, 1), ['I', 'R']);
+    s.device(at(2), 9, mouse(Pressed)).unwrap();
+    s.device(at(2), 3, mouse(Released)).unwrap();
+    assert_eq!(pair(&mut s, 2), ['I', 'P']);
+    s.device(at(3), 9, mouse(Released)).unwrap();
+    assert_eq!(pair(&mut s, 3), ['I', 'R']);
+}
+
+#[test]
 fn removal_before_first_mouse_transition_rearms_on_neutral_join() {
     let mut s = armed(true);
     s.device(1, 1, key(Pressed)).unwrap();
