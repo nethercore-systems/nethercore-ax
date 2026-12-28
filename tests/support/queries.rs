@@ -246,6 +246,71 @@ fn admission_and_recovery() {
         t[1][6]=nil
         assert(not ax.query(shot)[1] and not ax.query(q)[1])
     "#;
+    let named = r#"
+        for dim = 2, 3 do
+            local function v(x,y,z) return if dim == 2 then {x,y} else {x,y,z} end
+            local o, d = v(0,0,0), v(1,0,0)
+            local box = {"box",v(.5,.5,.5),if dim == 2 then 0 else {0,0,0,1}}
+            local t = {{"box",7,1,v(2,-1,-1),v(4,1,1)}, {"box",9,1,v(2,-1,-1),v(4,1,1)}}
+            local rows, compact = {}, {}
+            for i = 16, 1, -1 do
+                local mask = if i % 4 == 0 then 2 else 1
+                local skip = if i % 3 == 0 then {7,7} else {}
+                local normal = i % 5 ~= 0
+                if i % 2 == 1 then
+                    rows[i] = {origin=o,direction=d,distance=2,mask=mask,exclude=skip,limit=1,normal=normal}
+                    compact[i] = {"ray",dim,o,d,2,t,mask,skip,1,if normal then "normal" else nil}
+                else
+                    local start = if i == 6 then v(3,0,0) else o
+                    local motion = v(4,0,0)
+                    rows[i] = {origin=start,body=box,motion=motion,mask=mask,exclude=skip,limit=1}
+                    compact[i] = {"sweep",dim,start,box,motion,t,mask,skip,1}
+                end
+            end
+            local g = {dimension=dim,targets=t,rows=rows}
+            local hits = assert(ax.query_group(g))
+            local ref = assert(ax.query(compact))
+            local function same(v,w)
+                if w == nil then return v == nil end
+                if #v ~= dim then return false end
+                for k = 1, dim do if v[k] ~= w[k] then return false end end
+                return true
+            end
+            assert(#hits == 16)
+            for i = 1, 16 do
+                local h,r = hits[i],ref[i][1]
+                if r == nil then
+                    assert(h == false)
+                else
+                    assert(h.id == r[2] and h[1] == nil and same(h.normal,r[3]))
+                    assert(same(h.source_point,r[4]) and same(h.target_point,r[5]))
+                    if i % 2 == 1 then
+                        assert(h.distance == r[1] and h.fraction == nil)
+                    else
+                        assert(h.fraction == r[1] and h.distance == nil)
+                    end
+                end
+            end
+            hits[1].normal[1] = 123
+            assert(hits[3].normal[1] == -1 and ax.query_group(g)[1].normal[1] == -1)
+            local function reject(key, slot, bad, reason)
+                local r,q = rows[2],compact[2]
+                local old = r[key]
+                r[key],q[slot] = bad,bad
+                local hits,why,detail = ax.query_group(g)
+                local ref,status = ax.query(compact)
+                assert(not hits and not ref and why == reason and status == why)
+                assert(detail == "row 2." .. key .. " (" .. why .. ")")
+                r[key],q[slot] = old,old
+            end
+            reject("origin",3,false,"invalid")
+            reject("body",4,1,"unsupported")
+            reject("motion",5,{},"invalid")
+            reject("mask",7,-1,"invalid")
+            reject("exclude",8,{0},"invalid")
+            reject("limit",9,2,"unsupported")
+        end
+    "#;
     let grouped_rays = r#"
         local t = {{"box",1,1,{1,0},{2,1}},{"box",2,2,{3,0},{4,1},0}}
         local rays = {}
@@ -339,6 +404,7 @@ fn admission_and_recovery() {
         ("deck", deck, 0),
         ("tangency", tangency, 0),
         ("grouped-rays", grouped_rays, 0),
+        ("named", named, 0),
         ("rebounds", rebounds, 0),
         ("hull-room", &hull_room, 0),
         ("hull-sweeps", &hull_sweeps, 0),

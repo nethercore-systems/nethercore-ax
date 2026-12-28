@@ -428,8 +428,8 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
         assert(fade == nil or integer(fade, 0, 4294967295), "expected fade duration in frames")
         emit(3, id, {3, id, 0, 0, 0, -1, fade or 0})
     end
-    -- Translate named rows at the Game boundary. Geometry, filters and hit
-    -- ordering still go through the same single native scan as ax.query.
+    -- Check the named shape before any geometry. The native scan reads
+    -- these same rows directly and returns one named hit or false per row.
     local groupFields = {dimension=true, targets=true, rays=true, sweeps=true, rows=true}
     local rayFields = {origin=true, direction=true, distance=true, mask=true, exclude=true, limit=true, normal=true}
     local sweepFields = {origin=true, body=true, motion=true, mask=true, exclude=true, limit=true}
@@ -469,7 +469,6 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             if count > 16 then return nil, "batch_limit", "at most 16 rows" end
         end
         if count == 0 then return nil, "invalid", "expected at least one row" end
-        local batch = table.create(count)
         for i = 1, count do
             local r = rows[i]
             if type(r) ~= "table" then return nil, "invalid", "expected table at row " .. i end
@@ -477,31 +476,13 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             local ray = rays or (not sweeps and r.body == nil and r.motion == nil)
             local problem = unknown_field(r, if ray then rayFields else sweepFields)
             if problem then return nil, "invalid", problem .. " in row " .. i end
-            -- Keep missing fields in place so native validation locates them.
-            local shape = if ray then r.direction else r.body
-            local travel = if ray then r.distance else r.motion
-            local row = {if ray then "ray" else "sweep", group.dimension or false,
-                r.origin or false, shape or false, travel or false, group.targets or false,
-                r.mask or false, r.exclude or false, r.limit or false}
-            if ray then
-                if type(r.normal) ~= "boolean" then return nil, "invalid", "row " .. i .. ".normal must be true or false" end
-                if r.normal then row[10] = "normal" end
+            if ray and type(r.normal) ~= "boolean" then
+                return nil, "invalid", "row " .. i .. ".normal must be true or false"
             end
-            batch[i] = row
         end
-        local hits, reason, row, field = query(true, batch)
+        local hits, reason, row, field = query(group, rows)
         if not hits then
             return nil, reason, if row then "row " .. row .. "." .. field .. " (" .. reason .. ")" else reason
-        end
-        for i = 1, count do
-            local h = hits[i][1]
-            if not h then
-                hits[i] = false
-            elseif batch[i][1] == "ray" then
-                hits[i] = {id=h[2], distance=h[1], normal=h[3]}
-            else
-                hits[i] = {id=h[2], fraction=h[1], normal=h[3], source_point=h[4], target_point=h[5]}
-            end
         end
         return hits, nil
     end

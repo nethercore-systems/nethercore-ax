@@ -240,7 +240,7 @@ A single request with hit limit 0 or 1 reserves 704 native bytes. Other single r
 
 ### Shared targets
 
-Single and grouped calls use the same scan. A group pays the 128-unit entry once and adds 20 per request header. The named helper `ax.query_group` also spends ordinary Luau work checking fields, building compact requests and naming results on the Game heap. For either API add 16 per volume request and 2 per excluded ID, including duplicates.
+Single and grouped calls use the same scan. A group pays the 128-unit entry once and adds 20 per request header. The named helper `ax.query_group` also spends ordinary Luau work checking fields. The scan reads those rows directly. Only the result array, hits and their vectors need new tables. A miss is `false`. For either API add 16 per volume request and 2 per excluded ID, including duplicates.
 
 Each target costs 10 units to decode a five-field record or 16 for six fields. Add one unit for every two requests, rounding up, for filters, bounds checks and simple min/max ray tests. Only pairs that pass the filters and applicable bounds checks pay for the detailed operation. These charges are development estimates.
 
