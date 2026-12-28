@@ -28,6 +28,49 @@ fn live(p: &Budgets) -> [usize; 3] {
 }
 
 #[test]
+fn launch_charges_the_whole_set_including_two_distinct_programs() {
+    crate::ax_compile_worker();
+    let pools = Budgets::new(64 << 20);
+    let _host = pools.hold_temporary(32 << 20).unwrap();
+    let same = SOLID.to_owned();
+    let other = format!("{SOLID}\n");
+    let mut jobs = [row(1, SOLID), row(2, &same), row(3, &other)];
+    jobs[1].recipe.seed = Some(7);
+    let mut offline = Load::new(&pools, LAUNCH, Default::default());
+    drop(offline.generate(&jobs).unwrap());
+    let (batch, work) = launch(&pools, &jobs, Default::default()).unwrap();
+    assert_eq!(work, offline.work() + 2 * 250_000 + 3 * 8_192);
+    assert_eq!(batch.layer(2, Slot::Base).unwrap(), [42; 68]);
+    assert_eq!(
+        live(&pools),
+        [32 << 20, resident_bytes(204, 3, 3).unwrap(), 204]
+    );
+    drop(batch);
+    assert!(resident_bytes(usize::MAX, 1, 1).is_none());
+    assert!(resident_bytes(0, usize::MAX, 1).is_none());
+    assert!(resident_bytes(0, 1, usize::MAX).is_none());
+
+    // Individually cheap, but the aggregate must fail before compiling.
+    let sources: Vec<_> = (0..100).map(|i| format!("{SOLID} -- {i}")).collect();
+    let many: Vec<_> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, s)| row(i as u8, s))
+        .collect();
+    let err = launch(&pools, &many, Default::default()).err().unwrap();
+    assert_eq!(err.contributor, "compiler startup");
+    assert!(matches!(
+        err.problem,
+        Problem::Limit {
+            counter: "work",
+            limit: 25_000_000,
+            ..
+        }
+    ));
+    assert_eq!(live(&pools), [32 << 20, 0, 0]);
+}
+
+#[test]
 fn layered_replacement() {
     crate::ax_compile_worker();
     let pools = Budgets::new(32 << 20);

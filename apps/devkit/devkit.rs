@@ -21,6 +21,20 @@ pub(crate) use launch::INPUT_BYTES;
 pub(crate) const DIAGNOSTIC: usize = 2048;
 pub(crate) const IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+// Like Workshop's importer these headless commands exit after one job.
+// Keep the OS guard alive through compilation and atomic publication.
+pub(crate) fn authoring<T, E: From<&'static str>>(
+    run: impl FnOnce(usize) -> Result<T, E>,
+) -> Result<T, E> {
+    let memory = cartridge::export::import_memory()
+        .filter(|&n| n > 0)
+        .ok_or("Cannot measure available memory.")?;
+    let Some(_worker) = ax_core::game::limit_worker(IMPORT_TIMEOUT.as_secs(), memory) else {
+        return Err("Cannot bound the authoring process. Check host resources and retry.".into());
+    };
+    run(memory)
+}
+
 pub struct Scratch(pub PathBuf);
 impl Scratch {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {

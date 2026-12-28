@@ -212,27 +212,7 @@ impl Selection {
         load: &mut generation::Load<'_>,
         original: Option<&str>,
     ) -> Result<(String, String), String> {
-        let batch = self.generate(load).map_err(|e| {
-            use generation::Problem;
-            let reason = match &e.problem {
-                Problem::Invalid(why) => why.to_string(),
-                Problem::Script(why) => why.clone(),
-                Problem::Compiler => "compiler unavailable".into(),
-                Problem::Host(stop) => stop.to_string(),
-                Problem::Limit {
-                    counter,
-                    used,
-                    requested,
-                    limit,
-                } => format!("{counter} needs {requested} with {used} already used. Limit {limit}"),
-            };
-            format!(
-                "{} failed for {}. {reason}. {}",
-                e.contributor,
-                self.id,
-                e.remedy()
-            )
-        })?;
+        let batch = self.generate(load).map_err(|e| e.describe(&self.id))?;
         let layers = batch.layers(0).unwrap();
         let mut bytes = receipt(&self.settings, &self.inputs, layers)?;
         let len = layers

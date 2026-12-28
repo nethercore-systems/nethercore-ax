@@ -3,7 +3,6 @@ use super::{DIAGNOSTIC, IMPORT_TIMEOUT};
 use ax_core::cartridge::export::{
     Diagnostic,
     document::script::{Command, Receipt},
-    import_memory,
 };
 use serde_json::json;
 use std::{
@@ -50,22 +49,16 @@ fn invoke(args: &[OsString]) -> Result<Receipt, Diagnostic> {
             })
             .map_err(|_| "Cannot watch the cancellation pipe.")?;
     }
-    // Like Workshop's importer this command exits after a single job. Keep
-    // the host limit alive through the compiler and the publication step.
-    let memory = import_memory()
-        .filter(|&n| n > 0)
-        .ok_or("Cannot measure available memory.")?;
-    let Some(_worker) = ax_core::game::limit_worker(IMPORT_TIMEOUT.as_secs(), memory) else {
-        return Err("Cannot bound the authoring process. Check host resources and retry.".into());
-    };
-    Command {
-        file: file.to_str().ok_or("Use a UTF-8 tool name.")?,
-        memory,
-        bake,
-        deadline: Instant::now() + IMPORT_TIMEOUT,
-        cancel,
-    }
-    .run(Path::new(project), Path::new(output))
+    super::authoring(|memory| {
+        Command {
+            file: file.to_str().ok_or("Use a UTF-8 tool name.")?,
+            memory,
+            bake,
+            deadline: Instant::now() + IMPORT_TIMEOUT,
+            cancel,
+        }
+        .run(Path::new(project), Path::new(output))
+    })
 }
 
 pub(crate) fn run(

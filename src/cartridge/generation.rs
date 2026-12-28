@@ -101,6 +101,27 @@ pub struct Failure {
 }
 
 impl Failure {
+    pub(super) fn describe(&self, id: &str) -> String {
+        let reason = match &self.problem {
+            Problem::Invalid(why) => why.to_string(),
+            Problem::Script(why) => why.clone(),
+            Problem::Compiler => "compiler unavailable".into(),
+            Problem::Host(stop) => stop.to_string(),
+            Problem::Limit {
+                counter,
+                used,
+                requested,
+                limit,
+            } => format!("{counter} needs {requested} with {used} already used. Limit {limit}"),
+        };
+        format!(
+            "{} failed for {}. {reason}. {}",
+            self.contributor,
+            id,
+            self.remedy()
+        )
+    }
+
     pub fn remedy(&self) -> &'static str {
         match self.problem {
             Problem::Limit {
@@ -156,9 +177,84 @@ pub struct Limits {
     pub watchdog: Duration,
 }
 
+// Qualification and Player use exactly one of these per cartridge. Offline
+// bakes keep their own host allowance through Load::new.
+pub(crate) const LAUNCH_TEMPORARY: usize = 32 << 20;
+pub(super) const LAUNCH: Limits = Limits {
+    records: usize::MAX,
+    work: 25_000_000,
+    heap: 16 << 20,
+    watchdog: Game::WATCHDOG,
+};
+const COMPILE_START: usize = 250_000;
+const VM_START: usize = 8_192;
+
+// This stamp covers the qualified compiler, VM, grants and meter. It is
+// checked by the existing inventory, not derived from an executable hash.
+pub(crate) const QUALIFICATION: &str =
+    "653bf2f2295da4f4e56b2e3c2fdb307f3754592f5d515c1dcc4ba658f12b947b";
+#[cfg(test)]
+pub(crate) const POLICY: [usize; 6] = [
+    1, // Advance for changes to Texture behavior or charging semantics.
+    LAUNCH.work as usize,
+    LAUNCH_TEMPORARY,
+    LAUNCH.heap,
+    COMPILE_START,
+    VM_START,
+];
+
+/// Take the unique, key-ordered jobs after resolving material aliases.
+/// Startup costs depend on exact source, never a compiler cache hit or time.
+pub(crate) fn launch(
+    pools: &Budgets,
+    records: &[Record<'_>],
+    cancel: Arc<AtomicBool>,
+) -> Result<(Batch, u32), Failure> {
+    let mut load = Load::new(pools, LAUNCH, cancel);
+    load.launch_base = Some(pools.usage(Pool::Temporary).live);
+    load.charge("VM startup", records.len().saturating_mul(VM_START))?;
+    if records.windows(2).any(|r| r[0].identity >= r[1].identity) {
+        return Err(load.invalid("expected unique jobs in key order"));
+    }
+    {
+        // All Texture 1 programs use the same compiler options.
+        let _index = load.reserve(
+            "programs",
+            Pool::Temporary,
+            records.len() * size_of::<&str>(),
+        )?;
+        let mut sources = Vec::<&str>::new();
+        sources
+            .try_reserve_exact(records.len())
+            .map_err(|_| load.failure("programs", Problem::Host(Stop::Memory)))?;
+        for (i, record) in records.iter().enumerate() {
+            let text = record.recipe.source;
+            if let Err(at) = sources.binary_search(&text) {
+                load.current = i;
+                load.charge("compiler startup", COMPILE_START)?;
+                sources.insert(at, text);
+            }
+        }
+    }
+    let batch = load.generate(records)?;
+    Ok((batch, load.work()))
+}
+
+/// The batch owns each generated pixel plane once and one range per job.
+pub(crate) fn resident_bytes(
+    pixel_bytes: usize,
+    layer_count: usize,
+    record_count: usize,
+) -> Option<usize> {
+    pixel_bytes
+        .checked_add(layer_count.checked_mul(size_of::<Layer>())?)?
+        .checked_add(record_count.checked_mul(size_of::<std::ops::Range<usize>>())?)
+}
+
 pub struct Load<'a> {
     pools: &'a Budgets,
     limits: Limits,
+    launch_base: Option<usize>,
     records: usize,
     current: usize,
     compiler_peak: usize,
@@ -171,6 +267,7 @@ impl<'a> Load<'a> {
         Self {
             pools,
             limits,
+            launch_base: None,
             records: 0,
             current: 0,
             compiler_peak: 0,
@@ -252,6 +349,14 @@ impl<'a> Load<'a> {
         pool: Pool,
         bytes: usize,
     ) -> Result<OwnedReservation, Failure> {
+        if pool == Pool::Temporary
+            && let Some(base) = self.launch_base
+        {
+            let used = self.pools.usage(pool).live.saturating_sub(base);
+            if bytes > LAUNCH_TEMPORARY.saturating_sub(used) {
+                return Err(self.limit(contributor, "temporary", used, bytes, LAUNCH_TEMPORARY));
+            }
+        }
         let (name, result) = match pool {
             Pool::Temporary => ("temporary", self.pools.hold_temporary(bytes)),
             Pool::Resident => ("resident", self.pools.hold_resident(bytes)),
@@ -379,9 +484,7 @@ impl<'a> Load<'a> {
                 .ok_or_else(|| self.invalid("total byte count overflow"))?;
             layers += r.layers.len();
         }
-        let storage = bytes
-            .checked_add(layers * size_of::<Layer>())
-            .and_then(|n| n.checked_add(count * size_of::<std::ops::Range<usize>>()))
+        let storage = resident_bytes(bytes, layers, count)
             .ok_or_else(|| self.invalid("directory overflow"))?;
         let _resident = self.reserve("layers", Pool::Resident, storage)?;
         let _graphics = self.reserve("layers", Pool::PlannedGraphics, bytes)?;

@@ -43,6 +43,13 @@ const USAGE: launch::Usage = launch::Usage {
             "Check saved sources, assets, session and tests without running Game. Supply a trusted analyzer path for Game types.",
         ),
         (
+            "qualify",
+            &[" PROJECT_DIR"],
+            "Run the bound load-time Texture recipes twice and save ax.textureproof if the bytes match.
+Export checks this file without running recipes. Generated ROMs support inspection only in this build.
+For play, choose bake mode and use script --bake.",
+        ),
+        (
             "script",
             &[" PROJECT_DIR TOOL.luau OUTPUT.axrom [--bake MATERIAL_ID] [--cancel-on-eof]"],
             "Run one trusted project tool and export its edits. TOOL is relative to PROJECT_DIR.
@@ -244,6 +251,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = io::stdout().lock();
     let job = match args.as_slice() {
         [] => return workshop::run(),
+        [cmd, project] if cmd == "qualify" => {
+            let report = devkit::authoring(|memory| {
+                ax_core::cartridge::export::qualify(Path::new(project), memory)
+            })?;
+            if report.jobs == 0 {
+                return Ok(writeln!(
+                    out,
+                    "No bound load-time materials need qualification."
+                )?);
+            }
+            let noun = if report.jobs == 1 { "job" } else { "jobs" };
+            writeln!(
+                out,
+                "Saved ax.textureproof for {} distinct {noun} after two matching runs.\nEach load used {} work units. Peak temporary reservation {} bytes. Slower run {:.1} ms.",
+                report.jobs,
+                report.work,
+                report.temporary,
+                report.slowest.as_secs_f64() * 1000.
+            )?;
+            if report.slowest > std::time::Duration::from_millis(500) {
+                writeln!(
+                    out,
+                    "Generation took over 500 ms here. For a faster start, reduce the texture size, share a material or bake explicitly."
+                )?;
+            }
+            return Ok(());
+        }
         [cmd, options @ ..] if cmd == "script" => return devkit::script::run(options, &mut out),
         [cmd, project, options @ ..] if cmd == "test" => {
             let mut selected = None;

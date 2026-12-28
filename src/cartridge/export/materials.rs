@@ -447,11 +447,13 @@ impl Catalog {
                     bindings: Vec::new(),
                     unavailable: None,
                 });
-            if usage.unavailable.is_none() && (recipe.mode != "bake" || recipe.revision.is_none()) {
+            if (recipe.mode == "bake" && recipe.revision.is_none())
+                || (usage.unavailable.is_none() && recipe.mode == DEFAULT_MODE)
+            {
                 let step = if recipe.mode == "bake" {
                     "Bake this material first."
                 } else {
-                    "Use bake mode and bake explicitly, or remove the binding to export the imported paint."
+                    "Run ax-devkit qualify PROJECT_DIR or bake explicitly."
                 };
                 usage.unavailable = Some(error(&format!(
                     "slot {slot} uses {material} ({}). No verified material output is available. {step}",

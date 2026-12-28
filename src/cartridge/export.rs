@@ -28,6 +28,7 @@ mod gltf;
 pub(super) mod materials;
 pub use materials::bake;
 pub(crate) use materials::transport::check_recipes;
+pub use materials::transport::{Qualification, qualify};
 mod memory;
 pub use memory::import_memory;
 use memory::workspace;
@@ -183,6 +184,8 @@ pub struct Report {
     pub material_bytes: usize,
     pub material_stored: usize,
     pub material_index: usize,
+    /// Planned resident storage for generated layers and their indices.
+    pub generated_bytes: usize,
     pub material_upload: usize,
     pub font_bytes: usize,
     pub font_stored: usize,
@@ -265,6 +268,7 @@ impl Report {
             + self.shader_bytes
             + self.material_bytes
             + self.material_index
+            + self.generated_bytes
             + self.skies.directory
             + self.skies.pixels
             + self.trackers.resident
@@ -338,6 +342,13 @@ impl Report {
                 self.material_index,
                 self.material_upload
             )?;
+            if self.generated_bytes != 0 {
+                writeln!(
+                    f,
+                    "Generated materials need {} more resident bytes at launch. Inspection only. Use Bake to play in this Console.",
+                    self.generated_bytes
+                )?;
+            }
         }
         if self.shader_bytes != 0 {
             writeln!(
@@ -1034,17 +1045,6 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
 // The explicit Editor command can check its complete candidate before saving.
 // All code, asset and ROM checks are the same as for a saved project.
 fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<Build, String> {
-    build_selected(project, limits, config, &BTreeMap::new())
-}
-
-// No project admission evidence is implicit. The normal exporter can
-// supply recipes here once it verifies qualification for the current build.
-fn build_selected(
-    project: &Path,
-    limits: SourceLimits,
-    config: &str,
-    evidence: &BTreeMap<String, materials::transport::Evidence>,
-) -> Result<Build, String> {
     let limit = limits.input_bytes;
     let Declarations {
         preview,
@@ -1095,7 +1095,7 @@ fn build_selected(
     let atlas_bytes = pack_atlases(project, &atlases, artwork, Some((&mut sheets, &mut costs)))
         .map_err(|e| e.detail)?;
 
-    let generated = materials.verified(project, config, limits, evidence)?;
+    let generated = materials.verified(project, config, limits);
     let baked = materials
         .baked(project, config, limits)
         .map_err(|e| e.detail)?;
@@ -1114,7 +1114,13 @@ fn build_selected(
             && let Some(issue) = usage.unavailable.take()
         {
             return Err(input
-                .unavailable(project, artwork, &usage.slots, issue)
+                .unavailable(
+                    project,
+                    artwork,
+                    &usage.slots,
+                    issue,
+                    generated.as_ref().err().map(String::as_str),
+                )
                 .detail);
         }
         if usage.is_some() {
@@ -1133,6 +1139,7 @@ fn build_selected(
         meshes.push(report);
     }
 
+    let generated = generated?;
     let finishes = materials.pack(products, &generated, primitives.len(), &mut images)?;
     let mut material_index = 0;
     let mut material_upload = images.costs.bytes;
@@ -1261,6 +1268,7 @@ fn build_selected(
         material_stored,
         material_bytes: finishes.len(),
         material_index,
+        generated_bytes: generated.prepared,
         material_upload,
         font_stored,
         font_bytes: fonts.len(),
@@ -1422,7 +1430,12 @@ impl MeshInput {
         limit: usize,
         targets: &materials::Targets,
         mut issue: Diagnostic,
+        generation: Option<&str>,
     ) -> Diagnostic {
+        if let Some(why) = generation {
+            issue.detail.push(' ');
+            issue.detail.push_str(why);
+        }
         if let Err(cause) = self.prepare(root, limit, targets) {
             issue.detail.push_str(&format!(" {}", cause.detail));
         }

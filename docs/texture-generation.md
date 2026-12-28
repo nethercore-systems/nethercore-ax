@@ -1,6 +1,6 @@
 # Generating a texture in Luau
 
-**Development contract 1.** With this checkout you can [bake a material](#bake-a-material) and export a playable cartridge. DevKit runs an explicitly selected tool. The [Workshop action](https://github.com/nethercore-systems/nethercore-ax/issues/403) and [generation at load](https://github.com/nethercore-systems/nethercore-ax/issues/407) are separate work. Try these [examples](../authoring/textures) locally.
+**Development contract 1.** You can [bake a material](#bake-a-material) for a playable cartridge or [qualify load-time recipes](#qualify-load-time-recipes) for export and inspection. The [Workshop action](https://github.com/nethercore-systems/nethercore-ax/issues/403) and [Player startup](https://github.com/nethercore-systems/nethercore-ax/issues/416) are still in development. Try these [examples](../authoring/textures) locally.
 
 ```sh
 cargo test --locked --release -p ax-core --lib -- cartridge::export::textures cartridge::export::materials cartridge::generation --test-threads=1 --nocapture
@@ -92,7 +92,7 @@ params = { cells = 4, major = 2, slate = [49, 34, 78, 255], line = [145, 97, 174
 
 ## Lay a running bond
 
-Give both cranes in Winch a brick finish, then try a new seed and paint a stripe. With DevKit and the matching Console on your path, you can work offline. This example bakes the finished pixels into the ROM. Generation at load is planned as the default for eligible materials and is [still in development](https://github.com/nethercore-systems/nethercore-ax/issues/407).
+Give both cranes in Winch a brick finish, then try a new seed and paint a stripe. With DevKit and the matching Console on your path, you can work offline. This example bakes the finished pixels into the ROM.
 
 1. In an empty working folder run `ax-devkit copy winch game`. Run all the commands below from this folder.
 2. Append [brick.toml](../authoring/textures/brick.toml) to `game/ax.toml`. From the same `authoring/textures` folder copy [brick.luau](../authoring/textures/brick.luau), `white.luau`, `blend.luau`, `solid.luau`, `rgba.luau`, `paint.luau` and `relief.luau` into `game`.
@@ -326,7 +326,28 @@ Use `boolean` for flags. A `number` or `integer` default sets the shape to a sca
 
 Both placements now use four columns. To make west unique, copy `landing` to `[materials.west-tile]` and change only west's slot to `"west-tile"` in the same edit. Set the copy's columns to 8. Undo twice to restore sharing. The [headless check](../tests/support/document.rs) exercises this through `project.edit`, save and reopen. Run `cargo test --locked --test console document::shared_material_document -- --exact`.
 
-The default `mode = "load"` selects generation at load. AX ignores any previous baked pixels in that mode. In a [development cartridge](adr/0004-cartridge-budget-and-export.md#envelope-14-for-placement-materials), `ax-devkit inspect rom` can check the bundled modules and show the settings and expected digests under `material_block.generation` without running them. This checks declarations only. Ordinary export and play still require `mode = "bake"` and an explicit bake. Both modes keep the editable recipe and can retain a separate `last_bake` reference.
+The default `mode = "load"` selects generation at launch and ignores any previous baked pixels. Use `mode = "bake"` to include the finished pixels instead. Both modes keep the editable recipe and can retain a separate `last_bake` reference.
+
+## Qualify load-time recipes
+
+**Use [Bake](#bake-a-material) to play in this Console.** You can already export a [development cartridge](adr/0004-cartridge-budget-and-export.md#envelope-14-for-placement-materials) and inspect the exact inputs and expected results. [Player startup](https://github.com/nethercore-systems/nethercore-ax/issues/416), [cross-host qualification](https://github.com/nethercore-systems/nethercore-ax/issues/418) and [distribution](https://github.com/nethercore-systems/nethercore-ax/issues/424) remain separate checks.
+
+1. Run `ax-devkit copy winch game`. Add the [checker](#check-scale-and-seams-on-a-mesh) and [speckle](#chipped-paint-with-a-reusable-noise-sample) TOML examples to `game/ax.toml`. Copy `checker.luau`, `grid.luau`, `rgba8.luau`, `paint.luau`, `speckle.luau` and `white.luau` from [authoring/textures](../authoring/textures) into `game`.
+2. In `[scene.records.left]` add `materials = { 2 = "scale" }`. In `[scene.records.right]` add `materials = { 2 = "enamel" }`. In `game/main.luau`, add `material = stand.material,` beside `materials` in the existing `ax.model` options.
+3. Run the following from the parent directory.
+
+```sh
+ax-devkit qualify game
+ax-devkit validate game
+ax-devkit export game winch.axrom
+ax-devkit inspect rom winch.axrom
+```
+
+Only `qualify` runs the selected Texture code. It starts two fresh loads, compares every layer byte and records the combined work, peak temporary reservation and output hashes in `game/ax.textureproof`. A failure leaves the previous file intact. Time is advisory. Export checks the file and plans resident and graphics usage. Inspection reads the declarations under `material_block.generation` without allocating the finished layers. Expect two jobs and four 128×128 maps, totaling 262,144 bytes when generated.
+
+Qualify once per distinct set of load-time jobs. Keep the proof with that project or recreate it locally. Unrelated Game edits, moving the folder and additional placements of identical recipes keep it valid. Change a helper such as `rgba8.luau`, a declared default, an effective setting, a seed, dimensions or layers and you must qualify again. So must a change to the tested Texture implementation, toolchain, grants or meter. The proof grants no permissions and never travels in the ROM.
+
+For a mixed build, select `mode = "bake"` on one material and requalify the remaining load-time set before [baking](#bake-a-material) the selected material. Only selected bakes need their current `.axbake` files. An all-baked project needs no qualification.
 
 ## Bake a material
 
@@ -360,7 +381,7 @@ A fresh checkout can now run `ax-devkit validate game --json` and `ax-devkit exp
 
 Use one rule for every author. Parse all fields strictly, reject duplicates and undeclared fields, expand versioned defaults, validate exact shapes, reject nonfinite numbers and out-of-range or fractional integers. Check dimensions and offsets with overflow detection. Use finite binary32 for ordinary material factors, normalize negative zero and apply the existing material ranges. Byte settings are integers 0–255.
 
-The planned **load** mode will make this decision at export, without running code.
+DevKit checks **load** mode at export without running author code.
 
 ```text
 eligible = supported(version, schema, formats)

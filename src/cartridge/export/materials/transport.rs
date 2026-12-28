@@ -3,7 +3,10 @@
 //! opens the source archive. Bakes never enter this path.
 use super::super::{SourceLimits, limited_input, modules};
 use super::{Catalog, Parameter, Setting, file_stem, mesh, resolve, valid_id};
-use crate::cartridge::{generation::Slot, model};
+use crate::cartridge::{
+    generation::{self, Param, Slot},
+    model,
+};
 use crate::game::{self, Game};
 use bitcode::{Decode, Encode};
 use serde_json::{Value, json};
@@ -13,23 +16,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use toml_edit::Document;
 
+mod qualify;
+pub use qualify::{Qualification, qualify};
+
 #[cfg(test)]
 mod tests;
 
 type Hash = [u8; 32];
 const VERSION: [u8; 2] = [1, 1]; // record schema and Texture API/behavior
 
-// The project-side eligibility decision supplies only the qualified key
-// and expected plane digests. The exporter derives the key independently.
-pub(in crate::cartridge::export) struct Evidence {
-    pub identity: Hash,
-    pub outputs: Vec<Hash>,
-}
-
 #[derive(Default)]
 pub(in crate::cartridge::export) struct Packed {
     pub indices: BTreeMap<String, usize>,
     pub bytes: Vec<u8>,
+    pub prepared: usize,
 }
 
 // Once per distinct selected module, root schema and effective call.
@@ -89,7 +89,10 @@ impl<'a> Directory<'a> {
     }
 
     pub fn output(&self, index: usize) -> Result<([u32; 2], mesh::Maps), &'static str> {
-        let row = self.rows.get(index).ok_or("unknown recipe")?;
+        Self::decode(self.rows.get(index).ok_or("unknown recipe")?)
+    }
+
+    fn decode(row: &Row) -> Result<([u32; 2], mesh::Maps), &'static str> {
         let size =
             std::array::from_fn(|i| u32::from_le_bytes(row[i * 4..][..4].try_into().unwrap()));
         let maps = mesh::Maps(row[8]);
@@ -156,7 +159,60 @@ impl Root {
     }
 }
 
+// Own only the borrowed parameter list and slot order. Qualification and
+// preparation use the same exact values, including f64 vector components.
+struct Job<'a> {
+    identity: Hash,
+    source: &'a str,
+    size: [u32; 2],
+    seed: Option<u32>,
+    params: Vec<(&'a str, Param<'a>)>,
+    layers: Vec<Slot>,
+}
+
+impl Job<'_> {
+    fn record(&self) -> generation::Record<'_> {
+        generation::Record {
+            identity: self.identity,
+            recipe: generation::Recipe {
+                source: self.source,
+                size: self.size,
+                seed: self.seed,
+                params: &self.params,
+                layers: &self.layers,
+            },
+        }
+    }
+}
+
 impl Call {
+    fn job<'a>(
+        &'a self,
+        row: &Row,
+        roots: &'a [Root],
+        linked: &'a [String],
+    ) -> Result<Job<'a>, &'static str> {
+        let index = self.root as usize;
+        let (size, maps) = Directory::decode(row)?;
+        let root = roots.get(index).ok_or("unknown texture root")?;
+        if self.values.len() != root.fields.len() {
+            return Err("invalid texture parameter count");
+        }
+        Ok(Job {
+            identity: row[9..].try_into().unwrap(),
+            source: linked.get(index).ok_or("missing linked source")?,
+            size,
+            seed: self.seed,
+            params: root
+                .fields
+                .iter()
+                .zip(&self.values)
+                .map(|((name, _, _), value)| (name.as_str(), value.param()))
+                .collect(),
+            layers: maps.slots().collect(),
+        })
+    }
+
     fn row(&self, key: Hash, [w, h]: [u32; 2], maps: mesh::Maps) -> Row {
         let mut row = [0; 41];
         row[..4].copy_from_slice(&w.to_le_bytes());
@@ -175,49 +231,40 @@ impl Call {
 
 // Selection and proof are separate. A revision string or a cached bake
 // cannot be used as the expected result of running a load-time program.
-pub(in crate::cartridge::export) struct Selected {
+struct Selected {
     modules: BTreeMap<String, String>,
     roots: Vec<Root>,
-    pub calls: BTreeMap<String, Candidate>,
+    jobs: BTreeMap<Hash, Candidate>,
+    names: BTreeMap<String, Hash>,
 }
 
 #[derive(PartialEq)]
-pub(in crate::cartridge::export) struct Candidate {
+struct Candidate {
     row: Row,
     call: Call,
 }
 
-impl Candidate {
-    /// The same key binds preview evidence and a moved cartridge. It is
-    /// independent of ordinals assigned to other materials in this build.
-    pub fn identity(&self) -> Hash {
-        self.row[9..].try_into().unwrap()
-    }
-}
-
 impl Catalog {
-    pub(in crate::cartridge::export) fn select(
+    fn select(
         &self,
         project: &Path,
         config: &str,
         limits: SourceLimits,
+        mut keep: impl FnMut(String),
     ) -> Result<Selected, String> {
         let doc = Document::parse(config).map_err(|e| e.to_string())?;
         let mut groups = BTreeMap::<String, BTreeSet<&str>>::new();
         for (_, _, id) in self.targets.values().flat_map(|usage| &usage.bindings) {
             let recipe = &self.recipes[id];
-            if recipe.mode == "bake" {
-                if recipe.revision.is_none() {
-                    return Err(format!("material {id}: bake this material first"));
-                }
-            } else {
+            if recipe.mode != "bake" {
                 let root = doc["materials"][id]["generator"].as_str().unwrap();
                 groups.entry(root.to_owned()).or_default().insert(id);
             }
         }
         let mut modules = BTreeMap::<String, String>::new();
         let mut roots = Vec::new();
-        let mut calls = BTreeMap::new();
+        let mut jobs = BTreeMap::new();
+        let mut names = BTreeMap::new();
         for (id, ids) in groups {
             let schema = &self.generators[&id];
             let fields = schema
@@ -254,6 +301,7 @@ impl Catalog {
                 seeded: schema.seeded,
                 fields,
             };
+            keep(linked);
             let key = root.key(closure);
             for name in ids {
                 let recipe = &self.recipes[name];
@@ -266,50 +314,59 @@ impl Catalog {
                     expected: Vec::new(),
                 };
                 let row = call.row(key, settings.size, recipe.maps);
-                calls.insert(name.to_owned(), Candidate { row, call });
+                let identity = row[9..].try_into().unwrap();
+                if let Some(prior) = jobs.insert(identity, Candidate { row, call })
+                    && prior != jobs[&identity]
+                {
+                    return Err(format!("material {name}: different inputs for one recipe"));
+                }
+                names.insert(name.to_owned(), identity);
             }
             roots.push(root);
         }
         Ok(Selected {
             modules,
             roots,
-            calls,
+            jobs,
+            names,
         })
     }
 
+    // Leave the original scene location and mesh diagnostics intact until
+    // every required output is accounted for. The caller rejects any
+    // unavailable binding before packing or publishing a cartridge.
     pub(in crate::cartridge::export) fn verified(
         &mut self,
         project: &Path,
         config: &str,
         limits: SourceLimits,
-        evidence: &BTreeMap<String, Evidence>,
     ) -> Result<Packed, String> {
-        if evidence.is_empty() {
+        if !self
+            .targets
+            .values()
+            .flat_map(|t| &t.bindings)
+            .any(|(_, _, id)| self.recipes[id].mode != "bake")
+        {
             return Ok(Packed::default());
         }
-        let selected = self.select(project, config, limits)?;
-        if selected.calls.is_empty() {
-            return Ok(Packed::default());
-        }
-        let mut jobs = BTreeMap::new();
-        let mut ids = BTreeMap::new();
-        for (name, mut candidate) in selected.calls {
-            let key = candidate.identity();
-            let planes = candidate.row[8].count_ones() as usize;
-            let proof = evidence
-                .get(&name)
-                .filter(|e| e.identity == key && e.outputs.len() == planes)
-                .ok_or_else(|| {
-                    format!("material {name}: missing or stale Texture qualification")
-                })?;
-            candidate.call.expected.clone_from(&proof.outputs);
-            if let Some(previous) = jobs.insert(key, candidate)
-                && jobs[&key] != previous
-            {
-                return Err(format!("material {name}: different outputs for one recipe"));
+        let result = self
+            .select(project, config, limits, drop)?
+            .verified(project, limits)?;
+        for target in self.targets.values_mut() {
+            if target.bindings.iter().all(|(_, _, id)| {
+                let recipe = &self.recipes[id];
+                recipe.mode != "bake" || recipe.revision.is_some()
+            }) {
+                target.unavailable = None;
             }
-            ids.insert(name, key);
         }
+        Ok(result)
+    }
+}
+
+impl Selected {
+    fn pack(self) -> Result<Packed, String> {
+        let jobs = self.jobs;
         let mut bytes = VERSION.to_vec();
         bytes.extend(model::word(jobs.len())?);
         let mut index = BTreeMap::new();
@@ -320,23 +377,34 @@ impl Catalog {
             calls.push(candidate.call);
         }
         let mut sources = BTreeMap::<String, Vec<String>>::new();
-        for (id, source) in selected.modules {
+        for (id, source) in self.modules {
             sources.entry(source).or_default().push(id);
         }
         bytes.extend(bitcode::encode(&Archive {
             sources: sources.into_iter().collect(),
-            roots: selected.roots,
+            roots: self.roots,
             calls,
         }));
         // Validate exactly what a moved cartridge will supply, in one
         // bounded compiler. No authored code executes in either direction.
         game::inspect_recipes(&bytes).map_err(String::from)?;
-        for target in self.targets.values_mut() {
-            target.unavailable = None;
-        }
+        let directory = Directory::read(&bytes)?;
+        let planes = directory
+            .rows
+            .iter()
+            .map(|r| r[8].count_ones() as usize)
+            .sum();
+        let prepared =
+            generation::resident_bytes(directory.upload()?, planes, directory.rows.len())
+                .ok_or("generated material storage overflow")?;
         Ok(Packed {
             bytes,
-            indices: ids.into_iter().map(|(id, k)| (id, index[&k])).collect(),
+            prepared,
+            indices: self
+                .names
+                .into_iter()
+                .map(|(id, k)| (id, index[&k]))
+                .collect(),
         })
     }
 }

@@ -7,6 +7,7 @@ use crate::{
 };
 use mlua::ffi::*;
 use serde_json::{Value, json};
+use sha2::Digest;
 use std::{collections::BTreeMap, ffi::CStr, fs, path::Path};
 
 #[path = "access.rs"]
@@ -1116,6 +1117,28 @@ fn generate() -> Vec<u8> {
     let (build, disabled, policy) = classification::expand(&upstream);
     let grants = profiles(&policy);
     access::verify(&policy, &grants).unwrap_or_else(|error| panic!("{error}"));
+    // Only the effective Texture inputs. Target, test profile, Editor,
+    // peer identity and unrelated Game grants do not change a project proof.
+    let mut texture = build.clone();
+    for key in ["target", "test_debug_assertions", "membership_sha256"] {
+        texture.as_object_mut().unwrap().remove(key).unwrap();
+    }
+    texture["compiler"]
+        .as_object_mut()
+        .unwrap()
+        .remove("Editor_and_document")
+        .unwrap();
+    let inputs = serde_json::to_vec(&(
+        texture,
+        &grants["Texture"],
+        crate::cartridge::generation::POLICY,
+    ))
+    .unwrap();
+    assert_eq!(
+        format!("{:x}", sha2::Sha256::digest(inputs)),
+        crate::cartridge::generation::QUALIFICATION,
+        "review Texture behavior and meter before refreshing project qualification"
+    );
     serde_json::to_vec_pretty(&json!({
         "schema":1,"build":build,"feature_off":disabled,
         "static_types":"not runtime entries; no type checker linked",

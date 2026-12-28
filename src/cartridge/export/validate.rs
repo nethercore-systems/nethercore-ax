@@ -34,8 +34,9 @@ fn declarations(
     session: Option<Context>,
 ) -> Result<DeclarationsCheck, Diagnostic> {
     let config = limited_input(root, "ax.toml", limits.input_bytes)?;
-    let data = encode_manifest(&config)?;
+    let mut data = encode_manifest(&config)?;
     let mut issues = Vec::new();
+    let generation = data.materials.verified(root, &config, limits).err();
     if let Err(issue) = data.materials.baked(root, &config, limits) {
         issues.push(issue);
     }
@@ -103,7 +104,13 @@ fn declarations(
     for mesh in data.mesh {
         let slots = if let Some(usage) = targets.remove(&mesh.id) {
             if let Some(issue) = usage.unavailable {
-                issues.push(mesh.unavailable(root, limit, &usage.slots, issue));
+                issues.push(mesh.unavailable(
+                    root,
+                    limit,
+                    &usage.slots,
+                    issue,
+                    generation.as_deref(),
+                ));
                 continue;
             }
             usage.slots
