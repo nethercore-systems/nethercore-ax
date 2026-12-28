@@ -42,7 +42,7 @@ struct Counters {
     failed: AtomicBool,
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum State {
     #[default]
@@ -59,7 +59,7 @@ pub(crate) struct Playback {
     // retain their own stream and its original diagnostic counters.
     levels: Rc<Cell<Option<super::Levels>>>,
     switches: Arc<Switches>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     state: Rc<Cell<State>>,
 }
 
@@ -72,22 +72,22 @@ impl Playback {
         self.levels.get()
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub fn set_levels(&self, levels: super::Levels) {
         self.levels.set(Some(levels));
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub fn muted(&self) -> bool {
         self.switches.muted.load(Relaxed)
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub fn set_paused(&self, paused: bool) {
         self.switches.paused.store(paused, Relaxed);
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub fn status(&self) -> &'static str {
         match self.state.get() {
             State::Ready => "ready",
@@ -96,7 +96,7 @@ impl Playback {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub fn reconnect(&self) {
         if self.state.get() == State::Unavailable {
             self.state.set(State::Connecting);
@@ -107,11 +107,11 @@ impl Playback {
 pub struct Device {
     pub controls: Playback,
     pub stream: Option<OutputStream>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     reconnect: Reconnect,
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 struct Reconnect {
     window: usize,
     worker: Option<Receiver<Option<OutputStream>>>,
@@ -122,14 +122,14 @@ impl Device {
     pub fn open(window: usize, waiting_for_video: bool) -> Self {
         let controls = Playback::default();
         let stream = OutputStream::open(window, waiting_for_video, controls.switches.clone());
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if stream.is_some() {
             controls.state.set(State::Ready);
         }
         Self {
             controls,
             stream,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             reconnect: Reconnect {
                 window,
                 worker: None,
@@ -139,7 +139,7 @@ impl Device {
     }
 
     pub fn push(&mut self, block: Block) {
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if self.controls.levels().is_some() {
             self.reconnect.poll(&self.controls, &mut self.stream);
         }
@@ -149,7 +149,7 @@ impl Device {
     }
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 impl Reconnect {
     fn poll(&mut self, controls: &Playback, stream: &mut Option<OutputStream>) {
         if let Some(rx) = &self.worker {

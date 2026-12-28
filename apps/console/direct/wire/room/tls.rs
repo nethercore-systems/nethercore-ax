@@ -195,7 +195,7 @@ impl Host {
     }
 
     // Nothing listens during play or between offers.
-    #[cfg(any(test, windows))]
+    #[cfg(any(test, desktop))]
     pub fn reopen(&self) -> Result<TcpListener> {
         if self.expired() {
             return Err(timeout());
@@ -246,7 +246,7 @@ impl Host {
 pub(crate) struct Stop(Arc<AtomicBool>);
 
 impl Stop {
-    #[cfg(any(test, windows))]
+    #[cfg(any(test, desktop))]
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }

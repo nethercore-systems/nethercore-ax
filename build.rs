@@ -1,6 +1,15 @@
 use std::{env, path::Path, process::Command};
 
 fn main() {
+    // `desktop` marks hosts with the interactive Console (launcher, live play,
+    // windowed recordings): Windows and Linux. Win32-only calls stay on cfg(windows).
+    println!("cargo::rustc-check-cfg=cfg(desktop)");
+    if matches!(
+        env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("windows" | "linux")
+    ) {
+        println!("cargo::rustc-cfg=desktop");
+    }
     // Both applications share one Cargo build-script output per build/profile.
     // Refresh the pairing tag even for changes confined to just one binary.
     for input in [

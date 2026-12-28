@@ -1,6 +1,9 @@
 //! Physical defaults for the desktop host. Indices are per action kind, in
 //! declaration order. Only the resulting action samples enter the game.
+#[cfg(not(windows))]
+use super::held::{VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2};
 use super::{ActionKind, ActionSchema, Button, Control, Profile, Source, Target, pads};
+#[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MAPVK_VSC_TO_VK_EX, MapVirtualKeyW, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1,
     VK_XBUTTON2,
@@ -40,10 +43,17 @@ pub(super) const RIGHT: Button = Button {
 fn key(code: KeyCode) -> Button {
     Button {
         device: 0,
-        control: code.to_scancode().expect("physical Windows key") as u16,
+        control: code.to_scancode().expect("physical key with a scan code") as u16,
     }
 }
 
+/// Linux tracks held keys by scan code, so the key id is the scan code.
+#[cfg(not(windows))]
+pub(super) fn virtual_key(code: KeyCode) -> u16 {
+    key(code).control
+}
+
+#[cfg(windows)]
 pub(super) fn virtual_key(code: KeyCode) -> u16 {
     // SAFETY: a physical scan code in the active keyboard layout. Preserve
     // the extended prefix (notably for the arrows) when resolving the key.
@@ -498,9 +508,20 @@ pub(super) fn label(code: KeyCode) -> String {
     if code == Space {
         return "Space".into();
     }
-    char::from_u32(virtual_key(code).into())
+    #[cfg(windows)]
+    return char::from_u32(virtual_key(code).into())
         .filter(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-        .map_or_else(|| format!("{code:?}"), |c| c.to_string())
+        .map_or_else(|| format!("{code:?}"), |c| c.to_string());
+    // Linux: name the key by its position (KeyQ is "Q"), as printed on a US board.
+    #[cfg(not(windows))]
+    {
+        let name = format!("{code:?}");
+        let short = name
+            .strip_prefix("Key")
+            .or_else(|| name.strip_prefix("Digit"))
+            .filter(|rest| rest.len() == 1);
+        short.map_or(name.clone(), str::to_owned)
+    }
 }
 
 fn direction_label(i: usize) -> String {

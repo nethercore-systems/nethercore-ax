@@ -7,6 +7,12 @@ members = [".", "crates/ax-graphics", "crates/ax-tracker", "fixtures/material-in
 [profile.dev.package.mlua-sys]
 opt-level = 2
 
+# Peers hash the running executable before the first packet. Linux keeps
+# debug info inside it (hundreds of MB), which unoptimized SHA-256 cannot
+# hash within a peer's handshake wait.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [package]
 name = "ax-core"
 version = "0.0.0"
@@ -80,6 +86,11 @@ parry2d = { version = "=0.31.1", features = ["enhanced-determinism"] }
 parry3d = { version = "=0.31.1", features = ["enhanced-determinism"] }
 robust = "=1.2.0"
 
+# Standard gamepads for live local play and the launcher.
+gilrs = "0.11"
+# Local network list for hosting rooms.
+if-addrs = "=0.16.0"
+
 [dev-dependencies]
 font8x8 = "0.3"
 tempfile = "3"
@@ -92,9 +103,9 @@ serde_json = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# Clipboard for copy buttons and invite paste.
+arboard = { version = "3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-if-addrs = "=0.16.0"
 clipboard-win = "=5.5.0"
-windows = { version = "0.62", features = ["Gaming_Input", "Win32_System_WinRT"] }
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

@@ -94,7 +94,7 @@ The Console shows the title on selection and in **My games**, even after you ope
 
 ### My games on Windows
 
-Use the wheel or Up and Down to scroll through games and bindings. Enter selects and Esc goes back. On the first Windows gamepad, use the D-pad up or down, A to select and B to go back. Release held buttons before choosing a new binding. The launcher fits more rows as the window grows and respects display scaling.
+Use the wheel or Up and Down to scroll through games and bindings. Enter selects and Esc goes back. On the first gamepad, use the D-pad up or down, A to select and B to go back. Release held buttons before choosing a new binding. The launcher fits more rows as the window grows and respects display scaling.
 
 Console remembers a local game when you leave or reset it after its first frame appears, even if it stops with an error later. If startup fails before that frame or the file changes during play, Console keeps the previous entry. Hosting still requires confirmed play. Console stores the title, full digest and path under `%LOCALAPPDATA%\Nethercore\AX\Library`. Playing the same bytes under another name keeps one entry. Different builds with the same title show **Build** and the first 12 digits of their SHA-256. Console checks the full digest when reusing a download. Invitations, player names, session settings and saves stay out of this folder.
 
@@ -699,6 +699,16 @@ $replay = Start-Process ..\ax-console.exe -ArgumentList 'run game.axrom --sessio
 if ($replay.ExitCode -ne 0) { throw 'Playback failed. Check replay/report.json.' }
 ```
 
+## Play on Linux
+
+Install the [build packages](../CONTRIBUTING.md#fresh-checkout), then run `cargo build --release --locked --bin ax-console --bin ax-devkit`. `ax-console` opens the launcher and `ax-devkit try NAME DIR` plays any windowed example. The Windows sections below and above apply, with these differences:
+
+- The library and local progress live under `$XDG_DATA_HOME/Nethercore/AX`, by default `~/.local/share/Nethercore/AX`.
+- **Open a cartridge** uses `zenity` or `kdialog`. Without either, pass the ROM path on the command line.
+- Console uses X11, or XWayland inside a Wayland session. Native Wayland isn’t supported yet. Without a display, a window command stops with `x11_unavailable`.
+- The controls screen names keys by US position, not the active layout.
+- Linux keeps drawing a covered window, because X11 reports covered windows as hidden.
+
 ## Graphics on Windows
 
 Choose **Graphics** in **My games** or on a game's setup screen. **Automatic** prefers a compatible high-performance GPU. You can select a GPU and backend for the next game window. Console remembers your preference on this PC. If that option is unavailable, it tries another compatible adapter. The monitor shows which one opened.
@@ -752,7 +762,7 @@ By default the keyboard and mouse share player one. In a solo one-button game us
 
 A game can keep the visible pointer inside the window or hide it for continuous mouse look. Press **Ctrl+F8** to free the pointer and keep playing. The match continues. Click inside the game or press **F8** to resume mouse control. The resume click won't fire a weapon. Switching away also releases the pointer. **Esc** leaves play and releases it. If Windows cannot grab the pointer, it stays visible and **F8** retries. See [mouse modes](luau-reference.md#choose-the-local-mouse-mode-in-draw).
 
-When local play starts or you press F8, Console assigns connected standard gamepads in Windows list order to seats without desktop controls first, then to the remaining players in order. For four-player twin-stick play with one keyboard, connect three pads. Games with scalar actions need a pad per player, starting with player one. Only the first local player receives mouse movement. If another player can use the keyboard for every button, a mouse delta action alone adds no gamepad requirement. A gamepad cannot supply a second mouse. The title shows current Windows pad numbers. If a pad disconnects, the others keep their seats. Press F8 to fill vacant seats again. On focus return or rejoin, release held controls and center the sticks before pressing again. Keyboard and mouse taps can report both edges in a single tick. Windows pad polling can miss changes between reads.
+When local play starts or you press F8, Console assigns connected standard gamepads in the order they were found to seats without desktop controls first, then to the remaining players in order. For four-player twin-stick play with one keyboard, connect three pads. Games with scalar actions need a pad per player, starting with player one. Only the first local player receives mouse movement. If another player can use the keyboard for every button, a mouse delta action alone adds no gamepad requirement. A gamepad cannot supply a second mouse. The title shows current pad numbers. If a pad disconnects, the others keep their seats. Press F8 to fill vacant seats again. On focus return or rejoin, release held controls and center the sticks before pressing again. Keyboard, mouse and gamepad button taps can report both edges in a single tick.
 
 A match supports 1–16 slots. Each Console supports up to four gamepads. A [game or mode](#players-on-one-console-and-in-the-whole-match) can set a lower local limit. A fifth local player needs a keyboard or mouse layout that covers the game’s controls. If a saved layout leaves a seat without controls or requires five pads, open **Controls** and reset the affected player or restore missing bindings. Console checks this before hosting or confirming a live seat. Games with scalar triggers support four local players. Use more Consoles for larger groups. Buttons above 16 have no live default. Mouse deltas belong to player one. The stick dead zone is 4096/32767 per axis, the trigger dead zone is 2048/65535. After calibration, a trigger button presses at 32768 and releases at 24575. Stick, trigger-axis and movement-direction remapping, full hardware qualification and Linux live play remain open.
 

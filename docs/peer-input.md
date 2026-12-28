@@ -46,7 +46,7 @@ An invited host checks each joining build. The offer names the host and the othe
 
 ## Private playtests
 
-Extract the same Console release on each computer. You need Windows to use the interactive launcher, join with just Console and a private invite, or play with live local input. The host supplies the exported cartridge. Windows x64 and Linux x64 builds from a [matched release](#matched-console-releases) can run together in a trusted session with the same `ax-console.pair` beside both executables. On Linux, use the [scripted headless peer commands](#two-consoles-on-a-private-lan-30) with your own local inputs and schema. Every guest needs a route to the host. AX runs without a public lobby, account or hosted service.
+Extract the same Console release on each computer. Windows and [Linux](console.md#play-on-linux) can use the interactive launcher, join with just Console and a private invite, and play with live local input. The host supplies the exported cartridge. Windows x64 and Linux x64 builds from a [matched release](#matched-console-releases) can run together in a trusted session with the same `ax-console.pair` beside both executables. For unattended checks, use the [scripted headless peer commands](#two-consoles-on-a-private-lan-30) with your own local inputs and schema. Every guest needs a route to the host. AX runs without a public lobby, account or hosted service.
 
 **Everyone in the room receives each player’s full save for this game.** This includes guests who choose **Play once**. [Profile order and recovery](console.md#local-progress-on-windows) apply to your local seats.
 
@@ -165,7 +165,7 @@ Use the same Console pair, private links and tickets as above. Add `--window` to
 ax-console peer game.axrom --session session.json --owners 0,1 --lan-host LOCAL_IP:0,GUEST_IP --live --out match
 ```
 
-Focus the game window to start using local controls. **F8** reconnects devices after a change. **Esc** disconnects the group. Use `--mute` to keep playback in sync without opening a device. The Game chooses shared or split views. Linux supports the headless commands.
+Focus the game window to start using local controls. **F8** reconnects devices after a change. **Esc** disconnects the group. Use `--mute` to keep playback in sync without opening a device. The Game chooses shared or split views. Linux supports the same live and headless commands.
 
 Live players run at 120 ticks/s. With only live players, leave off `--ticks` to keep playing through results and rematches. For a completed receipt, set `--ticks N` or let a recording determine the length. All specified lengths must match. Use `--paced` on recorded opponents. Keep `--late` for fully recorded runs. Leaving early or disconnecting ends the command with a partial report and no result.
 

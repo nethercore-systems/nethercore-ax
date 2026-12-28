@@ -163,10 +163,13 @@ impl Case {
     }
 
     fn execute(&self, out: &str, args: &str) -> std::process::Output {
-        Command::new(CONSOLE)
+        let mut command = Command::new(CONSOLE);
+        // Only a window may reach the desktop session. Windows has no such variables.
+        if self.command != "window" {
+            command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+        }
+        command
             .current_dir(&self.cwd)
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
             .args([self.command, "game.axrom"])
             .args(args.split_ascii_whitespace())
             .args(["--out", out])
@@ -1050,7 +1053,7 @@ fn live_input_requires_an_explicit_window_and_exclusive_source() {
         )["reason"],
         "usage"
     );
-    #[cfg(not(windows))]
+    #[cfg(not(desktop))]
     assert_eq!(
         c.run("unsupported", "4", "--split-kbm", 6)["reason"],
         "split_kbm"
@@ -1058,8 +1061,8 @@ fn live_input_requires_an_explicit_window_and_exclusive_source() {
 }
 
 #[test]
-#[cfg(windows)]
-#[ignore = "requires a Windows desktop and GPU; do not enable input"]
+#[cfg(desktop)]
+#[ignore = "requires a desktop session and GPU; do not enable input"]
 fn unarmed_window_records_and_replays_without_devices() {
     let mut c = Case::new("split-window");
     c.command = "window";
@@ -1113,8 +1116,8 @@ fn unarmed_window_records_and_replays_without_devices() {
 }
 
 #[test]
-#[cfg(windows)]
-#[ignore = "requires a Windows desktop and GPU; do not enable input"]
+#[cfg(desktop)]
+#[ignore = "requires a desktop session and GPU; do not enable input"]
 fn unarmed_window_retains_split_capability_when_lighting_changes() {
     let mut c = Case::new("split-lit");
     c.command = "window";
@@ -1138,8 +1141,8 @@ fn unarmed_window_retains_split_capability_when_lighting_changes() {
 }
 
 #[test]
-#[cfg(windows)]
-#[ignore = "requires a Windows desktop and GPU; do not enable input"]
+#[cfg(desktop)]
+#[ignore = "requires a desktop session and GPU; do not enable input"]
 fn unarmed_window_fault_keeps_observed_capabilities_and_boundary() {
     let mut c = Case::new("split-fault");
     c.command = "window";

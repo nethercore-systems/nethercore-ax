@@ -21,7 +21,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
-#[cfg(windows)]
+#[cfg(desktop)]
 pub(crate) use tls::public;
 pub(crate) use tls::{CODE_LIMIT, Host, Invite, LIFETIME, Stop};
 
@@ -152,7 +152,7 @@ impl Game {
         Ok((game, installation))
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub fn reinstall<'a>(&self, budgets: &'a crate::Budgets) -> Result<Installation<'a>> {
         Installation::staged(budgets, &self.rom, &self.context).map_err(direct::admission)
     }
@@ -175,7 +175,7 @@ pub(crate) struct Preview {
 impl Preview {
     // Hold the bytes we actually hashed until admission. Never trust a
     // library label, digest filename or a second read of a changing export.
-    #[cfg(any(test, windows))]
+    #[cfg(any(test, desktop))]
     pub fn local(&self, storage: &Packages, file: File) -> Option<Package> {
         let bytes = package(storage, file).ok()?;
         (self.bytes == bytes.len() && bytes.digest() == self.digest).then_some(bytes)

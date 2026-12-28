@@ -44,7 +44,7 @@ local function paint(rows)
     end
     return nil, rows
 end
-return function(event, x, y, names, selected, setup, slots, message, windows, owner, waiting, owners, input, late, report, room)
+return function(event, x, y, names, selected, setup, slots, message, desktop, owner, waiting, owners, input, late, report, room)
     if event == 'playing' then return playing(x, y) end
     local rows = {n=0, width=room.width, offset=(room.height-270)//2, visible=room.visible}
     local lostFocus = false
@@ -215,8 +215,8 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             widgets.row(rows, pos, label, 12+(i-1)//8*228, 26+(i-1)%8*22, 224, 20, 468, 270)
         end
         line('return', 'Back', 204)
-    elseif not windows then
-        line(nil, 'Offline play requires Windows.', 16)
+    elseif not desktop then
+        line(nil, 'Offline play requires Windows or Linux.', 16)
     elseif #report > 0 then
         local first = if #report > 10 then state.page or 1 else 1
         for i = first, first + (if #report > 10 then 8 else 9) do
@@ -240,7 +240,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
                 line(if room.switch then 'lan_network' else nil, 'PC  '..room.ip..(if room.switch then '   Change' else ''), 48)
                 line(nil, 'Allow incoming TCP '..room.port..' on this PC.', 70)
             end
-            line(nil, 'Allow Console in Windows Firewall if prompted.', 92)
+            line(nil, 'Allow Console through your firewall if prompted.', 92)
         else
             line(nil, 'Host on the same network    Trusted friends only', 4)
             line(nil, if room.loopback then 'Other computers cannot join this room.' else 'Only people on your local network can join.', 26)
@@ -452,7 +452,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
                 line('progress', if room.progressWarning then 'Local progress...    Unavailable' else 'Local progress...    Profiles  '..ids, 128)
             end
             widgets.row(rows, 'controls', 'Controls...', 12, 160, 148, 20, 468, 270)
-            if windows then widgets.row(rows, 'graphics', 'Graphics...', 164, 160, 148, 20, 468, 270) end
+            if desktop then widgets.row(rows, 'graphics', 'Graphics...', 164, 160, 148, 20, 468, 270) end
             widgets.row(rows, 'advanced', 'Advanced...', 316, 160, 152, 20, 468, 270)
             line('back', 'Back to games', 201)
         end
@@ -513,7 +513,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
                 end
             end
         end
-        local canManage = windows and not invited and (room.managing or #names > 0 or unavail > 0)
+        local canManage = desktop and not invited and (room.managing or #names > 0 or unavail > 0)
         if canManage then
             widgets.row(rows, 'open', 'Open cartridge...', 12, 40, 218, 20, 468, 270)
         else
@@ -535,7 +535,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             widgets.row(rows, 'lan_find', if room.rejoin then 'Rejoin playtest...' else 'Join playtest...', 12, rows.bottom-74, 224, 20, 468, rows.bottom)
             if room.resume then
                 widgets.row(rows, 'lan_resume', 'Resume your room...', 240, rows.bottom-74, 228, 20, 468, rows.bottom)
-            elseif windows then
+            elseif desktop then
                 widgets.row(rows, 'graphics', 'Graphics...', 240, rows.bottom-74, 228, 20, 468, rows.bottom)
             end
         end
@@ -548,7 +548,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         line(nil, room.libraryWarning, bottom-24)
     elseif room.checking and not selected and not room.mode and not state.remove then
         line(nil, 'Checking saved games...  You can choose one now.', bottom-24)
-    elseif windows then
+    elseif desktop then
         line(nil, if waiting and not room.mode then 'Enter / Esc Cancel' else 'Up / Down   Enter Select   Esc Back', bottom-24)
     end
     if event == 'paint' then

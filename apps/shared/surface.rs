@@ -886,7 +886,7 @@ pub struct Native<'a> {
     pub display: Display,
     pub output: Option<([u32; 2], Reservation<'a>)>,
     pub reconfigure: bool,
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, desktop))]
     pub acquisitions: usize,
 }
 
@@ -896,7 +896,7 @@ impl<'a> Native<'a> {
             display,
             output: None,
             reconfigure: false,
-            #[cfg(all(test, windows))]
+            #[cfg(all(test, desktop))]
             acquisitions: 0,
         }
     }
@@ -923,7 +923,7 @@ impl<'a> Native<'a> {
             }
             self.reconfigure = false;
         }
-        #[cfg(all(test, windows))]
+        #[cfg(all(test, desktop))]
         {
             self.acquisitions += 1;
         }

@@ -49,7 +49,7 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(super) fn measuring(device: &w::Device, queue: &w::Queue) -> Self {
         Self {
             level: Level::Compact,
@@ -58,7 +58,7 @@ impl Monitor {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(super) fn sample(&self) -> Option<(Rendering, Option<f64>)> {
         self.recent.back().map(|s| (s.render, s.gpu_ms))
     }
@@ -109,7 +109,7 @@ impl Monitor {
         let Some(summary) = self.summary() else {
             return;
         };
-        let message = if clipboard_win::set_clipboard_string(&summary).is_ok() {
+        let message = if crate::clipboard::set(&summary).is_ok() {
             "Stats copied"
         } else {
             "Clipboard busy. Press Ctrl+F4 to retry."

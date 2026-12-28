@@ -397,7 +397,7 @@ fn spawn(dir: &Path, args: &[&str], out: &str) -> Result<Console, Error> {
     let receipt = Path::new(out).join("report.json");
     let child = Command::new(executable()?)
         .current_dir(dir)
-        .stdin(if cfg!(windows) {
+        .stdin(if cfg!(any(windows, target_os = "linux")) {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -415,7 +415,7 @@ fn spawn(dir: &Path, args: &[&str], out: &str) -> Result<Console, Error> {
         #[cfg(windows)]
         job: None,
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let console = console
         .admit()
         .map_err(|e| Error::Stage(format!("cannot admit ax-console ({out}): {e}")))?;
@@ -470,6 +470,15 @@ impl Console {
         Ok(self)
     }
 
+    // Linux has no job object. The pipe still tells Console that this
+    // DevKit is alive, and closing it ends a paired window.
+    #[cfg(target_os = "linux")]
+    fn admit(mut self) -> io::Result<Self> {
+        use std::io::Write;
+        self.child.stdin.as_mut().unwrap().write_all(&[1])?;
+        Ok(self)
+    }
+
     pub fn wait(&mut self) -> Result<PathBuf, Error> {
         let _keep_open = self.child.stdin.take();
         let status = self
@@ -519,7 +528,7 @@ impl Console {
 
 impl Drop for Console {
     fn drop(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self.child.stdin.take().is_some() {
             let start = std::time::Instant::now();
             while matches!(self.child.try_wait(), Ok(None)) && start.elapsed().as_millis() < 500 {

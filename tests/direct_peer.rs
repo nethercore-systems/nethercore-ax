@@ -536,7 +536,7 @@ fn peer_limits_before_admission() {
     // Never silently replace a requested window with an offscreen run,
     // or combine live controls with a recording.
     assert_eq!(attempt("4", "--live", 2)["reason"], "usage");
-    #[cfg(not(windows))]
+    #[cfg(not(desktop))]
     assert_eq!(attempt("4", "--window", 6)["reason"], "peer_window");
     for ticks in ["0", "65536"] {
         assert_eq!(attempt(ticks, "--paced", 2)["reason"], "usage");
@@ -786,9 +786,9 @@ fn private_stream_compares_confirmed_inputs_including_a_correction() {
     }
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 #[test]
-#[ignore = "opens two Windows Console play windows"]
+#[ignore = "opens two Console play windows"]
 fn live_player_joins_a_recording() {
     let files = prepare();
     let root = files.path();

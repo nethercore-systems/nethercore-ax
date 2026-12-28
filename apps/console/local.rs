@@ -12,12 +12,21 @@ pub(crate) use bindings::{Control, Profile, Target};
 pub(crate) use layout::Layout;
 use layout::{RIGHT, Snapshot};
 pub(crate) use pads::ButtonCapture;
-use pads::{Apartment, Pad};
+use pads::Pad;
 use std::{cell::Cell, collections::VecDeque, path::Path, rc::Rc};
+#[cfg(not(windows))]
+mod held;
+#[cfg(not(windows))]
+pub(crate) use held::VK_LCONTROL;
+#[cfg(not(windows))]
+use held::{VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RWIN};
+#[cfg(not(windows))]
+pub(crate) use held::{observe_device, observe_window, raw_event};
+#[cfg(windows)]
+pub(crate) use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LCONTROL;
+#[cfg(windows)]
 use windows_sys::Win32::UI::{
-    Input::KeyboardAndMouse::{
-        GetKeyState, VK_LCONTROL, VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RWIN,
-    },
+    Input::KeyboardAndMouse::{GetKeyState, VK_LMENU, VK_LWIN, VK_RCONTROL, VK_RMENU, VK_RWIN},
     WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON},
 };
 use winit::{
@@ -89,7 +98,6 @@ pub struct Seats<Id = DeviceId> {
     layout: Layout,
     previous: VecDeque<PreviousLayout>,
     pads: Vec<Pad>,
-    apartment: Option<Apartment>,
     start_on_focus: bool,
     join_pads: bool,
     ready: bool,
@@ -118,6 +126,32 @@ pub struct Seats<Id = DeviceId> {
     input_floor_ns: u64,
 }
 
+#[cfg(not(windows))]
+pub(crate) fn down(vk: u16) -> bool {
+    held::down(vk)
+}
+// Windows tracks held keys itself; nothing to observe.
+#[cfg(windows)]
+pub(crate) fn observe_window(_: &WindowEvent) {}
+#[cfg(windows)]
+pub(crate) fn observe_device(_: &DeviceEvent) {}
+/// Raw events already use the Windows numbering the seats expect.
+#[cfg(windows)]
+pub(crate) fn raw_event(event: DeviceEvent) -> Option<DeviceEvent> {
+    Some(event)
+}
+
+/// Whether the user swapped the primary and secondary mouse buttons. Linux
+/// applies any swap before winit sees the button, so it is never swapped here.
+fn swapped_buttons() -> bool {
+    // SAFETY: a plain system metric query.
+    #[cfg(windows)]
+    return unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    #[cfg(not(windows))]
+    return false;
+}
+
+#[cfg(windows)]
 pub(crate) fn down(vk: u16) -> bool {
     // SAFETY: integer virtual keys only. Read on the window thread during
     // dispatch: asynchronous state can already include later queued edges.
@@ -150,7 +184,7 @@ pub(crate) fn pointer_button(button: winit::event::MouseButton) -> Option<Contro
     let index = match button {
         Left | Right => {
             // Window events are logical, while raw mouse events follow hardware.
-            let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+            let swapped = swapped_buttons();
             u8::from((button == Right) != swapped)
         }
         Middle => 2,
@@ -164,7 +198,7 @@ pub(crate) fn pointer_button(button: winit::event::MouseButton) -> Option<Contro
 fn snapshot(layout: &Layout) -> Snapshot {
     // SAFETY: match the physical button reported by raw input even when the
     // user has swapped the logical buttons.
-    layout.snapshot(unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }, down)
+    layout.snapshot(swapped_buttons(), down)
 }
 
 impl<Id: Copy + Eq> Seats<Id> {
@@ -185,6 +219,8 @@ impl<Id: Copy + Eq> Seats<Id> {
         controls: Controls<'_>,
         start_on_focus: bool,
     ) -> Result<Self> {
+        // Let the controller service find devices before the window asks.
+        pads::open();
         let mut seats = Self::configured(cart, players.len(), 0, &controls.profile)?;
         seats.assign(players, controls.order);
         seats.start_on_focus = start_on_focus;
@@ -228,7 +264,6 @@ impl<Id: Copy + Eq> Seats<Id> {
             samplers,
             players: (0..slots).collect(),
             pads: (0..slots).map(|_| Pad::default()).collect(),
-            apartment: None,
             start_on_focus: false,
             join_pads: false,
             ready: false,
@@ -408,7 +443,6 @@ impl<Id: Copy + Eq> Seats<Id> {
                 for pad in &mut self.pads {
                     pad.forget();
                 }
-                self.join_pads = false;
                 self.push(ns, Event::FocusLost)?;
             } else {
                 self.push(ns, Event::FocusGained)?;

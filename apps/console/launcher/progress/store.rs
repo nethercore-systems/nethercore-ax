@@ -103,9 +103,7 @@ impl Store {
             .truncate(false)
             .open(lease)
             .map_err(|_| UNAVAILABLE)?;
-        lease
-            .try_lock()
-            .map_err(|_| "Progress busy. Close the other game and retry.")?;
+        lock(&lease).map_err(|_| "Progress busy. Close the other game and retry.")?;
         if self.read(profile)?.revision != revision {
             return Err(STALE);
         }
@@ -147,7 +145,31 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+// The only test simulates a Windows share-mode lock, which Linux has no equivalent for.
+// Take the lease without waiting for another Console's write.
+#[cfg(windows)]
+fn lock(lease: &File) -> std::result::Result<(), fs::TryLockError> {
+    lease.try_lock()
+}
+
+// A child process started by any thread briefly shares our open files until
+// it execs, and with them an flock we just released. Retry for that window
+// only; another Console holding the lease is still refused within ~50 ms.
+#[cfg(not(windows))]
+fn lock(lease: &File) -> std::result::Result<(), fs::TryLockError> {
+    let mut attempts = 0;
+    loop {
+        match lease.try_lock() {
+            Err(fs::TryLockError::WouldBlock) if attempts < 10 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;

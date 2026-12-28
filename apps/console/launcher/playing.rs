@@ -421,7 +421,7 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     assert!(shows(&panel, "F3 Connection details"));
     assert!(!shows(&panel, "Pause"));
     let pause_key = |p: &mut Playing, key, ctrl: bool| {
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LCONTROL;
+        use crate::local::VK_LCONTROL;
         p.pause_key(key, |vk| ctrl && vk == VK_LCONTROL, &art)
             .unwrap()
     };

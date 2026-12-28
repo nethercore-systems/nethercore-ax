@@ -26,7 +26,7 @@ use winit::{
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-#[cfg(windows)]
+#[cfg(desktop)]
 pub(crate) fn canvas([w, h]: [u32; 2]) -> canvas::Canvas {
     canvas::Canvas::new([0, 0, w.max(1), h.max(1)], Some([480, 270]))
 }
@@ -58,11 +58,11 @@ fn system_arrows_take_precedence_over_keypad_digits() {
 
 fn title(menu: &Launcher<'_>) -> String {
     if let Some(result) = menu.report.first() {
-        format!("Nethercore AX Console — {result}")
+        format!("Nethercore AX Console: {result}")
     } else if menu.owner != 0 {
-        format!("Nethercore AX Console {} — Join", menu.owner + 1)
+        format!("Nethercore AX Console {}: Join", menu.owner + 1)
     } else {
-        "Nethercore AX Console — Local cartridges".into()
+        "Nethercore AX Console: Local cartridges".into()
     }
 }
 
@@ -71,14 +71,14 @@ struct Idle<'a> {
     bitmap: Bitmap,
     pointer: [f64; 2],
     wheel: f64,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pad: crate::local::ButtonCapture,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     next_pad: std::time::Instant,
     failed: Arc<std::sync::atomic::AtomicBool>,
     native: surface::Native<'a>,
     _label_charge: Reservation<'a>,
-    #[cfg(all(test, windows))]
+    #[cfg(all(test, desktop))]
     presented: usize,
 }
 
@@ -94,9 +94,9 @@ impl<'a> Idle<'a> {
             .with_inner_size(LogicalSize::new(960, 540))
             .with_min_inner_size(LogicalSize::new(480, 270));
         let window = Arc::new(events.create_window(attrs).map_err(|_| "window")?);
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let result = crate::video::attach(events, window.clone(), menu.video.instance.as_ref());
-        #[cfg(not(windows))]
+        #[cfg(not(desktop))]
         let result = surface::create(events, window.clone(), false);
         let (instance, surface) = result?;
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -107,9 +107,9 @@ impl<'a> Idle<'a> {
                 let _ = errors.send_event(());
             }
         };
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let (adapter, device, queue) = menu.video.open(instance, &surface, notify)?;
-        #[cfg(not(windows))]
+        #[cfg(not(desktop))]
         let (adapter, device, queue) = surface::device(&instance, Some(&surface), false, notify)?;
         let display = Display::unconfigured(
             &adapter,
@@ -132,14 +132,14 @@ impl<'a> Idle<'a> {
             bitmap,
             pointer: [-1.; 2],
             wheel: 0.,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             pad: Default::default(),
-            #[cfg(windows)]
+            #[cfg(desktop)]
             next_pad: std::time::Instant::now(),
             failed,
             native: surface::Native::new(display),
             _label_charge: charge,
-            #[cfg(all(test, windows))]
+            #[cfg(all(test, desktop))]
             presented: 0,
         })
     }
@@ -189,7 +189,7 @@ impl<'a> Idle<'a> {
         self.window.pre_present_notify();
         display.queue.present(frame);
         surface::drain(&display.device)?;
-        #[cfg(all(test, windows))]
+        #[cfg(all(test, desktop))]
         {
             self.presented += 1;
         }
@@ -233,7 +233,7 @@ impl Desktop<'_> {
                 self.result = Err("system");
                 events.exit();
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             Ok(false) if self.menu.close => return events.exit(),
             Ok(false) => (),
         }
@@ -270,11 +270,13 @@ impl ApplicationHandler for Desktop<'_> {
     }
 
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(desktop)]
+        crate::local::observe_window(&event);
         let Some(idle) = &mut self.idle else { return };
         if events.exiting() || id != idle.window.id() {
             return;
         }
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if self.menu.capture_binding(&event, idle.window.has_focus()) {
             return idle.window.request_redraw();
         }
@@ -288,7 +290,7 @@ impl ApplicationHandler for Desktop<'_> {
                 return idle.window.request_redraw();
             }
             WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 if matches!(event, WindowEvent::Focused(false)) {
                     idle.pad = Default::default();
                 }
@@ -369,7 +371,7 @@ impl ApplicationHandler for Desktop<'_> {
         self.action(events, action);
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         // A completed inspection wakes the event loop via the same proxy as device errors.
         if self.menu.poll_library()
@@ -430,7 +432,7 @@ impl ApplicationHandler for Desktop<'_> {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if let Some(idle) = &self.idle {
             self.menu.video.display = idle.window.current_monitor();
         }
@@ -479,15 +481,54 @@ fn pick(window: &Window, choice: Choice) -> Result<Option<PathBuf>> {
     let end = path.iter().position(|c| *c == 0).ok_or(error)?;
     Ok(Some(OsString::from_wide(&path[..end]).into()))
 }
-#[cfg(not(windows))]
+/// Linux: ask the desktop's file chooser through zenity, which GNOME, Cinnamon,
+/// MATE and Xfce ship, or kdialog on KDE. Cancel returns `None`.
+#[cfg(all(desktop, not(windows)))]
+fn pick(_: &Window, choice: Choice) -> Result<Option<PathBuf>> {
+    use std::process::Command;
+    let error = "Cannot open the file dialog. Install zenity or kdialog and try again.";
+    let (title, label, pattern) = match choice {
+        Choice::Session => ("Open a session", "Session files", "*.json"),
+        Choice::Cartridge => ("Open a cartridge", "AX cartridges", "*.axrom"),
+        Choice::Recording => (
+            "Open a seat recording",
+            "Seat recordings (requires schema.json)",
+            "*.bin",
+        ),
+    };
+    let zenity = Command::new("zenity")
+        .args(["--file-selection", "--title", title])
+        .arg(format!("--file-filter={label} | {pattern}"))
+        .output();
+    let output = match zenity {
+        Ok(output) => output,
+        Err(_) => Command::new("kdialog")
+            .args(["--title", title, "--getopenfilename", "."])
+            .arg(format!("{pattern}|{label}"))
+            .output()
+            .map_err(|_| error)?,
+    };
+    if !output.status.success() {
+        // Both tools exit 1 on cancel.
+        return if output.status.code() == Some(1) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    let text = String::from_utf8(output.stdout).map_err(|_| error)?;
+    let path = text.trim_end_matches(['\n', '\r']);
+    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+}
+#[cfg(not(desktop))]
 fn pick(_: &Window, _: Choice) -> Result<Option<PathBuf>> {
-    Err("Offline play requires Windows.")
+    Err("Offline play requires Windows or Linux.")
 }
 
 fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
     #[cfg(test)]
     crate::compile_tests::device_boundary();
-    let mut events = EventLoop::new().map_err(|_| "event_loop")?;
+    let mut events = event_loop()?;
     let budgets = Budgets::new(32 << 20);
     let mut desktop = Desktop {
         menu: Launcher::new(&budgets)?,
@@ -497,13 +538,13 @@ fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
         idle: None,
         result: Ok(()),
     };
-    #[cfg(windows)]
-    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        desktop.menu.open_library(std::path::Path::new(&base));
+    #[cfg(desktop)]
+    if let Some(base) = data_base() {
+        desktop.menu.open_library(&base);
     }
-    #[cfg(windows)]
+    #[cfg(desktop)]
     if standalone && desktop.menu.owner == 0 {
-        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let base = data_base();
         desktop.menu.progress = Some(crate::launcher::progress::Progress::open(base.as_deref()));
     }
     if let Some(path) = path
@@ -511,7 +552,7 @@ fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
     {
         desktop.menu.back(message);
     }
-    #[cfg(windows)]
+    #[cfg(desktop)]
     {
         let proxy = events.create_proxy();
         let wake = move || {
@@ -530,7 +571,7 @@ fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
         if !desktop.play {
             return Ok(());
         }
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if let Some(wire) = desktop.menu.connection.take() {
             desktop.menu.peer(&mut events, wire);
             desktop
@@ -541,7 +582,7 @@ fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
         }
         // A local game never published a port. Keep the invitation for return.
         let result = desktop.menu.play(|menu, game, schema, presented| {
-            #[cfg(windows)]
+            #[cfg(desktop)]
             {
                 super::presentation::play(
                     &mut events,
@@ -554,10 +595,10 @@ fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
                 )
                 .map_err(Into::into)
             }
-            #[cfg(not(windows))]
+            #[cfg(not(desktop))]
             {
                 let _ = (menu, game, schema, presented);
-                Err("Offline play requires Windows.".into())
+                Err("Offline play requires Windows or Linux.".into())
             }
         });
         desktop.menu.finish_play(result);
@@ -568,8 +609,27 @@ fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
     }
 }
 
+/// Open the window system. Linux play reads each key, button and motion once
+/// from raw X11 events, which winit's Wayland backend doesn't deliver for keys
+/// and buttons. Choose X11 even inside a Wayland session, where XWayland serves it.
+pub(super) fn event_loop() -> Result<EventLoop<()>> {
+    #[cfg(target_os = "linux")]
+    {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        EventLoop::builder()
+            .with_x11()
+            .build()
+            .map_err(|_| "x11_unavailable")
+    }
+    #[cfg(not(target_os = "linux"))]
+    EventLoop::new().map_err(|_| "event_loop")
+}
+
 fn message(reason: &str) -> &'static str {
     match reason {
+        "x11_unavailable" => {
+            "Nethercore AX Console needs an X11 display. On a Wayland desktop, install or turn on XWayland and check that DISPLAY is set."
+        }
         "window" | "event_loop" => {
             "Nethercore AX Console couldn't open a window. Close other apps and try again."
         }
@@ -587,6 +647,46 @@ fn message(reason: &str) -> &'static str {
         _ => {
             "Nethercore AX Console stopped displaying the window. Reopen the app. If this continues, check your graphics driver."
         }
+    }
+}
+
+/// The per-user application data root: `%LOCALAPPDATA%` on Windows, and
+/// `$XDG_DATA_HOME` (default `~/.local/share`) elsewhere.
+#[cfg(desktop)]
+pub(super) fn data_base() -> Option<PathBuf> {
+    #[cfg(windows)]
+    return std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    // XDG ignores a relative XDG_DATA_HOME. A fresh account may not have the
+    // base yet; the spec creates missing data directories with mode 0700.
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|v| v.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&base);
+        Some(base)
+    }
+}
+
+/// Linux: print the fatal message and, when a desktop is present, show it too.
+#[cfg(all(desktop, not(windows)))]
+fn report(text: &str) {
+    eprintln!("{text}");
+    if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        let _ = std::process::Command::new("zenity")
+            .args([
+                "--error",
+                "--title",
+                "Nethercore AX Console",
+                "--text",
+                text,
+            ])
+            .status();
     }
 }
 
@@ -611,9 +711,9 @@ pub(super) fn open(path: Option<PathBuf>, standalone: bool) -> ExitCode {
     match std::panic::catch_unwind(|| run(path, standalone)).unwrap_or(Err("presentation")) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            #[cfg(windows)]
+            #[cfg(desktop)]
             report(message(e));
-            #[cfg(not(windows))]
+            #[cfg(not(desktop))]
             eprintln!("{}", message(e));
             ExitCode::FAILURE
         }
@@ -630,11 +730,14 @@ fn launcher_status() {
     assert!(message("surface_lost").contains("Reopen"));
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 #[test]
-#[ignore = "requires a Windows desktop and GPU"]
+#[ignore = "requires a desktop session and GPU"]
 fn idle_surface() {
+    #[cfg(windows)]
     use winit::platform::windows::EventLoopBuilderExtWindows;
+    #[cfg(not(windows))]
+    use winit::platform::x11::EventLoopBuilderExtX11;
 
     struct Probe<'a>(Desktop<'a>, bool);
     impl ApplicationHandler for Probe<'_> {
@@ -663,9 +766,11 @@ fn idle_surface() {
                 assert!(events.exiting());
                 return;
             }
+            // winit reads titles back only on Windows; X11 and Wayland return "".
+            #[cfg(windows)]
             assert_eq!(
                 idle.window.title(),
-                "Nethercore AX Console — Local cartridges"
+                "Nethercore AX Console: Local cartridges"
             );
             assert_eq!(b.usage(Pool::Temporary).live, 0);
             let label = b.usage(Pool::PlannedGraphics).live;

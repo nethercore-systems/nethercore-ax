@@ -6,7 +6,6 @@ use crate::input;
 use ax_core::game::Context;
 use std::{
     io::Write,
-    os::windows::io::AsRawHandle,
     process::{Child, Command, Stdio},
 };
 
@@ -161,7 +160,7 @@ impl Invitation {
     }
 }
 
-fn available(pipe: &impl AsRawHandle, len: u32) -> Result<bool> {
+fn available(pipe: &impl crate::RawPipe, len: u32) -> Result<bool> {
     match crate::pipe_bytes(pipe) {
         Some(n) if n <= len => Ok(n == len),
         _ => Err(Failure::host("peer_io", "peer")),
@@ -226,7 +225,12 @@ fn private_tickets() {
         last = Some(a.local.session);
     }
     drop(writer);
-    assert!(available(&reader, 2).is_err());
+    // A child another test forks shares the write end until it execs.
+    let closed = Instant::now();
+    while available(&reader, 2).is_ok() {
+        assert!(closed.elapsed().as_secs() < 5, "a closed pipe must hang up");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 #[test]
 fn three_consoles() {

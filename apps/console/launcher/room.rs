@@ -153,18 +153,7 @@ impl Task {
 }
 
 pub(super) fn clipboard() -> Result<String> {
-    use clipboard_win::{Clipboard, formats, raw};
-    let _open = Clipboard::new_attempts(4).map_err(|_| PASTE)?;
-    let size = raw::size(formats::CF_UNICODETEXT).ok_or(PASTE)?;
-    if size.get() > 2 * (room::CODE_LIMIT + 1) {
-        return Err(PASTE);
-    }
-    let mut bytes = Vec::new();
-    raw::get_string(&mut bytes).map_err(|_| PASTE)?;
-    Ok(std::str::from_utf8(&bytes)
-        .map_err(|_| PASTE)?
-        .trim()
-        .to_owned())
+    crate::clipboard::get(room::CODE_LIMIT).ok_or(PASTE)
 }
 
 fn public_address(text: &str) -> Result<SocketAddr> {
@@ -182,12 +171,26 @@ fn public_address(text: &str) -> Result<SocketAddr> {
 
 // Ask Windows for the route to an off-link documentation address. This reads
 // the routing table locally. No packet, DNS lookup or public IP service.
+#[cfg(windows)]
 fn preferred_network() -> Option<u32> {
     use windows_sys::Win32::NetworkManagement::IpHelper::GetBestInterface;
     let mut index = 0;
     // SAFETY: IPv4 in network byte order, with writable storage for the index.
     let error = unsafe { GetBestInterface(u32::from_ne_bytes([192, 0, 2, 1]), &mut index) };
     (error == 0).then_some(index)
+}
+// Linux: connecting a UDP socket only asks the kernel's routing table for the
+// source address toward the documentation address. Nothing is sent.
+#[cfg(not(windows))]
+fn preferred_network() -> Option<u32> {
+    let probe = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    probe.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    let local = probe.local_addr().ok()?.ip();
+    if_addrs::get_if_addrs()
+        .ok()?
+        .into_iter()
+        .find(|a| a.ip() == local)
+        .and_then(|a| a.index)
 }
 
 fn networks(
@@ -466,7 +469,7 @@ impl<'a> Launcher<'a> {
                 if host.expired() {
                     return Err("Invite expired. Offer again.");
                 }
-                clipboard_win::set_clipboard_string(&host.invite.code())
+                crate::clipboard::set(&host.invite.code())
                     .map_err(|_| "Cannot copy. Try again.")?;
                 self.message = "Copied. Send privately to your testers.";
             }
@@ -915,6 +918,8 @@ fn a_room_needing_five_pads_stops_before_the_invite() {
 
 // Use the actual launcher actions and sockets, substituting an in-memory
 // handoff only for the user's shared system clipboard.
+// Simulates a Windows share-mode lock, which Linux has no equivalent for.
+#[cfg(windows)]
 #[test]
 fn invite_again_after_decline_and_file_replacement() {
     use crate::Budgets;

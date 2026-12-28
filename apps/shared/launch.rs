@@ -182,11 +182,11 @@ like \"Dusk ROAD.axrom\". Use 1-{IDENTIFIER_BYTES} bytes, no final dot or space,
 
 Console --ticks accepts 1-{SCRIPT_TICKS} for scripted runs and peer recordings at {TICK_HZ} Hz.
 Timed --split-kbm accepts 1-{LIVE_TICKS}. DevKit play stops after {PLAY_TICKS} ticks
-({} seconds of game time). Windows live play uses the declared actions
-and local seats. For a timed window on Windows, run this from stage
+({} seconds of game time). Live play uses the declared actions and local
+seats. For a timed window on Windows or Linux, run this from stage
   ax-console window game.axrom --session session.json --ticks {PLAY_TICKS} --split-kbm --out live
 
-For longer Windows play, run ax-console game.axrom and choose Play locally.
+For longer play, run ax-console game.axrom and choose Play locally.
 The ROM is the only game file needed. Controls start on focus. Release any
 held controls before playing. For 1-5 buttons alone use Space,
 E, Q, F, R (P1) and right, left, middle, side mouse buttons (P2). Otherwise

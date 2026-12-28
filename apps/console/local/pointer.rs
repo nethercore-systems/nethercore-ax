@@ -1,6 +1,7 @@
-//! One pointer per live Windows play window. No grab in a recording or replay.
+//! One pointer per live play window. No grab in a recording or replay.
 use ax_core::game::MouseMode;
 use std::{sync::Arc, time::Instant};
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::RECT,
     UI::WindowsAndMessaging::{ClipCursor, GetClipCursor},
@@ -270,6 +271,7 @@ impl Pointer {
     }
 }
 
+#[cfg(windows)]
 fn current_clip() -> Option<[i32; 4]> {
     let mut rect = RECT::default();
     // SAFETY: the output is local and valid for the call.
@@ -283,9 +285,33 @@ fn current_clip() -> Option<[i32; 4]> {
 
 struct Grab {
     window: Arc<Window>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     clip: Option<[i32; 4]>,
 }
 
+// X11 confines the pointer to the window. Game motion comes from raw device
+// deltas, so a pinned cursor still steers.
+#[cfg(not(windows))]
+impl Grab {
+    fn apply(&mut self, mode: MouseMode) -> bool {
+        let window = &self.window;
+        if window.set_cursor_grab(CursorGrabMode::Confined).is_err() {
+            return false;
+        }
+        window.set_cursor_visible(mode != MouseMode::Captured);
+        true
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for Grab {
+    fn drop(&mut self) {
+        let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+        self.window.set_cursor_visible(true);
+    }
+}
+
+#[cfg(windows)]
 impl Grab {
     fn apply(&mut self, mode: MouseMode) -> bool {
         // On Windows winit confines a hidden pointer to the client center.
@@ -315,6 +341,7 @@ impl Grab {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Grab {
     fn drop(&mut self) {
         let _ = self.window.set_cursor_grab(CursorGrabMode::None);

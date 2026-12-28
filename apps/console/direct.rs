@@ -13,7 +13,7 @@ use ax_core::{
 use ggrs::SessionState;
 use release::Build;
 use std::path::Path;
-#[cfg(windows)]
+#[cfg(desktop)]
 pub(super) use wire::Invitation;
 use wire::Phase;
 pub(super) use wire::Wire;
@@ -50,7 +50,7 @@ pub(super) struct Receipt {
     room_peak_bytes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     relay_inputs: Option<RelayInputs>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     #[serde(skip_serializing_if = "Option::is_none")]
     window: Option<presentation::WindowWork>,
     peak_unconfirmed: Frame,
@@ -302,7 +302,7 @@ fn agree<'a>(
     Ok((peers, ticks))
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 pub(super) fn prepare<'a>(
     setup: Installation<'a>,
     recording: Option<(&[u8], &[u8])>,
@@ -347,7 +347,7 @@ pub(super) fn prepare<'a>(
     })
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 struct Window<'a> {
     events: &'a mut winit::event_loop::EventLoop<()>,
     muted: bool,
@@ -355,7 +355,7 @@ struct Window<'a> {
     player: crate::video::Player<'a>,
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 pub(super) fn window(
     events: &mut winit::event_loop::EventLoop<()>,
     budgets: &Budgets,
@@ -383,7 +383,7 @@ pub(super) fn window(
     );
     (run.last_confirmed, result.map(|()| report(run, seats)))
 }
-#[cfg(windows)]
+#[cfg(desktop)]
 fn report(run: Run<'_>, seats: String) -> Vec<String> {
     let peer = run.peer.unwrap();
     let hud = peer.hud_trace.unwrap();
@@ -671,7 +671,7 @@ pub(super) fn execute<'a>(
     } else {
         None
     };
-    #[cfg(windows)]
+    #[cfg(desktop)]
     let invited = share.is_some() || receive.is_some();
     let session = if receive.is_none() {
         Some(options.required("--session")?)
@@ -755,7 +755,7 @@ pub(super) fn execute<'a>(
     if show {
         run.identity["window"] = json!(if live { "live" } else { "recording" });
         run.identity["muted"] = json!(muted);
-        #[cfg(not(windows))]
+        #[cfg(not(desktop))]
         return Err(presentation::unsupported("peer_window"));
     }
     run.identity["paced"] = json!(paced);
@@ -879,11 +879,11 @@ pub(super) fn execute<'a>(
     } else {
         Vec::new()
     };
-    #[cfg(windows)]
+    #[cfg(desktop)]
     let mut events = show
-        .then(winit::event_loop::EventLoop::new)
+        .then(crate::desktop::event_loop)
         .transpose()
-        .map_err(|_| presentation::unsupported("event_loop"))?;
+        .map_err(presentation::unsupported)?;
     play(
         run,
         budgets,
@@ -899,7 +899,7 @@ pub(super) fn execute<'a>(
         },
         dir,
         sink,
-        #[cfg(windows)]
+        #[cfg(desktop)]
         events.as_mut().map(|events| Window {
             events,
             muted,
@@ -919,7 +919,7 @@ pub(super) struct Round<'a> {
     paced: bool,
     samples: Vec<Sample>,
 }
-#[cfg(windows)]
+#[cfg(desktop)]
 impl Round<'_> {
     pub(super) fn digest(&self) -> &[u8; 32] {
         self.installation
@@ -945,7 +945,7 @@ fn admission(e: String) -> Failure {
 
 // The file can change after selection. Verify the exact bytes being offered
 // before moving the original, charged installation into the chosen session.
-#[cfg(windows)]
+#[cfg(desktop)]
 pub(super) fn reuse<'a>(
     selected: Selection<'a>,
     file: impl std::io::Read,
@@ -985,12 +985,12 @@ pub(super) enum Inspection {
 }
 
 pub(super) enum PeerFrame<'a> {
-    #[cfg(windows)]
+    #[cfg(desktop)]
     Labels(std::rc::Rc<dyn ax_core::game::BindingLabels>),
-    #[cfg(windows)]
+    #[cfg(desktop)]
     Controls(bool),
     Tick(&'a [Sample]),
-    #[cfg(windows)]
+    #[cfg(desktop)]
     Redraw(&'a mut presentation::Recording, Screen),
 }
 
@@ -1001,7 +1001,7 @@ fn play<'a>(
     round: Round<'_>,
     dir: &Path,
     sink: Sink,
-    #[cfg(windows)] window: Option<Window<'_>>,
+    #[cfg(desktop)] window: Option<Window<'_>>,
 ) -> Result<()> {
     let Round {
         mut installation,
@@ -1166,7 +1166,7 @@ fn play<'a>(
         }
         let mut trace = matches!(sink, Sink::Rects | Sink::Texture).then(Trace::default);
         let screens: Vec<_> = locals.iter().copied().map(Some).collect();
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let (desktop, route) = match &window {
             None => (false, audio::Route::Silent),
             Some(w) if w.muted => (true, audio::Route::Muted),
@@ -1174,15 +1174,15 @@ fn play<'a>(
             // ceiling must not add 125 ms to every sound on a healthy link.
             Some(_) => (true, audio::Route::Network(WINDOW)),
         };
-        #[cfg(not(windows))]
+        #[cfg(not(desktop))]
         let (desktop, route) = (false, audio::Route::Silent);
         let mut sound = crate::audio::Output::new(&bank, budgets, Some(wire.slot), route)?;
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let playback = sound.as_ref().and_then(crate::audio::Output::playback);
         // Ready agrees on the session before init. Wait for every owner to
         // finish loading as well, or a faster Console can spend the whole
         // round at the prediction limit waiting for the last one to start.
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let ready_route = window
             .as_ref()
             .filter(|w| w.invited && end_frame.is_none())
@@ -1193,7 +1193,7 @@ fn play<'a>(
                 wire::Transport::DirectTcp => "LAN mesh",
             });
         let mut waiting_for_display = desktop && paced;
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let roster = std::mem::take(&mut wire.roster);
         if !waiting_for_display {
             wire.exchange(Phase::Loaded, &[])?;
@@ -1205,17 +1205,17 @@ fn play<'a>(
         let mut startup = (paced && !desktop).then(|| Startup::new(origin));
         let realign = std::cell::Cell::new(None);
         let mut saved = replay::Boundaries::default();
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let mut window = window;
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let progress = window.as_mut().and_then(|w| w.player.progress.take());
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let counters = window.as_mut().map(|w| {
             let counters = &mut w.player.live.counters;
             counters.connection = Some(Default::default());
             counters.clone()
         });
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let window = window
             .map(|w| -> Result<_> {
                 let seats = if samples.is_empty() {
@@ -1236,14 +1236,14 @@ fn play<'a>(
         let mut step = |request: PeerFrame<'_>| -> Result<_> {
             let (sample, controls) = match request {
                 PeerFrame::Tick(sample) => (Some(sample), None),
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 PeerFrame::Labels(labels) => {
                     game.set_binding_labels(labels);
                     return Ok(None);
                 }
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 PeerFrame::Controls(ready) => (None, Some(ready)),
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 PeerFrame::Redraw(frame, screen) => {
                     let begin = Instant::now();
                     frame.draw_peer(&mut game, &saved, &screens, screen, budgets)?;
@@ -1293,7 +1293,7 @@ fn play<'a>(
                 result.map_err(|e| e.phase("play").at(tick))
             };
             if !predict && !deliver(history.tick())? {
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 if let Some(link) = counters.as_ref().and_then(|c| c.connection.as_ref()) {
                     link.set(crate::video::Connection {
                         waiting: true,
@@ -1323,17 +1323,17 @@ fn play<'a>(
                     }
                 },
                 |effect| {
-                    #[cfg(windows)]
+                    #[cfg(desktop)]
                     if let Some(sink) = &progress {
                         sink.submit(effect);
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(not(desktop))]
                     let _ = effect;
                 },
             );
             // A restore can succeed before a replayed update faults. Its
             // cursor identifies that update, not completed forward progress.
-            #[cfg(windows)]
+            #[cfg(desktop)]
             if let Some(counters) = &counters {
                 counters.update(start.elapsed(), game.frame() - tick, run.work, game.work());
             }
@@ -1358,7 +1358,7 @@ fn play<'a>(
             let confirmed = run.last_confirmed.unwrap_or(-1);
             let predicted = run.forward - confirmed - 1;
             receipt.peak_unconfirmed = receipt.peak_unconfirmed.max(predicted);
-            #[cfg(windows)]
+            #[cfg(desktop)]
             if let Some(link) = counters.as_ref().and_then(|c| c.connection.as_ref()) {
                 link.set(crate::video::Connection {
                     confirmed: confirmed + 1,
@@ -1459,9 +1459,9 @@ fn play<'a>(
             }
             Ok(Some((run.forward - 1, inspection)))
         };
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let mut window_work = None;
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if let Some((events, controls)) = window {
             presentation::peer(
                 events,
@@ -1494,7 +1494,7 @@ fn play<'a>(
                 }
             }
         }
-        #[cfg(windows)]
+        #[cfg(desktop)]
         {
             receipt.window = window_work;
         }
@@ -1577,7 +1577,7 @@ fn bound_peer_readbacks_before_opening_files_or_sockets() {
         assert_eq!(err.reason, "texture_tick_range");
     }
 }
-#[cfg(all(test, windows))]
+#[cfg(all(test, desktop))]
 #[test]
 fn peer_report() {
     use ax_core::game::{Outcome, OutcomeKind::*};

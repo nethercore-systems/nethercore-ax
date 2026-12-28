@@ -20,7 +20,7 @@ pub(crate) struct Levels {
     pub sfx_muted: bool,
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 impl Levels {
     pub fn valid(&self) -> bool {
         self.music <= 100 && self.sfx <= 100

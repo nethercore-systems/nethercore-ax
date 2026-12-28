@@ -307,7 +307,7 @@ fn reference_hud() {
             assert_eq!(metrics["texture_bytes"], 25_952);
             assert_eq!(metrics["instance_bytes"], 9 * 52);
         }
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if variant == "base" {
             monitor_uploads(&mut scene);
         }
@@ -330,7 +330,7 @@ fn reference_hud() {
     }
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 fn monitor_uploads(scene: &mut Scene<'_>) {
     let mut monitor = monitor::Monitor::default();
     let now = Instant::now();

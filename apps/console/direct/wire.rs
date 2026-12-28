@@ -572,7 +572,7 @@ impl Wire {
     }
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 mod invitation;
-#[cfg(windows)]
+#[cfg(desktop)]
 pub(crate) use invitation::Invitation;

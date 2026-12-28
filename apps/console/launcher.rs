@@ -39,19 +39,19 @@ impl From<super::Failure> for PlayError {
     }
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 mod controls;
-#[cfg(windows)]
+#[cfg(desktop)]
 pub(crate) use controls::playing::Playing;
-#[cfg(windows)]
+#[cfg(desktop)]
 mod library;
-#[cfg(windows)]
+#[cfg(desktop)]
 pub(crate) mod progress;
-#[cfg(windows)]
+#[cfg(desktop)]
 mod room;
 mod settings;
 use settings::Preset;
-#[cfg(all(test, windows))]
+#[cfg(all(test, desktop))]
 mod tests;
 const SOURCE: &str = concat!(
     "local widgets = (function()\n",
@@ -91,6 +91,42 @@ fn extension(path: &Path, ext: &str) -> bool {
 fn local_path(path: &Path) -> Result<PathBuf, Problem> {
     let error = Problem::Unreadable("Choose a regular local file.");
     let path = std::path::absolute(path).map_err(|_| error)?;
+    // Linux: no network filesystems and no symlinked parent folders, the
+    // counterparts of the Windows drive-type and reparse-point checks.
+    #[cfg(all(desktop, unix))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        const NETWORK: [i64; 5] = [
+            0x6969,      // NFS
+            0x517B,      // SMB
+            0xFF53_4D42, // CIFS
+            0xFE53_4D42, // SMB2
+            0x564C,      // NCP
+        ];
+        let parents: Vec<_> = path.ancestors().skip(1).collect();
+        for parent in parents.into_iter().rev() {
+            if fs::symlink_metadata(parent)
+                .map_err(Problem::access)?
+                .file_type()
+                .is_symlink()
+            {
+                return Err(error);
+            }
+        }
+        let parent = path.parent().ok_or(error)?;
+        let mut c = parent.as_os_str().as_bytes().to_vec();
+        c.push(0);
+        // SAFETY: NUL-terminated path and zeroed, writable statfs storage.
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c.as_ptr().cast(), &mut stat) } != 0 {
+            return Err(error);
+        }
+        // f_type is i64 on x86_64 but narrower on some targets.
+        #[allow(clippy::unnecessary_cast)]
+        if NETWORK.contains(&(stat.f_type as i64)) {
+            return Err(error);
+        }
+    }
     #[cfg(windows)]
     {
         use std::{
@@ -134,9 +170,9 @@ enum Problem {
     Unreadable(&'static str),
     Unsupported,
     Invalid,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     Changed,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     Checking,
 }
 
@@ -162,9 +198,9 @@ impl Problem {
             Self::Unreadable(reason) => reason,
             Self::Unsupported => "Missing control layout.",
             Self::Invalid => "Invalid or unsupported ROM. Choose another cartridge.",
-            #[cfg(windows)]
+            #[cfg(desktop)]
             Self::Changed => "Saved copy changed.",
-            #[cfg(windows)]
+            #[cfg(desktop)]
             Self::Checking => "Checking game...",
         }
     }
@@ -203,7 +239,7 @@ struct Cartridge {
     label: String,
     digest: [u8; 32],
     problem: Option<Problem>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     downloaded: bool,
 }
 
@@ -238,19 +274,19 @@ pub struct Launcher<'a> {
     inspection: Option<Selection<'a>>,
     recent: Vec<Cartridge>,
     managing: bool,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     checks: Option<library::Checks>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     first_hidden: Option<usize>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     library: Option<library::Library>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub(crate) progress: Option<progress::Progress>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     bindings: controls::Bindings,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub(crate) video: crate::video::Menu,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     library_warning: Option<&'static str>,
     first: usize,
     viewport: [u32; 2],
@@ -263,7 +299,7 @@ pub struct Launcher<'a> {
     // Console 0 hosts. Other IDs identify the window the host invited.
     pub(super) owner: u8,
     pub waiting: bool,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub close: bool,
     owners: Vec<u8>,
     local_limit: usize,
@@ -272,18 +308,18 @@ pub struct Launcher<'a> {
     recording: Option<PathBuf>,
     late: Option<u16>,
     pub(super) report: Vec<String>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     invitation: super::direct::Invitation,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     lobby: room::Lobby,
     budgets: &'a Budgets,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pending: Option<Pending<'a>>,
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub connection: Option<super::direct::Wire>,
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 struct Pending<'a> {
     round: super::direct::Round<'a>,
     progress: Option<progress::Progress>,
@@ -294,7 +330,7 @@ struct Pending<'a> {
 impl<'a> Launcher<'a> {
     pub fn new(budgets: &'a Budgets) -> Result<Self> {
         let (vm, handler) = HostVm::system(SOURCE).map_err(|_| "system")?;
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let (owner, invitation) = super::direct::Invitation::guest().unwrap_or_default();
         Ok(Self {
             handler,
@@ -302,19 +338,19 @@ impl<'a> Launcher<'a> {
             inspection: None,
             recent: vec![],
             managing: false,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             checks: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             first_hidden: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             library: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             progress: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             bindings: Default::default(),
-            #[cfg(windows)]
+            #[cfg(desktop)]
             video: Default::default(),
-            #[cfg(windows)]
+            #[cfg(desktop)]
             library_warning: None,
             first: 0,
             viewport: [480, 270],
@@ -324,12 +360,12 @@ impl<'a> Launcher<'a> {
             setup: None,
             preset: None,
             message: "",
-            #[cfg(windows)]
+            #[cfg(desktop)]
             owner,
-            #[cfg(not(windows))]
+            #[cfg(not(desktop))]
             owner: 0,
             waiting: false,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             close: false,
             owners: vec![],
             local_limit: 0,
@@ -337,14 +373,14 @@ impl<'a> Launcher<'a> {
             recording: None,
             late: None,
             report: vec![],
-            #[cfg(windows)]
+            #[cfg(desktop)]
             invitation,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             lobby: Default::default(),
             budgets,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             pending: None,
-            #[cfg(windows)]
+            #[cfg(desktop)]
             connection: None,
         })
     }
@@ -354,7 +390,7 @@ impl<'a> Launcher<'a> {
         self.managing = false;
         self.first = 0;
         self.digest = [0; 32];
-        #[cfg(windows)]
+        #[cfg(desktop)]
         {
             self.bindings = Default::default();
         }
@@ -372,7 +408,7 @@ impl<'a> Launcher<'a> {
         let path = std::path::absolute(&path).map_err(|_| "Cannot open this file.")?;
         let loaded = self.load(&path);
         let remembered = self.recent.iter().find(|item| item.path == path);
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if let Some(item) = remembered
             && item.downloaded
             && loaded.as_ref().ok() != Some(&item.digest)
@@ -391,14 +427,14 @@ impl<'a> Launcher<'a> {
             }),
         );
         self.selected = Some(Cartridge {
-            #[cfg(windows)]
+            #[cfg(desktop)]
             downloaded: remembered.is_some_and(|item| item.downloaded),
             path,
             label,
             digest: self.digest,
             problem: None,
         });
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if let Some((digest, index, context)) = &self.invitation.preset
             && digest == &self.digest
         {
@@ -434,7 +470,7 @@ impl<'a> Launcher<'a> {
             self.inspection = Some(selected);
             Ok(digest)
         });
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if let Some(item) = self.recent.iter_mut().find(|c| c.path == path) {
             // Hide a superseded export immediately. Only playing the new
             // build replaces the saved entry, never a declined offer.
@@ -445,7 +481,7 @@ impl<'a> Launcher<'a> {
 
     fn listing(&self) -> impl Iterator<Item = (usize, &Cartridge)> + Clone {
         self.recent.iter().enumerate().filter(|(_, c)| {
-            #[cfg(windows)]
+            #[cfg(desktop)]
             if c.problem == Some(Problem::Checking) {
                 return true;
             }
@@ -487,7 +523,7 @@ impl<'a> Launcher<'a> {
         let ctx = rom.resolve_params(&ctx).into_owned();
         let slots = ctx.teams.len();
         let fits = |owners: &[u8]| super::direct::valid_owners(owners, slots, local_limit);
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let incompatible = self.owner != 0
             && self.invitation.roster.len() == slots
             && !fits(&self.invitation.roster);
@@ -501,7 +537,7 @@ impl<'a> Launcher<'a> {
                 if let Some(p) = &preset {
                     p.show(&info)?;
                 }
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 {
                     info.set("inviteSlots", self.invitation.roster.len())?;
                     info.set("inviteOverLimit", incompatible)?;
@@ -517,7 +553,7 @@ impl<'a> Launcher<'a> {
         {
             let consoles = slots.div_ceil(local_limit.min(input::GAMEPADS)).max(2);
             self.owners = (0..slots).map(|i| (i * consoles / slots) as u8).collect();
-            #[cfg(windows)]
+            #[cfg(desktop)]
             {
                 // Either end can retry an existing desktop invitation after a mismatch.
                 let roster = if self.invitation.roster.is_empty() {
@@ -531,7 +567,7 @@ impl<'a> Launcher<'a> {
             }
             self.recording = None;
         }
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if self.setup.is_none() {
             if self.owner == 0
                 && let Some(progress) = &mut self.progress
@@ -590,9 +626,9 @@ impl<'a> Launcher<'a> {
     ) -> Result<(Value, Option<Table>), SystemFailure> {
         self.vm
             .run(|lua| {
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 let lobby = self.lobby.view(lua, self)?;
-                #[cfg(not(windows))]
+                #[cfg(not(desktop))]
                 let lobby = lua.create_table()?;
                 lobby.set("controls", self.controls.as_slice())?;
                 lobby.set("width", self.viewport[0])?;
@@ -607,7 +643,7 @@ impl<'a> Launcher<'a> {
                         0
                     },
                 );
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 {
                     lobby.set("firstHidden", self.first_hidden)?;
                     self.bindings.view(lua, &lobby, self.rom().map(|r| &**r))?;
@@ -642,7 +678,7 @@ impl<'a> Launcher<'a> {
                     self.setup.as_ref().map(|s| &s.1),
                     self.slots(),
                     self.message,
-                    cfg!(windows),
+                    cfg!(desktop),
                     self.owner,
                     self.waiting,
                     self.owners.clone(),
@@ -666,7 +702,7 @@ impl<'a> Launcher<'a> {
         point: [f64; 2],
         pick: impl FnOnce(Choice) -> Result<Option<PathBuf>>,
     ) -> Result<bool, SystemFailure> {
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if self.owner != 0 && !self.waiting && !super::direct::Invitation::connected() {
             self.cancel("Host disconnected. Start a new session.");
             self.dispatch("reset", [-1.; 2])?;
@@ -681,7 +717,7 @@ impl<'a> Launcher<'a> {
         pick: impl FnOnce(Choice) -> Result<Option<PathBuf>>,
     ) -> Result<bool, SystemFailure> {
         let (request, _) = self.dispatch(event, point)?;
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if !request.is_nil() {
             self.library_warning = None;
         }
@@ -695,7 +731,7 @@ impl<'a> Launcher<'a> {
                 self.first = first.min(self.listing().count().saturating_sub(1));
                 return Ok(false);
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             Value::Table(request)
                 if self.owner == 0
                     && self.preset.is_some()
@@ -710,7 +746,7 @@ impl<'a> Launcher<'a> {
                     .unwrap_or_else(|reason| reason);
                 return Ok(false);
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             Value::Table(request)
                 if request.contains_key("player").map_err(|_| SystemFailure)? =>
             {
@@ -723,7 +759,7 @@ impl<'a> Launcher<'a> {
                     .unwrap_or("");
                 return Ok(false);
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             Value::Table(request)
                 if self.selected.is_none()
                     && request.contains_key("remove").map_err(|_| SystemFailure)? =>
@@ -735,7 +771,7 @@ impl<'a> Launcher<'a> {
                 self.first = 0;
                 return Ok(false);
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             Value::Table(request)
                 if request.contains_key("display").map_err(|_| SystemFailure)? =>
             {
@@ -753,7 +789,7 @@ impl<'a> Launcher<'a> {
                 self.video.settings = next;
                 return Ok(false);
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             Value::Table(request)
                 if request.contains_key("binding").map_err(|_| SystemFailure)? =>
             {
@@ -804,26 +840,25 @@ impl<'a> Launcher<'a> {
                 let index = self.row_index(i as usize)?;
                 let path = self.recent.get(index).ok_or(SystemFailure)?.path.clone();
                 self.select(path).inspect_err(|_| {
-                    #[cfg(windows)]
+                    #[cfg(desktop)]
                     if self.library.is_none() {
                         self.recent.remove(index);
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(not(desktop))]
                     self.recent.remove(index);
                 })
             }
             Value::String(s) => match s.as_bytes().as_ref() {
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 b"copy_report" if !self.report.is_empty() => {
-                    self.message =
-                        if clipboard_win::set_clipboard_string(&self.report.join("\r\n")).is_ok() {
-                            "Details copied"
-                        } else {
-                            "Clipboard busy. Retry."
-                        };
+                    self.message = if crate::clipboard::set(&self.report.join("\r\n")).is_ok() {
+                        "Details copied"
+                    } else {
+                        "Clipboard busy. Retry."
+                    };
                     return Ok(false);
                 }
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 b"manage" if self.selected.is_none() => {
                     self.managing = !self.managing;
                     let problem = self.listing().position(|(_, c)| c.failure().is_some());
@@ -835,7 +870,7 @@ impl<'a> Launcher<'a> {
                     self.message = "";
                     return Ok(false);
                 }
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 kind @ (b"paste_name" | b"paste_seed" | b"paste_value") => {
                     self.paste_setting(kind, &room::clipboard().unwrap_or_default())?;
                     return Ok(false);
@@ -843,7 +878,7 @@ impl<'a> Launcher<'a> {
                 b"open" => pick(Choice::Cartridge).and_then(|path| {
                     if let Some(path) = path {
                         self.select(path)?;
-                        #[cfg(windows)]
+                        #[cfg(desktop)]
                         if self.lobby.choosing_offer() && self.slots() == 1 {
                             self.choose_multiplayer()?;
                         }
@@ -878,14 +913,14 @@ impl<'a> Launcher<'a> {
                     }
                     return Ok(false);
                 }
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 command if self.owner == 0 && command.starts_with(b"lan_") => {
                     if let Err(message) = self.lobby(&command[4..]) {
                         self.message = message;
                     }
                     Ok(())
                 }
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 b"host" | b"join"
                     if !self.waiting
                         && self.slots() >= 2
@@ -900,12 +935,12 @@ impl<'a> Launcher<'a> {
                     self.waiting = true;
                     Ok(())
                 }
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 b"close" if self.waiting && self.owner != 0 => {
                     self.stop_waiting("");
                     Ok(())
                 }
-                #[cfg(windows)]
+                #[cfg(desktop)]
                 b"cancel" if self.waiting && self.owner == 0 => {
                     self.cancel("");
                     Ok(())
@@ -960,7 +995,7 @@ impl<'a> Launcher<'a> {
         self.dispatch("reset", [-1.; 2])?;
         Ok(false)
     }
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn stop_waiting(&mut self, message: &'static str) {
         // The waiting child has published a port on process-owned stdout.
         // Only leaving this launcher closes both pipes, including a racing
@@ -968,7 +1003,7 @@ impl<'a> Launcher<'a> {
         self.close = self.owner != 0;
         self.cancel(message);
     }
-    #[cfg(windows)]
+    #[cfg(desktop)]
     fn cancel(&mut self, message: &'static str) {
         self.waiting = false;
         self.invitation = Default::default();
@@ -983,12 +1018,12 @@ impl<'a> Launcher<'a> {
         self.message = message;
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub fn take_redraw(&mut self) -> bool {
         std::mem::take(&mut self.lobby.redraw)
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub fn poll(&mut self) -> bool {
         if !self.waiting {
             return false;
@@ -1014,7 +1049,7 @@ impl<'a> Launcher<'a> {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     // Host/Join is the file snapshot boundary. Keep the same charged
     // installation and decoded rows through agreement, never reopen on Ready.
     fn prepare(&mut self) -> Result<()> {
@@ -1069,7 +1104,7 @@ impl<'a> Launcher<'a> {
         Ok(())
     }
 
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub fn peer(
         &mut self,
         events: &mut winit::event_loop::EventLoop<()>,
@@ -1125,7 +1160,7 @@ impl<'a> Launcher<'a> {
         &mut self,
         mut run: impl FnMut(&mut Self, Game, super::ActionSchema, &mut bool) -> Result<bool, PlayError>,
     ) -> Result<(), PlayError> {
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let mut save_warning = None;
         loop {
             let mut presented = false;
@@ -1137,7 +1172,7 @@ impl<'a> Launcher<'a> {
             if presented {
                 self.remember_selection(None);
             }
-            #[cfg(windows)]
+            #[cfg(desktop)]
             if self.preset.is_some()
                 && let Some(progress) = &mut self.progress
             {
@@ -1149,7 +1184,7 @@ impl<'a> Launcher<'a> {
                 return Ok(());
             }
             // F5 starts a fresh installation. Pick up edits made during play.
-            #[cfg(windows)]
+            #[cfg(desktop)]
             {
                 let schema = self.schema()?;
                 self.bindings.profile = self.load_profile(&self.digest, &schema);
@@ -1195,7 +1230,7 @@ impl<'a> Launcher<'a> {
             return Err("Too many players here. Choose fewer players or Play with friends.".into());
         }
         let schema = self.schema()?;
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if self.slots() > input::GAMEPADS {
             crate::local::Layout::for_play(&schema, self.slots(), &self.bindings.profile)
                 .map_err(|e| play_message(&e))?;
@@ -1203,7 +1238,7 @@ impl<'a> Launcher<'a> {
         let (context, _) = self.setup.as_ref().ok_or("Choose a cartridge.")?;
         let rom = self.inspection.as_ref().ok_or("Choose a cartridge.")?.rom();
         let launch = || Game::from_rom(rom, context, Delivery::Live);
-        #[cfg(windows)]
+        #[cfg(desktop)]
         let game = if self.owner == 0
             && self.preset.is_some()
             && let Some(progress) = &mut self.progress
@@ -1214,14 +1249,14 @@ impl<'a> Launcher<'a> {
         } else {
             launch()
         };
-        #[cfg(not(windows))]
+        #[cfg(not(desktop))]
         let game = launch();
         let game = game.map_err(super::Failure::from)?;
         Ok((game, schema))
     }
     fn remember_selection(&mut self, _offered: Option<&[u8]>) {
         if let Some(selected) = self.selected.clone() {
-            #[cfg(windows)]
+            #[cfg(desktop)]
             let selected = if _offered.is_none() && !selected.matches_file() {
                 // The path may have been re-exported while this game ran.
                 // Never retire an older shortcut for an unplayed replacement.
@@ -1260,7 +1295,7 @@ impl<'a> Launcher<'a> {
         self.recent.insert(0, game);
         self.first = 0;
     }
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub fn media(
         &mut self,
     ) -> (
@@ -1320,7 +1355,7 @@ fn play_message(e: &super::Failure) -> &'static str {
     }
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 fn playtest_disconnect(
     peer: u8,
     confirmed: Option<super::Frame>,
@@ -1346,7 +1381,7 @@ fn playtest_disconnect(
     })
 }
 
-#[cfg(windows)]
+#[cfg(desktop)]
 fn peer_message(e: &super::Failure) -> &'static str {
     match e.reason {
         "changed_rom" => "Cartridge changed. Open it again.",
@@ -1372,9 +1407,9 @@ fn peer_message(e: &super::Failure) -> &'static str {
         _ => play_message(e),
     }
 }
-#[cfg(windows)]
+#[cfg(desktop)]
 const RECORDING_BYTES: usize = super::SCRIPT_TICKS as usize * super::Sample::BYTE_LEN;
-#[cfg(windows)]
+#[cfg(desktop)]
 fn read_recording<'a>(
     path: &Path,
     budgets: &'a Budgets,

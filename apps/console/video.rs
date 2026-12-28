@@ -1,4 +1,4 @@
-//! Local Windows display choices. A cartridge never sees this list or a
+//! Local display choices. A cartridge never sees this list or a
 //! driver's device identifier. Re-enumerate on the actual game surface.
 use crate::surface;
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,7 @@ use winit::{
 
 // DXGI freezes the adapter list when it creates the factory. A surface
 // can still open on that factory after docking or unplugging a GPU.
+#[cfg(windows)]
 pub fn current(instance: &w::Instance) -> bool {
     // SAFETY: only query the factory borrowed from this live instance.
     // No backend handle is mutated, released or kept beyond the borrow.
@@ -20,6 +21,14 @@ pub fn current(instance: &w::Instance) -> bool {
             .as_hal::<w::hal::api::Dx12>()
             .is_some_and(|dx| dx.raw_factory4().IsCurrent().as_bool())
     }
+}
+
+// Vulkan enumerates adapters on demand, so a live Vulkan instance never
+// goes stale. An instance without one cannot paint and must be replaced.
+#[cfg(not(windows))]
+pub fn current(instance: &w::Instance) -> bool {
+    // SAFETY: only checks that the backend exists; nothing is borrowed past the call.
+    unsafe { instance.as_hal::<w::hal::api::Vulkan>().is_some() }
 }
 
 // Keep only the backend instance for this event loop. A new window needs its
@@ -66,6 +75,19 @@ struct WorkArea {
 }
 
 impl WorkArea {
+    // Linux: winit has no work area, so use the whole display and let the
+    // window manager keep the window clear of panels.
+    #[cfg(not(windows))]
+    fn read(monitor: &MonitorHandle) -> Option<Self> {
+        let display = monitor.size();
+        (display.width > 0 && display.height > 0).then(|| Self {
+            display,
+            origin: monitor.position(),
+            size: display,
+        })
+    }
+
+    #[cfg(windows)]
     fn read(monitor: &MonitorHandle) -> Option<Self> {
         use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
         use winit::platform::windows::MonitorHandleExtWindows;

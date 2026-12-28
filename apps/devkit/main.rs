@@ -65,7 +65,7 @@ Read the JSON result on stdout. With --cancel-on-eof close stdin to cancel.",
         (
             "try",
             &[" NAME NEW_DIR"],
-            "Copy, build and run a bundled project. Windowed examples need Windows.",
+            "Copy, build and run a bundled project. Windowed examples need Windows or Linux.",
         ),
         (
             "export",
@@ -80,7 +80,7 @@ Read the JSON result on stdout. With --cancel-on-eof close stdin to cancel.",
         (
             "play",
             &[" PROJECT_DIR NEW_DIR"],
-            "Open the saved project in a Console window on Windows.
+            "Open the saved project in a Console window on Windows or Linux.
 F6 pauses and resumes the test. Use Ctrl+F6 if the game binds F6.",
         ),
         (

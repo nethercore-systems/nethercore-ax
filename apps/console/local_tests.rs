@@ -1,8 +1,14 @@
 //! Generated winit events and gamepad readings only. No OS input, focus changes or device manipulation.
+#[cfg(not(windows))]
+use super::held::{VK_LBUTTON, VK_RBUTTON};
 use super::*;
 use crate::{Budgets, CartridgeSlot, WINDOW, local_history, pickup};
 use std::time::Duration;
+#[cfg(windows)]
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_LBUTTON, VK_RBUTTON, VK_SPACE};
+/// Linux keys are tracked by evdev scan code; Space is 57.
+#[cfg(not(windows))]
+const VK_SPACE: u16 = 57;
 use winit::event::{
     ElementState::{Pressed, Released},
     RawKeyEvent,
@@ -69,7 +75,7 @@ fn local_play_starts_ready_but_ignores_held_controls() {
 
 #[test]
 fn one_local_player_keeps_the_guest_slot_across_devices() {
-    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+    use pads::{Reading, tests::*};
     let schema = ActionSchema::new(&[ax_core::input::Action {
         name: "move",
         kind: ActionKind::Button,
@@ -110,14 +116,13 @@ fn one_local_player_keeps_the_guest_slot_across_devices() {
     // Changing the controller never creates a second human or changes match identity.
     s.device(at(4), 2, key(Released)).unwrap();
     s.device(at(4), 1, mouse(Released)).unwrap();
-    s.pad_report(at(4), 0, Some(GamepadReading::default()))
-        .unwrap();
+    s.pad_report(at(4), 0, Some(Reading::default())).unwrap();
     assert_eq!(s.row(4).unwrap()[0].buttons.held, 0);
     s.pad_report(
         at(5),
         0,
-        Some(GamepadReading {
-            Buttons: GamepadButtons::A,
+        Some(Reading {
+            buttons: SOUTH,
             ..Default::default()
         }),
     )
@@ -278,18 +283,17 @@ impl Seats<u8> {
     }
 
     pub(crate) fn aim_and_guard(&mut self, tick: u64) {
-        use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+        use pads::{Reading, tests::*};
         let ns = at(tick);
         self.device(ns, 1, physical(KeyCode::ArrowRight, Pressed))
             .unwrap();
-        self.pad_report(ns, 0, Some(GamepadReading::default()))
-            .unwrap();
+        self.pad_report(ns, 0, Some(Reading::default())).unwrap();
         self.pad_report(
             ns,
             0,
-            Some(GamepadReading {
-                LeftThumbstickX: -1.,
-                Buttons: GamepadButtons::B,
+            Some(Reading {
+                sticks: [[-1., 0.], [0.; 2]],
+                buttons: EAST,
                 ..Default::default()
             }),
         )
@@ -535,7 +539,7 @@ fn controls_leave_a_sealed_row_alone_and_wait_for_neutral_on_resume() {
 
 #[test]
 fn game_menu_buttons_stay_independent_of_console_pause() {
-    use windows::Gaming::Input::{GamepadButtons as Key, GamepadReading};
+    use pads::{Reading, tests::*};
     crate::ax_compile_worker();
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -566,13 +570,13 @@ fn game_menu_buttons_stay_independent_of_console_pause() {
             .system_shortcut(KeyCode::F6, |vk| vk == VK_LCONTROL)
     );
     let pad = |buttons| {
-        Some(GamepadReading {
-            Buttons: buttons,
+        Some(Reading {
+            buttons,
             ..Default::default()
         })
     };
-    s.pad_report(0, 1, Some(GamepadReading::default())).unwrap();
-    s.pad_report(1, 1, pad(Key::Menu)).unwrap();
+    s.pad_report(0, 1, Some(Reading::default())).unwrap();
+    s.pad_report(1, 1, pad(MENU)).unwrap();
     s.device(1, 3, physical(KeyCode::F6, Pressed)).unwrap();
     let first = s.row(0).unwrap();
     assert_eq!((first[0].buttons.pressed, first[1].buttons.pressed), (1, 1));
@@ -585,7 +589,7 @@ fn game_menu_buttons_stay_independent_of_console_pause() {
     }
     s.resume_with(at(1), &Profile::default(), |l| l.snapshot(false, |_| true))
         .unwrap();
-    s.pad_report(at(1), 1, pad(Key::Menu | Key::View)).unwrap();
+    s.pad_report(at(1), 1, pad(MENU | VIEW)).unwrap();
     assert!(
         s.row(1)
             .unwrap()
@@ -593,10 +597,9 @@ fn game_menu_buttons_stay_independent_of_console_pause() {
             .all(|r| r.buttons.held == 0 && r.buttons.pressed == 0)
     );
     s.device(at(2), 3, physical(KeyCode::F6, Released)).unwrap();
-    s.pad_report(at(2), 1, Some(GamepadReading::default()))
-        .unwrap();
+    s.pad_report(at(2), 1, Some(Reading::default())).unwrap();
     s.row(2).unwrap();
-    s.pad_report(at(3), 1, pad(Key::View)).unwrap();
+    s.pad_report(at(3), 1, pad(VIEW)).unwrap();
     s.device(at(3), 3, physical(KeyCode::F6, Pressed)).unwrap();
     let next = s.row(3).unwrap();
     assert_eq!((next[0].buttons.pressed, next[1].buttons.pressed), (1, 2));
@@ -664,7 +667,7 @@ fn restoring_either_side_of_a_swap_returns_the_default_buttons() {
 #[test]
 fn alternate_controls_follow_the_local_set_across_solo_and_invited_seats() {
     use ax_core::input::Action;
-    use windows::Gaming::Input::{GamepadButtons as Key, GamepadReading};
+    use pads::{Reading, tests::*};
     let schema = ActionSchema::new(&["hit", "tag"].map(|name| Action {
         name,
         kind: ActionKind::Button,
@@ -766,16 +769,16 @@ fn alternate_controls_follow_the_local_set_across_solo_and_invited_seats() {
     assert_eq!(s.row(3).unwrap()[1].buttons.released, 1);
 
     let mut pad = ButtonCapture::default();
-    let held = GamepadReading {
-        Buttons: Key::X,
+    let held = Reading {
+        buttons: WEST,
         ..Default::default()
     };
     assert_eq!(pad.read(held), None);
-    assert_eq!(pad.read(GamepadReading::default()), None);
+    assert_eq!(pad.read(Reading::default()), None);
     assert_eq!(pad.read(held), Some(2));
     assert_eq!(
-        pad.read(GamepadReading {
-            RightTrigger: 1.,
+        pad.read(Reading {
+            triggers: [0., 1.],
             ..Default::default()
         }),
         Some(15)
@@ -784,15 +787,15 @@ fn alternate_controls_follow_the_local_set_across_solo_and_invited_seats() {
 
 #[test]
 fn four_seats_route_keyboard_mouse_and_pads_after_a_swap() {
-    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+    use pads::{Reading, tests::*};
     let schema = focused().layout.schema;
     let mut s = Seats::<u8>::local(&schema, 4, 0).unwrap();
     s.assign(&[1, 2, 3, 4], &[4, 2, 1, 3]);
     s.inside = true;
     s.focus(0, true, state(false, false)).unwrap();
-    let neutral = Some(GamepadReading::default());
-    let down = Some(GamepadReading {
-        Buttons: GamepadButtons::A,
+    let neutral = Some(Reading::default());
+    let down = Some(Reading {
+        buttons: SOUTH,
         ..Default::default()
     });
     for pad in [2, 3] {
@@ -1257,7 +1260,7 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
 fn pulse_in_the_offline_launcher() {
     use crate::launcher::Launcher;
     use ax_core::cartridge::export::build;
-    use windows::Gaming::Input::{GamepadButtons as PadKey, GamepadReading};
+    use pads::{Reading, tests::*};
     crate::ax_compile_worker();
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();
@@ -1273,19 +1276,18 @@ fn pulse_in_the_offline_launcher() {
     menu.play(|menu, mut game, schema, _| {
         let mut s = Seats::<u8>::local(&schema, menu.slots(), 2).unwrap();
         s.focus(0, true, state(false, false)).unwrap();
-        s.pad_report(0, 1, Some(GamepadReading::default())).unwrap();
+        s.pad_report(0, 1, Some(Reading::default())).unwrap();
         for key in [KeyCode::KeyD, KeyCode::ArrowRight, KeyCode::Space] {
             s.device(1, 1, physical(key, Pressed)).unwrap();
         }
         s.device(2, 1, key(Released)).unwrap();
-        let mut pad = GamepadReading {
-            LeftThumbstickX: -1.,
-            RightThumbstickX: -1.,
-            Buttons: PadKey::B,
+        let mut pad = Reading {
+            sticks: [[-1., 0.], [-1., 0.]],
+            buttons: EAST,
             ..Default::default()
         };
         s.pad_report(3, 1, Some(pad)).unwrap();
-        pad.Buttons = PadKey::A;
+        pad.buttons = SOUTH;
         s.pad_report(at(1), 1, Some(pad)).unwrap();
         let mut history = local_history(&schema, 2, WINDOW).unwrap();
         game.dispatch(
@@ -1312,7 +1314,7 @@ fn pulse_in_the_offline_launcher() {
 #[test]
 fn captured_aim_and_fire_survive_another_pointer_at_launch() {
     use ax_core::{game::MouseMode, input::Action};
-    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+    use pads::{Reading, tests::*};
     let schema = ActionSchema::new(&[
         Action {
             name: "fire",
@@ -1326,9 +1328,9 @@ fn captured_aim_and_fire_survive_another_pointer_at_launch() {
     .unwrap();
     let click = |state| DeviceEvent::Button { button: 0, state };
     let motion = |x| DeviceEvent::MouseMotion { delta: (x, -4.) };
-    let neutral = Some(GamepadReading::default());
-    let pad = Some(GamepadReading {
-        Buttons: GamepadButtons::A,
+    let neutral = Some(Reading::default());
+    let pad = Some(Reading {
+        buttons: SOUTH,
         ..Default::default()
     });
     for first in [click(Released), motion(2.)] {
@@ -1432,10 +1434,10 @@ fn disconnect_one_pointer_keeps_another_pointer_playable() {
 
 #[test]
 fn pointer_disconnect_preserves_pad_and_requires_neutral_rejoin() {
-    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+    use pads::{Reading, tests::*};
     let mut s = armed(false);
     s.pointer.request(ax_core::game::MouseMode::Captured);
-    s.pad_report(0, 1, Some(GamepadReading::default())).unwrap();
+    s.pad_report(0, 1, Some(Reading::default())).unwrap();
     s.device(0, 1, key(Pressed)).unwrap();
     s.device(0, 2, mouse(Pressed)).unwrap();
     assert_eq!(pair(&mut s, 0), ['P', 'P']);
@@ -1444,8 +1446,8 @@ fn pointer_disconnect_preserves_pad_and_requires_neutral_rejoin() {
     s.pad_report(
         at(1),
         1,
-        Some(GamepadReading {
-            Buttons: GamepadButtons::A,
+        Some(Reading {
+            buttons: SOUTH,
             ..Default::default()
         }),
     )
@@ -1456,8 +1458,7 @@ fn pointer_disconnect_preserves_pad_and_requires_neutral_rejoin() {
     assert!(!s.pointer.accepts(true));
     s.device(at(3), 3, DeviceEvent::Added).unwrap();
     s.device(at(3), 3, mouse(Pressed)).unwrap();
-    s.pad_report(at(3), 1, Some(GamepadReading::default()))
-        .unwrap();
+    s.pad_report(at(3), 1, Some(Reading::default())).unwrap();
     assert_eq!(pair(&mut s, 3), ['H', 'R']);
     s.command(at(4), KeyCode::F8, state(true, true)).unwrap();
     s.device(at(4), 3, mouse(Pressed)).unwrap();
@@ -1628,7 +1629,7 @@ fn a_two_player_mouse_binding_must_still_have_a_route_at_five() {
 #[test]
 fn fifth_player_shares_a_console_with_four_pads() {
     use ax_core::input::Action;
-    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+    use pads::{Reading, tests::*};
     let schema = ActionSchema::new(&["hit", "tag"].map(|name| Action {
         name,
         kind: ActionKind::Button,
@@ -1646,15 +1647,14 @@ fn fifth_player_shares_a_console_with_four_pads() {
     s.command(0, KeyCode::F8, state(false, false)).unwrap();
     s.inside = true;
     for seat in 1..5 {
-        s.pad_report(0, seat, Some(GamepadReading::default()))
-            .unwrap();
+        s.pad_report(0, seat, Some(Reading::default())).unwrap();
     }
     for seat in 1..5 {
         s.pad_report(
             1,
             seat,
-            Some(GamepadReading {
-                Buttons: GamepadButtons::A,
+            Some(Reading {
+                buttons: SOUTH,
                 ..Default::default()
             }),
         )
@@ -1682,7 +1682,7 @@ fn fifth_player_shares_a_console_with_four_pads() {
 fn four_players_lose_and_regain_only_their_own_controls() {
     use ActionKind::*;
     use ax_core::input::Action;
-    use windows::Gaming::Input::{GamepadButtons as PadKey, GamepadReading};
+    use pads::{Reading, tests::*};
     let schema = ActionSchema::new(
         &[
             ("drive", Vector),
@@ -1701,15 +1701,14 @@ fn four_players_lose_and_regain_only_their_own_controls() {
     s.focus(0, true, |_| unreachable!()).unwrap();
     s.command(0, KeyCode::F8, up).unwrap();
     s.inside = true;
-    let neutral = Some(GamepadReading::default());
+    let neutral = Some(Reading::default());
     for seat in 1..4 {
         s.pad_report(0, seat, neutral).unwrap();
     }
-    let fire = Some(GamepadReading {
-        Buttons: PadKey::A,
-        RightThumbstickY: 1.,
-        LeftTrigger: 1.,
-        ..Default::default()
+    let fire = Some(Reading {
+        buttons: SOUTH,
+        sticks: [[0.; 2], [0., 1.]],
+        triggers: [1., 0.],
     });
     s.device(1, 1, physical(KeyCode::KeyW, Pressed)).unwrap();
     s.device(2, 2, DeviceEvent::MouseMotion { delta: (23., -51.) })
@@ -1727,8 +1726,8 @@ fn four_players_lose_and_regain_only_their_own_controls() {
     s.pad_report(
         6,
         2,
-        Some(GamepadReading {
-            Buttons: PadKey::B,
+        Some(Reading {
+            buttons: EAST,
             ..Default::default()
         }),
     )
@@ -1736,8 +1735,8 @@ fn four_players_lose_and_regain_only_their_own_controls() {
     s.pad_report(
         7,
         3,
-        Some(GamepadReading {
-            LeftThumbstickX: -1.,
+        Some(Reading {
+            sticks: [[-1., 0.], [0.; 2]],
             ..Default::default()
         }),
     )
@@ -1769,4 +1768,19 @@ fn four_players_lose_and_regain_only_their_own_controls() {
     s.focus(at(5), true, up).unwrap();
     s.pad_report(at(5), 1, fire).unwrap();
     assert_eq!(s.row(5).unwrap(), &[Sample::default(); 4]);
+}
+
+#[test]
+fn a_pad_request_survives_losing_focus_before_the_first_poll() {
+    let schema = ActionSchema::new(&[]).unwrap();
+    let mut seats = Seats::<u8>::local(&schema, 1, 0).unwrap();
+    let neutral = |layout: &Layout| layout.snapshot(false, |_| false);
+    seats.focus(0, true, neutral).unwrap();
+    // Full screen can take focus away and give it back before play polls pads.
+    seats.focus(1, false, neutral).unwrap();
+    seats.poll_pads(2).unwrap();
+    seats.focus(3, true, neutral).unwrap();
+    assert!(seats.join_pads);
+    seats.poll_pads(4).unwrap();
+    assert!(!seats.join_pads);
 }

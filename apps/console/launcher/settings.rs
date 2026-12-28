@@ -138,7 +138,7 @@ pub(super) fn view(lua: &Lua, ctx: &Context) -> mlua::Result<Table> {
 }
 
 impl Launcher<'_> {
-    #[cfg(windows)]
+    #[cfg(desktop)]
     pub(super) fn paste_setting(
         &mut self,
         kind: &[u8],
@@ -172,7 +172,7 @@ impl Launcher<'_> {
             ctx.params
                 .clone_from(&self.setup.as_ref().unwrap().0.params);
         }
-        #[cfg(windows)]
+        #[cfg(desktop)]
         if self.setup.is_none()
             && let Some((digest, i, hint)) = &self.invitation.preset
             && *digest == self.digest
