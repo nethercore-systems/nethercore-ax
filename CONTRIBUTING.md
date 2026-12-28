@@ -30,3 +30,25 @@ Every push to `main` and manual dispatch runs full Windows and Ubuntu checks, in
 ## Targeted checks
 
 Use only the relevant [change evidence](docs/design-philosophy.md#change-specific-evidence), [distribution and widget checks](docs/console.md#check-the-distribution), [VM controls](docs/core-vm.md#check-game-lifecycle-and-isolation), [replay checks](docs/core-vm.md#replay-pickup-on-both-hosts) or [benchmarks](docs/core-vm.md#benchmarks-and-regressions).
+
+### Headless Linux
+
+Use a fresh checkout on an Ubuntu 24.04 x86-64 VM with the build prerequisites above and standard CPython 3.14. Use a host without a display session or access to a physical GPU, audio device or controller. Leave the Vulkan loader variables unset. Run the release distribution once, as in the [Linux job](.github/workflows/check.yml). CPU traces and the Pulse and Cue offline mixes run before graphics setup.
+
+```sh
+set -eo pipefail
+cargo build --locked --release -p ax-core --bin ax-console --bin ax-devkit
+mkdir target/headless
+sha256sum target/release/ax-console target/release/ax-devkit > target/apps.sha256
+AX_OFFLINE_REPORT=target/headless/offline.json AX_PICKUP_TRACE=pickup-races.trace python tools/console_check.py target/release
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers udev
+echo 'Pillow==12.0.0 --hash=sha256:c98fa880d695de164b4135a52fd2e9cd7b7c90a9d8ac5e9e443a24a95ef9248e' |
+  python -m pip install --require-hashes --only-binary=:all: --no-deps --target target/pillow -r /dev/stdin
+PYTHONPATH="$PWD/target/pillow" python tools/linux_check.py target/headless
+sha256sum -c target/apps.sha256
+```
+
+The check selects the native Mesa package's single Lavapipe manifest for both `VK_DRIVER_FILES` and `VK_ICD_FILENAMES`. Verify Vulkan, Cpu, llvmpipe and the Mesa version in `target/headless/report.json`. For driver errors, check those fields with `vulkaninfo` from `vulkan-tools` using the recorded manifest. Missing and incompatible manifests must each refuse capture with exit 6 while CPU gameplay still matches.
+
+The `linux-headless-<sha>` artifact keeps these receipts for 60 days. Null entries have no verified result. On a Frames mismatch, `failure/` keeps the Console receipt and up to 2 MiB from the first failing tick. Successful raw captures are temporary. Record WSL component checks, clean VM results and hosted runs separately. Physical hardware, listening and human play require separate evidence.

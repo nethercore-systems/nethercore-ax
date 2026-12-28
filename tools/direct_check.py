@@ -196,7 +196,7 @@ def main(root):
     print('pickup-direct-v1 PASS',frames,'frames',pixels,'pixels per comparison')
 
 
-def capture(root, console, exporter, profile='software-vulkan'):
+def capture(root, console, exporter, profile='software-vulkan', *, linux=None):
     """Exercise the shipping pair, not the window-only direct-light qualification."""
     import os
     from PIL import Image
@@ -205,12 +205,15 @@ def capture(root, console, exporter, profile='software-vulkan'):
 
     if not __debug__:
         raise RuntimeError('enable Python assertions')
+    evidence = {} if linux is None else linux
+    evidence['case'] = 'Frames export'
     root.mkdir()
     source, play = root/'source', root/'play'
     shutil.copytree('examples/pickup', source)
     path = source/'main.luau'
     pickup = path.read_text()
     # #213 control: the leading seat determines the far token at contact.
+    assert pickup.count('ax.mesh(0.25, 0, 0, 16711680)') == 1
     path.write_text(pickup.replace('ax.mesh(0.25, 0, 0, 16711680)',
                                    'ax.mesh(0.25, 0, 0, if s.score[2] > 0 then 255 else 16711680)'))
     subprocess.run([exporter, 'export', 'source', 'tokens.axrom'], cwd=root, timeout=30, check=True)
@@ -262,10 +265,15 @@ def capture(root, console, exporter, profile='software-vulkan'):
                    texture='scene', buffer=['indices', 4, 8])
     assert json.loads((project/'frames.json').read_bytes()) == dict(request, profile='software-vulkan')
     env = {k:v for k,v in os.environ.items() if k not in ('DISPLAY', 'WAYLAND_DISPLAY')}
-    print('DevKit', digest(exporter.read_bytes()), 'Console', digest(console.read_bytes()),
+    evidence['devkit'] = digest(exporter.read_bytes())
+    evidence['console'] = digest(console.read_bytes())
+    print('DevKit', evidence['devkit'], 'Console', evidence['console'],
           'ROM', digest((play/'game.axrom').read_bytes()), flush=True)
 
-    def run(out, code=0, *, spec=request, cart='game', schedule='case-0.json', inputs='inputs-0', **variables):
+    def run(out, code=0, *, spec=request, cart='game', schedule: str | None = 'case-0.json',
+            inputs='inputs-0', **variables):
+        evidence['case'] = out
+        evidence.pop('tick', None)
         args = [console, 'run', cart+'.axrom', '--session', 'session.json', '--ticks', '4',
                 '--input-schema', 'schema.json', '--inputs', inputs+'.bin']
         if schedule:
@@ -277,7 +285,8 @@ def capture(root, console, exporter, profile='software-vulkan'):
         result = subprocess.run([*args, '--out', out], cwd=play, timeout=90, env=dict(env, **variables))
         r = json.loads((folder/'report.json').read_bytes())
         print(out, result.returncode, r.get('reason'), r.get('first_difference'), flush=True)
-        assert r['exit'] == result.returncode == code and r['partial'] == (code > 1)
+        assert r['exit'] == result.returncode == code and r['partial'] == (code > 1), (
+            out, code, result.returncode, r.get('reason'), r.get('detail'), r.get('first_difference'))
         assert not list(folder.glob('*.partial'))
         assert {p.name for p in folder.iterdir()} == {'report.json', *(a['path'] for a in r['artifacts'])}
         if code > 1:
@@ -295,18 +304,38 @@ def capture(root, console, exporter, profile='software-vulkan'):
     assert [cpu[k] for k in ('attempts','restores','max_depth','resimulated','stalls')] == [5,1,2,2,1]
     assert 'graphics' not in cpu and 'capture' not in cpu
     assert [a['role'] for a in cpu['artifacts']] == ['recording']
+    assert cpu['identity']['player_sha256'] == evidence['console']
+    evidence['cpu'] = dict(trace_sha256=cpu['trace_sha256'], rom_sha256=cpu['identity']['rom_sha256'],
+                           last_confirmed=cpu['last_confirmed'], resimulated=cpu['resimulated'])
     # Even with every readback enabled, a large request reaches the actual
     # adapter check. Only the requested raw attachments and PNGs go to disk.
-    missing = run('missing', 6, spec=dict(request, size=[4096,4096]),
-                  VK_DRIVER_FILES='absent-icd.json', VK_ICD_FILENAMES='absent-icd.json')
+    def rejected(name, manifest, spec):
+        driver = dict(VK_DRIVER_FILES=str(manifest), VK_ICD_FILENAMES=str(manifest))
+        refusal = run(name, 6, spec=spec, **driver)
+        assert refusal['failed_tick'] == -1 and refusal['phase'] == 'presentation'
+        assert 'indices' in refusal['detail'] and refusal['capture']['completed'] == 0
+        assert refusal['capture']['effective'] == [] and refusal['reason'] == 'adapter'
+        assert profile in refusal['detail'] and 'vulkaninfo' in refusal['detail']
+        if linux is not None:
+            plain = run(name+'-cpu', 0, spec=None, **driver)
+            assert 'graphics' not in plain and 'capture' not in plain
+            assert plain['trace_sha256'] == cpu['trace_sha256'] and plain['result'] == cpu['result']
+            evidence[name] = dict(exit=refusal['exit'], reason=refusal['reason'], detail=refusal['detail'],
+                                  trace_sha256=plain['trace_sha256'])
+            evidence['case'] = name
+        return refusal
+
+    missing = rejected('missing', play/'absent-icd.json', dict(request, size=[4096,4096]))
     sizes = missing['limits']['frames']
     raw = 4096*4096*8 + 8
     assert sizes['padded_bytes_each'] == 4096*4096*4 + raw
     assert sizes['output_bound'] == len(frames)*(sizes['png_bytes_each'] + raw)
-    assert missing['failed_tick'] == -1 and missing['phase'] == 'presentation'
-    assert 'indices' in missing['detail'] and missing['capture']['completed'] == 0
-    assert missing['capture']['effective'] == [] and missing['reason'] == 'adapter'
-    assert profile in missing['detail'] and 'vulkaninfo' in missing['detail']
+    if linux is not None:
+        # A present manifest pointing at a real file which cannot be an ICD.
+        wrong = play/'incompatible-icd.json'
+        wrong.write_text(json.dumps(dict(file_format_version='1.0.0', ICD=dict(
+            api_version='1.1.0', library_path=str(wrong)))))
+        rejected('incompatible', wrong, request)
 
     for i, (invalid, detail) in enumerate([
             (dict(texture='unknown'), 'texture'),
@@ -344,7 +373,8 @@ def capture(root, console, exporter, profile='software-vulkan'):
     assert '262145 bytes' in refusal['detail'] and '262144 bytes' in refusal['detail']
     # Capture one disputed pickup through DevKit, including the automatic
     # comparison with on-time delivery. Both sets previously failed admission.
-    subprocess.run([exporter, 'copy', 'pickup', 'duel'], cwd=root, check=True)
+    evidence['case'] = 'Pickup late'
+    subprocess.run([exporter, 'copy', 'pickup', 'duel'], cwd=root, check=True, timeout=30)
     sequence = [dict(at=f'confirmed:{t}', pixels=[]) for t in range(171,183)]
     (root/'duel/frames.json').write_text(json.dumps(dict(
         version=1, profile=profile, view='spectator', size=[960,540], frames=sequence)))
@@ -353,6 +383,7 @@ def capture(root, console, exporter, profile='software-vulkan'):
     receipt, = root.glob('ax-test-*/case-*/report.json')
     checks = json.loads(receipt.read_bytes())
     assert checks['capture']['completed'] == len(sequence) and checks['resimulated'] > 0
+    evidence['pickup_late'] = checks['capture']['completed']
     sizes = checks['limits']['frames']
     assert sizes['output_bound'] == len(sequence)*sizes['png_bytes_each']
     # The default camera spans two metres vertically. At x=±.25 the centres
@@ -410,6 +441,7 @@ def capture(root, console, exporter, profile='software-vulkan'):
             assert (play/name/'run.axr').read_bytes() == (play/'cpu/run.axr').read_bytes()
         if name == 'corrected':
             # Replay the CPU recording made above. The DevKit case also embeds an expectation.
+            evidence['case'] = 'stills'
             shutil.copyfile(play/'cpu/run.axr', play/'cpu.axr')
             subprocess.run([console, 'run', 'game.axrom', '--replay', 'cpu.axr',
                             '--frames', 'corrected.json', '--out', 'stills'],
@@ -421,7 +453,11 @@ def capture(root, console, exporter, profile='software-vulkan'):
             assert stills['artifacts'] == [a for a in r['artifacts'] if a['role'] != 'recording']
             for item in stills['artifacts']:
                 assert digest((play/'stills'/item['path']).read_bytes()) == item['sha256']
+            evidence['case'] = name
         g = r['graphics']
+        if linux is not None:
+            adapter = {k: g[k] for k in ('backend','device_type','adapter','driver','driver_info')}
+            assert evidence.setdefault('adapter', adapter) == adapter, adapter
         assert g['backend'] == 'Vulkan' and g['samples'] == 1
         assert all(pool['live'] == 0 for pool in g['unloaded'].values())
         assert (g['format'], g['hdr'], g['depth']) == ('Bgra8UnormSrgb','Rgba16Float','Depth24Plus')
@@ -431,7 +467,14 @@ def capture(root, console, exporter, profile='software-vulkan'):
         folder = play/name
         if name == 'omit':
             assert r['failed_tick'] == -1 and r['first_difference']['view'] == 'slot:2'
+            evidence['omit'] = r['first_difference']
+        elif name == 'corrected' and linux is not None:
+            fields = ('role','view','canvas','tick','at','format','size','stride','offset','length','path')
+            evidence['images'] = [{k: a[k] for k in fields if k in a}
+                                  for a in r['artifacts'] if a['role'] != 'recording']
+            evidence['png_sha256'] = [a['sha256'] for a in r['artifacts'] if a['role'] == 'frame']
         for tick, (hdr, rgba) in enumerate(expected, -1):
+            evidence['tick'] = tick
             def artifact(role):
                 item, = [a for a in r['artifacts'] if a['role'] == role and a['tick'] == tick]
                 return item, folder/item['path']
@@ -459,11 +502,16 @@ def capture(root, console, exporter, profile='software-vulkan'):
                 (root/f'{name}-delta-{tick}.rgba').write_bytes(bytes(abs(a-b) for a,b in zip(raw, rgba)))
             if not (bool(bad) == bool(error['bad_channels']) == (name == 'omit')):
                 failures.append((name, tick, bad, error['bad_channels']))
+                if linux is not None:
+                    raise AssertionError((name, tick, bad, error))
+            if linux is not None and name in ('repeat', 'control'):
+                assert frame['sha256'] == evidence['png_sha256'][tick+1], (name, tick, frame['sha256'])
     for name, opts in [('other', dict(spec=dict(request, view='slot:1'))),
                        ('both', dict(inputs='both', schedule=None))]:
         r = run(name, 1, **opts)
         assert r['failed_tick'] == (-1 if name == 'other' else 1)
     assert not failures, failures
+    del evidence['case']
     print('pickup-frames PASS')
 
 

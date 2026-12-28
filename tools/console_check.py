@@ -213,16 +213,22 @@ def check_mixed(run, root, console, env):
     plan = (project / 'bank.toml').read_bytes()
     assert (stage / 'audio-2.toml').read_bytes() == plan
     replay_cmd = 'run game.axrom --replay case-2.axr'
-    for name in ('case-2', 'replay-2', 'straight-2'):
-        receipt = json.loads((stage / name / 'report.json').read_bytes())
-        assert receipt['trace_sha256'] == json.loads((stage / 'case-2/report.json').read_bytes())['trace_sha256']
+    receipts = {name: json.loads((stage / name / 'report.json').read_bytes())
+                for name in ('case-2', 'replay-2', 'straight-2')}
+    for name, receipt in receipts.items():
+        assert receipt['trace_sha256'] == receipts['case-2']['trace_sha256']
         assert receipt['audio']['starts'] == 3 and receipt['audio']['clipped'] == [0, 0]
         assert receipt['audio']['mix']['max_confirmation_lag'] == (0 if name == 'straight-2' else 12)
     for leaf in ('mix.wav', 'cues.tsv'):
-        assert len({(stage / name / leaf).read_bytes() for name in ('case-2', 'replay-2', 'straight-2')}) == 1
+        assert len({(stage / name / leaf).read_bytes() for name in receipts}) == 1
     with wave.open(str(stage / 'replay-2/mix.wav'), 'rb') as w:
         assert (w.getframerate(), w.getnchannels(), w.getsampwidth(), w.getnframes()) == (48000, 2, 2, 6000)
         assert w.readframes(400) == bytes(1600) and any(w.readframes(400))
+        replay = receipts['replay-2']
+        bank = dict(player_sha256=replay['identity']['player_sha256'],
+                    trace_sha256=replay['trace_sha256'], starts=replay['audio']['starts'],
+                    rate=w.getframerate(), frames=w.getnframes(), channels=w.getnchannels(),
+                    mix_sha256=digest((stage / 'replay-2/mix.wav').read_bytes()))
     (stage / 'wrong.toml').write_bytes(plan.replace(b'201,"bank"', b'202,"bank"'))
     cli(console, stage, env, f'{replay_cmd} --audio wrong.toml --out missed', 1)
     mismatch = json.loads((stage / 'missed/report.json').read_bytes())
@@ -307,6 +313,33 @@ def check_mixed(run, root, console, env):
     assert samples[1] == (1, 1, 0, 0, 0, 0, 0, 0, 65535, 0, 0, -32768, 32767)
     assert samples[3] == (1, 0, 0, 0, 0, 0, 0, 0, 65535, 0, 0, 0, 0)
     assert samples[2] == (1, 1, 2) + (0,) * 10
+    return bank
+
+
+def check_offline(run, root, console, env):
+    # Keep the observations before the distribution's temporary stage goes away.
+    result: dict[str, object] = {'case': 'Pulse bank'}
+    try:
+        result['bank'] = check_mixed(run, root, console, env)
+        result['case'] = 'Cue encore'
+        run('copy cue band')
+        before = set(root.glob('ax-test-*'))
+        assert passed(run('test band --scenario encore').stdout, b'encore')
+        stage, = set(root.glob('ax-test-*')) - before
+        for name in ('case-0', 'replay-0', 'straight-0'):
+            music = json.loads((stage / name / 'report.json').read_bytes())['audio']['music']
+            assert (music['starts'], music['wraps'], music['peak_players'], music['errors']) == (2, 1, 1, 0)
+            if name == 'replay-0':
+                result['encore'] = {k: music[k] for k in ('starts', 'wraps', 'peak_players', 'errors')}
+        del result['case']
+        return stage
+    finally:
+        if path := os.environ.get('AX_OFFLINE_REPORT'):
+            with Path(path).open('x') as f:
+                json.dump(result, f)
+            if 'case' in result and (output := os.environ.get('GITHUB_STEP_SUMMARY')):
+                with Path(output).open('a') as f:
+                    print('Offline sound failed during', result['case'], file=f)
 
 
 def check_faults(run, root, console, env):
@@ -419,14 +452,7 @@ def check_distribution(bin_dir, root, env):
     check_help(kit, root, env, (b'examples', b'export PROJECT_DIR', b'test PROJECT_DIR', b'--capture',
                                 b'copy pulse duel', b'--scenario dodge', b'--@import hit beam', b'ax-game.d.luau'), 1)
     check_files(install, hashes)
-    check_mixed(run, root, console, env)
-    run('copy cue band')
-    before = set(root.glob('ax-test-*'))
-    assert passed(run('test band --scenario encore').stdout, b'encore')
-    stage, = set(root.glob('ax-test-*')) - before
-    for name in ('case-0', 'replay-0', 'straight-0'):
-        music = json.loads((stage / name / 'report.json').read_bytes())['audio']['music']
-        assert (music['starts'], music['wraps'], music['peak_players'], music['errors']) == (2, 1, 1, 0)
+    stage = check_offline(run, root, console, env)
     # A dotted plan is a local file. Only the complete numeric range wins over a file.
     replay = 'run game.axrom --replay case-0.axr'
     (stage / '0..2.toml').write_bytes(b'version=1\nstart=0\nend=2\n')

@@ -41,10 +41,26 @@ fn sphere_v1() {
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     let info = adapter.get_info();
     println!(
-        "sphere-v1 adapter={:?} backend={:?} driver={:?} info={:?}",
-        info.name, info.backend, info.driver, info.driver_info
+        "sphere-v1 adapter={:?} backend={:?} type={:?} driver={:?} info={:?}",
+        info.name, info.backend, info.device_type, info.driver, info.driver_info
     );
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+    // As in Console's surface::limits, mesh draws use one color attachment,
+    // read-only palette and light buffers, and no storage textures.
+    let request = w::DeviceDescriptor {
+        required_limits: w::Limits {
+            max_color_attachments: 1,
+            max_dynamic_storage_buffers_per_pipeline_layout: 0,
+            max_storage_buffers_per_shader_stage: 1,
+            max_storage_buffers_in_vertex_stage: 1,
+            max_storage_buffers_in_fragment_stage: 1,
+            max_storage_textures_per_shader_stage: 0,
+            max_storage_textures_in_vertex_stage: 0,
+            max_storage_textures_in_fragment_stage: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&request)).unwrap();
     let (renderer, mesh) = MeshRenderer::smooth(&device, VERTICES, INDICES);
     const SIZE: u32 = 128;
     let mut target = Targets::new(&device, [SIZE; 2]);
