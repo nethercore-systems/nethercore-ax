@@ -437,6 +437,10 @@ fn stalled_menu_keeps_an_earlier_handoff_when_new_layout_removes_f2() {
         .edit(&s.layout, Target { seat: 1, action: 0 }, 0, None)
         .unwrap();
     s.resume_with(at(4), &profile, state(false, false)).unwrap();
+    // The last mouse binding went away. A continuing capture request
+    // must not grab a cursor that has no route into play.
+    assert!(!s.layout.mouse_enabled());
+    assert!(!s.enabled[1]);
     let labels = s.labels(&[1, 2]);
     assert_eq!(pair(&mut s, 1), ['I', 'I']);
     assert_eq!(labels.label(1, "move", 0), Some("Space"));
@@ -1012,6 +1016,11 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
                 0 => {
                     send(&mut s, 1, key(Pressed));
                     send(&mut s, 1, key(Pressed));
+                    if batch == 3 {
+                        // A touchpad can send the first up before the
+                        // other mouse moves the second player.
+                        send(&mut s, 3, mouse(Released));
+                    }
                     send(&mut s, 2, mouse(Pressed));
                     send(&mut s, 3, mouse(Released));
                     send(&mut s, 3, DeviceEvent::Removed);
@@ -1180,6 +1189,110 @@ fn pulse_in_the_offline_launcher() {
         Ok(false)
     })
     .unwrap();
+}
+
+#[test]
+fn captured_aim_and_fire_survive_another_pointer_at_launch() {
+    use ax_core::{game::MouseMode, input::Action};
+    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+    let schema = ActionSchema::new(&[
+        Action {
+            name: "fire",
+            kind: ActionKind::Button,
+        },
+        Action {
+            name: "aim",
+            kind: ActionKind::Delta,
+        },
+    ])
+    .unwrap();
+    let click = |state| DeviceEvent::Button { button: 0, state };
+    let motion = |x| DeviceEvent::MouseMotion { delta: (x, -4.) };
+    let neutral = Some(GamepadReading::default());
+    let pad = Some(GamepadReading {
+        Buttons: GamepadButtons::A,
+        ..Default::default()
+    });
+    for first in [click(Released), motion(2.)] {
+        let mut s = Seats::<u8>::local(&schema, 1, 0).unwrap();
+        s.inside = true;
+        s.focus(0, true, state(false, false)).unwrap();
+        s.pointer.request(MouseMode::Captured);
+        s.pad_report(0, 0, neutral).unwrap();
+        s.device(1, 1, first).unwrap();
+        s.row(0).unwrap();
+        s.device(at(1), 2, motion(45.)).unwrap();
+        s.device(at(1), 2, click(Pressed)).unwrap();
+        let row = s.row(1).unwrap()[0];
+        assert_eq!((row.deltas[0], row.buttons.pressed), ([45, 4], 1));
+        // A different pointer cannot release the held shot. Its motion
+        // still belongs to this desktop, even with a pad on the seat.
+        s.device(at(2), 1, click(Released)).unwrap();
+        s.device(at(2), 1, motion(-16.)).unwrap();
+        let row = s.row(2).unwrap()[0];
+        assert_eq!((row.deltas[0], row.buttons.held), ([-16, 4], 1));
+        s.pad_report(at(3), 0, pad).unwrap();
+        s.device(at(3), 2, click(Released)).unwrap();
+        let row = s.row(3).unwrap()[0];
+        assert_eq!((row.buttons.held, row.buttons.released), (1, 0));
+        s.pad_report(at(4), 0, neutral).unwrap();
+        assert_eq!(s.row(4).unwrap()[0].buttons.released, 1);
+
+        // Overlapping clicks from both sources are one press. A stall
+        // samples the same row again without draining the next tick.
+        s.device(at(5), 2, click(Pressed)).unwrap();
+        s.device(at(5), 1, click(Pressed)).unwrap();
+        s.device(at(5), 1, click(Pressed)).unwrap();
+        let shot = s.row(5).unwrap()[0];
+        assert_eq!(shot.buttons.pressed, 1);
+        s.device(at(6), 2, click(Released)).unwrap();
+        s.device(at(6), 2, motion(5.)).unwrap();
+        assert_eq!(s.row(5).unwrap()[0], shot);
+        let held = s.row(6).unwrap()[0];
+        assert_eq!(
+            (held.buttons.held, held.buttons.released, held.deltas[0]),
+            (1, 0, [5, 4])
+        );
+        s.device(at(7), 1, click(Released)).unwrap();
+        assert_eq!(s.row(7).unwrap()[0].buttons.released, 1);
+    }
+}
+
+#[test]
+fn pointer_disconnect_preserves_pad_and_requires_neutral_rejoin() {
+    use windows::Gaming::Input::{GamepadButtons, GamepadReading};
+    let mut s = armed(false);
+    s.pointer.request(ax_core::game::MouseMode::Captured);
+    s.pad_report(0, 1, Some(GamepadReading::default())).unwrap();
+    s.device(0, 1, key(Pressed)).unwrap();
+    s.device(0, 2, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 0), ['P', 'P']);
+    s.device(at(1), 8, DeviceEvent::Added).unwrap();
+    s.device(at(1), 8, DeviceEvent::Removed).unwrap();
+    s.pad_report(
+        at(1),
+        1,
+        Some(GamepadReading {
+            Buttons: GamepadButtons::A,
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!(pair(&mut s, 1), ['H', 'H']);
+    s.device(at(2), 2, DeviceEvent::Removed).unwrap();
+    assert_eq!(pair(&mut s, 2), ['H', 'H']);
+    assert!(!s.pointer.accepts(true));
+    s.device(at(3), 3, DeviceEvent::Added).unwrap();
+    s.device(at(3), 3, mouse(Pressed)).unwrap();
+    s.pad_report(at(3), 1, Some(GamepadReading::default()))
+        .unwrap();
+    assert_eq!(pair(&mut s, 3), ['H', 'R']);
+    s.command(at(4), KeyCode::F8, state(true, true)).unwrap();
+    s.device(at(4), 3, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 4), ['H', 'I']);
+    s.device(at(5), 3, mouse(Released)).unwrap();
+    s.device(at(5), 3, mouse(Pressed)).unwrap();
+    assert_eq!(pair(&mut s, 5), ['H', 'P']);
 }
 
 #[test]

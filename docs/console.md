@@ -773,7 +773,11 @@ ax-console run game.axrom --session session.json --ticks 3600 --input-schema sch
 
 Compare `receipt/report.json` and `replay/report.json`. Look for matching Console, ROM, context, actions and input hashes, 3,600 updates, last confirmed tick 3599 and an identical `result` including its tick.
 
-Windows raw events are timestamped on delivery against the drive's monotonic origin, not the hardware clock. Equal times retain delivery order. More than 4096 pending transitions and transfer requests aborts instead of dropping edges. The first bound event per class selects its device until removal. An arrival or unidentified removal requires F8 again for any still-unclaimed class, not for an established owner. F8 and focus recovery read the window thread's message state, not later queued changes. Windows aggregates acquisition state by class. Holding Alt, Windows or Ctrl when a gameplay key goes down reserves that press through key-up. This specific check covers one keyboard and one mouse.
+Windows raw events are timestamped on delivery against the drive's monotonic origin, not the hardware clock. Equal times retain delivery order. More than 4096 pending transitions and transfer requests aborts instead of dropping edges. The first bound keyboard event selects that keyboard until removal. Holding Alt, Windows or Ctrl when a gameplay key goes down reserves that press through key-up.
+
+A laptop touchpad and a separate mouse share the same pointer and seat. Both can aim or scroll. If both hold the same button, it stays down until both release it. A pad on that seat can stay active throughout. Removing the last mouse binding in Controls also disables capture unless the game reads a delta action.
+
+After unplugging the active pointer, release its buttons and press **F8** to rejoin. An arrival or unidentified removal also requires F8 for a device class that has yet to send input. F8 and focus recovery read the window thread's current message state. A button held at acquisition must return to neutral before it can fire.
 
 Windows 11 (build 26200): `cargo test --locked --release --bin ax-console local:: -- --nocapture` exercises generated events across dispatch cadences. `cargo test --locked --release --test console unarmed_window -- --ignored` exercises a real unarmed window, recording, rejection and CPU replay. Neither demonstrates physical presses, focus recovery or unplug. Those checks remain pending; this is not hardware qualification.
 
