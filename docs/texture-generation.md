@@ -69,6 +69,30 @@ A developer module can import the same preset with `--@import pattern checker`. 
 
 The CPU host lends each consumer the complete set through `Batch::layers(record)`. Each layer carries its slot, dimensions and RGBA8 bytes. The example passes two flags through the ordinary mesh image encoder and loads the cartridge. Both cranes share their geometry. A short final row fails before a replacement can publish. This checks the handoff inside AX Core. Ordinary export still needs a verified bake or a qualified load recipe.
 
+## Lay a running bond
+
+Start with `ax-devkit copy winch game` or use your own mesh with repeating UVs. Append [brick.toml](../authoring/textures/brick.toml) to `game/ax.toml`. Copy [brick.luau](../authoring/textures/brick.luau), `white.luau`, `blend.luau`, `solid.luau`, `rgba.luau`, `paint.luau` and `relief.luau` from the same folder into `game`.
+
+For [Winch](#bake-a-material), add `materials = { 2 = "brick" }` just under each `mesh = "crane"` line. In `game/main.luau` add `material = stand.material,` beside `materials` in the `ax.model` call. Save `return true` in `game/choose.luau` and run these commands.
+
+```text
+ax-devkit script game choose.luau winch.axrom --bake brick
+ax-devkit test game --scenario crates
+```
+
+A 128×128 tile spans four bricks across and eight rows down. Rows count from zero. The first vertical joint is at U = 0 on even rows and U = ⅛ on odd rows. The split brick uses the same color at both edges. The pale mortar is rougher than the clay. The normals slope into the joints. For a flat color check, use an unlit glTF material. You can omit the ORM and normal layers on that mesh.
+
+- Use equal positive dimensions, an even `rows` count of at least two and a positive whole `columns` count. `mortar` is the joint width as a fraction of row height in both directions. At the default 0.08 it spans 1.28 texels before sampling. Allow at least one texel for the joint and more than two for the remaining brick face in each direction. Centres exactly on the joint edge count as mortar.
+- `fired` and `clay` are the dark and light endpoints for each brick. `grout` colors the mortar. Each takes three linear RGB values from 0 to 1. Change the material's `seed` from 7 to 8 to vary the clay without moving a joint. Any unsigned 32-bit seed works.
+
+For larger blue bricks, add this line inside `[materials.brick]` and repeat the bake.
+
+```toml
+params = { rows = 4, columns = 2, mortar = 0.125, fired = [0.04, 0.09, 0.12], clay = [0.15, 0.31, 0.38] }
+```
+
+On the default tile, sample texels (0, 24) and (127, 24) for the same clay, then (16, 24) for mortar. For the edited version check (0, 48), (127, 48) and (32, 48). Use nearest repeat with UVs from −1 to 2 on both axes to see the joins across nine tiles.
+
 ## Lay out lines and gradients
 
 Copy [pattern.luau](../authoring/textures/pattern.luau) beside your generator and add `--@import p pattern` below its module header. Build the samplers once and call them with finite numbers `u` and `v`. This example turns the bands clockwise and fades them along the same axis.

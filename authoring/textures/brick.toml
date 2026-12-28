@@ -1,0 +1,20 @@
+[generators.brick]
+version = 1
+seeded = true
+
+[generators.brick.params]
+rows = { type = "integer", default = 8, min = 2 }
+columns = { type = "integer", default = 4, min = 1 }
+mortar = { type = "number", default = 0.08, min = 0, max = 1 }
+fired = { type = "number", default = [0.26, 0.045, 0.026], min = 0, max = 1 }
+clay = { type = "number", default = [0.68, 0.21, 0.089], min = 0, max = 1 }
+grout = { type = "number", default = [0.62, 0.51, 0.38], min = 0, max = 1 }
+
+[materials.brick]
+generator = "brick"
+version = 1
+mode = "bake"
+seed = 7
+width = 128
+height = 128
+layers = { base = "rgba8", orm = "rgba8", normal = "rgba8" }

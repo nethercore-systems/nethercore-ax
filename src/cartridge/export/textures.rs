@@ -804,3 +804,89 @@ fn diagnostic_checker() -> std::result::Result<(), Failure> {
     }
     Ok(())
 }
+
+// Use the same settings and dependencies that an author copies into a project.
+fn preset(name: &str, imports: &[&str]) -> (tempfile::TempDir, String) {
+    crate::ax_compile_worker();
+    let root = Path::new("authoring/textures");
+    let temp = tempfile::tempdir().unwrap();
+    for module in std::iter::once(name).chain(imports.iter().copied()) {
+        let file = format!("{module}.luau");
+        std::fs::copy(root.join(&file), temp.path().join(file)).unwrap();
+    }
+    let settings = std::fs::read_to_string(root.join(format!("{name}.toml"))).unwrap();
+    (temp, settings)
+}
+
+fn bake_preset(
+    dir: &Path,
+    id: &str,
+    settings: &str,
+) -> std::result::Result<generation::Batch, Failure> {
+    std::fs::write(dir.join("ax.toml"), settings).unwrap();
+    let selected = super::bake::prepare(dir, id, usize::MAX.into()).unwrap();
+    let pools = Budgets::new(32 << 20);
+    let mut host = generator(&pools, WORK);
+    let result = selected.generate(&mut host);
+    assert_eq!(pools.usage(Pool::Temporary).live, 0);
+    result
+}
+
+fn texel(image: &generation::Batch, slot: Slot, size: usize, x: usize, y: usize) -> [u8; 4] {
+    let i = 4 * (size * y + x);
+    image.layer(0, slot).unwrap()[i..i + 4].try_into().unwrap()
+}
+
+#[test]
+fn running_bond() -> std::result::Result<(), Failure> {
+    let (dir, settings) = preset(
+        "brick",
+        &["white", "solid", "rgba", "blend", "relief", "paint"],
+    );
+    let bake = |doc: &str| bake_preset(dir.path(), "brick", doc);
+    let wall = bake(&settings)?;
+    let color = |x, y| texel(&wall, Slot::Base, 128, x, y);
+    let mortar = [206, 189, 166, 255];
+    assert_eq!(color(0, 8), mortar);
+    assert_eq!(color(16, 8), [176, 94, 64, 255]);
+    assert_eq!(color(16, 24), mortar);
+    assert_eq!(color(0, 24), [201, 116, 77, 255]);
+    assert_eq!(color(127, 24), color(0, 24));
+    assert_eq!(texel(&wall, Slot::Orm, 128, 0, 8), [209, 247, 0, 255]);
+    assert_eq!(texel(&wall, Slot::Orm, 128, 8, 8), [255, 184, 0, 255]);
+    // Both sides slope into the same recessed joint across the seam.
+    assert_eq!(texel(&wall, Slot::Normal, 128, 0, 8), [65, 128, 239, 255]);
+    assert_eq!(
+        texel(&wall, Slot::Normal, 128, 127, 8),
+        [190, 128, 239, 255]
+    );
+    assert_eq!(texel(&wall, Slot::Normal, 128, 8, 16), [128, 65, 239, 255]);
+
+    let other = bake(&settings.replace("seed = 7", "seed = 8"))?;
+    assert_eq!(texel(&other, Slot::Base, 128, 0, 24), [143, 64, 47, 255]);
+    for slot in [Slot::Orm, Slot::Normal] {
+        assert_eq!(wall.layer(0, slot), other.layer(0, slot));
+    }
+
+    // At 100² the joint width is exactly one texel. Include both
+    // equidistant centres on every repeat, even away from the origin.
+    let ties = bake(&settings.replace("128", "100"))?;
+    for x in [0, 24, 25, 49, 50, 74, 75, 99] {
+        assert_eq!(texel(&ties, Slot::Base, 100, x, 4), mortar);
+    }
+    for invalid in [
+        settings.replace("height = 128", "height = 64"),
+        settings.replace("128", "64"),
+        format!("{settings}\nparams = {{ rows = 7 }}"),
+        format!("{settings}\nparams = {{ columns = 60 }}"),
+    ] {
+        assert!(matches!(
+            bake(&invalid),
+            Err(Failure {
+                problem: Problem::Script(_),
+                ..
+            })
+        ));
+    }
+    Ok(())
+}

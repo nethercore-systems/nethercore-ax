@@ -3,7 +3,7 @@
 --@import rgba rgba
 
 -- Interpolate in linear light. A zero alpha channel never erases RGB.
-local function finite(x)
+local function finite(x: number): number
     assert(type(x) == "number" and math.isfinite(x), "non-finite ramp input")
     return x
 end
@@ -21,10 +21,9 @@ local function mix(a, b, t)
         local ar, ag, ab, aa = rgba(a())
         return interpolate(t, ar, ag, ab, aa, rgba(b()))
     end
-    finite(a)
-    finite(b)
-    if t == 0 then return a end
-    return finite(math.lerp(a, b, t))
+    local left, right = finite(a), finite(b)
+    if t == 0 then return left end
+    return finite(math.lerp(left, right, t))
 end
 
 local function step(edge, x)
