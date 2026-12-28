@@ -30,6 +30,7 @@ fn split_edges(scene: &Scene<'_>) {
     let blit = Blit::regions(device, scene.format);
     for (width, height, views, cols, rows) in [
         (1923u32, 1u32, 2, 2, 1),
+        (642, 1, 2, 2, 1), // One middle texel belongs to the second view only.
         (1919, 1, 3, 3, 1),
         (1597, 1, 4, 4, 1),
         (4095, 1, 16, 16, 1),

@@ -811,7 +811,7 @@ pub(super) struct Scene<'a> {
     capture: Option<capture::Request>,
     report: Value,
     submissions: u64,
-    retry_resize: Option<[u32; 2]>,
+    resize_deferred: bool,
     #[cfg(test)]
     capture_work: [usize; 2], // readback layouts, completion channels
     origin: Instant,
@@ -1163,7 +1163,7 @@ impl<'a> Scene<'a> {
             format,
             report,
             submissions: 0,
-            retry_resize: None,
+            resize_deferred: false,
             #[cfg(test)]
             capture_work: [0; 2],
             origin: Instant::now(),
@@ -1602,11 +1602,15 @@ impl<'a> Scene<'a> {
                 .map_err(|e| e.at(frame.tick))
             {
                 Ok(()) => {
-                    if self.submissions != before {
-                        self.retry_resize = None;
+                    if self.submissions == before {
+                        return Ok(());
+                    }
+                    self.resize_deferred = false;
+                    #[cfg(windows)]
+                    if let Some(monitor) = &mut self.monitor {
+                        monitor.resolution_fallback = fallback;
                     }
                     if self.reports_frames()
-                        && self.submissions != before
                         && let Some(reason) = fallback
                     {
                         let last = &mut self.report["last_frame"];
@@ -1634,11 +1638,11 @@ impl<'a> Scene<'a> {
                         divisor *= 2;
                         continue;
                     }
-                    // Keep the last picture for one redraw while the surface
-                    // changes. A refused scene must not freeze play silently.
+                    // One redraw per submitted picture. A continuing drag
+                    // can change size before every redraw.
                     if let Some((window, surface)) = native.as_ref()
                         && before != 0
-                        && self.retry_resize != Some(display)
+                        && !self.resize_deferred
                         && (surface.reconfigure
                             || surface
                                 .output
@@ -1649,7 +1653,7 @@ impl<'a> Scene<'a> {
                             "frame_memory" | "bitmap_staging" | "target_memory"
                         )
                     {
-                        self.retry_resize = Some(display);
+                        self.resize_deferred = true;
                         window.request_redraw();
                         if self.reports_frames() {
                             self.report["refused_resize"] = json!(display);
@@ -3878,21 +3882,43 @@ fn surface_admission() {
                 assert_eq!(b.remaining(Pool::Temporary), available);
             }
 
-            // Leave the surface pending this time. The first refusal keeps
-            // the picture, but the retry must report persistent pressure.
-            host.event(events, WindowEvent::Resized(size)).unwrap();
-            let (_, native, scene) = host.active.as_ref().unwrap();
-            let counts = (native.acquisitions, scene.submissions);
-            let _pressure = b
-                .reserve(PlannedGraphics, b.remaining(PlannedGraphics) - DRAWS + 1)
-                .unwrap();
-            host.event(events, WindowEvent::RedrawRequested).unwrap();
-            let err = host
-                .event(events, WindowEvent::RedrawRequested)
-                .unwrap_err();
-            assert_eq!((err.exit, err.reason), (6, "frame_memory"));
-            let (_, native, scene) = host.active.as_ref().unwrap();
-            assert_eq!((native.acquisitions, scene.submissions), counts);
+            // Keep one picture through a refusal, even if every redraw
+            // requests a new size. Only a submission restores the retry.
+            let drag = [CHECK_SIZES[0], [704, 288], CHECK_SIZES[0]];
+            for (monitored, attempts) in [(false, drag), (true, drag), (true, [CHECK_SIZES[1]; 3])]
+            {
+                let (_, native, scene) = host.active.as_mut().unwrap();
+                scene.monitor = monitored.then(monitor::Monitor::default);
+                let counts = (native.acquisitions, scene.submissions);
+                let pressure = b
+                    .reserve(PlannedGraphics, b.remaining(PlannedGraphics) - DRAWS + 1)
+                    .unwrap();
+                for (i, changed) in attempts.into_iter().enumerate() {
+                    let next = PhysicalSize::<u32>::from(changed);
+                    let _ = window.request_inner_size(next);
+                    assert_eq!(window.inner_size(), next);
+                    host.event(events, WindowEvent::Resized(next)).unwrap();
+                    let result = host.event(events, WindowEvent::RedrawRequested);
+                    if i == 0 {
+                        result.unwrap();
+                    } else {
+                        let err = result.unwrap_err();
+                        assert_eq!((err.exit, err.reason), (6, "frame_memory"));
+                        assert_eq!(err.failed_tick, Some(host.frames[0].tick));
+                    }
+                    assert_eq!(configured(host), Some(CHECK_SIZES[1]));
+                    let (_, native, scene) = host.active.as_ref().unwrap();
+                    assert_eq!((native.acquisitions, scene.submissions), counts);
+                }
+                drop(pressure);
+                let _ = window.request_inner_size(size);
+                host.event(events, WindowEvent::Resized(size)).unwrap();
+                host.event(events, WindowEvent::RedrawRequested).unwrap();
+                let (_, native, scene) = host.active.as_mut().unwrap();
+                assert_eq!(native.acquisitions, counts.0 + 1);
+                assert_eq!(scene.submissions, counts.1 + 1);
+                scene.retire().unwrap();
+            }
             self.1 = true;
         }
     }

@@ -32,6 +32,7 @@ struct Sample {
 #[derive(Default)]
 pub(super) struct Monitor {
     pub counters: Counters,
+    pub resolution_fallback: Option<&'static str>,
     level: Level,
     adapter: String,
     fallback: bool,
@@ -312,6 +313,12 @@ impl Monitor {
         ));
         lines.push(self.adapter.clone());
         lines.push(format!("Out {w}x{h}   Render {x}x{y}   Sim 120 Hz"));
+        if let Some(reason) = self.resolution_fallback {
+            lines.push(match reason {
+                "bitmap_staging" => "Reduced to fit HUD buffers".into(),
+                _ => "Reduced to fit display memory".into(),
+            });
+        }
         if detailed {
             let d = totals.render;
             let g = totals.game;
@@ -439,6 +446,7 @@ fn monitor_distinguishes_frame_pacing_from_game_work() {
     let mut stats = Monitor {
         level: Level::Details,
         adapter: "Vulkan   Test GPU".into(),
+        resolution_fallback: Some("target_memory"),
         identity: "AX Console 0123456789ab".into(),
         ..Default::default()
     };
@@ -468,6 +476,7 @@ fn monitor_distinguishes_frame_pacing_from_game_work() {
         "p95 10.0   p99 31.0",
         "GPU n/a   GPU wait 2.00 ms",
         "Out 1920x1080   Render 960x540   Sim 120 Hz",
+        "Reduced to fit display memory",
     ] {
         assert!(summary.contains(value), "{summary}");
     }
@@ -483,11 +492,29 @@ fn monitor_distinguishes_frame_pacing_from_game_work() {
         },
     );
     stats.gpu_ms = Some(1.25);
+    stats.resolution_fallback = Some("bitmap_staging");
     stats.finish(now + Duration::from_millis(10), frame);
+    assert!(
+        stats
+            .lines(false)
+            .iter()
+            .any(|line| line == "Reduced to fit HUD buffers")
+    );
     let details = stats.summary().unwrap();
     assert!(details.contains("GPU 1.25 ms"));
     assert!(details.contains("120 frames   3 ticks   2 catch-up   2 stalls"));
     assert!(details.contains("1 rollbacks   12 ticks repeated"));
+    stats.resolution_fallback = None;
+    stats.finish(
+        now + Duration::from_millis(20),
+        Rendering {
+            internal: frame.size,
+            ..frame
+        },
+    );
+    let recovered = stats.summary().unwrap();
+    assert!(recovered.contains("Out 1920x1080   Render 1920x1080"));
+    assert!(!recovered.contains("Reduced"));
     stats.cycle();
     assert!(stats.summary().is_none() && stats.quads.is_empty());
 }
