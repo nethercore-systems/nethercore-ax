@@ -164,6 +164,30 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             if event=='paint' then paint(ancestor) end
             return rows
         end
+        -- Text input and drag previews don't consume the layout. Paint builds it once.
+        if edit and not s.saving and (event == 'text' or event == 'Backspace') then
+            if event == 'text' and #edit.text + #key > 255 then edit.overflow = true end
+            if edit.overflow then
+                if event == 'Backspace' then edit.overflow,edit.text,s.message = nil,'',''
+                else s.message = (s.selected or file)..' / '..edit.key..': 255 UTF-8 bytes maximum. Backspace to retype.' end
+            elseif event == 'text' then edit.text ..= key s.message = ''
+            else edit.text = edit.text:gsub('[%z\1-\127\194-\244][\128-\191]*$', '') s.message = ''
+            end
+            return rows
+        end
+        if drag and not s.saving and (event == 'move' or event == 'up') then
+            drag.value = drag.start + (x-drag.x)/40
+            local src,err = vector('translation',1,string.format('%.17g',drag.value))
+            local worlds
+            if src then worlds,err = preview(src) end
+            s.world,s.message = worlds or drag.original,err or ''
+            if event == 'up' then
+                s.world = drag.original
+                if worlds and drag.start ~= drag.value then change('edit',src) end
+                drag,s.capture = nil,nil
+            end
+            return rows
+        end
         local narrow = width < 900
         local left = hidden and 8 or (narrow and 156 or 206)
         local right = narrow and width-8 or width-304
@@ -417,26 +441,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             return rows
         end
         if edit then
-            if event == 'text' and #edit.text + #key > 255 then edit.overflow = true end
-            if edit.overflow then
-                if event == 'Backspace' then edit.overflow,edit.text,s.message = nil,'',''
-                else s.message = (s.selected or file)..' / '..edit.key..': 255 UTF-8 bytes maximum. Backspace to retype.' end
-            elseif event == 'text' then edit.text ..= key s.message = ''
-            elseif event == 'Backspace' then edit.text = edit.text:gsub('[%z\1-\127\194-\244][\128-\191]*$', '') s.message = ''
-            elseif event == 'Enter' and (edit.create or controls[s.focus]) then commit() end
-            return rows
-        end
-        if drag and (event == 'move' or event == 'up') then
-            drag.value = drag.start + (x-drag.x)/40
-            local src,err = vector('translation',1,string.format('%.17g',drag.value))
-            local worlds
-            if src then worlds,err = preview(src) end
-            s.world,s.message = worlds or drag.original,err or ''
-            if event == 'up' then
-                s.world = drag.original
-                if worlds and drag.start ~= drag.value then change('edit',src) end
-                drag,s.capture = nil,nil
-            end
+            if event == 'Enter' and not edit.overflow and (edit.create or controls[s.focus]) then commit() end
             return rows
         end
         if drag then return rows end

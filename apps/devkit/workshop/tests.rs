@@ -524,6 +524,54 @@ repeat_song='song.mod'",
 }
 
 #[test]
+fn pointer_motion_only_delivers_a_drag() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let dir = scratch.0.join("room");
+    copy_room(&dir)?;
+    let app = App::start(Some(&dir))?;
+    let mut point = [-1.; 2];
+
+    // A filtered move bypasses both Luau delivery and the redraw request.
+    for event in ["down", "up"] {
+        assert!(!Screen::pointer_move(
+            &app,
+            &mut point,
+            app.point("node:plinth")?
+        )?);
+        app.dispatch(event, "", point, SIZE)?;
+    }
+    app.check("s.selected=='plinth' and not s.capture")?;
+
+    let without_layout = |event: &str, key: &str, [x, y]: [f64; 2]| -> Result<()> {
+        let n = app.vm.run(|_| {
+            let rows: Table = app.handler.call((event, key, x, y, SIZE[0], SIZE[1]))?;
+            rows.get::<usize>("n")
+        })?;
+        assert_eq!(n, 0, "{event}");
+        Ok(())
+    };
+    let [x, y] = app.point("drag")?;
+    for cancel in ["blur", "resize", "Escape"] {
+        app.dispatch("down", "", [x, y], SIZE)?;
+        assert!(Screen::pointer_move(&app, &mut point, [x + 40., y])?);
+        without_layout("move", "", point)?;
+        app.dispatch(cancel, "", point, SIZE)?;
+        assert!(!Screen::pointer_move(&app, &mut point, [x + 45., y])?);
+        app.dispatch("up", "", point, SIZE)?;
+        app.check("not d.dirty and not s.capture and r.plinth.translation[1]==0")?;
+    }
+    app.click("translation2")?;
+    without_layout("text", &"9".repeat(256), point)?;
+    app.dispatch("Enter", "", point, SIZE)?;
+    app.check("not d.dirty and s.message:find('255 UTF')")?;
+    without_layout("Backspace", "", point)?;
+    without_layout("text", "4é", point)?;
+    without_layout("Backspace", "", point)?;
+    app.dispatch("Enter", "", point, SIZE)?;
+    app.check("d.dirty and r.plinth.translation[2]==4")
+}
+
+#[test]
 fn editable_room() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = scratch.0.join("room");

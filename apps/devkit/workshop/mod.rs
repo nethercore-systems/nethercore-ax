@@ -699,6 +699,13 @@ impl<'a> Screen<'a> {
         Ok(())
     }
 
+    // Cursor position feeds the next click. Only the scene drag consumes motion.
+    fn pointer_move(app: &App, pointer: &mut [f64; 2], position: [f64; 2]) -> Result<bool> {
+        *pointer = position;
+        let capture = app.state.raw_get::<mlua::Value>("capture")?;
+        Ok(matches!(capture, mlua::Value::String(id) if id == "drag"))
+    }
+
     fn event(
         &mut self,
         events: &ActiveEventLoop,
@@ -706,7 +713,6 @@ impl<'a> Screen<'a> {
         budgets: &'a Budgets,
         imports: &'a Budgets,
     ) -> Result<()> {
-        let size @ [width, height]: [u32; 2] = self.window.inner_size().into();
         let mut text = String::new();
         let kind = match event {
             WindowEvent::Destroyed => {
@@ -737,7 +743,9 @@ impl<'a> Screen<'a> {
             | WindowEvent::Occluded(false)
             | WindowEvent::ScaleFactorChanged { .. } => "focus",
             WindowEvent::CursorMoved { position, .. } => {
-                self.pointer = position.into();
+                if !Self::pointer_move(&self.app, &mut self.pointer, position.into())? {
+                    return Ok(());
+                }
                 "move"
             }
             WindowEvent::MouseInput {
@@ -777,6 +785,7 @@ impl<'a> Screen<'a> {
             WindowEvent::RedrawRequested => "paint",
             _ => return Ok(()),
         };
+        let size @ [width, height]: [u32; 2] = self.window.inner_size().into();
         if size.contains(&0) && !matches!(kind, "close" | "blur") {
             return Ok(());
         }
