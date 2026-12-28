@@ -180,13 +180,16 @@ fn overrides(s: Surface) -> Factors {
     }
     return Factors(1, 1, 0, 0u, 0u, 0u, 0u, 0u, vec3f(0));
 }
+fn geometric_normal(n: vec3f) -> vec3f {
+    return n * inverseSqrt(max(dot(n, n), 1e-12));
+}
 @fragment fn fragment(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let f = overrides(s);
-    return shade(s, f, vec4f(1), vec3f(1), vec3f(0,0,1), f.light, transmission(f), default_settings, front);
+    return shade(s, f, vec4f(1), vec3f(1), geometric_normal(s.normal), f.light, transmission(f), default_settings, front);
 }
 @fragment fn authored_solid(s: Surface, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let f = overrides(s);
-    return shade(s, f, vec4f(1), vec3f(1), vec3f(0,0,1), f.light, transmission(f), settings(s), front);
+    return shade(s, f, vec4f(1), vec3f(1), geometric_normal(s.normal), f.light, transmission(f), settings(s), front);
 }
 fn normal_map(c: vec3f) -> vec3f {
     // Reserve exact zero in the two lateral lanes for conventional flat maps.
@@ -286,7 +289,7 @@ fn mapped_surface(s: Surface, front: bool, nearest: bool, p: Coordinates, author
     let rgba = base_sample(f, p.base, nearest);
     var orm = vec3f(1);
     var light = f.light;
-    var direction = vec3f(0,0,1);
+    var normal = geometric_normal(s.normal);
     if f.emissive != 0u {
         if f.emissive == f.base && p.shared_color { light *= rgba.rgb; }
         else { light *= sample_color(emission_map, f.emissive, p.emissive, nearest).rgb; }
@@ -306,7 +309,14 @@ fn mapped_surface(s: Surface, front: bool, nearest: bool, p: Coordinates, author
         let divisor = max(1.0, abs(scale));
         let mapped = decoded * vec3f(scale / divisor, scale / divisor, 1 / divisor);
         // A flat texel stays flat even if its rescaled Z underflows.
-        if scale != 0.0 && dot(mapped, mapped) > 0.0 { direction = mapped; }
+        let direction = select(vec3f(0,0,1), mapped, scale != 0.0 && dot(mapped, mapped) > 0.0);
+        let projected = s.tangent.xyz - normal * dot(normal, s.tangent.xyz);
+        let t2 = dot(projected, projected);
+        if t2 >= 1e-12 && dot(s.normal, s.normal) >= 1e-12 {
+            let t = projected * inverseSqrt(t2);
+            let b = sign(s.tangent.w) * cross(normal, t);
+            normal = normalize(mat3x3f(t,b,normal) * direction);
+        }
     }
     var spec = authored_maps;
     let ids = spec.maps;
@@ -321,7 +331,7 @@ fn mapped_surface(s: Surface, front: bool, nearest: bool, p: Coordinates, author
         else { strength = sample_layer(strength_map, ids.y, p.strength).a; }
     }
     spec.specular *= vec4f(tint.rgb, strength);
-    return shade(s, f, rgba, orm, direction, light, transmission_sample(f, p.glass), spec, front);
+    return shade(s, f, rgba, orm, normal, light, transmission_sample(f, p.glass), spec, front);
 }
 
 fn coverage(s: Surface, f: Factors, sampled: f32, back: bool) -> f32 {
@@ -457,27 +467,17 @@ fn behind(pixel: vec2f, alpha: f32) -> vec3f {
     return sum.rgb / sum.a;
 }
 
-fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, light: vec3f, weight: f32, spec: Settings, front: bool) -> vec4f {
+fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, normal: vec3f, light: vec3f, weight: f32, spec: Settings, front: bool) -> vec4f {
     let base = s.base_metal.rgb * rgba.rgb * select(vec3f(1), s.color.rgb, (f.flags & 1u) != 0u);
     let m = s.base_metal.a * orm.b;
     // Position-only and posed reliefs use the deformed face, not a constant +Z.
     // Differentiate only first-order interpolants, before any divergent return.
     let face = cross(dpdy(s.point), dpdx(s.point));
     let length2 = dot(s.normal, s.normal);
-    var unit = s.normal * inverseSqrt(max(length2, 1e-12));
-    if f.normal != 0u {
-        let projected = s.tangent.xyz - unit * dot(unit, s.tangent.xyz);
-        let t2 = dot(projected, projected);
-        if t2 >= 1e-12 && length2 >= 1e-12 {
-            let t = projected * inverseSqrt(t2);
-            let b = sign(s.tangent.w) * cross(unit, t);
-            unit = normalize(mat3x3f(t,b,unit) * direction);
-        }
-    }
     // Mirroring the world also reverses winding. Reverse the fully mapped
     // normal on a two-sided back, and discard culled fragments before depth.
     let back = front == (s.offset_sign.w < 0);
-    unit = select(unit, -unit, back && (f.flags & 4u) != 0u);
+    let unit = select(normal, -normal, back && (f.flags & 4u) != 0u);
     let dx = dpdxFine(unit); let dy = dpdyFine(unit);
     let opacity = coverage(s, f, rgba.a, back);
     if opacity == 0 { discard; }

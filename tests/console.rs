@@ -1382,6 +1382,29 @@ fn texture_pickup_switches_fog_between_local_views() {
 
 #[test]
 fn texture_pickup_filters_fogged_scenery_through_glass() {
+    // Keep the transmitting layout installed. Skip the pass, copy without
+    // sampling, sample once, then filter a small pane and a full-size pane.
+    for pane in [
+        Pane::Opaque,
+        Pane::Metal,
+        Pane::Smooth,
+        Pane::Small,
+        Pane::Rough,
+    ] {
+        glass_pictures(pane);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pane {
+    Opaque,
+    Metal,
+    Smooth,
+    Small,
+    Rough,
+}
+
+fn glass_pictures(pane: Pane) {
     // Install the ordinary finish first. Both assets share the same layout.
     let mut doc: Value = serde_json::from_str(&glb::pickup()).unwrap();
     let mut bin = include_bytes!("../examples/pickup/mesh.bin").to_vec();
@@ -1406,7 +1429,13 @@ fn texture_pickup_filters_fogged_scenery_through_glass() {
     doc["extensionsUsed"] = json!(["KHR_materials_transmission"]);
     doc["materials"][0]["extensions"] =
         json!({"KHR_materials_transmission":{"transmissionFactor":1}});
-    let pane = glb::pack(&doc.to_string(), &bin);
+    let finish = &mut doc["materials"][0]["pbrMetallicRoughness"];
+    match pane {
+        Pane::Metal => finish["metallicFactor"] = json!(1),
+        Pane::Smooth => finish["roughnessFactor"] = json!(0),
+        _ => {}
+    }
+    let glass = glb::pack(&doc.to_string(), &bin);
     let manifest = PROJECT.replace("mesh = \"pickup\"\n", "")
         + "\n[meshes]\nback='back/mesh.glb'\npane='pane/mesh.glb'\n";
     let entry = ENTRY
@@ -1419,34 +1448,43 @@ fn texture_pickup_filters_fogged_scenery_through_glass() {
         )
         .replace(
             "ax.mesh(-0.25, 0, 1, tint)",
-            r#"ax.mesh("pane", {1,0,0,0,1,0,0,0,1,0,0,1})"#,
+            match pane {
+                Pane::Opaque => {
+                    r#"ax.mesh("pane", {1,0,0,0,1,0,0,0,1,0,0,1}, {base=0, emission={0,1,0}})"#
+                }
+                Pane::Small => r#"ax.mesh("pane", {0.25,0,0,0,0.25,0,0,0,1,0,0,1})"#,
+                _ => r#"ax.mesh("pane", {1,0,0,0,1,0,0,0,1,0,0,1})"#,
+            },
         )
         .replace(
             "ax.mesh(0.25, 0, 0, 16711680)",
             r#"ax.mesh("back", {1,0,0,0,1,0,0,0,1,0,0,-1}, 0xffffff)"#,
         );
     let c = Case::with_sources(
-        "texture-glass",
+        &format!("texture-glass-{pane:?}"),
         &manifest,
         &entry,
-        &[("back/mesh.glb", &back), ("pane/mesh.glb", &pane)],
+        &[("back/mesh.glb", &back), ("pane/mesh.glb", &glass)],
     );
-    pickup_pictures(c, Picture::Glass);
+    pickup_pictures(c, Picture::Glass(pane));
 }
 
+#[derive(Debug)]
 enum Picture {
     Clear,
     Fog,
-    Glass,
+    Glass(Pane),
 }
 
 fn pickup_pictures(mut c: Case, picture: Picture) {
+    eprintln!("Capturing {picture:?}");
     c.command = "check-texture";
     c.put("both.bin", &script(b"PPHHRRPP")[..88 * 2]);
     let child = c.execute("2", &format!("--session session.json --ticks 2 {BOTH}"));
     let out = c.cwd.join("2");
-    let report: Value =
-        serde_json::from_slice(&fs::read(out.join("report.json")).unwrap()).unwrap();
+    let bytes = fs::read(out.join("report.json"))
+        .unwrap_or_else(|e| panic!("{picture:?} missing report ({e}) {child:?}"));
+    let report: Value = serde_json::from_slice(&bytes).unwrap();
     if child.status.code() == Some(6) && report["reason"] == "adapter" {
         assert_eq!(report["status"], "unsupported");
         assert_eq!(report["artifacts"], json!([]));
@@ -1455,7 +1493,7 @@ fn pickup_pictures(mut c: Case, picture: Picture) {
     let artifacts = report["artifacts"].as_array().unwrap();
     assert!(
         child.status.success(),
-        "phase={} failed_tick={} last_confirmed={} completed_frames={} {child:?}",
+        "{picture:?} phase={} failed_tick={} last_confirmed={} completed_frames={} {child:?}",
         report["phase"],
         report["failed_tick"],
         report["last_confirmed"],
@@ -1475,11 +1513,12 @@ fn pickup_pictures(mut c: Case, picture: Picture) {
         assert_eq!(artifact["frame"]["size"], json!([w, h]));
         let frame = &artifact["frame"];
         match picture {
-            Picture::Glass if tick == 0 => {
+            Picture::Glass(pane) if tick == 0 && pane != Pane::Opaque => {
                 assert_eq!(frame["transmission"]["instances"], json!([1, 1]));
                 assert_eq!(frame["transmission"]["passes"], 2);
+                assert_eq!(frame["transmission"]["backdrop_bytes"], w * h * 4);
             }
-            Picture::Glass | Picture::Clear => assert!(frame.get("transmission").is_none()),
+            Picture::Glass(_) | Picture::Clear => assert!(frame.get("transmission").is_none()),
             Picture::Fog => assert_eq!(frame["standard_draws"], 2),
         }
         let pixels = fs::read(out.join(format!("frame-{}.raw", i + 1))).unwrap();
@@ -1493,17 +1532,29 @@ fn pickup_pictures(mut c: Case, picture: Picture) {
                 unreachable!()
             };
             let expected = match picture {
+                Picture::Glass(Pane::Opaque) if tick == 0 => [false, true, false, true],
+                Picture::Glass(Pane::Metal) if tick == 0 => [false, false, false, true],
                 // Cyan glass removes red from white and fogged magenta.
                 // Both backgrounds return on the next tick.
-                Picture::Glass => [true, seat == 1, tick == 1, true],
+                Picture::Glass(_) => [true, seat == 1, tick == 1, true],
                 Picture::Fog if seat / 2 == tick => [true, false, false, true],
                 _ => [tick == 0 && seat == 1, tick == 0, tick == 1, true],
             };
             assert_eq!(
                 [b > 150, g > 150, r > 150, a == 255],
                 expected,
-                "frame {i} at {p}"
+                "{picture:?} frame {i} at {p}"
             );
+            // Halfway out, only the smaller pane should reveal the red
+            // channel of the wall while the pickup is present.
+            if let Picture::Glass(pane) = picture {
+                let red = pixels[p + 4 * (h / 8) + 2];
+                assert_eq!(
+                    red > 150,
+                    tick == 1 || pane == Pane::Small,
+                    "{picture:?} frame {i}"
+                );
+            }
         }
     }
 }

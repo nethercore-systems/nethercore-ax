@@ -212,10 +212,10 @@ These release measurements used an i9-12900K and RTX 3080 on Windows. The first 
 
 | Backend | Clear setup before fog | Clear setup now | Late switch on demand | Late switch now | Repeat after resize now |
 |---|---:|---:|---:|---:|---:|
-| Vulkan | 12.5 ms | 14.1 ms | 3.00 ms | 0.26 ms | 0.11 ms |
-| DX12 | 281.5 ms | 192.7 ms | 270.44 ms | 0.59 ms | 0.19 ms |
+| Vulkan | 13.4 ms | 14.5 ms | 2.15 ms | 0.20 ms | 0.09 ms |
+| DX12 | 308.3 ms | 180.7 ms | 296.02 ms | 0.42 ms | 0.18 ms |
 
-Use `check-texture` with the [two-camera Pickup check](../tests/console.rs), its dim red material, ambient light and unlit front token. For the late switch, keep both cameras clear until contact. After 118 neutral ticks, press and hold Move in both seats. Enable blue fog in both cameras on contact at tick 119. Compare `frame.mesh_encode_ns` on that tick at 640 × 256 and again at 768 × 320. Use `graphics.setup_us` for setup. Each result is the median of four fresh processes per build in alternating order with normal driver caches. Mean CPU load was 39.0% for clear setup and 64.8% for the late switch on this shared host.
+Use `check-texture` with the [two-camera Pickup check](../tests/console.rs), its dim red material, ambient light and unlit front token. For the late switch, keep both cameras clear until contact. After 118 neutral ticks, press and hold Move in both seats. Enable blue fog in both cameras on contact at tick 119. Compare `frame.mesh_encode_ns` on that tick at 640 × 256 and again at 768 × 320. Use `graphics.setup_us` for setup. Each result is the median of four fresh processes per build in alternating order with normal driver caches. Mean CPU load was 43.0% for clear setup and 39.6% for the late switch on this shared host.
 
 To check the last local light independently of the fog color, light a white mesh with a green sky and 127 out-of-range point lights. Add a red point light in range as the 128th light and swap partial blue fog between the two cameras. Removing the last light should remove only red. Removing the sky should remove only green from the mesh. Only the fogged seat should add blue. The sky background stays clear.
 
