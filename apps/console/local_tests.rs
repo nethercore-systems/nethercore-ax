@@ -560,8 +560,11 @@ fn game_menu_buttons_stay_independent_of_console_pause() {
     s.focus(0, true, state(false, false)).unwrap();
     assert!(s.title().contains("Ctrl+F6: Pause"));
     assert!(!s.peer_title(&[1, 2], false).contains("Pause"));
-    assert!(!s.monitor_key(KeyCode::F6, |_| false));
-    assert!(s.monitor_key(KeyCode::F6, |vk| vk == VK_LCONTROL));
+    assert!(!s.layout.system_shortcut(KeyCode::F6, |_| false));
+    assert!(
+        s.layout
+            .system_shortcut(KeyCode::F6, |vk| vk == VK_LCONTROL)
+    );
     let pad = |buttons| {
         Some(GamepadReading {
             Buttons: buttons,
@@ -614,12 +617,12 @@ fn monitor_shortcuts_leave_saved_game_buttons_alone() {
     }
     assert!(profile.valid(schema));
     assert!(layout.keyboard(KeyCode::KeyI).is_some());
-    assert!(seats.monitor_key(KeyCode::F3, |_| false));
+    assert!(seats.layout.system_shortcut(KeyCode::F3, |_| false));
     seats.layout = layout;
     for key in [KeyCode::F3, KeyCode::F4] {
-        assert!(!seats.monitor_key(key, |_| false));
-        assert!(seats.monitor_key(key, |vk| vk == VK_LCONTROL));
-        assert!(!seats.monitor_key(key, |vk| vk == VK_RMENU));
+        assert!(!seats.layout.system_shortcut(key, |_| false));
+        assert!(seats.layout.system_shortcut(key, |vk| vk == VK_LCONTROL));
+        assert!(!seats.layout.system_shortcut(key, |vk| vk == VK_RMENU));
     }
 }
 

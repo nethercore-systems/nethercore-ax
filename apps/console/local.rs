@@ -118,7 +118,7 @@ pub struct Seats<Id = DeviceId> {
     input_floor_ns: u64,
 }
 
-fn down(vk: u16) -> bool {
+pub(crate) fn down(vk: u16) -> bool {
     // SAFETY: integer virtual keys only. Read on the window thread during
     // dispatch: asynchronous state can already include later queued edges.
     unsafe { GetKeyState(i32::from(vk)) < 0 }
@@ -126,6 +126,23 @@ fn down(vk: u16) -> bool {
 
 pub(crate) fn shortcut_held() -> bool {
     SHORTCUTS.iter().any(|&(_, vk)| down(vk))
+}
+
+impl Layout {
+    // Unmodified F1/F3/F4/F6 still belong to the game if a player bound them.
+    // Modified keys already stay out of the raw action stream.
+    pub(crate) fn system_shortcut(&self, code: KeyCode, held: impl Fn(u16) -> bool) -> bool {
+        let mut ctrl = false;
+        for (key, vk) in SHORTCUTS {
+            if held(vk) {
+                if !matches!(key, KeyCode::ControlLeft | KeyCode::ControlRight) {
+                    return false;
+                }
+                ctrl = true;
+            }
+        }
+        ctrl || self.keyboard(code).is_none()
+    }
 }
 
 pub(crate) fn pointer_button(button: winit::event::MouseButton) -> Option<Control> {
@@ -791,23 +808,8 @@ impl<Id: Copy + Eq> Seats<Id> {
         }
     }
 
-    // Unmodified F1/F3/F4/F6 still belong to the game if a player bound them.
-    // Modified keys already stay out of the raw action stream.
     pub fn system_shortcut(&self, code: KeyCode) -> bool {
-        self.monitor_key(code, down)
-    }
-
-    fn monitor_key(&self, code: KeyCode, held: impl Fn(u16) -> bool) -> bool {
-        let mut ctrl = false;
-        for (key, vk) in SHORTCUTS {
-            if held(vk) {
-                if !matches!(key, KeyCode::ControlLeft | KeyCode::ControlRight) {
-                    return false;
-                }
-                ctrl = true;
-            }
-        }
-        ctrl || self.layout.keyboard(code).is_none()
+        self.layout.system_shortcut(code, down)
     }
 
     fn show_presses(&self) -> bool {

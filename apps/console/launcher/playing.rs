@@ -259,10 +259,8 @@ impl Playing {
             } if focused && event.state.is_pressed() && !event.repeat => match event.physical_key {
                 PhysicalKey::Code(KeyCode::ArrowLeft) => "Left",
                 PhysicalKey::Code(KeyCode::ArrowRight) => "Right",
-                PhysicalKey::Code(KeyCode::F6 | KeyCode::Pause)
-                    if !self.online && !self.bindings.listening() =>
-                {
-                    "pause"
+                PhysicalKey::Code(code @ (KeyCode::F6 | KeyCode::Pause)) => {
+                    return self.pause_key(code, crate::local::down, art);
                 }
                 PhysicalKey::Code(KeyCode::F9) if !self.bindings.listening() => {
                     if let Some(sound) = &self.sound {
@@ -286,6 +284,21 @@ impl Playing {
             .pointer(self.pointer)
             .unwrap_or([-1.; 2]);
         self.action(action, point, art)?;
+        Ok(true)
+    }
+
+    fn pause_key(
+        &mut self,
+        code: KeyCode,
+        held: impl Fn(u16) -> bool,
+        art: &Artwork,
+    ) -> Result<bool> {
+        // The guide reflects edits immediately. Seats adopts them on resume.
+        let guide = self.bindings.guide.as_ref().unwrap();
+        if self.online || guide.listening.is_some() || !guide.layout.system_shortcut(code, held) {
+            return Ok(false);
+        }
+        self.action("pause", [-1.; 2], art)?;
         Ok(true)
     }
 
@@ -407,6 +420,12 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     assert!(shows(&panel, "Esc Disconnect") && !shows(&panel, "F5") && !shows(&panel, "F9"));
     assert!(shows(&panel, "F3 Connection details"));
     assert!(!shows(&panel, "Pause"));
+    let pause_key = |p: &mut Playing, key, ctrl: bool| {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LCONTROL;
+        p.pause_key(key, |vk| ctrl && vk == VK_LCONTROL, &art)
+            .unwrap()
+    };
+    assert!(!pause_key(&mut panel, KeyCode::F6, true));
     panel.action("pause", [-1.; 2], &art).unwrap();
     assert!(!panel.paused() && shows(&panel, "Online match continues"));
     let press = |p: &mut Playing, event| p.action(event, [-1.; 2], &art).unwrap();
@@ -504,4 +523,35 @@ fn online_guide_follows_admitted_cartridge_and_real_local_order() {
     click(&mut other, 206., 248.);
     assert!(!other.active() && !other.paused());
     assert!(!reopened.muted() && reopened.levels() == sound.levels());
+
+    // The new binding is visible in the menu before the game regains input.
+    for binding in [KeyCode::F6, KeyCode::KeyK] {
+        other.open(&seats, None, &art).unwrap();
+        for key in ["Enter", "Down", "Enter", "Enter"] {
+            press(&mut other, key);
+        }
+        assert!(other.bindings.listening());
+        assert!(!pause_key(&mut other, KeyCode::F6, false));
+        assert_eq!(
+            other.bindings.bind_button(Control::keyboard(binding)),
+            "Controls saved."
+        );
+        for key in ["Escape", "Escape"] {
+            press(&mut other, key);
+        }
+        let mapped = binding == KeyCode::F6;
+        assert!(pause_key(&mut other, KeyCode::F6, mapped));
+        assert!(other.paused());
+        assert_eq!(shows(&other, "Ctrl+F6 or Esc"), mapped);
+        if mapped {
+            pause_key(&mut other, KeyCode::F6, false);
+            assert!(other.paused(), "bare game F6 resumed the launcher");
+        }
+        assert!(pause_key(
+            &mut other,
+            if mapped { KeyCode::F6 } else { KeyCode::Pause },
+            mapped
+        ));
+        assert!(!other.active() && !other.paused());
+    }
 }
