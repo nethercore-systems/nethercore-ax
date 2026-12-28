@@ -1070,7 +1070,7 @@ pub(super) fn prepare(
     if let Some(skin::Binding::Inline(skin)) = skin {
         skin.encode(&mut bytes, version >= 8)?;
     }
-    compact::prepare(&bytes, &packing)
+    compact::prepare(bytes, &packing)
 }
 
 pub(super) fn encode(

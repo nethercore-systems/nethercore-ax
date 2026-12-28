@@ -3,7 +3,7 @@ use super::super::codec;
 use super::{HEADER, SKIN_SURFACE, SKINNED, SMOOTH, STATIC, SURFACE, StaticMesh, point, valid_id};
 use glam::DVec3;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 const VERSION: u8 = 12;
 const COLOR: u8 = 0x80;
@@ -34,9 +34,27 @@ fn misses(faces: &[[u32; 3]]) -> usize {
     count
 }
 
+// Only an improvement over first-use order needs another renumbering pass.
+fn reorder(faces: &mut Vec<[u32; 3]>, group: impl Fn(usize) -> u32) -> bool {
+    // Never rotate corners or cross a partition run.
+    let mut trial = faces.clone();
+    let mut start = 0;
+    for end in 1..=trial.len() {
+        if end == trial.len() || group(end) != group(start) {
+            trial[start..end].sort_by_key(|f| f[0].min(f[1]).min(f[2]));
+            start = end;
+        }
+    }
+    if misses(&trial) >= misses(faces) {
+        return false;
+    }
+    *faces = trial;
+    true
+}
+
 // Intern exact validated bytes before any rounding. A partition is a weld
 // and scheduling boundary, not a new material binding in the renderer.
-fn remap(raw: &[u8], mesh: &StaticMesh<'_>, options: &Packing) -> Result<Vec<u8>> {
+fn remap(mesh: &StaticMesh<'_>, options: &Packing) -> Result<(u32, Vec<u8>)> {
     let mut faces: Vec<_> = mesh.geometry()[mesh.vertex_bytes..]
         .chunks_exact(12)
         .map(|b| [word(b), word(&b[4..]), word(&b[8..])])
@@ -47,59 +65,60 @@ fn remap(raw: &[u8], mesh: &StaticMesh<'_>, options: &Packing) -> Result<Vec<u8>
     }
     let group = |i: usize| groups.get(i).copied().unwrap_or(0);
     let vertex = |i: u32| &mesh.vertices()[i as usize * mesh.stride..][..mesh.stride];
-    let mut tuples = BTreeMap::new();
-    let mut used = vec![false; mesh.positions().len()];
-    let mut rows = Vec::new();
+    let vertices = mesh.positions().len();
+    // Lookup only. The order of corners assigns all indices, regardless of hash seed.
+    let mut tuples = HashMap::with_capacity(vertices);
+    let mut mapped = vec![u32::MAX; vertices];
+    let mut rows = Vec::with_capacity(vertices);
     for (i, face) in faces.iter_mut().enumerate() {
         for index in face {
-            used[*index as usize] = true;
+            let cached = &mut mapped[*index as usize];
+            if groups.is_empty() && *cached != u32::MAX {
+                *index = *cached;
+                continue;
+            }
             let row = vertex(*index);
-            // At most one new row per corner; the index count already fits u32.
+            // At most one row per corner. The index count fits u32, so MAX stays unused.
             let next = rows.len() as u32;
-            *index = *tuples.entry((group(i), row)).or_insert_with(|| {
+            *cached = *tuples.entry((group(i), row)).or_insert_with(|| {
                 rows.push(row);
                 next
             });
+            *index = *cached;
         }
-    }
-    if options.independent {
-        // Cluster adjacent source neighborhoods, accepting only a measured
-        // improvement. Never rotate corners or cross a partition run.
-        let mut trial = faces.clone();
-        let mut start = 0;
-        for end in 1..=trial.len() {
-            if end == trial.len() || group(end) != group(start) {
-                trial[start..end].sort_by_key(|f| f[0].min(f[1]).min(f[2]));
-                start = end;
-            }
-        }
-        if misses(&trial) < misses(&faces) {
-            faces = trial;
-        }
-    }
-    let mut result = raw[..HEADER + mesh.id.len()].to_vec();
-    let mut fetch = vec![None; rows.len()];
-    let mut count = 0u32;
-    for index in faces.as_flattened_mut() {
-        let key = *index as usize;
-        *index = *fetch[key].get_or_insert_with(|| {
-            result.extend_from_slice(rows[key]);
-            count += 1;
-            count - 1
-        });
     }
     // Retain unreferenced extrema, after all first-use vertices.
-    for (i, seen) in used.into_iter().enumerate() {
-        let row = vertex(i as u32);
-        if !seen && tuples.insert((0, row), count).is_none() {
-            result.extend_from_slice(row);
-            count = count.checked_add(1).ok_or("too many mesh vertices")?;
+    let referenced = rows.len();
+    let mut count = referenced as u32;
+    for (i, index) in mapped.into_iter().enumerate() {
+        if index == u32::MAX {
+            let row = vertex(i as u32);
+            if tuples.insert((0, row), count).is_none() {
+                count = count.checked_add(1).ok_or("too many mesh vertices")?;
+                rows.push(row);
+            }
         }
     }
-    result[4..8].copy_from_slice(&count.to_le_bytes());
+    drop(tuples);
+
+    let mut result = Vec::with_capacity(rows.len() * mesh.stride + faces.len() * 12);
+    let mut emitted = 0;
+    if options.independent && reorder(&mut faces, group) {
+        let mut fetch = vec![None; referenced];
+        for index in faces.as_flattened_mut() {
+            let key = *index as usize;
+            *index = *fetch[key].get_or_insert_with(|| {
+                result.extend_from_slice(rows[key]);
+                emitted += 1;
+                emitted - 1
+            });
+        }
+    }
+    for row in &rows[emitted as usize..] {
+        result.extend_from_slice(row);
+    }
     result.extend(faces.into_iter().flatten().flat_map(u32::to_le_bytes));
-    result.extend_from_slice(&raw[HEADER + mesh.id.len() + mesh.geometry().len()..]);
-    Ok(result)
+    Ok((count, result))
 }
 
 #[cfg(test)]
@@ -159,17 +178,26 @@ fn joint_width(mesh: &StaticMesh<'_>) -> usize {
     }
 }
 
-pub(super) fn prepare(raw: &[u8], options: &Packing) -> Result<(Vec<u8>, super::PreparedCost)> {
-    super::validate(raw)?;
-    let mesh = StaticMesh::layout(raw)?;
-    let bytes = remap(raw, &mesh, options)?;
-    let prepared = StaticMesh::layout(&bytes)?;
+pub(super) fn prepare(
+    mut raw: Vec<u8>,
+    options: &Packing,
+) -> Result<(Vec<u8>, super::PreparedCost)> {
+    super::validate(&raw)?;
+    let mesh = StaticMesh::layout(&raw)?;
+    let start = HEADER + mesh.id.len();
+    let end = start + mesh.geometry().len();
+    let (count, geometry) = remap(&mesh, options)?;
+    // Replace only the geometry. Keep material images and animation in this allocation.
+    raw[4..8].copy_from_slice(&count.to_le_bytes());
+    raw.reserve_exact(geometry.len().saturating_sub(end - start));
+    raw.splice(start..end, geometry);
+    let prepared = StaticMesh::layout(&raw)?;
     let cost = super::PreparedCost {
         upload: prepared.planned_graphics(),
         animation: prepared.inline_bytes,
     };
-    expanded_len(bytes.len() - HEADER - mesh.id.len())?;
-    Ok((bytes, cost))
+    expanded_len(raw.len() - start)?;
+    Ok((raw, cost))
 }
 
 pub(super) fn encode(bytes: &[u8], float: bool, colors: bool) -> Result<Vec<u8>> {
@@ -725,6 +753,44 @@ fn selected(mesh: &serde_json::Value) -> (bool, Vec<u8>) {
     let mut dst = vec![0; record.resident];
     record.decode(&mut dst).unwrap();
     (record.stride == record.target, dst)
+}
+
+#[test]
+fn compact_mesh_reuses_image_and_animation_storage() {
+    for skin in [false, true] {
+        let (_, source) = compact_fixture::fixture(skin);
+        let (mut original, cost) = super::prepare(
+            "pickup",
+            super::json(&source.to_string()).unwrap(),
+            0,
+            &mut Default::default(),
+        )
+        .unwrap();
+        let mesh = StaticMesh::layout(&original).unwrap();
+        let start = HEADER + mesh.id.len();
+        let tail = start + mesh.geometry().len();
+        let corners = mesh.indices().len();
+        let growth = (corners - mesh.positions().len()) * mesh.stride;
+        assert!(growth > 0 && tail < original.len());
+        original.reserve(growth);
+        let ptr = original.as_ptr();
+        let expected = original.clone();
+        let split = Packing {
+            partitions: (0..(corners / 3) as u32).collect(),
+            ..Default::default()
+        };
+        let (expanded, more) = prepare(original, &split).unwrap();
+        assert_eq!(expanded.as_ptr(), ptr);
+        assert_eq!(&expanded[tail + growth..], &expected[tail..]);
+        assert_eq!(more.upload, cost.upload + growth);
+        assert_eq!(more.animation, cost.animation);
+
+        let (welded, restored) = prepare(expanded, &Packing::default()).unwrap();
+        assert_eq!(welded.as_ptr(), ptr);
+        assert_eq!(welded, expected);
+        assert_eq!(restored.upload, cost.upload);
+        assert_eq!(restored.animation, cost.animation);
+    }
 }
 
 #[test]
