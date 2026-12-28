@@ -358,6 +358,16 @@ fn compact_mesh_refusal_and_recovery() {
             edits.extend([(6, 4, "joint"), (10, 1, "weights"), (23, 0, "duplicate")]);
         } else {
             edits.push((15, body[15] ^ 0x80, "seam"));
+            // The first two corners disagree. A later invalid index must
+            // not hide the seam, but an earlier invalid index wins.
+            for (corner, why) in [(2, "seam"), (0, "index")] {
+                let mut changed = body.clone();
+                changed[15] ^= 0x80;
+                changed[indices + 2 * corner] = 255;
+                let mut bad = good[..stream].to_vec();
+                bad.extend(frame::encode(&changed, 1));
+                reject(bad, why);
+            }
         }
         for (i, v, why) in edits {
             let mut changed = body.clone();
@@ -384,6 +394,29 @@ fn compact_mesh_refusal_and_recovery() {
         let refusal = c.run(if skin { "skin" } else { "surface" }, "4", BOTH, 3);
         assert_eq!(refusal["reason"], "admission");
         assert!(refusal["identity"].get("mesh").is_none());
+        if skin {
+            // Widen only the joint IDs. In the 28-byte layout even the
+            // second row overlaps its 44-byte destination during decode.
+            for width in [2, 4] {
+                let mut widened = Vec::new();
+                for row in body[..indices].chunks_exact(16) {
+                    widened.extend_from_slice(&row[..6]);
+                    for &joint in &row[6..10] {
+                        widened.extend_from_slice(&u32::from(joint).to_le_bytes()[..width]);
+                    }
+                    widened.extend_from_slice(&row[10..]);
+                }
+                widened.extend_from_slice(&body[indices..]);
+                let mut rom = good[..stream].to_vec();
+                rom[at + 3] = (12 + 4 * width) as u8;
+                rom[at + 43..at + 47].copy_from_slice(&(widened.len() as u32).to_le_bytes());
+                rom.extend(frame::encode(&widened, 1));
+                rom.extend(Sha256::digest(&rom[at..]));
+                slot.read_rom(&rom[..], None).unwrap();
+                assert_eq!(slot.installed().unwrap().mesh().unwrap().geometry(), prior);
+                assert_eq!(live(), charges);
+            }
+        }
         slot.read_rom(&good[..], None).unwrap();
         assert_eq!(live(), charges);
         slot.unload();

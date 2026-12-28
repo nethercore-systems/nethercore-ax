@@ -253,6 +253,12 @@ fn part_range(
     )
 }
 
+// Inline rigs grow backwards from the end of the mesh bank. After
+// detaching that suffix the same offsets point into the smaller allocation.
+fn inline_rig(bytes: &[u8], from: mesh::Entry, to: mesh::Entry) -> &[u8] {
+    &bytes[bytes.len() - to.skin_end as usize..bytes.len() - from.skin_end as usize]
+}
+
 fn raw_part<'a>(
     bytes: &'a [u8],
     rigs: &'a [u8],
@@ -262,11 +268,7 @@ fn raw_part<'a>(
 ) -> mesh::StaticMesh<'a> {
     let (from, to) = part_range(first, rest, index);
     let body = &bytes[from.end as usize..to.end as usize];
-    let rig = if rigs.is_empty() {
-        &[]
-    } else {
-        &rigs[from.skin_end as usize..to.skin_end as usize]
-    };
+    let rig = inline_rig(if rigs.is_empty() { bytes } else { rigs }, from, to);
     mesh::StaticMesh::with_rig(body, rig).expect("validated immutable mesh")
 }
 
@@ -409,24 +411,13 @@ impl Artwork {
             .reserve(Pool::Temporary, len)
             .or_else(|_| budgets.reserve(Pool::Resident, len));
         if scratch.is_err() || rigs.try_reserve_exact(len).is_err() {
-            for entry in std::iter::once(&mut self.first).chain(&mut self.rest) {
-                entry.skin_end = 0;
-            }
             self.skins = Some(self.mesh.clone());
             return Ok(());
         }
         let storage = std::rc::Rc::get_mut(&mut self.mesh).expect("unpublished cartridge");
-        let mut start = 0;
-        for entry in std::iter::once(&mut self.first).chain(&mut self.rest) {
-            let end = entry.end as usize;
-            let split = end - (entry.skin_end as usize - rigs.len());
-            let next = start - rigs.len();
-            rigs.extend_from_slice(&storage.bytes[split..end]);
-            storage.bytes.copy_within(start..split, next);
-            entry.end -= entry.skin_end;
-            start = end;
-        }
-        storage.trim(start - len);
+        let split = storage.bytes.len() - len;
+        rigs.extend_from_slice(&storage.bytes[split..]);
+        storage.trim(split);
         drop(scratch);
         self.skins = Some(std::rc::Rc::new(AssetBytes {
             _resident: budgets
@@ -502,7 +493,7 @@ impl Artwork {
             return self.part(index).skin;
         }
         let (from, to) = part_range(self.first, &self.rest, index);
-        let rig = &self.rigs()[from.skin_end as usize..to.skin_end as usize];
+        let rig = inline_rig(self.rigs(), from, to);
         (!rig.is_empty()).then(|| {
             let mut skin = super::Skin::layout(rig, to.skin_version).expect("validated inline rig");
             skin.tracks = self.tracks(index);
@@ -646,6 +637,92 @@ fn asset<'a>(
         entry(owner).0.images.expect("validated layer source")
     });
     asset
+}
+
+#[test]
+fn flight_inline_rigs_survive_upload() {
+    use super::budget::OwnedReservation;
+    use std::{fs, path::Path, rc::Rc};
+
+    let source = Path::new("examples/pickup");
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    for (file, name) in [
+        ("flight.toml", "ax.toml"),
+        ("riders.luau", "main.luau"),
+        ("riders.png", "riders.png"),
+    ] {
+        fs::copy(source.join(file), root.join(name)).unwrap();
+    }
+    for id in ["kite", "wing"] {
+        fs::create_dir(root.join(id)).unwrap();
+        for file in ["mesh.gltf", "mesh.bin"] {
+            fs::copy(source.join(id).join(file), root.join(id).join(file)).unwrap();
+        }
+    }
+    let cart = super::export::build(root).unwrap();
+
+    // Occupy scratch only after decoding. Leave room for the playback index
+    // in Resident, but too little for a second copy of the two inline rigs.
+    struct Package<'a> {
+        bytes: &'a [u8],
+        budgets: &'a Budgets,
+        held: &'a mut Vec<OwnedReservation>,
+    }
+    impl AsRef<[u8]> for Package<'_> {
+        fn as_ref(&self) -> &[u8] {
+            self.bytes
+        }
+    }
+    impl Drop for Package<'_> {
+        fn drop(&mut self) {
+            let b = self.budgets;
+            let index = Tracks::storage(1, 3, 3) + Tracks::storage(2, 1, 1);
+            self.held
+                .push(b.hold_temporary(b.remaining(Pool::Temporary)).unwrap());
+            self.held.push(
+                b.hold_resident(b.remaining(Pool::Resident) - index)
+                    .unwrap(),
+            );
+        }
+    }
+    for retain in [false, true] {
+        let budgets = Budgets::new(32 << 20);
+        let mut slot = CartridgeSlot::new(&budgets);
+        if retain {
+            let mut held = Vec::new();
+            let package = Package {
+                bytes: cart.bytes(),
+                budgets: &budgets,
+                held: &mut held,
+            };
+            slot.install(|_| Ok((package, None)), None).unwrap();
+        } else {
+            slot.read_rom(cart.bytes(), None).unwrap();
+        }
+        let (_, mut art) = slot.take_media().unwrap();
+        let kite = art.first.skin_end;
+        let wing = art.rest[0].skin_end - kite;
+        assert!(kite > 0 && wing > 0 && kite != wing);
+        assert_eq!(Rc::ptr_eq(&art.mesh, art.skins.as_ref().unwrap()), retain);
+        for uploaded in [false, true] {
+            if uploaded {
+                art.finish_upload();
+                assert_eq!(art.mesh.bytes.is_empty(), !retain);
+            }
+            let mut skins = art.playback_skins().map(Option::unwrap);
+            let kite = skins.next().unwrap();
+            let wing = skins.next().unwrap();
+            assert!(skins.next().is_none());
+            assert_eq!((kite.clip_count(), wing.clip_count()), (3, 1));
+            let mut rows = [[0.; 16]; 3];
+            kite.sample(Some(0.5), &mut rows[..1]).unwrap();
+            wing.sample(Some(0.5), &mut rows[1..]).unwrap();
+            assert_eq!(rows[0][12..15], [0., 0.125, 0.]);
+            assert_eq!(rows[1][12..15], [0.; 3]);
+            assert_eq!(rows[2][12..15], [-0.125, 0., 0.]);
+        }
+    }
 }
 
 /// Transfer only the source meshes in bind pose to Workshop. Refresh and
@@ -1329,23 +1406,32 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 .map_err(|_| ALLOCATION)?;
             let mut mesh = Vec::new();
             mesh.try_reserve_exact(mesh_len).map_err(|_| ALLOCATION)?;
+            mesh.resize(mesh_len, 0);
+            let mut mesh_end = 0;
+            let mut rig_end = 0;
             for (record, stored, at) in parts {
                 let _work = budgets
                     .reserve(Pool::Temporary, mesh::SCRATCH + mesh::compact::SCRATCH)
                     .map_err(temporary)?;
-                let start = mesh.len();
-                mesh.resize(start + record.resident, 0);
-                record
-                    .decode(&mut mesh[start..])
-                    .map_err(|e| e.in_rom(at))?;
-                let cost = mesh::validate_geometry(&mesh[start..], record.quantized())
+                let start = mesh_end;
+                let end = start + record.resident;
+                let bytes = &mut mesh[start..end];
+                record.decode(bytes).map_err(|e| e.in_rom(at))?;
+                let (cost, inline) = mesh::validate_geometry(bytes, record.quantized())
                     .map_err(|e| invalid(at, e))?;
+                // Move only the rig. The next decode begins directly after
+                // this mesh, so later geometry never needs to slide down.
+                mesh_end = end - inline;
+                rig_end += inline;
+                if inline != 0 {
+                    mesh.copy_within(mesh_end..end, mesh_len - rig_end);
+                }
                 material_upload = material_upload
                     .checked_add(cost - record.geometry_bytes())
                     .ok_or(invalid(at, "graphics overflow"))?;
                 let entry = mesh::Entry {
-                    end: mesh.len() as u32,
-                    skin_end: 0,
+                    end: mesh_end as u32,
+                    skin_end: rig_end as u32,
                     skin_version: mesh[start],
                     stored: stored as u32,
                     paint: 0,
@@ -1357,8 +1443,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     rest.push(entry);
                 }
             }
+            debug_assert_eq!(mesh_end + rig_end, mesh_len);
             let table = models.as_ref().map_or(&[][..], |m| m.bytes.as_slice());
-            let mut rig_end = 0;
             for (start, group) in groups(count, model_directory(table)) {
                 if let Some(rig) = group.and_then(|m| m.rig) {
                     rig.check_geometry(|i| {
@@ -1371,13 +1457,6 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     let part = raw_part(&mesh, &[], first, &rest, index)
                         .link_rig(group, i)
                         .map_err(|e| invalid(model_at, e))?;
-                    rig_end += part.inline_bytes as u32;
-                    let entry = if index == 0 {
-                        &mut first
-                    } else {
-                        &mut rest[index - 1]
-                    };
-                    entry.skin_end = rig_end;
                     if group.is_some_and(|m| m.rig.is_some()) {
                         part.validate_weights().map_err(|e| invalid(mesh_at, e))?;
                     }

@@ -294,6 +294,31 @@ return {init=function() end, update=function() end, draw=draw}
             "local get = ax.nodes\nlocal rig = get(\"rival\")",
         ),
     );
+    // The hero has inline clips. The rest-only rival uses the model directory.
+    // Both owners must still resolve after the geometry is released.
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(fs::File::open(&cart).unwrap(), None).unwrap();
+    let (_, mut art) = slot.take_media().unwrap();
+    let before = art.upload_bytes();
+    let mut expected = [[0.; 16]; 5];
+    art.playback_skins()
+        .next()
+        .unwrap()
+        .unwrap()
+        .sample_clip(0, Some(0.75), &mut expected)
+        .unwrap();
+    art.finish_upload();
+    assert!(art.upload_bytes() < before);
+    let mut playback = art.playback_skins();
+    let mut actual = [[0.; 16]; 5];
+    let hero = playback.next().unwrap().unwrap();
+    assert_eq!(hero.clip_count(), 2);
+    hero.sample_clip(0, Some(0.75), &mut actual).unwrap();
+    assert_eq!(expected, actual);
+    assert_eq!(playback.next().unwrap().unwrap().clip_count(), 0);
+    assert!(playback.next().is_none());
+
     let a = &direct["limits"]["load"];
     let b = &both["limits"]["load"];
     assert_eq!(a["model_nodes"], 10);
