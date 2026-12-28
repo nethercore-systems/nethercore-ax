@@ -108,13 +108,19 @@ impl Body {
         })
     }
 
-    pub fn ray(self, ray: &BoxRay, limit: f32) -> Result<Option<(f32, [f32; 3])>> {
+    pub fn ray(self, ray: &BoxRay, limit: f32, normal: bool) -> Result<Option<(f32, [f32; 3])>> {
         use parry2d::query::RayCast as _;
         use parry3d::query::RayCast as _;
         match (self, ray) {
+            (Self::Rect(p, b), BoxRay::D2(r)) if !normal => {
+                Ok(b.cast_ray(&p, r, limit, true).map(|t| (t, [0.0; 3])))
+            }
             (Self::Rect(p, b), BoxRay::D2(r)) => Ok(b
                 .cast_ray_and_get_normal(&p, r, limit, true)
                 .map(|h| (h.time_of_impact, [h.normal.x, h.normal.y, 0.0]))),
+            (Self::Box(p, b), BoxRay::D3(r)) if !normal => {
+                Ok(b.cast_ray(&p, r, limit, true).map(|t| (t, [0.0; 3])))
+            }
             (Self::Box(p, b), BoxRay::D3(r)) => Ok(b
                 .cast_ray_and_get_normal(&p, r, limit, true)
                 .map(|h| (h.time_of_impact, h.normal.to_array()))),
@@ -124,16 +130,15 @@ impl Body {
 }
 
 pub(super) struct Scratch<'s, 'meter> {
-    manifold: parry3d::query::ContactManifold<(), ()>,
+    pub(super) manifold: parry3d::query::ContactManifold<(), ()>,
     pub budget: &'s mut Budget<'meter>,
 }
 
 impl<'s, 'meter> Scratch<'s, 'meter> {
     pub fn new(budget: &'s mut Budget<'meter>) -> Self {
-        Self {
-            manifold: parry3d::query::ContactManifold::new(),
-            budget,
-        }
+        let mut manifold = parry3d::query::ContactManifold::new();
+        manifold.points = budget.meter.queries.contacts.take();
+        Self { manifold, budget }
     }
 }
 

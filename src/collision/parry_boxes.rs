@@ -33,15 +33,27 @@ impl BoxRay {
         })
     }
 
-    pub(super) fn cast(&self, lo: [f32; 3], hi: [f32; 3], limit: f32) -> Option<(f32, [f32; 3])> {
+    pub(super) fn cast(
+        &self,
+        lo: [f32; 3],
+        hi: [f32; 3],
+        limit: f32,
+        normal: bool,
+    ) -> Option<(f32, [f32; 3])> {
         match self {
             Self::D2(ray) => {
                 let aabb = Aabb2::new(Vec2::new(lo[0], lo[1]), Vec2::new(hi[0], hi[1]));
+                if !normal {
+                    return aabb.cast_local_ray(ray, limit, true).map(|t| (t, [0.0; 3]));
+                }
                 let hit = aabb.cast_local_ray_and_get_normal(ray, limit, true)?;
                 Some((hit.time_of_impact, [hit.normal.x, hit.normal.y, 0.0]))
             }
             Self::D3(ray) => {
                 let aabb = Aabb3::new(Vec3::from_array(lo), Vec3::from_array(hi));
+                if !normal {
+                    return aabb.cast_local_ray(ray, limit, true).map(|t| (t, [0.0; 3]));
+                }
                 let hit = aabb.cast_local_ray_and_get_normal(ray, limit, true)?;
                 Some((hit.time_of_impact, hit.normal.to_array()))
             }

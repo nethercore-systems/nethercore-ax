@@ -1,5 +1,5 @@
 //! Raw access inside the protected Game call, not mlua handles
-//! that would outlive a restored arena. No guest callbacks or retained host state.
+//! that would outlive a restored arena. No callbacks or retained collision state.
 mod balls;
 mod hull;
 mod solids;
@@ -10,7 +10,7 @@ use hull::Hull;
 use mlua::ffi;
 use parry3d::math::Vector;
 use solids::Body;
-use std::ffi::CStr;
+use std::{cell::Cell, ffi::CStr};
 
 type State = *mut ffi::lua_State;
 type Result<T> = std::result::Result<T, &'static CStr>;
@@ -24,6 +24,20 @@ const ROW: usize = 192;
 const HIT: usize = 48;
 const SMALL: usize = 16;
 const ARENA: usize = 64;
+
+// Keep only empty capacity on the VM's meter, outside checkpoints. A failed
+// scan can discard any buffer. Its next reservation and work are unchanged.
+#[derive(Default)]
+pub(crate) struct Buffers {
+    points: Cell<Vec<Vector>>,
+    excluded: Cell<Vec<u32>>,
+    contacts: Cell<Vec<parry3d::query::TrackedContact<()>>>,
+}
+
+fn recycle<T>(slot: &Cell<Vec<T>>, mut used: Vec<T>) {
+    used.clear();
+    slot.set(used);
+}
 
 #[derive(Clone, Copy, Default)]
 enum Geometry {
@@ -76,7 +90,6 @@ enum Query {
     },
 }
 
-#[derive(Clone, Copy)]
 enum Target<'a> {
     Bounds([f32; 3], [f32; 3]),
     Body(Body),
@@ -90,7 +103,7 @@ impl<'a> Target<'a> {
         dim: usize,
         has_ray: bool,
         fields: usize,
-        points: &'a mut Vec<Vector>,
+        cloud: &'a mut hull::Cloud,
         budget: &mut Budget,
     ) -> Result<Self> {
         enum Kind {
@@ -127,13 +140,14 @@ impl<'a> Target<'a> {
                 // Every scan reuses one vector, including single requests.
                 budget.scratch(n * size_of::<Vector>())?;
                 budget.charge(8 * n as u32)?;
+                let points = &mut cloud.points;
                 points.clear();
                 points.reserve_exact(n);
                 for i in 1..=n {
                     points.push(Vector::from_array(vector(l, i, 3)?));
                 }
                 ffi::lua_pop(l, 1);
-                return Ok(Target::Hull(Hull::new(p, q, points)?));
+                return Ok(Target::Hull(Hull::new(p, q, cloud)?));
             }
             if let Kind::Ball = kind {
                 if fields != 5 {
@@ -178,7 +192,7 @@ impl Query {
     fn hit(
         &self,
         dim: usize,
-        target: Target,
+        target: &Target,
         id: u32,
         scratch: &mut solids::Scratch,
     ) -> Result<Option<Hit>> {
@@ -189,8 +203,8 @@ impl Query {
         match self {
             Self::Ray { ray, limit, normal } => {
                 let entry = match target {
-                    Target::Bounds(lo, hi) => ray.cast(lo, hi, *limit),
-                    Target::Body(shape) => shape.ray(ray, *limit)?,
+                    Target::Bounds(lo, hi) => ray.cast(*lo, *hi, *limit, *normal),
+                    Target::Body(shape) => shape.ray(ray, *limit, *normal)?,
                     Target::Hull(shape) => shape.ray(ray, *limit)?,
                 };
                 let Some((distance, face)) = entry else {
@@ -212,7 +226,7 @@ impl Query {
                 op, source, motion, ..
             } => {
                 let other = match target {
-                    Target::Body(body) => body,
+                    Target::Body(body) => *body,
                     Target::Hull(hull) => return hull.hit(*op, *source, *motion, hit),
                     Target::Bounds(..) => return Err(INVALID),
                 };
@@ -293,10 +307,11 @@ unsafe fn entries(
             }
             if ffi::lua_type(l, -2) == ffi::LUA_TNUMBER {
                 let k = ffi::lua_tonumber(l, -2);
-                valid_keys &= (1.0..=max as f64).contains(&k) && k.fract() == 0.0;
+                let index = k as u32;
+                valid_keys &= k == f64::from(index) && (1..=max).contains(&(index as usize));
                 if valid_keys {
-                    highest = highest.max(k as usize);
-                    visit(k as usize - 1)?;
+                    highest = highest.max(index as usize);
+                    visit(index as usize - 1)?;
                 }
             } else {
                 valid_keys = false;
@@ -520,7 +535,19 @@ struct Budget<'a> {
     workspace: usize,
 }
 
-impl Budget<'_> {
+impl<'a> Budget<'a> {
+    fn new(meter: &'a Meter) -> Self {
+        Self {
+            meter,
+            requests: 1,
+            targets: None,
+            cost: 0,
+            refused: None,
+            group_row: None,
+            workspace: 0,
+        }
+    }
+
     // Keep only the failing field. The compact single-call API has no row.
     fn field<T>(&mut self, name: &'static str, value: Result<T>) -> Result<T> {
         value.inspect_err(|_| {
@@ -624,7 +651,7 @@ impl<const K: usize> Scan<K> {
         }
     }
 
-    fn test(&mut self, id: u32, target: Target, scratch: &mut solids::Scratch) -> Result<()> {
+    fn test(&mut self, id: u32, target: &Target, scratch: &mut solids::Scratch) -> Result<()> {
         let Some(hit) = self.req.query.hit(self.req.dim, target, id, scratch)? else {
             return Ok(());
         };
@@ -634,7 +661,7 @@ impl<const K: usize> Scan<K> {
             Query::Ray { .. } => 1,
             Query::Volume { .. } => self.req.volume_work(),
         };
-        // Non-nearest scans keep every hit for sorting, even with a short output limit.
+        // Every hit pays the same ranking charge, even with a short output limit.
         scratch
             .budget
             .charge(hit_work + if K > 1 { 32 } else { 0 })?;
@@ -654,10 +681,15 @@ impl<const K: usize> Scan<K> {
     }
 
     unsafe fn push(&mut self, l: State) {
+        let result = self.count.min(self.req.cap);
         if K > 1 {
-            self.hits[..self.count].sort_unstable_by(|a, b| self.req.order(a, b));
+            let order = |a: &Hit, b: &Hit| self.req.order(a, b);
+            if result < self.count {
+                self.hits[..self.count].select_nth_unstable_by(result, order);
+            }
+            self.hits[..result].sort_unstable_by(order);
         }
-        let result = &self.hits[..self.count.min(self.req.cap)];
+        let result = &self.hits[..result];
         unsafe {
             ffi::lua_createtable(l, result.len() as _, 0);
             for (i, h) in result.iter().enumerate() {
@@ -713,7 +745,8 @@ unsafe fn scan<const N: usize, const K: usize>(
     budget: &mut Budget,
 ) -> Result<()> {
     let mut ids = [0; N];
-    let mut points = Vec::new();
+    let buffers = &budget.meter.queries;
+    let mut cloud = hull::Cloud::new(buffers.points.take());
     let mut scratch = solids::Scratch::new(budget);
     let dim = rows[0].req.dim;
     let has_ray = rows
@@ -751,15 +784,15 @@ unsafe fn scan<const N: usize, const K: usize>(
             scratch
                 .budget
                 .charge(decode + rows.len().div_ceil(2) as u32)?;
-            let target = Target::read(l, dim, has_ray, fields, &mut points, scratch.budget)?;
+            let mut target = Target::read(l, dim, has_ray, fields, &mut cloud, scratch.budget)?;
             // Convert min/max once for all sweeps, even if every sweep masks
             // this box. Reconstructing the endpoints would change ray hits.
-            let solid = match target {
-                Target::Bounds(lo, hi) if volumes => Target::Body(Body::bounds(dim, lo, hi)?),
-                _ => target,
+            let converted = match target {
+                Target::Bounds(lo, hi) if volumes => Some(Target::Body(Body::bounds(dim, lo, hi)?)),
+                _ => None,
             };
             let mut hull_bounds = None;
-            let bounds = match solid {
+            let bounds = match converted.as_ref().unwrap_or(&target) {
                 Target::Body(body) if sweeps => body.box_bounds(None),
                 _ => None,
             };
@@ -772,38 +805,44 @@ unsafe fn scan<const N: usize, const K: usize>(
                 if category & row.req.mask != 0 && !excluded[row.excluded.clone()].contains(&id) {
                     // Only a selected pair needs support. A sweep may use a
                     // ball on the same list as a ray that excludes it.
-                    if let Target::Hull(hull) = target
+                    if let Target::Hull(hull) = &target
                         && !hull.candidate(&row.req.query, &mut hull_bounds, scratch.budget)?
                     {
                         continue;
                     }
-                    let (shape, cast) = match (row.req.query, target) {
+                    let cast = match (row.req.query, &target) {
                         (Query::Ray { .. }, Target::Body(Body::Ball(_))) => {
                             return Err(UNSUPPORTED);
                         }
-                        (Query::Ray { .. }, _) => (target, ray_cost),
+                        (Query::Ray { .. }, _) => ray_cost,
                         (Query::Volume { path, .. }, _) => {
                             if let (Some(path), Some(bounds)) = (path, bounds)
                                 && !path.intersects(bounds)
                             {
                                 continue;
                             }
-                            (solid, row.req.volume_work())
+                            row.req.volume_work()
                         }
                     };
                     if cast != 0 {
                         scratch.budget.charge(cast)?;
                     }
-                    if let Target::Hull(hull) = shape {
+                    if let Target::Hull(hull) = &mut target {
                         let sweep = matches!(row.req.query, Query::Volume { op: Op::Sweep, .. });
-                        scratch.budget.charge(hull.work(sweep))?;
+                        hull.prepare(sweep, scratch.budget)?;
                     }
+                    let shape = match row.req.query {
+                        Query::Volume { .. } => converted.as_ref().unwrap_or(&target),
+                        Query::Ray { .. } => &target,
+                    };
                     row.test(id, shape, &mut scratch)?;
                 }
             }
             ffi::lua_pop(l, 1);
         }
     }
+    recycle(&buffers.points, cloud.points);
+    recycle(&buffers.contacts, scratch.manifold.points);
     Ok(())
 }
 
@@ -887,7 +926,10 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
         budget.reserve(n, workspace, sweeps, total)?;
         // A driver usually excludes only itself. Pack all the lists into one
         // reservation, then release it before allocating any guest tables.
-        let mut ids = vec![0; total];
+        let slot = &budget.meter.queries.excluded;
+        let mut ids = slot.take();
+        ids.reserve_exact(total);
+        ids.resize(total, 0);
         for (i, row) in rows.iter().enumerate() {
             if !row.excluded.is_empty() {
                 ffi::lua_rawgeti(l, 2, (i + 1) as _);
@@ -901,7 +943,7 @@ unsafe fn group<const M: usize>(l: State, budget: &mut Budget, count: usize) -> 
             }
         }
         scan::<ARENA, 1>(l, n, rows, &ids, budget)?;
-        drop(ids);
+        recycle(slot, ids);
         ffi::lua_createtable(l, count as _, 0);
         for (i, row) in rows.iter_mut().enumerate() {
             row.push(l);
@@ -936,15 +978,7 @@ pub(crate) unsafe extern "C-unwind" fn query(l: State) -> i32 {
     unsafe {
         let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
         let before = meter.remaining();
-        let mut budget = Budget {
-            meter,
-            requests: 1,
-            targets: None,
-            cost: 0,
-            refused: None,
-            group_row: None,
-            workspace: 0,
-        };
+        let mut budget = Budget::new(meter);
         let result = cast(l, &mut budget);
         if ffi::lua_toboolean(l, 1) != 0 {
             crate::game::Diagnostics::query(
@@ -971,5 +1005,34 @@ pub(crate) unsafe extern "C-unwind" fn query(l: State) -> i32 {
             ffi::lua_pushnil(l);
         }
         2
+    }
+}
+
+#[test]
+fn optional_box_normals_preserve_distance_bits() {
+    let bits = |entry: Option<(f32, [f32; 3])>| entry.map(|(t, _)| t.to_bits());
+    for (dim, body) in [
+        (2, Body::rect([0.0; 3], [1.0; 3], 0.75)),
+        (
+            3,
+            Body::cuboid([0.0; 3], [1.0; 3], [0.25, 0.5, 0.0, 1.0]).unwrap(),
+        ),
+    ] {
+        for side in [-1.0, 1.0] {
+            for (origin, direction) in [
+                ([2.0 * side, 1.0, 0.0], [-side, 0.0, 0.0]),
+                ([2.0 * side, 2.0, 0.0], [-side, -1.0, 0.0]),
+                ([0.0; 3], [side, -1.0, 0.0]),
+                ([1.5 * side, -5e5, 0.0], [-1e-6 * side, 1.0, 0.0]),
+            ] {
+                let ray = BoxRay::new(dim, origin, direction).unwrap();
+                for limit in [0.0, 1.0_f32.next_down(), 1.0, 1.0_f32.next_up(), 1e6] {
+                    let bounds = |normal| ray.cast([-1.0; 3], [1.0; 3], limit, normal);
+                    assert_eq!(bits(bounds(false)), bits(bounds(true)));
+                    let posed = |normal| body.ray(&ray, limit, normal).unwrap();
+                    assert_eq!(bits(posed(false)), bits(posed(true)));
+                }
+            }
+        }
     }
 }

@@ -41,6 +41,7 @@ pub(crate) const FIXTURE_WATCHDOG: Duration = Duration::from_secs(5);
 pub(crate) struct Meter {
     remaining: Cell<u32>,
     query_bytes: Cell<usize>,
+    pub(crate) queries: crate::collision::game::Buffers,
     deadline: Cell<Option<Instant>>,
     stopped: Cell<Option<Stop>>,
     poll_countdown: Cell<u8>,

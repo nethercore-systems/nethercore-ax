@@ -232,7 +232,7 @@ In the [deck example](https://github.com/nethercore-systems/nethercore-ax/issues
 
 ## Development admission
 
-Each update has 25,000 work units shared with Luau and 1 MiB for temporary native query data. The native call pays 128 units before reading compact arguments. Every scan releases its temporary storage when it returns, including on failure. Returned tables use the 8 MiB Game heap. Retaining hits can fill that heap. Copy just the fields the game needs across updates.
+Each update has 25,000 work units shared with Luau and 1 MiB for temporary native query data. The native call pays 128 units before reading compact arguments. Every scan releases its reservation on return, including on failure. The VM can reuse empty buffers for points, excluded IDs and contacts. Checkpoints contain no query buffers. Returned tables use the 8 MiB Game heap. Retaining hits can fill that heap. Copy just the fields the game needs across updates.
 
 A single ray or box request can have up to 64 targets, 64 exclusions and a hit limit up to 64. A ball source allows 16 of each. Groups accept 1–16 nearest rays and box sweeps with up to 64 shared targets. Every request validates every target, including excluded and masked records.
 
@@ -267,7 +267,7 @@ A `work_budget` report names the request and target counts when known. “Needs 
 
 Each hull costs 8 work units per point at decode, including points on excluded targets. Each scan reuses one point buffer and stops checking the list when another point would exceed the remaining decode work. The first ray, overlap or box sweep that selects a hull pays 1 unit per point to compute its world bounds. All such requests in the scan share that result. Disjoint pairs skip the detailed operation and its per-point charge.
 
-Each ray or overlap reaching the detailed test adds 2 work units per point. A sweep reaching the detailed test adds 4 for the initial intersection and possible cast. No persistent shape or triangulation is built. Time and iteration count do not determine admission.
+Each ray or overlap reaching the detailed test adds 2 work units per point. A sweep reaching the detailed test adds 4 for the initial intersection and possible cast. Count all submitted points, including duplicates. AX validates the volume before filtering and sorts the vertices for the first detailed test. It removes exact duplicates in that temporary copy. For larger hulls it can skip a block of sorted points when the block’s best possible projection cannot win. Ties still select the first sorted point. No persistent shape or triangulation is built. Time and iteration count do not determine admission.
 
 **Example with 16 rays.** Against 32 unrotated eight-point hulls, building all the bounds costs 256 units. If every ray misses the bounds, AX skips 512 detailed tests worth 18 units each. If every ray intersects the bounds, all 512 tests run and the same 256 units still apply.
 
