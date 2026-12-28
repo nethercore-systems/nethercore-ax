@@ -834,7 +834,7 @@ pub(super) fn execute<'a>(
             };
             room::publish(&host.invite)?;
             (
-                host.share(listener, game, &room::Stop::default(), &[], None, |_| {})?,
+                host.share(listener, game, &room::Stop::default(), &[], None, None)?,
                 installation,
             )
         } else {

@@ -539,9 +539,16 @@ impl<'a> Launcher<'a> {
             let values = progress
                 .as_mut()
                 .map(|p| p.launch_room(&copy.digest, &copy.owners, 0));
-            let wire = serving.share(listener, copy, stop, &names, values, |n| {
-                post(Notice::Joined(n));
-            })?;
+            let wire = serving.share(
+                listener,
+                copy,
+                stop,
+                &names,
+                values,
+                Some(&|n| {
+                    post(Notice::Joined(n));
+                }),
+            )?;
             Ok(Joined { wire, progress })
         })?);
         l.host = Some(host);
@@ -664,7 +671,15 @@ impl<'a> Launcher<'a> {
                     return Some(false);
                 }
                 Notice::Done(Err(e)) => {
-                    self.end_offer(message(&e));
+                    self.end_offer(
+                        if matches!(self.lobby.page, Page::Connecting)
+                            && e.reason == "incompatible_setup"
+                        {
+                            "Open the host's Console release. Paste the invite again."
+                        } else {
+                            message(&e)
+                        },
+                    );
                     return Some(false);
                 }
                 Notice::Done(Ok(joined)) => {
@@ -772,6 +787,29 @@ fn room_arrivals_share_one_redraw_and_worker_exit_wakes_the_launcher() {
     assert!(!menu.poll() && menu.take_redraw());
     assert!(!menu.waiting && menu.lobby.task.is_none());
     assert!(menu.message.contains("declined"));
+}
+
+#[test]
+fn refused_guest_can_paste_the_invite_again() {
+    let budgets = crate::Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    let (event, wake) = mpsc::channel();
+    menu.set_room_wake(move || {
+        let _ = event.send(());
+    });
+    menu.lobby.page = Page::Connecting;
+    menu.waiting = true;
+    menu.lobby.task = Some(
+        Task::start(menu.lobby.wake.clone(), |_, _, _| {
+            Err(Failure::input("incompatible_setup", "peer"))
+        })
+        .unwrap(),
+    );
+    wake.recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(!menu.poll() && !menu.waiting);
+    assert!(menu.shows("host's Console release. Paste the invite again."));
+    assert!(menu.button("lan_paste").is_some());
 }
 
 #[test]

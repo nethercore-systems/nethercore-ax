@@ -451,7 +451,7 @@ impl Host {
         stop: &Stop,
         names: &[String],
         local_saves: Option<Saves>,
-        mut joined: impl FnMut(usize),
+        interactive: Option<&dyn Fn(usize)>,
     ) -> Result<Wire> {
         let remotes = usize::from(*game.owners.iter().max().unwrap());
         let mut guests: Vec<tls::Guest> = Vec::with_capacity(remotes);
@@ -471,18 +471,29 @@ impl Host {
             let next = (1..=remotes as u8).find(|&id| {
                 (seat[0] == 0 || seat[0] == id) && !guests.iter().any(|(n, _, _)| *n == id)
             });
-            if !build.accepts(other) || next.is_none() {
+            let Some(id) = next else {
                 send(&mut stream, &[0])?;
+                return Err(incompatible());
+            };
+            if !build.accepts(other) {
+                let refusal = send(&mut stream, &[0]);
+                if interactive.is_some() {
+                    // This guest never held a seat. Even if it left before
+                    // reading the refusal, keep the original room deadline.
+                    continue;
+                }
+                refusal?;
                 return Err(incompatible());
             }
             if other != build.local {
                 consoles[1] = other;
             }
-            let id = next.unwrap();
             send(&mut stream, &[id])?;
             stream.sock.wait();
             guests.push((id, addr, stream));
-            joined(guests.len());
+            if let Some(joined) = interactive {
+                joined(guests.len());
+            }
         }
         drop(listener);
         guests.sort_by_key(|(id, _, _)| *id);
@@ -767,6 +778,141 @@ fn slow_reader_can_finish_a_full_size_transfer() {
     });
 }
 
+#[cfg(test)]
+fn three_seat_offer() -> Game {
+    use std::fs;
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("ax.toml"),
+        "contract=1\nentry='main.luau'\nactions=[['move','button']]\n[modes]\nrace=[[3]]",
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.luau"),
+        "return {init=function() end,update=function() end,draw=function() end}",
+    )
+    .unwrap();
+    let file = root.join("race.axrom");
+    ax_core::cartridge::export::build(root)
+        .unwrap()
+        .publish(&file)
+        .unwrap();
+    let context = input::session_bytes(
+        br#"{"version":1,"mode":"race","player_count":3,
+        "slots":[1,2,3],"teams":[null,null,null],"seed":2,"params":{},
+        "starting_saves":[null,null,null]}"#,
+    )
+    .unwrap();
+    let budget = crate::Budgets::new(32 << 20);
+    let (game, _installation) = Game::read(
+        &budget,
+        &Packages::default(),
+        File::open(file).unwrap(),
+        &context,
+        &[0, 1, 2],
+        None,
+    )
+    .unwrap();
+    game
+}
+
+#[test]
+fn interactive_room_keeps_the_first_guest_across_a_build_refusal() {
+    use std::{sync::mpsc, thread};
+
+    let game = three_seat_offer();
+    let (host, listener) =
+        Host::single_port(Ipv4Addr::LOCALHOST.into(), (Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let invite = Invite::parse(&host.invite.code()).unwrap();
+    let stop = Stop::default();
+    let (tx, arrivals) = mpsc::channel();
+    let join = |name: &str| {
+        invite.receive(
+            &Packages::default(),
+            0,
+            &stop,
+            |_, _| {
+                Ok(Some(Approval {
+                    local: None,
+                    names: vec![name.into()],
+                }))
+            },
+            |p, bytes| {
+                let local = crate::Budgets::new(32 << 20);
+                p.admit(&local, &bytes)?;
+                Ok((p.owner, None))
+            },
+        )
+    };
+    thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            host.share(
+                listener,
+                game,
+                &stop,
+                &[],
+                None,
+                Some(&|n| {
+                    tx.send(n).unwrap();
+                }),
+            )
+        });
+        let first = scope.spawn(|| join("First"));
+        assert_eq!(arrivals.recv_timeout(WAIT).unwrap(), 1);
+        for disconnect in [true, false] {
+            let mut outdated = invite.join(&stop).unwrap();
+            // Unknown executable hash, automatic assignment. One guest
+            // closes without waiting for the refusal.
+            send(&mut outdated, &[0; 33]).unwrap();
+            if !disconnect {
+                assert!(!agree(&mut outdated).unwrap());
+            }
+        }
+        let retry = join("Retry");
+        let wire = server.join().unwrap().unwrap();
+        assert_eq!(first.join().unwrap().unwrap().1, 1);
+        assert_eq!(retry.unwrap().1, 2);
+        assert_eq!(wire.roster, ["", "First", "Retry"]);
+        assert_eq!(arrivals.try_iter().collect::<Vec<_>>(), [2]);
+    });
+}
+
+#[test]
+fn only_interactive_build_refusal_waits_for_retry_or_stop() {
+    let game = three_seat_offer();
+    let build = Build::current().unwrap();
+    for (interactive, hash, seat, reason) in [
+        (false, [0; 32], 1, "incompatible_setup"),
+        (true, build.local, 3, "incompatible_setup"),
+        (true, [0; 32], 3, "incompatible_setup"),
+        (true, [0; 32], 0, "peer_timeout"),
+    ] {
+        let (host, listener) = Host::open(Ipv4Addr::LOCALHOST).unwrap();
+        let stop = Stop::default();
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let joined: &dyn Fn(usize) = &|_| panic!("assigned a refused seat");
+                host.share(
+                    listener,
+                    game.clone(),
+                    &stop,
+                    &[],
+                    None,
+                    interactive.then_some(joined),
+                )
+            });
+            let mut guest = host.invite.join(&stop).unwrap();
+            send(&mut guest, &hash).unwrap();
+            send(&mut guest, &[seat]).unwrap();
+            assert!(!agree(&mut guest).unwrap());
+            stop.cancel();
+            assert_eq!(server.join().unwrap().err().unwrap().reason, reason);
+        });
+    }
+}
+
 #[test]
 fn changed_offer_stops_before_pairing_and_allows_retry() {
     use std::{path::Path, thread};
@@ -810,8 +956,8 @@ fn changed_offer_stops_before_pairing_and_allows_retry() {
                 vec![0x5A; SLOT_BYTES]
             });
             let local = Some(vec![rook.clone(), None]);
-            let serve = scope
-                .spawn(|| host.share(bound, candidate, &stop, &["Rook".into()], local, |_| {}));
+            let serve =
+                scope.spawn(|| host.share(bound, candidate, &stop, &["Rook".into()], local, None));
             let local = crate::Budgets::new(32 << 20);
             let storage = Packages::default();
             let received = invite.receive(
