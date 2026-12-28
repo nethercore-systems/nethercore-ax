@@ -66,6 +66,7 @@ pub(super) struct Lobby {
     last: Option<Game>,
     offering: Option<Game>,
     task: Option<Task>,
+    wake: Option<Wake>,
     cached: bool,
     save: bool,
     names: [String; ax_core::input::MAX_SLOTS],
@@ -93,6 +94,24 @@ enum Reply {
     Ready { save: bool },
 }
 
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+// Notify after the last sender drops, even if the worker unwinds. Otherwise
+// an idle launcher could sleep through the disconnect.
+struct WakeOnExit(Option<Wake>);
+impl WakeOnExit {
+    fn notify(&self) {
+        if let Some(wake) = &self.0 {
+            wake();
+        }
+    }
+}
+impl Drop for WakeOnExit {
+    fn drop(&mut self) {
+        self.notify();
+    }
+}
+
 struct Task {
     stop: Stop,
     inbox: Receiver<Notice>,
@@ -105,7 +124,8 @@ impl Drop for Task {
 }
 impl Task {
     fn start(
-        work: impl FnOnce(&Stop, &Sender<Notice>, Receiver<Reply>) -> crate::Result<Joined>
+        wake: Option<Wake>,
+        work: impl FnOnce(&Stop, &dyn Fn(Notice) -> bool, Receiver<Reply>) -> crate::Result<Joined>
         + Send
         + 'static,
     ) -> Result<Self> {
@@ -115,8 +135,17 @@ impl Task {
         let (reply, rx) = mpsc::channel();
         std::thread::Builder::new()
             .spawn(move || {
-                let result = work(&signal, &tx, rx);
-                let _ = tx.send(Notice::Done(result.map(Box::new)));
+                let exit = WakeOnExit(wake);
+                let sender = tx;
+                let post = |notice| {
+                    if sender.send(notice).is_err() {
+                        return false;
+                    }
+                    exit.notify();
+                    true
+                };
+                let result = work(&signal, &post, rx);
+                let _ = sender.send(Notice::Done(result.map(Box::new)));
             })
             .map_err(|_| "Cannot start the playtest.")?;
         Ok(Self { stop, inbox, reply })
@@ -353,6 +382,14 @@ impl Lobby {
 }
 
 impl<'a> Launcher<'a> {
+    pub(crate) fn set_room_wake(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.lobby.wake = Some(Arc::new(wake));
+    }
+
+    pub(crate) fn waiting_on_pipe(&self) -> bool {
+        self.waiting && self.lobby.task.is_none()
+    }
+
     pub(super) fn played(&mut self, confirmed: bool, progress: Option<Progress>) {
         if let Some(game) = self.lobby.offering.take()
             && confirmed
@@ -498,12 +535,12 @@ impl<'a> Launcher<'a> {
         let serving = host.clone();
         let names = l.names.clone();
         let mut progress = self.progress.as_ref().map(Progress::for_room);
-        l.task = Some(Task::start(move |stop, tx, _| {
+        l.task = Some(Task::start(l.wake.clone(), move |stop, post, _| {
             let values = progress
                 .as_mut()
                 .map(|p| p.launch_room(&copy.digest, &copy.owners, 0));
             let wire = serving.share(listener, copy, stop, &names, values, |n| {
-                let _ = tx.send(Notice::Joined(n));
+                post(Notice::Joined(n));
             })?;
             Ok(Joined { wire, progress })
         })?);
@@ -520,7 +557,8 @@ impl<'a> Launcher<'a> {
         let storage = self.lobby.storage.clone();
         let library = self.library.clone();
         let mut progress = self.progress.as_ref().map(Progress::for_room);
-        self.lobby.task = Some(Task::start(move |stop, tx, rx| {
+        let wake = self.lobby.wake.clone();
+        self.lobby.task = Some(Task::start(wake, move |stop, post, rx| {
             let (wire, ()) = invite.receive(
                 &storage,
                 0,
@@ -531,10 +569,7 @@ impl<'a> Launcher<'a> {
                         .and_then(|lib| lib.find(p.digest))
                         .and_then(|game| file(&game.path, "axrom").ok())
                         .and_then(|f| p.local(&storage, f));
-                    if tx
-                        .send(Notice::Review(Box::new(p.clone()), local.is_some()))
-                        .is_err()
-                    {
+                    if !post(Notice::Review(Box::new(p.clone()), local.is_some())) {
                         return Ok(None);
                     }
                     loop {
@@ -542,7 +577,9 @@ impl<'a> Launcher<'a> {
                             Ok(Reply::Join(names)) => {
                                 return Ok(Some(room::Approval { local, names }));
                             }
-                            Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+                            Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                return Ok(None);
+                            }
                             Err(mpsc::RecvTimeoutError::Timeout) => check()?,
                         }
                     }
@@ -553,13 +590,11 @@ impl<'a> Launcher<'a> {
                     let label = p.title.clone();
                     let owners = p.owners.clone();
                     let owner = p.owner;
-                    if tx
-                        .send(Notice::Admit(Box::new(p), Arc::clone(&rom)))
-                        .is_ok()
+                    if post(Notice::Admit(Box::new(p), Arc::clone(&rom)))
                         && let Ok(Reply::Ready { save }) = rx.recv()
                     {
                         if save && let Some(lib) = &library {
-                            let _ = tx.send(Notice::Saved(lib.save(digest, label, &rom)));
+                            post(Notice::Saved(lib.save(digest, label, &rom)));
                         }
                         let values = progress
                             .as_mut()
@@ -591,56 +626,64 @@ impl<'a> Launcher<'a> {
     }
 
     pub(super) fn poll_lobby(&mut self) -> Option<bool> {
-        let task = self.lobby.task.as_mut()?;
-        let update = match task.inbox.try_recv() {
-            Err(TryRecvError::Empty) => return Some(false),
-            Err(TryRecvError::Disconnected) => {
-                self.end_offer(RETRY);
-                return Some(false);
-            }
-            Ok(update) => update,
-        };
-        self.lobby.redraw = true;
-        match update {
-            Notice::Joined(count) => self.lobby.page = Page::Sharing(count),
-            Notice::Review(preview, cached) => {
-                self.lobby.cached = cached;
-                self.lobby.page = Page::Review(preview);
-            }
-            Notice::Saved(Some(game)) => self.remember(game),
-            Notice::Saved(None) => self.library_warning = Some(super::library::NOT_SAVED),
-            Notice::Admit(preview, rom) => {
-                match preview
-                    .admit(self.budgets, &rom)
-                    .and_then(|installation| {
-                        direct::prepare(
-                            installation,
-                            None,
-                            None,
-                            preview.digest,
-                            Some((&preview.owners, preview.owner)),
-                        )
-                    })
-                    .and_then(|round| self.stage_round(round, None))
-                {
-                    Ok(pending) => {
-                        self.pending = Some(pending);
-                        let _ = self.lobby.task.as_ref()?.reply.send(Reply::Ready {
-                            save: self.lobby.save,
-                        });
+        let mut next = self.lobby.task.as_ref()?.inbox.try_recv();
+        self.lobby.redraw |= !matches!(next, Err(TryRecvError::Empty));
+        while let Ok(notice) = next {
+            match notice {
+                Notice::Joined(count) => self.lobby.page = Page::Sharing(count),
+                Notice::Review(preview, cached) => {
+                    self.lobby.cached = cached;
+                    self.lobby.page = Page::Review(preview);
+                }
+                Notice::Saved(Some(game)) => self.remember(game),
+                Notice::Saved(None) => self.library_warning = Some(super::library::NOT_SAVED),
+                Notice::Admit(preview, rom) => {
+                    match preview
+                        .admit(self.budgets, &rom)
+                        .and_then(|installation| {
+                            direct::prepare(
+                                installation,
+                                None,
+                                None,
+                                preview.digest,
+                                Some((&preview.owners, preview.owner)),
+                            )
+                        })
+                        .and_then(|round| self.stage_round(round, None))
+                    {
+                        Ok(pending) => {
+                            self.pending = Some(pending);
+                            let _ = self.lobby.task.as_ref()?.reply.send(Reply::Ready {
+                                save: self.lobby.save,
+                            });
+                        }
+                        Err(e) => self.end_offer(message(&e)),
                     }
-                    Err(e) => self.end_offer(message(&e)),
+                    // The worker was blocked on Ready. Any notices it can now
+                    // produce belong to the next wake, after admission.
+                    return Some(false);
+                }
+                Notice::Done(Err(e)) => {
+                    self.end_offer(message(&e));
+                    return Some(false);
+                }
+                Notice::Done(Ok(joined)) => {
+                    self.waiting = false;
+                    self.lobby.task = None;
+                    self.lobby.page = Page::Closed;
+                    let Some(pending) = &mut self.pending else {
+                        self.end_offer(RETRY);
+                        return Some(false);
+                    };
+                    pending.progress = joined.progress;
+                    self.connection = Some(joined.wire);
+                    return Some(true);
                 }
             }
-            Notice::Done(Err(e)) => self.end_offer(message(&e)),
-            Notice::Done(Ok(joined)) => {
-                self.waiting = false;
-                self.lobby.task = None;
-                self.lobby.page = Page::Closed;
-                self.pending.as_mut()?.progress = joined.progress;
-                self.connection = Some(joined.wire);
-                return Some(true);
-            }
+            next = self.lobby.task.as_ref()?.inbox.try_recv();
+        }
+        if matches!(next, Err(TryRecvError::Disconnected)) {
+            self.end_offer(RETRY);
         }
         Some(false)
     }
@@ -695,6 +738,43 @@ fn internet_offer_needs_a_reachable_address() {
 }
 
 #[test]
+fn room_arrivals_share_one_redraw_and_worker_exit_wakes_the_launcher() {
+    use std::time::Duration;
+
+    let budgets = crate::Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    let (event, wakes) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let guests = ax_core::input::MAX_SLOTS - 1;
+    menu.set_room_wake(move || {
+        let _ = event.send(());
+    });
+    menu.lobby.task = Some(
+        Task::start(menu.lobby.wake.clone(), move |_, post, _| {
+            for n in 1..=guests {
+                post(Notice::Joined(n));
+            }
+            let _ = wait.recv();
+            Err(Failure::input("invite_declined", "peer"))
+        })
+        .unwrap(),
+    );
+    menu.waiting = true;
+    for _ in 0..guests {
+        wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    assert!(!menu.poll() && menu.take_redraw());
+    assert!(matches!(menu.lobby.page, Page::Sharing(n) if n == guests));
+    assert!(!menu.poll() && !menu.take_redraw());
+
+    release.send(()).unwrap();
+    wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!menu.poll() && menu.take_redraw());
+    assert!(!menu.waiting && menu.lobby.task.is_none());
+    assert!(menu.message.contains("declined"));
+}
+
+#[test]
 fn cancelled_worker_holds_the_candidate_until_it_exits() {
     use crate::MAX_PACKAGED_BYTES as MAX;
     use std::{sync::Arc, time::Duration};
@@ -706,7 +786,7 @@ fn cancelled_worker_holds_the_candidate_until_it_exits() {
     let worker = candidate.clone();
     let (release, wait) = mpsc::channel();
     let (done, drained) = mpsc::channel();
-    let task = Task::start(move |_, _, _| {
+    let task = Task::start(None, move |_, _, _| {
         let _ = wait.recv();
         drop(worker);
         let _ = done.send(());
@@ -801,10 +881,18 @@ fn invite_again_after_decline_and_file_replacement() {
             );
         }
     }
-    fn poll(host: &mut Launcher<'_>, guest: &mut Launcher<'_>, review: bool) -> bool {
-        let start = Instant::now();
+    fn poll(
+        host: &mut Launcher<'_>,
+        guest: &mut Launcher<'_>,
+        wakes: &Receiver<()>,
+        review: bool,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(15);
         let mut checked = false;
-        while start.elapsed() < Duration::from_secs(15) {
+        while wakes
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_ok()
+        {
             host.poll();
             guest.poll();
             if guest.waiting && guest.pending.is_some() && !checked {
@@ -817,7 +905,6 @@ fn invite_again_after_decline_and_file_replacement() {
             {
                 return checked;
             }
-            std::thread::sleep(Duration::from_millis(5));
         }
         panic!(
             "waiting for playtest. Host {} guest {}",
@@ -846,6 +933,12 @@ fn invite_again_after_decline_and_file_replacement() {
         ("pulse", true, true),
         ("pulse", false, true),
     ] {
+        let (event, wakes) = mpsc::channel();
+        let wake = move || {
+            let _ = event.send(());
+        };
+        host.set_room_wake(wake.clone());
+        guest.set_room_wake(wake);
         let root = Path::new("examples").join(name);
         let build = build(&root).unwrap();
         std::fs::write(&path, build.bytes()).unwrap();
@@ -933,7 +1026,10 @@ fn invite_again_after_decline_and_file_replacement() {
         }
         assert!(guest.shows("Connect on this PC"));
         click(&mut guest, 32., 94.);
-        assert!(!poll(&mut host, &mut guest, true));
+        assert!(
+            host.waiting && guest.waiting && !host.waiting_on_pipe() && !guest.waiting_on_pipe()
+        );
+        assert!(!poll(&mut host, &mut guest, &wakes, true));
         let Page::Review(p) = &guest.lobby.page else {
             unreachable!()
         };
@@ -992,7 +1088,7 @@ fn invite_again_after_decline_and_file_replacement() {
         } else {
             click(&mut guest, 32., if yes { 208. } else { 186. });
         }
-        assert_eq!(poll(&mut host, &mut guest, false), yes);
+        assert_eq!(poll(&mut host, &mut guest, &wakes, false), yes);
         if yes {
             let changed = |m: &Launcher<'_>| m.pending.as_ref().unwrap().profile.changed(0);
             assert!(!changed(&host));

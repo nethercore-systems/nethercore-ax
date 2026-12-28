@@ -408,7 +408,7 @@ impl ApplicationHandler for Desktop<'_> {
             events.set_control_flow(winit::event_loop::ControlFlow::Wait);
         } else if !events.exiting() {
             let ready = self.menu.poll();
-            if self.menu.take_redraw()
+            if (self.menu.take_redraw() || !self.menu.waiting)
                 && let Some(idle) = &self.idle
             {
                 idle.window.request_redraw();
@@ -418,15 +418,13 @@ impl ApplicationHandler for Desktop<'_> {
                 events.exit();
             } else if self.menu.close {
                 events.exit();
-            } else if !self.menu.waiting {
-                events.set_control_flow(winit::event_loop::ControlFlow::Wait);
-                if let Some(idle) = &self.idle {
-                    idle.window.request_redraw();
-                }
-            } else {
+            } else if self.menu.waiting_on_pipe() {
+                // Local child invitations have no worker to wake the loop.
                 events.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
                     std::time::Instant::now() + std::time::Duration::from_millis(20),
                 ));
+            } else {
+                events.set_control_flow(winit::event_loop::ControlFlow::Wait);
             }
         }
     }
@@ -516,9 +514,11 @@ fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
     #[cfg(windows)]
     {
         let proxy = events.create_proxy();
-        desktop.menu.check_library(move || {
+        let wake = move || {
             let _ = proxy.send_event(());
-        });
+        };
+        desktop.menu.set_room_wake(wake.clone());
+        desktop.menu.check_library(wake);
     }
     loop {
         desktop.play = false;

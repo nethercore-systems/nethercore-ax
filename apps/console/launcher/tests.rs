@@ -1615,7 +1615,7 @@ fn multi_action_peer() {
             menu.click("advanced", None);
         }
         menu.click(start, None);
-        assert!(menu.waiting && menu.pending.is_some() && (menu.owner != 0) == invited);
+        assert!(menu.waiting_on_pipe() && menu.pending.is_some() && (menu.owner != 0) == invited);
         menu.cancel("");
         menu.owner = u8::from(invited);
         menu.click("controls", None);
@@ -1641,7 +1641,7 @@ fn multi_action_peer() {
         }
         assert_eq!(menu.late, Some(35_996));
         menu.click(start, None);
-        assert!(menu.waiting && menu.pending.is_some() && (menu.owner != 0) == invited);
+        assert!(menu.waiting_on_pipe() && menu.pending.is_some() && (menu.owner != 0) == invited);
         assert_eq!(
             budgets.usage(Pool::Temporary).live,
             36_000 * size_of::<crate::Sample>()
@@ -1751,7 +1751,7 @@ fn retry_before_publication() {
         // Retry with a following row. Freeze the admitted bytes, not paths.
         fs::write(&recording, [0; 2 * crate::Sample::BYTE_LEN]).unwrap();
         click(&mut menu, start, None);
-        assert!(menu.waiting && menu.pending.is_some() && (menu.owner != 0) == invited);
+        assert!(menu.waiting_on_pipe() && menu.pending.is_some() && (menu.owner != 0) == invited);
         let round = &menu.pending.as_ref().unwrap().round;
         let player = menu.peer_player(Default::default(), round, None);
         assert!(player.live.menu.is_none());
