@@ -1,11 +1,11 @@
 //! Immediate 3D hulls need only support points. Keep Parry's exact
 //! ConvexPolyhedron support lookup without building its face graph.
-use super::{Body, BoxRay, Budget, Hit, INVALID, Op, Result, UNSUPPORTED, solids};
+use super::{Body, BoxRay, Budget, Hit, INVALID, Op, Query, Result, UNSUPPORTED, solids};
 use parry3d::{
-    bounding_volume::details::point_cloud_aabb_ref,
+    bounding_volume::{Aabb, BoundingVolume, details::point_cloud_aabb_ref},
     math::{Pose, Vector},
-    query::{details, gjk::VoronoiSimplex},
-    shape::{Ball, SupportMap},
+    query::{RayCast, details, gjk::VoronoiSimplex},
+    shape::{Ball, Shape, SupportMap},
     utils::point_cloud_support_point,
 };
 use robust::{Coord, Coord3D, orient2d, orient3d};
@@ -34,12 +34,54 @@ impl<'a> Hull<'a> {
         Ok(Self { pose, points })
     }
 
-    pub fn sweep_bounds(self, budget: &mut Budget) -> Result<solids::BoxBounds> {
-        budget.charge(self.points.len() as u32)?;
-        Ok(solids::BoxBounds::D3(point_cloud_aabb_ref(
-            &self.pose,
-            self.points,
-        )))
+    // Only selected pairs need bounds. A ray, an overlap and a swept box
+    // all test the same world-space points. Ball sweeps keep their direct cast.
+    pub fn candidate(
+        self,
+        query: &Query,
+        cached: &mut Option<Aabb>,
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        let mut bounds = || -> Result<Aabb> {
+            if let Some(b) = *cached {
+                return Ok(b);
+            }
+            budget.charge(self.points.len() as u32)?;
+            let b = point_cloud_aabb_ref(&self.pose, self.points);
+            *cached = Some(b);
+            Ok(b)
+        };
+        Ok(match query {
+            Query::Ray {
+                ray: BoxRay::D3(ray),
+                limit,
+                ..
+            } => bounds()?.cast_local_ray(ray, *limit, true).is_some(),
+            Query::Volume {
+                op: Op::Overlap,
+                source,
+                ..
+            } => {
+                let other = match source {
+                    Body::Box(p, shape) => shape.compute_aabb(p),
+                    Body::Ball(b) => Ball::new(b.radius)
+                        .compute_aabb(&Pose::from_translation(Vector::from_array(b.center))),
+                    Body::Rect(..) => return Err(UNSUPPORTED),
+                };
+                bounds()?.intersects(&other)
+            }
+            Query::Volume {
+                op: Op::Sweep,
+                path: Some(solids::BoxBounds::D3(path)),
+                ..
+            } => bounds()?.intersects(path),
+            Query::Volume {
+                op: Op::Sweep,
+                source: Body::Ball(_),
+                ..
+            } => true,
+            _ => return Err(UNSUPPORTED),
+        })
     }
 
     pub fn work(self, sweep: bool) -> u32 {
