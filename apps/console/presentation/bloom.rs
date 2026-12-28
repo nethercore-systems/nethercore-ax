@@ -10,6 +10,10 @@ local function noop() end
 local function draw()
     local v=ax.view("split")
     ax.camera("orthographic",{0,0,0},{0,0,-1},v.height,.1,10)
+    if v.width < 500 then
+        if v.slot == 1 then ax.light("sky",{id="studio",intensity=1}) end
+        return
+    end
     ax.light("ambient",{intensity=0})
     ax.light("directional",{toward={0,0,1},intensity=4})
     local function panel(x,y,w,h,z,paint)
@@ -26,6 +30,18 @@ local function draw()
         ax.text(1,"8",94,400,0xff00ffff)
         ax.sprite(1,1,1,1,1,101,400,1,1,0x07df2dff)
         panel(100,450,1,1,-2,{base=0xffffff,metallic=1,roughness=.5})
+        -- Sweep the edge across one pixel without assuming sample positions.
+        panel(200,500,4,17,-2,{base=0,metallic=1,emission={0,.125,.25}})
+        panel(300,500,4,17,-2,{base=0,metallic=1,emission={0,.125,.25}})
+        for i=0,16 do
+            panel(200,500+i,1+i/16,1,-1,{base=0,metallic=1,emission={8,3,1}})
+            panel(300,500+i,1+i/16,1,-1,{base=0,metallic=1,emission={8,3,1}})
+        end
+        -- A cyan pane forces a backdrop copy. The nearer translucent
+        -- square then fills only the samples missed by the second edge.
+        panel(330,480,40,40,-2.75,{base=0,metallic=1,emission={8,3,1}})
+        ax.mesh("pane",{24,0,0, 0,16,0, 0,0,1, 350-v.width/2,v.height/2-500,-2.5})
+        panel(300,500,4,17,-1.5,{base=0,metallic=1,opacity=.5,emission={16,5.875,1.75}})
     else
         panel(0,150,1,1,-2,hot)
         panel(500,200,1,1,-2,hot)
@@ -50,6 +66,14 @@ fn launcher_bloom_is_view_local() {
         pair=[[2]]
         [meshes]
         panel="panel/mesh.json"
+        pane="pane/mesh.gltf"
+        [skies.studio]
+        px="sky.png"
+        nx="sky.png"
+        py="sky.png"
+        ny="sky.png"
+        pz="sky.png"
+        nz="sky.png"
     "#,
     )
     .unwrap();
@@ -59,6 +83,38 @@ fn launcher_bloom_is_view_local() {
         r#"{"positions":[[-1,-1,0],[1,-1,0],[1,1,0],[-1,1,0]],"triangles":[[0,1,2],[0,2,3]]}"#,
     )
     .unwrap();
+    let pane = root.join("pane");
+    fs::create_dir(&pane).unwrap();
+    let mut doc: Value =
+        serde_json::from_slice(&fs::read("examples/pickup/mesh.gltf").unwrap()).unwrap();
+    let mut bin = fs::read("examples/pickup/mesh.bin").unwrap();
+    doc["bufferViews"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"buffer":0,"byteOffset":bin.len(),"byteLength":60}));
+    doc["accessors"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"bufferView":2,"componentType":5126,"count":5,"type":"VEC3"}));
+    for _ in 0..5 {
+        bin.extend([0_f32, 0., 1.].into_iter().flat_map(f32::to_le_bytes));
+    }
+    doc["buffers"][0]["byteLength"] = json!(bin.len());
+    doc["meshes"][0]["primitives"][0]["attributes"]["NORMAL"] = json!(2);
+    doc["meshes"][0]["primitives"][0]["material"] = json!(0);
+    doc["extensionsUsed"] = json!(["KHR_materials_transmission"]);
+    doc["materials"] = json!([{"doubleSided":true,
+        "pbrMetallicRoughness":{"baseColorFactor":[0,1,1,1],"roughnessFactor":1,"metallicFactor":0},
+        "extensions":{"KHR_materials_transmission":{"transmissionFactor":1}}
+    }]);
+    fs::write(pane.join("mesh.gltf"), doc.to_string()).unwrap();
+    fs::write(pane.join("mesh.bin"), bin).unwrap();
+    // The same uniform studio sky as the offline Room resize check.
+    let mut image = oxiarc_png::Encoder::new(fs::File::create(root.join("sky.png")).unwrap(), 8, 8);
+    image.set_color(oxiarc_png::ColorType::Rgb);
+    let mut writer = image.write_header().unwrap();
+    writer.write_image_data(&[180; 8 * 8 * 3]).unwrap();
+    writer.finish().unwrap();
     fs::write(root.join("main.luau"), DRAW).unwrap();
     let path = root.join("test.axrom");
     ax_core::cartridge::export::build(root)
@@ -70,30 +126,45 @@ fn launcher_bloom_is_view_local() {
     menu.open_library(root);
     menu.select(path).unwrap();
     menu.click("graphics", None);
-    let mut targets = vec![Target::Live(menu.local_player().live)];
-    for _ in 0..2 {
+    let mut targets = vec![];
+    for requested in [1, 2, 4] {
+        let off = Target::Live(menu.local_player().live);
+        assert_eq!(off.samples(), requested);
         menu.click("bloom", None);
-        targets.push(Target::Live(menu.local_player().live));
+        let on = Target::Live(menu.local_player().live);
+        menu.click("bloom", None);
+        targets.push((off, on, Target::Live(menu.local_player().live)));
+        menu.click("msaa", None);
     }
     menu.click("return", None);
+    let mut baseline = None;
     menu.play(|menu, mut game, _, _| {
         let size = [1001, 607];
         let generation = Generation::default();
         let frame = generation.draw(&mut game, &[Some(1), Some(2)], Screen::new(size), &budgets)?;
         let (_, mut art) = menu.media();
-        let mut scene = Scene::offscreen(&mut art, &budgets, generation)?;
+        let (off, on, again) = targets.remove(0);
+        let mut scene = Scene::offscreen_target(&mut art, &budgets, generation, off)?;
+        let mode = scene.sampling;
+        let samples = mode.actual();
+        assert!(samples == mode.requested || (samples == 1 && mode.fallback().is_some()));
+        let dir = root.join(mode.requested.to_string());
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(scene.report["mesh_pipelines"], scene.report["shadow_pipelines"].as_u64().unwrap() * (1 + u64::from(samples > 1)));
         let mut artifacts = vec![];
         // The player chooses a pipeline at window creation. Replay one
         // recording on the same device through those exact selections.
-        for target in targets.drain(..) {
-            scene.blit = target.blit(&scene.device, scene.format);
+        for target in [None, Some(on), Some(again)] {
+            if let Some(target) = target {
+                scene.blit = target.blit(&scene.device, scene.format);
+            }
             scene.frame(
                 &frame,
                 size,
                 None,
                 &mut Proof {
                     check: true,
-                    dir: root,
+                    dir: &dir,
                     artifacts: &mut artifacts,
                 },
             )?;
@@ -103,6 +174,16 @@ fn launcher_bloom_is_view_local() {
         };
         assert_eq!(off["sha256"], again["sha256"]);
         let reference = &off["frame"];
+        assert_eq!(reference["transmission"]["instances"], json!([1,0]));
+        assert_eq!(reference["mesh_passes"], 3);
+        let bytes = reference["charges"]["display"]["live"].as_u64().unwrap();
+        let extra = (Targets::scene_bytes_per_pixel(false, samples) - 12) * 501 * 607;
+        let initial = baseline.get_or_insert((bytes, reference["charges"]["planned_graphics"]["live"].clone(), off["sha256"].clone(), reference["hdr"]["sha256"].clone()));
+        assert_eq!(bytes, initial.0 + extra as u64);
+        assert_eq!(reference["charges"]["planned_graphics"]["live"], initial.1);
+        eprintln!("{} {} requested {}x actual {samples}x {:?} setup_us {} display {bytes} gpu_ns off/on/off {:?}",
+            scene.report["adapter"], scene.report["backend"], mode.requested, mode.fallback(),
+            scene.report["setup_us"], artifacts.iter().map(|a| &a["frame"]["gpu_ns"]).collect::<Vec<_>>());
         assert!(reference["hdr"]["sha256"].is_string());
         for check in [&on["frame"], &again["frame"]] {
             assert_eq!(reference["hdr"]["sha256"], check["hdr"]["sha256"]);
@@ -120,7 +201,7 @@ fn launcher_bloom_is_view_local() {
             }
         }
         for (asset, enabled) in [(off, false), (on, true)] {
-            let bytes = fs::read(root.join(asset["path"].as_str().unwrap())).unwrap();
+            let bytes = fs::read(dir.join(asset["path"].as_str().unwrap())).unwrap();
             let check = |x: usize, y: usize, rgb: [u8; 3]| {
                 let i = (1001 * y + x) * 4;
                 let got = [bytes[i + 2], bytes[i + 1], bytes[i]];
@@ -130,6 +211,30 @@ fn launcher_bloom_is_view_local() {
                 );
             };
             let dark = [69, 94, 124];
+            if !enabled {
+                // Resolve linear radiance before tone mapping. Resolving the
+                // already encoded endpoints would give red 121 at half coverage.
+                let colors = [[0,94,124],[213,180,150],[231,205,167],[238,217,179],[242,225,188]];
+                let mut covered = 0;
+                let mut partial = false;
+                for y in 500..=516 {
+                    let i = (y * 1001 + 201) * 4;
+                    let red = bytes[i+2];
+                    let at = (0..=4).step_by(4 / samples as usize)
+                        .find(|&k| red.abs_diff(colors[k][0]) <= 1)
+                        .unwrap_or_else(|| panic!("unexpected {samples}x red {red} at {y}"));
+                    assert!(at >= covered);
+                    partial |= (1..4).contains(&at);
+                    covered = at;
+                    check(201, y, colors[at]);
+                    check(301, y, colors[4]);
+                }
+                check(201, 500, colors[0]);
+                assert_eq!(covered, 4);
+                assert_eq!(partial, samples > 1);
+                let i = (500 * 1001 + 350) * 4;
+                assert!(bytes[i+2] < 100 && bytes[i+1] > 190 && bytes[i] > 150, "{:?}", &bytes[i..i+4]);
+            }
             for (x, y) in [(499, 100), (500, 150), (1000, 200), (100, 300)] {
                 check(x, y, [248, 231, 124]);
             }
@@ -156,7 +261,37 @@ fn launcher_bloom_is_view_local() {
             // The sprite's linear UNORM tint encodes to sRGB on the BGRA target.
             assert_eq!(&bytes[i + 4..i + 8], &[117, 240, 46, 255]);
         }
-        Ok(false)
+        let mut proof = Proof { check: true, dir: &dir, artifacts: &mut artifacts };
+        if samples > 1 {
+            // Exercise the exact live pressure decision without exhausting a
+            // device. Reuse this installation and the original recording.
+            assert!(!scene.sampling.try_single(size, "device_error"));
+            assert!(scene.sampling.try_single(size, "target_memory"));
+            assert!(!scene.sampling.try_single(size, "target_memory"));
+            scene.frame(&frame, size, None, &mut proof)?;
+            let reduced = proof.artifacts.last().unwrap();
+            assert_eq!(reduced["sha256"], initial.2);
+            assert_eq!(reduced["frame"]["hdr"]["sha256"], initial.3);
+            assert_eq!(scene.sampling.fallback(), Some("display memory"));
+        }
+        let resized = [981, 607];
+        let sky = scene.generation.draw(&mut game, &[Some(1), Some(2)], Screen::new(resized), &budgets)?;
+        scene.frame(&sky, resized, None, &mut proof)?;
+        assert_eq!(scene.sampling.actual(), samples);
+        let empty = proof.artifacts.last().unwrap();
+        assert_eq!(empty["frame"]["indexed_draws"], 0);
+        assert_eq!(empty["frame"]["sky_draws"], 1);
+        let bytes = fs::read(dir.join(empty["path"].as_str().unwrap())).unwrap();
+        // The second seat must resolve its own clear, even with no draws.
+        for row in bytes.chunks_exact(981 * 4) {
+            let (sky, clear) = row.split_at(490 * 4);
+            assert!(sky.chunks_exact(4).all(|p| p[..3].iter().all(|v| v.abs_diff(152) <= 1)));
+            assert!(clear.chunks_exact(4).all(|p| p == &bytes[490 * 4..491 * 4]));
+            assert!(clear[0] < 100);
+        }
+        scene.frame(&frame, size, None, &mut proof)?;
+        assert_eq!(proof.artifacts[0]["sha256"], proof.artifacts.last().unwrap()["sha256"]);
+        Ok(!targets.is_empty())
     })
     .unwrap();
     assert_eq!(budgets.usage(Pool::Display).live, 0);

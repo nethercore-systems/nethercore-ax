@@ -707,6 +707,10 @@ Choose **Graphics** in **My games** or on a game's setup screen. **Automatic** p
 
 **Bloom** gives bright reflections and glowing surfaces a soft edge. It defaults to **Off**. Turn it on for the next game window you open from Console. Each PC in a match can choose independently. Light stays within each split view, and text and HUD graphics stay sharp. DevKit previews and command-line captures keep bloom off.
 
+**MSAA** smooths the edges of 3D objects. Select **1x** (default), **2x** or **4x** for the next game window. Higher counts use more display memory. This setting is independent of bloom and leaves HUD pixels, shadows, DevKit previews and command-line captures at 1x.
+
+The performance monitor shows the requested and active sample counts. Console uses 1x if the selected GPU cannot support the requested combination of color, depth and resolve. If display memory runs short, Console tries 1x before reducing resolution. Resizing the window lets it try the requested quality again.
+
 Set **Performance monitor** here or press **F3** during play to cycle between compact, detailed and off for this window. The detailed view identifies the Console and, for games launched from My games, the ROM by the first 12 hex digits of their SHA-256 hashes. **F4** with the monitor visible copies the details. No player names, addresses or invitations are included. If a game button uses **F3** or **F4**, hold **Ctrl** with that key for the monitor.
 
 FPS and p95/p99 measure the last 120 intervals between returns from presenting a frame. Simulation runs at 120 Hz. **Update** includes repeated ticks, **Game draw** records views and **Render** prepares GPU commands. Detailed timings are averages per presented frame. **GPU** samples GPU work when supported and reads **n/a** otherwise. **GPU wait** is time the CPU spent waiting for completion. Catch-up counts extra forward ticks beyond one per frame. Rollbacks and repeated ticks are separate. Compare the same scene windowed and fullscreen with **F11** and note both output and render sizes.

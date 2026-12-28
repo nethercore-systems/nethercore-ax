@@ -256,6 +256,24 @@ On Windows with a GeForce RTX 3080 and Vulkan, a release check alternated the se
 
 The first pair after resizing to 4K added 0.126 ms with bloom. The return to 1080p added 0.031 ms. Resident assets stayed at 72 bytes and game graphics at 1,304 bytes. All pools returned to zero after teardown.
 
+### Scene MSAA (#46)
+
+The same [launcher check](../apps/console/presentation/bloom.rs) opens a fresh installation for each sample count. It sweeps a red edge from 0 to 8 in linear HDR across one pixel. A half-covered pixel resolves to 4 and displays red 231. Averaging the two display codes would give 121. The sweep accepts the supported coverage fractions without prescribing the GPU's sample locations.
+
+A cyan glass pane forces the first resolve and a copy of the visible background. The resumed pass keeps the individual color and depth samples. A translucent panel behind the edge fills only the uncovered samples, bringing the whole pixel to the same final radiance. Bloom reads the final resolve. Text and sprites stay in the single-sample display pass.
+
+At 1× the shared scene target costs 12 bytes per pixel of the largest view. At 2× and 4× the multisampled color and depth plus the resolved color cost 32 and 56 bytes respectively. Glass adds one 8-byte copy per pixel at every setting. All of these are display charges. The check compares a simulated allocation refusal against the 1× image, resizes to 981×607 with the Room studio sky in one seat and only a clear in the other, then restores the original view and sample count.
+
+The Windows release check on a GeForce RTX 3080 obtained all three counts on both backends at 1001×607. These are single observations in 1×, 2×, 4× order on a shared host after earlier runs of the panels. Setup includes the sky pipeline and the 1× fallback. GPU times are for the final bloom-off frame before resize, including diagnostic copies.
+
+| Samples | Display bytes with readback | Vulkan setup | Vulkan GPU | DX12 setup | DX12 GPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1× | 15,971,496 | 21 ms | 0.259 ms | 414 ms | 0.263 ms |
+| 2× | 22,053,636 | 23 ms | 0.285 ms | 457 ms | 0.301 ms |
+| 4× | 29,352,204 | 23 ms | 0.291 ms | 434 ms | 0.303 ms |
+
+The game graphics charge stayed constant. Display charges returned to zero after teardown. This exercises a simulated downgrade and offscreen recovery. Actual hardware exhaustion and physical mixed-DPI transitions remain unverified.
+
 ## pickup-direct-v1: one directional light (#19)
 
 Pass a table instead of RGB24 to opt a draw into standard shading, e.g.

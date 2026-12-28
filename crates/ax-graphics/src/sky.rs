@@ -1,5 +1,5 @@
 //! Prebaked RGBA8 sRGB cubes. One sampler and background pipeline per installation.
-use super::{DEPTH, HDR, MeshPass, MeshPipelines, pipeline, w};
+use super::{DEPTH, HDR, MeshPass, MeshPipelines, ScenePipeline, specialized_pipeline, w};
 
 pub fn texture(device: &w::Device, side: u32, levels: u32) -> w::Texture {
     device.create_texture(&w::TextureDescriptor {
@@ -27,7 +27,7 @@ pub fn cube(image: &w::Texture) -> w::TextureView {
 }
 
 pub struct Renderer {
-    background: w::RenderPipeline,
+    background: ScenePipeline,
     sampler: w::Sampler,
 }
 
@@ -35,24 +35,27 @@ impl MeshPipelines<'_> {
     pub fn sky_renderer(&mut self) -> Renderer {
         let device = self.device;
         let (shader, bindings) = self.shader.get_or_insert_with(|| super::program(device));
-        let background = pipeline(
-            device,
-            shader,
-            ("sky_vertex", "sky_background"),
-            w::ColorTargetState {
-                format: HDR,
-                blend: None,
-                write_mask: w::ColorWrites::ALL,
-            },
-            &[],
-            Some(w::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(w::CompareFunction::Equal),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-        );
+        let background = ScenePipeline::new(self.samples, |count| {
+            specialized_pipeline(
+                device,
+                shader,
+                ("sky_vertex", "sky_background"),
+                w::ColorTargetState {
+                    format: HDR,
+                    blend: None,
+                    write_mask: w::ColorWrites::ALL,
+                },
+                &[],
+                Some(w::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(w::CompareFunction::Equal),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                (&[], count),
+            )
+        });
         Renderer {
             background,
             sampler: bindings.linear.clone(),
@@ -71,7 +74,7 @@ impl<'a> MeshPass<'a, '_> {
     pub(super) fn background(&mut self) {
         let Some((sky, image)) = self.sky else { return };
         self.prepare_uniform();
-        let pipeline = &sky.background;
+        let pipeline = sky.background.get(self.multisampled);
         let group = self.device.create_bind_group(&w::BindGroupDescriptor {
             label: Some("sky"),
             layout: &pipeline.get_bind_group_layout(0),

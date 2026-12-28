@@ -156,12 +156,22 @@ impl Level {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Msaa {
+    #[default]
+    Off = 1,
+    X2 = 2,
+    X4 = 4,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub preferred: Option<String>,
     pub monitor: Level,
     #[serde(default)]
     pub bloom: bool,
+    #[serde(default)]
+    pub msaa: Msaa,
 }
 
 pub fn key(info: &w::AdapterInfo) -> String {
@@ -227,12 +237,20 @@ pub fn open(
         devices[..=i].rotate_right(1);
     }
     for adapter in devices {
-        if let Ok(device) = surface::open_adapter(adapter, true, failed.clone()) {
+        if let Ok(device) = surface::open_adapter(adapter, true, choice.msaa as u32, failed.clone())
+        {
             return Ok(device);
         }
     }
     // Preserve the platform default on systems with only a fallback driver.
-    surface::select_device(instance, Some(surface), true, false, failed)
+    surface::select_scene_device(
+        instance,
+        Some(surface),
+        true,
+        false,
+        choice.msaa as u32,
+        failed,
+    )
 }
 
 #[derive(Default)]
@@ -262,7 +280,7 @@ impl Menu {
             })
             .collect();
         let output = match default {
-            Some(adapter) => surface::open_adapter(adapter, false, move |_| failed()),
+            Some(adapter) => surface::open_adapter(adapter, false, 1, move |_| failed()),
             None => surface::device(&instance, Some(surface), false, failed),
         }?;
         self.instance = Some(instance);
@@ -285,6 +303,7 @@ impl Menu {
         )?;
         room.set("adapter", selected)?;
         room.set("bloom", self.settings.bloom)?;
+        room.set("msaa", self.settings.msaa as u32)?;
         room.set(
             "monitor",
             match self.settings.monitor {
@@ -298,6 +317,13 @@ impl Menu {
     pub fn change(&self, index: i32) -> Option<Settings> {
         let mut settings = self.settings.clone();
         match index {
+            -3 => {
+                settings.msaa = match settings.msaa {
+                    Msaa::Off => Msaa::X2,
+                    Msaa::X2 => Msaa::X4,
+                    Msaa::X4 => Msaa::Off,
+                }
+            }
             -2 => settings.bloom = !settings.bloom,
             -1 => settings.monitor = settings.monitor.next(),
             0 => settings.preferred = None,

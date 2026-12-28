@@ -475,11 +475,56 @@ enum Target {
 }
 
 impl Target {
+    fn samples(&self) -> u32 {
+        match self {
+            #[cfg(windows)]
+            Self::Live(live) => live.settings.msaa as u32,
+            _ => 1,
+        }
+    }
+
     fn blit(&self, device: &w::Device, format: w::TextureFormat) -> Blit {
         match self {
             #[cfg(windows)]
             Self::Live(live) if live.settings.bloom => Blit::bloom(device, format),
             _ => Blit::new(device, format, true),
+        }
+    }
+}
+
+// Supported pipelines last for the installation. A target allocation
+// refusal only demotes this display size, so a resize can recover.
+#[derive(Clone, Copy)]
+struct Sampling {
+    requested: u32,
+    supported: u32,
+    pressure: Option<[u32; 2]>,
+}
+
+impl Sampling {
+    fn try_single(&mut self, display: [u32; 2], reason: &str) -> bool {
+        if self.actual() == 1 || !matches!(reason, "target_memory" | "bitmap_staging") {
+            return false;
+        }
+        self.pressure = Some(display);
+        true
+    }
+
+    fn actual(self) -> u32 {
+        if self.pressure.is_some() {
+            1
+        } else {
+            self.supported
+        }
+    }
+
+    fn fallback(self) -> Option<&'static str> {
+        if self.pressure.is_some() {
+            Some("display memory")
+        } else if self.supported != self.requested {
+            Some("unsupported on GPU")
+        } else {
+            None
         }
     }
 }
@@ -814,6 +859,7 @@ pub(super) struct Scene<'a> {
     bitmap: Option<(Bitmap, Reservation<'a>, Reservation<'a>)>,
     effects: effects::Installed<'a>,
     blit: Blit,
+    sampling: Sampling,
     upscale: Option<Blit>,
     attachments: Option<Attachments<'a>>,
     format: w::TextureFormat,
@@ -945,19 +991,21 @@ impl<'a> Scene<'a> {
         }
         let observe = matches!(target, Target::CheckTexture);
         let display_only = matches!(target, Target::Display);
-        let selected = match &target {
+        let requested = target.samples();
+        let selected = match (&target, surface.as_ref()) {
             #[cfg(windows)]
-            Target::Live(live) => crate::video::open(
+            (Target::Live(live), Some(window)) => crate::video::open(
                 instance,
-                surface.as_ref().ok_or_else(|| fault("surface"))?,
+                window,
                 &live.settings,
                 generation.failure_callback(),
             ),
-            _ => surface::select_device(
+            _ => surface::select_scene_device(
                 instance,
                 surface.as_ref(),
                 check,
                 matches!(&target, Target::Capture(request) if request.software()),
+                requested,
                 generation.failure_callback(),
             ),
         };
@@ -971,9 +1019,17 @@ impl<'a> Scene<'a> {
             error
         })?;
         let info = adapter.get_info();
+        let samples = surface::scene_samples(&adapter, requested);
+        let sampling = Sampling {
+            requested,
+            supported: samples,
+            pressure: None,
+        };
         #[cfg(windows)]
         let monitor = match &target {
-            Target::Live(live) => Some(monitor::Monitor::new(live, &info, &device, &queue)),
+            Target::Live(live) if surface.is_some() => {
+                Some(monitor::Monitor::new(live, &info, &device, &queue))
+            }
             _ => None,
         };
         let display = surface
@@ -1033,6 +1089,7 @@ impl<'a> Scene<'a> {
             || rom.draw_meshes().map(|(_, mesh, _)| mesh),
         )
         .map_err(unsupported)?;
+        uploads.pipelines = uploads.pipelines.with_samples(samples);
         for (source, mut asset, opaque) in rom.draw_meshes() {
             if opaque {
                 // Coverage uses >= in the color and shadow passes. The zero
@@ -1075,12 +1132,17 @@ impl<'a> Scene<'a> {
             Target::Capture(request) => Some(request),
             _ => None,
         };
+        let color_pipelines = uploads.pipelines.variant_count() * (1 + usize::from(samples > 1));
         let mut report = json!({"adapter": info.name,"device_type":format!("{:?}",info.device_type), "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
-            "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
+            "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":samples,
             "image_bytes":uploads.image_bytes, "image_staging":uploads.image_staging, "image_uploads":uploads.image_uploads,
-            "mesh_assets":assets.len(), "mesh_pipelines":uploads.pipelines.variant_count(), "blend_pipelines":uploads.pipelines.variant_count(),
+            "mesh_assets":assets.len(), "mesh_pipelines":color_pipelines, "blend_pipelines":color_pipelines,
             "shadow_pipelines":uploads.pipelines.variant_count(),
             "mesh_uploads":uploads.mesh_uploads, "mesh_bytes":uploads.mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
+        if requested > 1 {
+            report["requested_samples"] = json!(requested);
+            report["sample_fallback"] = json!(sampling.fallback());
+        }
         if uploads.pipelines.material_bytes() != 0 {
             report["material_bytes"] = json!(uploads.pipelines.material_bytes());
         }
@@ -1170,6 +1232,7 @@ impl<'a> Scene<'a> {
             display_only,
             scale: Scale::Integer,
             blit,
+            sampling,
             upscale: None,
             attachments: None,
             format,
@@ -1596,6 +1659,7 @@ impl<'a> Scene<'a> {
         // Only interactive presentation may reduce resolution. The recorded
         // Game views, cameras and input geometry stay at the requested size.
         let interactive = native.is_some() && !proof.check;
+        self.sampling.pressure = self.sampling.pressure.filter(|&size| size == display);
         let mut divisor = 1;
         let mut fallback = None;
         let before = self.submissions;
@@ -1621,6 +1685,7 @@ impl<'a> Scene<'a> {
                     #[cfg(windows)]
                     if let Some(monitor) = &mut self.monitor {
                         monitor.resolution_fallback = fallback;
+                        monitor.sampling = Some(self.sampling);
                     }
                     if self.reports_frames()
                         && let Some(reason) = fallback
@@ -1639,6 +1704,9 @@ impl<'a> Scene<'a> {
                     // game's resolution on a tight device.
                     #[cfg(windows)]
                     if err.reason == "target_memory" && self.overlay.monitor.take().is_some() {
+                        continue;
+                    }
+                    if self.sampling.try_single(display, err.reason) {
                         continue;
                     }
                     let smaller = display.map(|v| v.div_ceil(divisor * 2));
@@ -1876,11 +1944,13 @@ impl<'a> Scene<'a> {
                 .map_err(|_| unsupported("target_size"))
         };
         let _capture = display_bytes(staging + packing + query_bytes)?;
+        let samples = self.sampling.actual();
         // Drop incompatible attachments before allocating replacements.
         let reuse = self.attachments.take().filter(|a| {
             keep && a.size == size
                 && a.display == display
                 && a.layout == layout
+                && a.scene.samples() == samples
                 && (!glass || a.scene.has_backdrop())
         });
         let mut attachments = if let Some(a) = reuse {
@@ -1888,12 +1958,16 @@ impl<'a> Scene<'a> {
         } else {
             let edges = usize::from(divisor != 1) * count * Blit::REGION_BYTES;
             let memory = display_bytes(
-                pixels * Targets::bytes_per_pixel(glass)
+                pixels * Targets::scene_bytes_per_pixel(glass, samples)
                     + usize::from(intermediate) * output
                     + edges,
             )?;
-            let scene = surface::targets(device, [span, rows], hdr_bytes != 0, glass)
-                .map_err(unsupported)?;
+            let scene = if samples == 1 {
+                surface::targets(device, [span, rows], hdr_bytes != 0, glass)
+            } else {
+                surface::scene_targets(device, [span, rows], hdr_bytes != 0, glass, samples)
+            }
+            .map_err(unsupported)?;
             let image = intermediate
                 .then(|| {
                     let usage = if divisor == 1 {
