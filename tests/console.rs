@@ -1377,14 +1377,25 @@ fn pickup_pictures(mut c: Case, swap_fog: bool) {
         assert_eq!(report["artifacts"], json!([]));
         return;
     }
-    assert!(child.status.success(), "{child:?}");
-    assert_eq!(report["last_confirmed"], 1);
-    assert_eq!(report["graphics"]["fog_pipelines"], usize::from(swap_fog));
     let artifacts = report["artifacts"].as_array().unwrap();
+    assert!(
+        child.status.success(),
+        "phase={} failed_tick={} last_confirmed={} completed_frames={} {child:?}",
+        report["phase"],
+        report["failed_tick"],
+        report["last_confirmed"],
+        artifacts.len()
+    );
+    assert_eq!(report["last_confirmed"], 1);
+    // Both cameras and both sizes share the installed mesh layout.
+    for kind in ["mesh_pipelines", "blend_pipelines", "shadow_pipelines"] {
+        assert_eq!(report["graphics"][kind], 1, "{kind}");
+    }
     assert_eq!(artifacts.len(), 4);
     for (i, artifact) in artifacts.iter().enumerate() {
         let [w, h] = [[640usize, 256], [768, 320]][i / 2];
         let tick = i % 2;
+        assert_eq!(artifact["frame"]["submission"], i + 1);
         assert_eq!(artifact["frame"]["tick"], tick);
         assert_eq!(artifact["frame"]["size"], json!([w, h]));
         if swap_fog {

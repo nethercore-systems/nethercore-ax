@@ -231,8 +231,6 @@ Run `ax-devkit play Ridge first`. Four diamonds have the same paint and apparent
 
 Each local view can choose its own fog or omit it. Omission and `nil` both mean clear air. Mesh paint and emission fade before tone mapping. Glass transmits the already fogged scenery. The sky background, sprites and text stay clear. Fog does not affect projection, shadow casting or simulation.
 
-To avoid a [first-use delay](render-measurements.md#distance-fog-890) during play, enable fog when the camera first draws the meshes that need it.
-
 ### Follow a world point with a label
 
 During `draw`, choose the layout and set the camera first. `local x, y = ax.project({wx, wy, wz})` returns fractional pixels from the top left of this view. X increases right and Y increases down. Leave out any split-screen offset. With no custom camera, the call uses the same default camera as the renderer.

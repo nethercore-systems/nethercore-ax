@@ -259,12 +259,18 @@ impl Generation {
         }
     }
 
-    fn check_device(&self, stage: &str, report: &Value) -> Result<()> {
+    fn check_device(&self, report: &Value, submissions: Option<u64>) -> Result<()> {
         if let Some(cause) = self.0.get() {
-            return Err(fault("device_error").detail(format!(
-                "{cause} during {stage} on {}.",
-                adapter_label(report)
-            )));
+            let adapter = adapter_label(report);
+            // A callback can arrive late. Report progress at the drain
+            // without blaming a particular draw for the device failure.
+            let detail = match submissions {
+                None => format!("{cause} during installation on {adapter}."),
+                Some(count) => {
+                    format!("{cause} during presentation on {adapter} (submitted frames {count}).")
+                }
+            };
+            return Err(fault("device_error").detail(detail));
         }
         Ok(())
     }
@@ -1061,7 +1067,7 @@ impl<'a> Scene<'a> {
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
             "image_bytes":uploads.image_bytes, "image_staging":uploads.image_staging, "image_uploads":uploads.image_uploads,
             "mesh_assets":assets.len(), "mesh_pipelines":uploads.pipelines.variant_count(), "blend_pipelines":uploads.pipelines.variant_count(),
-            "shadow_pipelines":uploads.pipelines.variant_count(), "fog_pipelines":0,
+            "shadow_pipelines":uploads.pipelines.variant_count(),
             "mesh_uploads":uploads.mesh_uploads, "mesh_bytes":uploads.mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
         if uploads.pipelines.material_bytes() != 0 {
             report["material_bytes"] = json!(uploads.pipelines.material_bytes());
@@ -1105,7 +1111,7 @@ impl<'a> Scene<'a> {
         } else {
             None
         };
-        generation.check_device("installation", &report)?;
+        generation.check_device(&report, None)?;
         rom.finish_upload();
         report["cpu_artwork"] =
             json!({"decoded":decoded,"retained":rom.upload_bytes(),"atlases_uploaded":count});
@@ -1177,7 +1183,8 @@ impl<'a> Scene<'a> {
                     adapter_label(&self.report)
                 ))
         })?;
-        self.generation.check_device("presentation", &self.report)
+        self.generation
+            .check_device(&self.report, Some(self.submissions))
     }
 
     fn compatible(&self, a: &Command<'_>, b: &Command<'_>) -> bool {
@@ -1972,10 +1979,6 @@ impl<'a> Scene<'a> {
         debug_assert!(stats.view_uploads <= view_uploads + shadows.uploads);
         debug_assert!(stats.upload_bytes <= scene_bytes + shadows.bytes);
         debug_assert!(stats.shadow_bytes <= shadows.bytes);
-        if stats.fog_pipelines != 0 {
-            let total = self.report["fog_pipelines"].as_u64().unwrap() + stats.fog_pipelines as u64;
-            self.report["fog_pipelines"] = json!(total);
-        }
         if keep {
             shadows.remember(views, self.budgets);
         }
@@ -3520,7 +3523,7 @@ fn device_failure_keeps_the_first_category_and_capture_context() {
         "backend":"Dx12", "device_type":"Cpu", "driver":"private",
         "adapter":format!("test\n\t{}private", "x".repeat(96))
     });
-    let error = generation.check_device("installation", &info).unwrap_err();
+    let error = generation.check_device(&info, None).unwrap_err();
     let error = capture::failure(error, 1, "slot:2: display");
     assert_eq!(
         (error.exit, error.reason, error.failed_tick),
@@ -3533,6 +3536,14 @@ fn device_failure_keeps_the_first_category_and_capture_context() {
     assert!(detail.ends_with("slot:2: display"));
     assert!(!detail.contains("private"));
     assert!(detail.bytes().all(|b| b.is_ascii_graphic() || b == b' '));
+    let detail = generation
+        .check_device(&info, Some(4))
+        .unwrap_err()
+        .detail
+        .unwrap();
+    assert!(detail.starts_with("GPU validation error during presentation on Dx12 Cpu adapter "));
+    assert!(detail.ends_with("(submitted frames 4)."));
+    assert!(!detail.contains("private"));
 }
 
 #[test]
