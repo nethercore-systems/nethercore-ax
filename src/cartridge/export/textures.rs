@@ -1075,6 +1075,71 @@ fn running_bond() -> std::result::Result<(), Failure> {
 }
 
 #[test]
+fn cast_concrete() -> std::result::Result<(), Failure> {
+    let (dir, settings) = preset(
+        "concrete",
+        &[
+            "noise", "white", "solid", "rgba", "blend", "relief", "paint",
+        ],
+    );
+    let bake = |doc: &str| bake_preset(dir.path(), "concrete", doc);
+    let wall = bake(&settings)?;
+    let pit = |image: &generation::Batch, x, y| texel(image, Slot::Orm, 128, x, y);
+    assert_eq!(texel(&wall, Slot::Base, 128, 0, 0), [165, 159, 152, 255]);
+    assert_eq!(pit(&wall, 0, 0), [255, 219, 0, 255]);
+    // The first row samples the last row across a pit.
+    assert_eq!(
+        texel(&wall, Slot::Normal, 128, 123, 0),
+        [127, 103, 253, 255]
+    );
+    // A darker, rougher hollow. Both neighbouring normals lean inward.
+    assert_eq!(pit(&wall, 96, 120), [175, 254, 0, 255]);
+    assert_eq!(texel(&wall, Slot::Base, 128, 96, 120), [106, 98, 91, 255]);
+    assert_eq!(
+        texel(&wall, Slot::Normal, 128, 95, 120),
+        [153, 150, 250, 255]
+    );
+    assert_eq!(
+        texel(&wall, Slot::Normal, 128, 97, 120),
+        [103, 117, 252, 255]
+    );
+    let other = bake(&settings.replace("seed = 7", "seed = 8"))?;
+    assert!(pit(&other, 96, 120)[1] < 254);
+    assert_eq!(pit(&other, 40, 92), [175, 254, 0, 255]);
+    assert!(pit(&wall, 40, 92)[1] < 254);
+
+    let flat = bake(&format!(
+        "{settings}\nparams = {{ contrast = 0, pits = 0 }}"
+    ))?;
+    for (slot, expected) in [
+        (Slot::Base, [171, 165, 158, 255]),
+        (Slot::Orm, [255, 219, 0, 255]),
+        (Slot::Normal, [128, 128, 255, 255]),
+    ] {
+        assert!(
+            flat.layer(0, slot)
+                .unwrap()
+                .chunks_exact(4)
+                .all(|p| p == expected)
+        );
+    }
+    for invalid in [
+        settings.replace("height = 128", "height = 64"),
+        settings.replace("128", "63"),
+        format!("{settings}\nparams = {{ scale = 17, pits = 0 }}"),
+    ] {
+        assert!(matches!(
+            bake(&invalid),
+            Err(Failure {
+                problem: Problem::Script(_),
+                ..
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn developer_grid() -> std::result::Result<(), Failure> {
     let (dir, settings) = preset("devgrid", &["pattern", "paint", "rgba8"]);
     let bake = |doc: &str| bake_preset(dir.path(), "devgrid", doc);

@@ -1,0 +1,19 @@
+[generators.concrete]
+version = 1
+seeded = true
+
+[generators.concrete.params]
+scale = { type = "integer", default = 4, min = 1, max = 32 }
+contrast = { type = "number", default = 0.15, min = 0, max = 0.5 }
+pits = { type = "number", default = 0.08, min = 0, max = 0.25 }
+shadow = { type = "number", default = [0.11, 0.09, 0.075], min = 0, max = 1 }
+cement = { type = "number", default = [0.70, 0.665, 0.605], min = 0, max = 1 }
+
+[materials.concrete]
+generator = "concrete"
+version = 1
+mode = "bake"
+seed = 7
+width = 128
+height = 128
+layers = { base = "rgba8", orm = "rgba8", normal = "rgba8" }

@@ -92,27 +92,84 @@ params = { cells = 4, major = 2, slate = [49, 34, 78, 255], line = [145, 97, 174
 
 ## Lay a running bond
 
-Start with `ax-devkit copy winch game` or use your own mesh with repeating UVs. Append [brick.toml](../authoring/textures/brick.toml) to `game/ax.toml`. Copy [brick.luau](../authoring/textures/brick.luau), `white.luau`, `blend.luau`, `solid.luau`, `rgba.luau`, `paint.luau` and `relief.luau` from the same folder into `game`.
+Give both cranes in Winch a brick finish, then try a new seed and paint a stripe. With DevKit and the matching Console on your path, you can work offline. This example bakes the finished pixels into the ROM. Generation at load is planned as the default for eligible materials and is [still in development](https://github.com/nethercore-systems/nethercore-ax/issues/407).
 
-For [Winch](#bake-a-material), add `materials = { 2 = "brick" }` just under each `mesh = "crane"` line. In `game/main.luau` add `material = stand.material,` beside `materials` in the `ax.model` call. Save `return true` in `game/choose.luau` and run these commands.
+1. In an empty working folder run `ax-devkit copy winch game`. Run all the commands below from this folder.
+2. Append [brick.toml](../authoring/textures/brick.toml) to `game/ax.toml`. From the same `authoring/textures` folder copy [brick.luau](../authoring/textures/brick.luau), `white.luau`, `blend.luau`, `solid.luau`, `rgba.luau`, `paint.luau` and `relief.luau` into `game`.
+3. Add `materials = { 2 = "brick" }` directly below each `mesh = "crane"` line. That selects one finish for slot 2 on both models. In `game/main.luau` add `material = stand.material,` alongside `materials` in the existing `ax.model` call. Keep the tint and animation settings.
+4. Save `return true` in `game/choose.luau`. This [project tool](#bake-a-material) accepts your saved settings unchanged. Bake the finish, then verify that the project can export and play from the saved result.
 
 ```text
 ax-devkit script game choose.luau winch.axrom --bake brick
+ax-devkit validate game --json
+ax-devkit export game winch.axrom
 ax-devkit test game --scenario crates
 ```
 
-A 128×128 tile spans four bricks across and eight rows down. Rows count from zero. The first vertical joint is at U = 0 on even rows and U = ⅛ on odd rows. The split brick uses the same color at both edges. The pale mortar is rougher than the clay. The normals slope into the joints. For a flat color check, use an unlit glTF material. You can omit the ORM and normal layers on that mesh.
+The first command writes the ROM and updates `last_bake` in `game/ax.toml`. Keep the manifest and its matching `.axbake` file with the sources. The other commands reuse that bake. You can open `winch.axrom` in Console by itself. For a closer look with a Vulkan adapter, run `ax-devkit test game --scenario crates --capture` and open `case-0/frame-1.png` in the reported test folder.
 
-- Use equal positive dimensions, an even `rows` count of at least two and a positive whole `columns` count. `mortar` is the joint width as a fraction of row height in both directions. At the default 0.08 it spans 1.28 texels before sampling. Allow at least one texel for the joint and more than two for the remaining brick face in each direction. Centres exactly on the joint edge count as mortar.
-- `fired` and `clay` are the dark and light endpoints for each brick. `grout` colors the mortar. Each takes three linear RGB values from 0 to 1. Change the material's `seed` from 7 to 8 to vary the clay without moving a joint. Any unsigned 32-bit seed works.
+### Change the seed and repair a stale bake
 
-For larger blue bricks, add this line inside `[materials.brick]` and repeat the bake.
+Under `[materials.brick]`, change `seed = 7` to `seed = 8`. Try the export command alone. DevKit asks you to bake again and keeps the previous ROM. Run all four commands again to update it. The fired clay changes color on both cranes. The mortar, roughness and normal map stay put.
+
+Rebake after editing a generator or helper too. Leave `last_bake` to DevKit. Two bakes with unchanged inputs report the same `build.bake.revision`.
+
+### Change the brickwork
+
+A 128×128 tile spans four bricks across and eight courses down. Even rows have a joint at U = 0 and odd rows at U = ⅛. The split brick has the same color at both edges. Mortar is rougher than clay and normals slope into the joints.
+
+- Use equal positive dimensions, an even `rows` count of at least two and a positive whole `columns` count. The `mortar` fraction uses row height for both axes. At the default 0.08 the joint spans 1.28 texels before sampling. Allow at least one texel for the joint and more than two for the remaining brick face on each axis. Centers on a joint edge count as mortar.
+- `fired` and `clay` set the dark and light endpoints. `grout` colors the mortar. Each takes three linear RGB values from 0 to 1. The seed is an unsigned 32-bit integer.
+
+Try adding `params = { rows = 7 }` under `[materials.brick]` and running the bake. The next tile would meet the wrong course, so the generator reports `expected even rows`. Replace that line with the following settings and run the four commands again for larger blue bricks.
 
 ```toml
 params = { rows = 4, columns = 2, mortar = 0.125, fired = [0.04, 0.09, 0.12], clay = [0.15, 0.31, 0.38] }
 ```
 
-On the default tile, sample texels (0, 24) and (127, 24) for the same clay, then (16, 24) for mortar. For the edited version check (0, 48), (127, 48) and (32, 48). Use nearest repeat with UVs from −1 to 2 on both axes to see the joins across nine tiles.
+For a seam check, use a mesh with nearest repeat and UVs from −1 to 2 on both axes. On the default tile, texels (0, 24) and (127, 24) sample the same clay and (16, 24) hits mortar. On the blue tile try (0, 48), (127, 48) and (32, 48). An unlit mesh needs only base color.
+
+### Paint a stripe with your own module
+
+Rename `game/brick.luau` to `game/bond.luau`. Save this as the new `game/brick.luau`. It calls the original recipe, then changes one row in base color only.
+
+```luau
+--@module texture 1
+--@import lay bond
+--@import paint paint
+return function(job)
+    lay(job)
+    local blue = paint.color(0.08, 0.31, 0.65, 1)
+    local y = math.floor(job.height * 5 / 16)
+    for x = 0, job.width - 1 do
+        buffer.writeu32(job.layers.base, 4 * (y * job.width + x), blue)
+    end
+end
+```
+
+Run the four commands again. The blue band crosses row 40 of the 128×128 tile. The stripe follows the original grooves because it keeps their normals and roughness.
+
+## Pour concrete
+
+For a pitted, warm gray finish, start a fresh Winch copy and follow [steps 1–4 above](#lay-a-running-bond) with `concrete` in place of `brick`. Use [concrete.toml](../authoring/textures/concrete.toml), [concrete.luau](../authoring/textures/concrete.luau) and the same six helpers **plus** [noise.luau](../authoring/textures/noise.luau). Each crane needs `materials = { 2 = "concrete" }`.
+
+```text
+ax-devkit script game choose.luau winch.axrom --bake concrete
+ax-devkit test game --scenario crates
+```
+
+The default tile is 128×128. Three octaves of grain vary the color. Small pits darken the surface and increase its roughness. Both the grain and the normal map wrap across the edges. To see the finish repeat, use a plane with UVs from −1 to 2 along both axes and a repeating sampler.
+
+- Set `seed` to a whole number from 0 through 4,294,967,295. The example uses 7. A different seed moves the pits.
+- `scale` sets the number of broad cells per edge, from 1 to 32. Use square tiles. Allow at least 8 texels per broad cell for the grain and 16 when pits are enabled. For example, scale 4 with pits needs at least 64×64.
+- `contrast` runs from 0 to 0.5 and `pits` from 0 to 0.25. The defaults are 0.15 and 0.08. Try `params = { contrast = 0, pits = 0 }` under `[materials.concrete]` for flat gray.
+- `shadow` and `cement` each take three linear RGB components from 0 to 1. Keep the base layer. Omit `orm` or `normal` from `layers` if the material won't use it.
+
+For cooler stone with coarser grain, change the seed to 19 and set this single `params` line under `[materials.concrete]`. Repeat the two commands after each edit.
+
+```toml
+params = { scale = 3, contrast = 0.3, pits = 0.14, shadow = [0.05, 0.11, 0.13], cement = [0.62, 0.68, 0.70] }
+```
 
 ## Lay out lines and gradients
 
@@ -229,7 +286,7 @@ For Pickup this returns 0.25. To keep the recipe independent of the project, sav
 
 ## Authority and accounting
 
-Use the same isolated AX Core call for explicit preview, headless generation, explicit bake and pre-Game load. Only the last runs automatically, once per distinct eligible job before **any** Game code. The game still has `init`, `update` and `draw`. No generation on first draw, resize or rollback. Opening, saving and exporting projects must not run their scripts.
+DevKit runs a bake through the isolated AX Core generator. Opening, saving and exporting projects do not run their scripts. Preview and pre-Game generation will use that same generator. The planned load path runs once per distinct eligible job before **any** Game code. The game keeps `init`, `update` and `draw`. There is no generation on first draw, resize or rollback.
 
 The [texture invocation](../src/cartridge/generation/guest.rs) installs only `assert`, `error`, `select`, `type`, `math.floor`, `math.isfinite`, `math.lerp`, `math.sqrt`, the [same deterministic `math.pow` as Game](core-vm.md), `buffer.create`, `buffer.writeu8`, `buffer.writeu32`, `buffer.fill` and `buffer.copy`. Use nonnegative integer offsets and lengths. Word writes use Luau’s low bits, so filling with −1 writes 255. The [Luau guard](../src/cartridge/generation/call.luau) rejects nonfinite values and numbers outside the native conversion range. The [linked inventory](luau-profiles.md) and [access check](core-vm.md#check-installed-luau-access-340) distinguish available libraries from these grants. Game state, snapshots, RNG, player input, clock, files, network, project tools and dynamic loading are absent.
 
@@ -303,7 +360,7 @@ A fresh checkout can now run `ax-devkit validate game --json` and `ax-devkit exp
 
 Use one rule for every author. Parse all fields strictly, reject duplicates and undeclared fields, expand versioned defaults, validate exact shapes, reject nonfinite numbers and out-of-range or fractional integers. Check dimensions and offsets with overflow detection. Use finite binary32 for ordinary material factors, normalize negative zero and apply the existing material ranges. Byte settings are integers 0–255.
 
-For **load**, use this decision at export, without running code.
+The planned **load** mode will make this decision at export, without running code.
 
 ```text
 eligible = supported(version, schema, formats)
