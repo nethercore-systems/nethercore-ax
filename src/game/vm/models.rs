@@ -35,7 +35,7 @@ pub(super) unsafe fn vector(l: State, values: &[f32], frozen: bool) {
 pub(super) fn prepare<'a>(
     vm: &mut Vm,
     models: impl Iterator<Item = (&'a str, Model<'a>)>,
-    skins: impl Iterator<Item = Skin<'a>>,
+    skins: impl Iterator<Item = (&'a str, Skin<'a>)>,
     count: usize,
     reads: &[u8],
 ) -> Result<Vec<i32>, Fault> {
@@ -45,22 +45,23 @@ pub(super) fn prepare<'a>(
     let mut translations = HashMap::new();
     let mut rotations = HashMap::new();
     let mut scales = HashMap::new();
-    // A rigid submission uses the ROM's prepared transforms and only needs
-    // the private name index for overrides. Duplicate rows into the GC and
-    // rollback arena only for potential ax.nodes reads. Skins always use
-    // their full hierarchy for pose sampling.
+    // Rigid transforms and skin parents already live in the cartridge.
+    // Always prepare name indices, but copy rows into the rollback heap
+    // only for possible ax.nodes reads. An empty compiler reply is ambiguous.
     let ids: std::collections::BTreeSet<_> = reads.split(|&b| b == 0).collect();
+    let needs_rows = |id: &str| reads.is_empty() || ids.contains(id.as_bytes());
     let rigid = models.flat_map(|(id, m)| {
-        let full = reads.is_empty() || ids.contains(id.as_bytes());
+        let full = needs_rows(id);
         m.nodes()
             .enumerate()
             .map(move |(i, n)| (full, m.node_count, i, n.name, n.parent, n.count, n.local))
     });
-    let skinned = skins.flat_map(|s| {
+    let skinned = skins.flat_map(|(id, s)| {
+        let full = needs_rows(id);
         s.nodes()
             .enumerate()
             .map(move |(i, (name, parent, local))| {
-                (true, s.joint_count(), i, name, parent, 0, local)
+                (full, s.joint_count(), i, name, parent, 0, local)
             })
     });
     let mut rows = rigid.chain(skinned);
@@ -431,7 +432,7 @@ unsafe fn charge(l: State, call: super::DrawCall, row: usize, cost: u32) {
 }
 
 // Only the trusted draw wrapper owns this closure and the output buffer.
-// Arguments: frozen hierarchy, world (nil to sample), clip slot, seconds,
+// Arguments: world (nil to sample), clip slot, seconds,
 // optional complete local pose, next recording row. No VM handle leaves draw.
 unsafe extern "C-unwind" fn pose(l: State) -> i32 {
     unsafe {
@@ -462,16 +463,16 @@ unsafe fn build_pose(l: State) -> Result<i32, &'static str> {
     unsafe {
         let count = ffi::lua_tointeger(l, ffi::lua_upvalueindex(3)) as usize;
         let clips = ffi::lua_tointeger(l, ffi::lua_upvalueindex(4)) as usize;
-        let row = ffi::lua_tointeger(l, 6) as usize;
-        let custom = ffi::lua_isnil(l, 5) == 0;
-        let sample = ffi::lua_isnil(l, 2) != 0;
+        let row = ffi::lua_tointeger(l, 5) as usize;
+        let custom = ffi::lua_isnil(l, 4) == 0;
+        let sample = ffi::lua_isnil(l, 1) != 0;
         let call = if sample {
             super::DrawCall::SamplePose
         } else {
             super::DrawCall::Model
         };
-        let selected = (ffi::lua_tointeger(l, 3) as usize).saturating_sub(1);
-        let seconds = (ffi::lua_isnil(l, 4) == 0).then(|| ffi::lua_tonumber(l, 4) as f32);
+        let selected = (ffi::lua_tointeger(l, 2) as usize).saturating_sub(1);
+        let seconds = (ffi::lua_isnil(l, 3) == 0).then(|| ffi::lua_tonumber(l, 3) as f32);
         let clock = seconds.filter(|_| !custom).map(|t| (selected, t));
         let mut rows = skin::JointRows::new(model_bytes(l), clips, tracks(l), clock);
         charge(
@@ -483,7 +484,7 @@ unsafe fn build_pose(l: State) -> Result<i32, &'static str> {
         let root = if sample {
             None
         } else {
-            let world = read_floats(l, 2);
+            let world = read_floats(l, 1);
             if !scene::valid_world(&world) {
                 return Err("invalid or singular model transform");
             }
@@ -493,14 +494,11 @@ unsafe fn build_pose(l: State) -> Result<i32, &'static str> {
             root.map(|_| ffi::lua_newbuffer(l, count * size_of::<[f32; 16]>()).cast::<[f32; 16]>());
         ffi::lua_createtable(l, count as _, if sample { 0 } else { count as _ });
         for i in 0..count {
-            let (parent, local) = if custom {
-                ffi::lua_rawgeti(l, 1, (i + 1) as _);
-                ffi::lua_rawgetfield(l, -1, c"parent".as_ptr());
-                let parent = (ffi::lua_tointeger(l, -1) as usize).checked_sub(1);
-                ffi::lua_pop(l, 2);
-                ffi::lua_rawgeti(l, 5, (i + 1) as _);
+            let (parent, mut local) = rows.read(i, None)?;
+            if custom {
+                ffi::lua_rawgeti(l, 4, (i + 1) as _);
                 ffi::luaL_checktype(l, -1, ffi::LUA_TTABLE);
-                let local = Trs {
+                local = Trs {
                     translation: component(l, c"translation"),
                     rotation: component(l, c"rotation"),
                     scale: component(l, c"scale"),
@@ -509,13 +507,11 @@ unsafe fn build_pose(l: State) -> Result<i32, &'static str> {
                 if (glam::Quat::from_array(local.rotation).length() - 1.).abs() > 1e-5 {
                     return Err("expected a unit joint rotation");
                 }
-                (parent, local)
-            } else {
-                rows.read(i, None)?
-            };
+            }
             if let Some((root, matrices)) = root.zip(matrices) {
-                // The parent comes only from the admitted hierarchy. Every
-                // parent precedes this child. The buffer stays rooted at 7.
+                // Only earlier entries are initialized. Check before the raw
+                // parent read, even though JointRows enforces this ordering.
+                // The buffer stays rooted at 6.
                 if parent.is_some_and(|p| p >= i) {
                     return Err("invalid joint parent");
                 }

@@ -244,6 +244,68 @@ fn measured(mesh: &ax_core::cartridge::StaticMesh<'_>, clip: usize, t: Option<f3
 }
 
 #[test]
+fn skinned_hierarchy_reads() {
+    let mut c = Case::new("skin-reads");
+    c.command = "draw";
+    let dir = c.root.join("source");
+    let cart = c.cwd.join("game.axrom");
+    let (mut doc, data) = fixture();
+    let mut manifest = PROJECT.replace("mesh = \"pickup\"", "") + "\n[meshes]\n";
+    for id in ["hero", "rival"] {
+        let folder = dir.join(id);
+        fs::create_dir_all(&folder).unwrap();
+        if id == "rival" {
+            doc.as_object_mut().unwrap().remove("animations");
+        }
+        source(&folder, "mesh.glb", doc.clone(), &data);
+        manifest.push_str(&format!("{id}='{id}/mesh.glb'\n"));
+    }
+    fs::write(dir.join("ax.toml"), manifest).unwrap();
+
+    // Same skeleton, but only the hero has clips. Drive the rival with an
+    // edited pose without reading its hierarchy or relying on a clip index.
+    let code = r#"
+local rig = ax.nodes("hero")
+assert(rig.count == 5 and rig[rig.index.tip].parent == rig.index.pivot)
+assert(rig[rig.index.pivot].parent == rig.index.base and rig[rig.index.tip].translation[1] == 0.25)
+local function draw()
+    local w = {1,0,0,0,1,0,0,0,1,3,0,0}
+    local pose = ax.sample_pose("hero", "Turn & snap", 0.75)
+    local a = ax.model("hero", w, {clips={["Turn & snap"]=0.75}})
+    local b = ax.model("rival", w, {pose=pose})
+    for i=1,12 do assert(a.tip[i] == b.tip[i]) end
+    pose[rig.index.base].translation[3] += 1
+    local moved = ax.model("rival", w, {pose=pose,visible=false})
+    assert(moved.tip[12] == b.tip[12] + 1)
+end
+return {init=function() end, update=function() end, draw=draw}
+"#;
+    let run = |name: &str, source: &str| {
+        fs::write(dir.join("main.luau"), source).unwrap();
+        export(&dir, &cart);
+        c.run(name, "1", "--neutral", 0)
+    };
+    let direct = run("direct", code);
+    fs::remove_file(&cart).unwrap();
+    let both = run(
+        "alias",
+        &code.replace(
+            "local rig = ax.nodes(\"hero\")",
+            "local get = ax.nodes\nlocal rig = get(\"rival\")",
+        ),
+    );
+    let a = &direct["limits"]["load"];
+    let b = &both["limits"]["load"];
+    assert_eq!(a["model_nodes"], 10);
+    assert_eq!(a["setup_work"], b["setup_work"]);
+    // Even five frozen joint rows cost more than half a KiB.
+    assert!(
+        a["luau_bytes"].as_u64().unwrap() + 512 < b["luau_bytes"].as_u64().unwrap(),
+        "{a} vs {b}"
+    );
+}
+
+#[test]
 fn skinned_variable_clip_directory() {
     for name in ["mesh.gltf", "mesh.glb"] {
         let mut c = Case::new("variable-clips");

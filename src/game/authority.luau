@@ -766,7 +766,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                 slot = clip_slot(data, id, clip, 2)
                 assert(position(seconds), "expected finite clip seconds")
             end
-            return data.pose(data.nodes, nil, slot, seconds, nil, meshes[0] + 1)
+            return data.pose(nil, slot, seconds, nil, meshes[0] + 1)
         end,
         model = function(id, world, options)
             assert(meshes, "model requires draw")
@@ -835,7 +835,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             end
             if data.pose then
                 assert(not (pose and clocks), "use either pose or clips")
-                local matrices, joints = data.pose(data.nodes, world, slot, time, pose, meshes[0] + 1)
+                local matrices, joints = data.pose(world, slot, time, pose, meshes[0] + 1)
                 if not hidden then
                     ax.mesh(id, world, if strength then {glow=strength} else nil)
                     local entry = meshes[#meshes]

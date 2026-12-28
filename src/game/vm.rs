@@ -336,9 +336,9 @@ impl Vm {
             report_load(&fault, None);
             return Err(fault);
         }
-        let skins = || assets().filter_map(|(_, mesh, _)| mesh.skin);
+        let skins = || assets().filter_map(|(_, mesh, _)| mesh.skin.map(|skin| (mesh.id, skin)));
         let motions: Vec<_> = skins()
-            .map(|skin| {
+            .map(|(_, skin)| {
                 let ids: Vec<_> = if skin.named().is_some() {
                     skin.clip_ids().collect()
                 } else {
