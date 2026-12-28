@@ -407,6 +407,18 @@ fn decision(profile: &str, path: &str) -> Value {
                 "docs/core-vm.md #342",
             )
         }
+        "math.frexp" if game => (
+            "modified",
+            "math",
+            "native binary decomposition of finite numbers",
+            "docs/core-vm.md #342",
+        ),
+        "math.ldexp" if game => (
+            "modified",
+            "math",
+            "native binary scaling with a checked signed exponent",
+            "docs/core-vm.md #342",
+        ),
         "math.noise" if game => (
             "modified",
             "math",

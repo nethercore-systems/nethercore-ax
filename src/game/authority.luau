@@ -56,17 +56,16 @@ local function format(pattern, ...)
     return string.format(pattern, ...)
 end
 
--- Luau 748 casts both slice or UTF-8 positions to signed int.
--- Keep native defaults and coercion, including fractions that truncate in range.
-local INDEX_LO, INDEX_HI = -2147483649, 2147483648
+-- Open endpoints include fractions that truncate to a signed int.
+local INT_LO, INT_HI = -2147483649, 2147483648
 local function slice(op, scan)
     return function(s, first, last)
         if scan then scan(s, first, last) end
         -- A missing endpoint uses Luau's default. A failed conversion must not.
         local i = if first == nil then nil else tonumber(first)
         local j = if last == nil then nil else tonumber(last)
-        if (first == nil or i and i > INDEX_LO and i < INDEX_HI)
-            and (last == nil or j and j > INDEX_LO and j < INDEX_HI) then
+        if (first == nil or i and i > INT_LO and i < INT_HI)
+            and (last == nil or j and j > INT_LO and j < INT_HI) then
             return op(s, i, j)
         end
         error("expected a signed 32-bit string index")
@@ -212,6 +211,15 @@ local numbers = table.freeze({
     sin = math.sin, cos = math.cos, tan = math.tan,
     asin = math.asin, acos = math.acos, atan = math.atan, atan2 = math.atan2,
     isfinite = math.isfinite, isinf = math.isinf, isnan = math.isnan,
+    frexp = function(x)
+        assert(type(x) == "number" and math.isfinite(x), "math.frexp expects a finite number")
+        return math.frexp(x)
+    end,
+    ldexp = function(x, n)
+        assert(type(x) == "number" and type(n) == "number" and n > INT_LO and n < INT_HI,
+            "math.ldexp expects a number and an exponent that truncates to a signed 32-bit integer")
+        return math.ldexp(x, n)
+    end,
     noise = function(x, y, z)
         return math.noise(noise_coordinate(x), if y == nil then 0 else noise_coordinate(y),
             if z == nil then 0 else noise_coordinate(z))
