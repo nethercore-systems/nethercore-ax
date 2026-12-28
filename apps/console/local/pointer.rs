@@ -10,6 +10,144 @@ use winit::{
     window::{CursorGrabMode, Window},
 };
 
+// Raw Input announces a device before it identifies its class. A mouse
+// already present at acquisition can play on its first motion or press.
+// A later arrival needs F8, but only pointer activity should prompt for it.
+#[derive(PartialEq)]
+enum State {
+    Unknown,
+    Waiting,
+    Joined,
+}
+
+struct Mouse<Id> {
+    id: Id,
+    state: State,
+    held: u8,
+    blocked: u8,
+}
+
+// One Windows pointer and seat, several possible physical sources.
+// The five button bits are the raw controls accepted by Layout::mouse.
+pub(super) struct Sources<Id>(Vec<Mouse<Id>>);
+
+impl<Id: Copy + Eq> Sources<Id> {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn active(&self) -> bool {
+        self.0.iter().any(|m| m.state == State::Joined)
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.0.iter().any(|m| m.state == State::Waiting)
+    }
+
+    pub fn added(&mut self, id: Id) {
+        if !self.0.iter().any(|m| m.id == id) {
+            self.0.push(Mouse {
+                id,
+                state: State::Unknown,
+                held: 0,
+                blocked: 0,
+            });
+        }
+    }
+
+    pub fn join(&mut self) -> bool {
+        let pending = self.0.iter().any(|m| m.state != State::Joined);
+        // A keyboard or pad could have arrived. Do not count unidentified
+        // devices as surviving pointers on a subsequent removal.
+        self.0.retain(|m| m.state != State::Unknown);
+        for m in &mut self.0 {
+            m.state = State::Joined;
+        }
+        pending
+    }
+
+    pub fn suspend(&mut self) {
+        for m in &mut self.0 {
+            m.blocked |= m.held;
+            m.held = 0;
+        }
+    }
+
+    // A desktop snapshot has no raw ID. Keep a known hold intact on F8
+    // and gate a known reconnect on its own release, not a touchpad tap.
+    pub fn snapshot(&mut self, control: u16, down: bool) -> Option<bool> {
+        let bit = 1 << control;
+        if !down {
+            for m in &mut self.0 {
+                m.blocked &= !bit;
+            }
+        }
+        if self.held() & bit != 0 {
+            return None;
+        }
+        Some(down && !self.0.iter().any(|m| m.blocked & bit != 0))
+    }
+
+    fn held(&self) -> u8 {
+        self.0.iter().fold(0, |held, m| held | m.held)
+    }
+
+    // Return only buttons losing their last contributor.
+    pub fn removed(&mut self, id: Id) -> Option<u8> {
+        let i = self.0.iter().position(|m| m.id == id)?;
+        let m = self.0.swap_remove(i);
+        (m.state == State::Joined).then(|| m.held & !self.held())
+    }
+
+    fn observe(&mut self, id: Id, claim: bool) -> Option<&mut Mouse<Id>> {
+        if let Some(i) = self.0.iter().position(|m| m.id == id) {
+            let m = &mut self.0[i];
+            if m.state == State::Unknown {
+                m.state = State::Waiting;
+            }
+            return Some(m);
+        }
+        if !claim {
+            return None;
+        }
+        self.0.push(Mouse {
+            id,
+            state: State::Joined,
+            held: 0,
+            blocked: 0,
+        });
+        self.0.last_mut()
+    }
+
+    pub fn motion(&mut self, id: Id, inside: bool) -> bool {
+        self.observe(id, inside)
+            .is_some_and(|m| inside && m.state == State::Joined)
+    }
+
+    pub fn edge(&mut self, id: Id, control: u16, down: bool, inside: bool) -> bool {
+        let bit = 1 << control;
+        let held = self.held() & bit != 0;
+        let Some(m) = self.observe(id, down && inside) else {
+            // An unmatched up can rearm a snapshot, but never claims a device.
+            return !down && !held;
+        };
+        if !down {
+            m.blocked &= !bit;
+            m.held &= !bit;
+            return m.state == State::Joined && self.held() & bit == 0;
+        }
+        if m.state != State::Joined {
+            m.blocked |= bit;
+            return false;
+        }
+        if !inside || m.blocked & bit != 0 {
+            return false;
+        }
+        m.held |= bit;
+        !held
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Pointer {
     requested: MouseMode,

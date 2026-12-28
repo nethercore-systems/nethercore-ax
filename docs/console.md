@@ -775,7 +775,7 @@ Compare `receipt/report.json` and `replay/report.json`. Look for matching Consol
 
 Windows raw events are timestamped on delivery against the drive's monotonic origin, not the hardware clock. Equal times retain delivery order. More than 4096 pending transitions and transfer requests aborts instead of dropping edges. The first bound keyboard event selects that keyboard until removal. Holding Alt, Windows or Ctrl when a gameplay key goes down reserves that press through key-up.
 
-A laptop touchpad and a separate mouse share the same pointer and seat. Both can aim or scroll. If both hold the same button, it stays down until both release it. A pad on that seat can stay active throughout. Removing the last mouse binding in Controls also disables capture unless the game reads a delta action.
+A laptop touchpad and a separate mouse share the same pointer and seat. Both can aim or scroll. If both hold the same button, it stays down until the last release. Unplugging one leaves the other's buttons and motion active. A pad on that seat can stay active throughout. Removing the last mouse binding in Controls also disables capture unless the game reads a delta action.
 
 After plugging in a new mouse or reconnecting one, release its buttons and press **F8**. If a touchpad is already active, it keeps working. Releasing the touchpad cannot turn a button held on the new mouse into a fresh press. Moving or clicking the new mouse frees the pointer and shows the F8 prompt until you connect it. An arrival or unidentified removal also requires F8 for a device class that has yet to send input. F8 and focus recovery read the window thread's current message state. A button held at acquisition must return to neutral before it can fire.
 

@@ -837,6 +837,9 @@ fn join_before_arrival_cannot_authorize_a_held_replacement() {
     s.device(at(3), 3, DeviceEvent::Added).unwrap();
     s.device(at(3), 3, mouse(Pressed)).unwrap();
     s.command(at(4), KeyCode::F8, state(true, true)).unwrap();
+    // An intervening release from a touchpad can't arm this mouse.
+    s.device(at(4), 9, mouse(Released)).unwrap();
+    s.device(at(4), 3, mouse(Pressed)).unwrap();
     s.device(at(5), 3, mouse(Released)).unwrap();
     s.device(at(6), 3, mouse(Pressed)).unwrap();
     assert_eq!(
@@ -1301,6 +1304,60 @@ fn captured_aim_and_fire_survive_another_pointer_at_launch() {
         );
         s.device(at(7), 1, click(Released)).unwrap();
         assert_eq!(s.row(7).unwrap()[0].buttons.released, 1);
+    }
+}
+
+#[test]
+fn disconnect_one_pointer_keeps_another_pointer_playable() {
+    use ax_core::input::Action;
+    for (gone, live) in [(2, 3), (3, 2)] {
+        let mut s = armed(false);
+        s.device(1, 2, mouse(Pressed)).unwrap();
+        s.device(2, 3, mouse(Pressed)).unwrap();
+        assert_eq!(pair(&mut s, 0), ['I', 'P']);
+        s.device(at(1), gone, DeviceEvent::Removed).unwrap();
+        assert_eq!(pair(&mut s, 1), ['I', 'H']);
+        s.device(at(2), live, mouse(Released)).unwrap();
+        assert_eq!(pair(&mut s, 2), ['I', 'R']);
+        s.device(at(3), live, mouse(Pressed)).unwrap();
+        assert_eq!(pair(&mut s, 3), ['I', 'P']);
+
+        let schema = ActionSchema::new(&[
+            Action {
+                name: "fire",
+                kind: ActionKind::Button,
+            },
+            Action {
+                name: "look",
+                kind: ActionKind::Delta,
+            },
+        ])
+        .unwrap();
+        let mut s = Seats::<u8>::local(&schema, 1, 0).unwrap();
+        s.inside = true;
+        s.focus(0, true, state(false, false)).unwrap();
+        s.pointer.request(ax_core::game::MouseMode::Captured);
+        let click = DeviceEvent::Button {
+            button: 0,
+            state: Pressed,
+        };
+        s.relative(1, live, [75, -10], [0; 2]).unwrap();
+        s.device(2, gone, click.clone()).unwrap();
+        assert_eq!(s.row(0).unwrap()[0].buttons.pressed, 1);
+        s.relative(at(1), 2, [7, -2], [0; 2]).unwrap();
+        s.relative(at(1), 3, [12, 6], [0; 2]).unwrap();
+        s.device(at(1), gone, DeviceEvent::Removed).unwrap();
+        assert!(s.pointer.accepts(true));
+        let sample = s.row(1).unwrap()[0];
+        assert_eq!(sample.buttons.released, 1);
+        assert_eq!(sample.deltas[0], if live == 2 { [7, -2] } else { [12, 6] });
+        s.device(at(2), live, click).unwrap();
+        assert_eq!(s.row(2).unwrap()[0].buttons.pressed, 1);
+        s.relative(at(3), live, [-2, 3], [0; 2]).unwrap();
+        s.device(at(4), live, DeviceEvent::Removed).unwrap();
+        assert_eq!(s.row(3).unwrap()[0].deltas[0], [-2, 3]);
+        assert_eq!(s.row(4).unwrap()[0].buttons.released, 1);
+        assert!(s.motion_sources.is_empty());
     }
 }
 
