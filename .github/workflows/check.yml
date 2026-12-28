@@ -78,7 +78,7 @@ jobs:
             python_cmd=(bash "$RUNNER_TEMP/ax-headless" AX_OFFLINE_REPORT=target/headless/offline.json
                         AX_PICKUP_TRACE="$AX_PICKUP_TRACE" "$pythonLocation/bin/python")
           fi
-          "${python_cmd[@]}" tools/console_check.py target/release | tee target/report/distribution.log
+          "${python_cmd[@]}" tools/console_check.py target/release --archives target/dev | tee target/report/distribution.log
           test -s pickup-races.trace
       - name: Record hot-copy calibration
         run: |
@@ -132,6 +132,18 @@ jobs:
           path: target/headless/
           if-no-files-found: error
           retention-days: 60
+      - name: Verify the tested Dev archives against the native release
+        run: |
+          sha256sum -c target/report/apps.sha256
+          python tools/console_check.py target/release --verify-archives target/dev
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: success() && github.repository == 'nethercore-systems/nethercore-ax' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: ax-dev-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/dev/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
 
   compare-traces:
     needs: check

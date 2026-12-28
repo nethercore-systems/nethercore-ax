@@ -31,6 +31,12 @@ Every push to `main` and manual dispatch runs full Windows and Ubuntu checks, in
 
 Use only the relevant [change evidence](docs/design-philosophy.md#change-specific-evidence), [distribution and widget checks](docs/console.md#check-the-distribution), [VM controls](docs/core-vm.md#check-game-lifecycle-and-isolation), [replay checks](docs/core-vm.md#replay-pickup-on-both-hosts) or [benchmarks](docs/core-vm.md#benchmarks-and-regressions).
 
+### Dev archives
+
+The [distribution check](docs/console.md#check-the-distribution) tests the extracted archive on each host. Windows produces `ax-dev-windows-x86_64.zip` and `ax-console-windows-x86_64.zip`. Linux produces `ax-dev-linux-x86_64.tar.gz`. Both creator kits include [offline instructions](START.md), the native application pair, source examples and notices. Keep the checked bytes together. Rebuilding the same commit can change the pairing tag.
+
+After native checks, Check verifies `target/report/apps.sha256` again and runs `python tools/console_check.py target/release --verify-archives target/dev`. On pushes to this repository's `main`, each successful host uploads its archives and `receipt.json` as `ax-dev-<matrix.os>-<run_id>-<run_attempt>` for two days. Use the matching Windows and Ubuntu artifacts from the same successful attempt and full revision only after `compare-traces` passes. This is a CI handoff. Check has read-only repository permissions and does not publish a release.
+
 ### Headless Linux
 
 Use a fresh checkout on an Ubuntu 24.04 x86-64 VM with the build prerequisites above and standard CPython 3.14. Use a host without a display session or access to a physical GPU, audio device or controller. Leave the Vulkan loader variables unset. Run the release distribution once, as in the [Linux job](.github/workflows/check.yml). CPU traces and the Pulse and Cue offline mixes run before graphics setup.
