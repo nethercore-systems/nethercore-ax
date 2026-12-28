@@ -344,7 +344,7 @@ ax-devkit inspect rom winch.axrom
 ax-devkit test game --scenario crates --capture
 ```
 
-`qualify` starts two fresh loads, compares every layer byte and records the combined work, peak temporary reservation and output hashes in `game/ax.textureproof`. A failure leaves the previous file intact. Time is advisory. Export checks the file and plans resident and graphics usage. Inspection reads the declarations under `material_block.generation` without allocating the finished layers. Expect two jobs and four 128×128 maps, totaling 262,144 bytes when generated.
+`qualify` starts two fresh loads, compares every layer byte and records the combined work, peak temporary reservation and output hashes in `game/ax.textureproof`. A failure leaves the previous file intact. Time is advisory. Export checks the file and plans resident and graphics usage. Workshop’s **Refresh** and **Export** show the original mesh assets. They leave the generated finishes for Console to prepare at launch. Inspection reads the declarations under `material_block.generation` without allocating the finished layers. Expect two jobs and four 128×128 maps, totaling 262,144 bytes when generated.
 
 Move just the `winch.axrom` file to a clean folder. Open it in Console, choose local play and compare the checker on the left crane with the chipped paint on the right. To try a variation, change the enamel seed to 8 and repeat step 3. Only the paint on the right should change. A Workshop drop can show the declarations and open the cartridge in Console. The mesh browser stays off because inspecting a ROM never runs its generators.
 

@@ -242,7 +242,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             io::stdout().lock(),
         );
     }
-    ax_core::game::init_compiler();
     if let Some(info) = launch::cli_info(&args, USAGE) {
         return Ok(info?);
     }
@@ -362,6 +361,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 impl std::error::Error for Error {}
 
 fn main() -> ExitCode {
+    // Workshop exports also inspect the linked Texture sources.
+    ax_core::game::init_compiler();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

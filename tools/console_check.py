@@ -422,6 +422,41 @@ def check_faults(run, root, console, env):
     assert report['reason'] == 'guest_error' and not view['complete'] and view['mesh'] == 27
 
 
+def check_load_material(run, root):
+    # A separate Workshop worker must be able to check the same linked
+    # recipe that Console will run. Both cranes share the one output.
+    run('copy winch paint')
+    project = root / 'paint'
+    (project / 'ink.luau').write_bytes(
+        b'--@module texture 1\nreturn function(j) buffer.fill(j.layers.base,0,255) end\n')
+    manifest = project / 'ax.toml'
+    scene = manifest.read_bytes()
+    assert scene.count(b'mesh = "crane"') == 2
+    manifest.write_bytes(scene.replace(
+        b'mesh = "crane"', b'mesh = "crane"\nmaterials = { 2 = "white" }') + b"""
+[generators.ink]
+version = 1
+[materials.white]
+generator = "ink"
+version = 1
+width = 1
+height = 1
+layers = { base = "rgba8" }
+""")
+    main = project / 'main.luau'
+    draw = main.read_bytes()
+    assert draw.count(b'materials = {Ivory') == 1
+    main.write_bytes(draw.replace(b'materials = {Ivory', b'material = stand.material, materials = {Ivory'))
+    run('qualify paint')
+    ledger = json.loads(run('export paint painted.axrom --workshop').stdout)
+    game = (root / 'painted.axrom').read_bytes()
+    assert bytes(ledger['digest']).hex() == digest(game)
+    block = json.loads(run('inspect rom painted.axrom').stdout)['material_block']
+    assert len(block['generation']['jobs']) == 1 and block['generation']['planned_rgba8_bytes'] == 4
+    run('check paint painted')
+    assert (root / 'painted/game.axrom').read_bytes() == game
+
+
 def check_distribution(bin_dir, root, env):
     install = root / 'apps'
     hashes = stage_pair(bin_dir, install)
@@ -593,6 +628,8 @@ def check_distribution(bin_dir, root, env):
     assert failed.name.encode() in p.stderr and not (failed / 'inputs-0.bin').exists()
     assert passed(run('test sensor').stdout, b'lanes')
     assert not failed.exists()
+    check_load_material(run, root)
+    smoke('painted')
     run('copy room catalog')
     catalog = root / 'catalog'
     with wave.open(str(catalog / 'note.wav'), 'wb') as note:

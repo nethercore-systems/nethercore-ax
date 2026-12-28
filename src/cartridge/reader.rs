@@ -648,8 +648,8 @@ fn asset<'a>(
     asset
 }
 
-/// One isolated Workshop admission. Transfer only the reader's owned
-/// bind-pose data to the window. There is no running Game or shared VM.
+/// Transfer only the source meshes in bind pose to Workshop. Refresh and
+/// Export inspect the packaged declarations without running Game or Texture.
 pub struct Preview {
     first: mesh::Entry,
     rest: Vec<mesh::Entry>,
@@ -665,7 +665,11 @@ impl Preview {
     pub fn read(input: &super::budget::Package, temporary_bytes: usize) -> Result<Self, RomError> {
         let budgets = Budgets::new(temporary_bytes);
         let mut slot = CartridgeSlot::new(&budgets);
-        slot.install(|_| Ok((&input[..], None)), None)?;
+        slot.admit(
+            |_| Ok((&input[..], None)),
+            None,
+            Some(&mut serde_json::Value::Null),
+        )?;
         let art = slot.take().expect("just installed").art;
         // With tight scratch a rig is still inline. Release that alias
         // before taking the original allocation. Never copy the mesh bank.
@@ -872,7 +876,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
         Some((rom.audio, rom.art))
     }
 
-    /// Read from the beginning of a complete stream. Omit the session for inspection.
+    /// Prepare a complete cartridge for play, including load-time materials.
+    /// The launcher may select the session later. Use inspect_mesh for a report.
     pub fn read_rom(
         &mut self,
         input: impl Read,
@@ -881,7 +886,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
         self.read_input(input, session, None)
     }
 
-    // Only the declaration inspector owns a private, non-playable slot.
+    // Inspection and Workshop previews use private slots that cannot reach Game.
     fn read_input(
         &mut self,
         input: impl Read,

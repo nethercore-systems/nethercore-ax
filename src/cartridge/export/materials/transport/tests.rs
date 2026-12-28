@@ -1,6 +1,7 @@
 use super::*;
 use crate::cartridge::{
-    budget::{Budgets, CartridgeSlot, Pool},
+    Preview,
+    budget::{Budgets, CartridgeSlot, Packages, Pool},
     export::{Build, bake, build, build_document, encode_manifest, validate},
     generation, inspect_mesh,
 };
@@ -331,8 +332,17 @@ layers = {{ base = "rgba8" }}
         let mut changed = raw[..at].to_vec();
         crate::cartridge::codec::section(&mut changed, &data)?;
         changed.extend_from_slice(&raw[after..]);
+        // Workshop stages the editable source meshes after Refresh and
+        // Export. Neither path may execute a recipe to build that preview.
+        let package = Packages::default()
+            .read(changed.as_slice(), changed.len())?
+            .unwrap();
+        let preview = Preview::read(&package, generation::LAUNCH_TEMPORARY);
         if offset == 208 {
             inspect_mesh(changed.as_slice(), |_| panic!("must remain inert"))?;
+            assert!(preview?.next_asset().is_some());
+        } else {
+            assert!(preview.err().unwrap().to_string().contains(why));
         }
         let err = player.read_rom(changed.as_slice(), None).unwrap_err();
         assert!(err.to_string().contains(why), "{err}");

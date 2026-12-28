@@ -170,20 +170,23 @@ pub fn preview_mesh(
     index: usize,
     visit: impl FnOnce(&cartridge::MeshAsset<'_>),
 ) -> Result<(), Error> {
-    let mut input = open_rom(path)?;
-    let budgets = cartridge::budget::Budgets::new(32 << 20);
-    let mut slot = cartridge::budget::CartridgeSlot::new(&budgets);
-    slot.read_rom(&mut input, None).map_err(Error::Inspect)?;
-    if input.1.finalize()[..] != digest[..] {
+    let mut file = open_rom(path)?.0;
+    let size = file.metadata().map_err(Error::Open)?.len();
+    if size > cartridge::MAX_PACKAGED_BYTES as u64 {
         return Err(changed_rom());
     }
-    let mesh = slot
-        .installed()
-        .unwrap()
-        .assets()
-        .nth(index)
-        .ok_or_else(changed_rom)?;
-    visit(&mesh);
+    let package = cartridge::budget::Packages::default()
+        .read(&mut file, size as usize)
+        .map_err(Error::Open)?
+        .ok_or_else(|| Error::Stage("Not enough space to preview this ROM.".into()))?;
+    if package.digest() != *digest || file.read(&mut [0]).map_err(Error::Open)? != 0 {
+        return Err(changed_rom());
+    }
+    let mut preview = cartridge::Preview::read(&package, 32 << 20).map_err(Error::Inspect)?;
+    for _ in 0..index {
+        preview.next_asset().ok_or_else(changed_rom)?;
+    }
+    visit(&preview.next_asset().ok_or_else(changed_rom)?);
     Ok(())
 }
 

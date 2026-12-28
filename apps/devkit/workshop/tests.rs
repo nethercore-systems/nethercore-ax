@@ -1138,7 +1138,15 @@ fn moved_room() -> Result<()> {
     app.click("previousMesh")?;
     assert_eq!(app.preview(None, geometry)?.unwrap(), block);
     assert!(app.project.is_none() && app.play.is_none() && app.serve(root)?.is_none());
-    assert_eq!(fs::read(&path)?, fs::read(narrow)?);
+    let mut changed = fs::read(&path)?;
+    assert_eq!(changed, fs::read(narrow)?);
+    // A same-size replacement must fail identity before the reader can
+    // process a new envelope or any of its load-time recipes.
+    changed[0] ^= 1;
+    fs::write(&path, changed)?;
+    app.click("nextMesh")?;
+    app.preview::<()>(None, |_| panic!("replaced ROM preview"))?;
+    assert!(app.labels(SIZE)?.contains("ROM changed"));
     Ok(())
 }
 
