@@ -9,12 +9,14 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
+    pin::Pin,
     rc::{Rc, Weak},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
+    task::{Context, Poll, Waker},
     thread::JoinHandle,
 };
 use toml_edit::{Document, Item};
@@ -512,17 +514,21 @@ fn project_root(path: &Path) -> Result<PathBuf, Diagnostic> {
         .map_err(|_| Diagnostic::new("io", "cannot open project"))
 }
 
+type Placement<'a, T> =
+    Pin<Box<dyn Future<Output = Result<(T, super::Prepared), Diagnostic>> + 'a>>;
+
 /// The worker owns file reads and conversion. Only the caller can place a
 /// mesh or bind the finished document. Neither a VM nor a GPU crosses threads.
-pub struct Opening<T> {
+pub struct Opening<'a, T> {
     ready: Receiver<Option<super::Prepared>>,
-    resume: Option<SyncSender<()>>,
+    resume: Option<SyncSender<Option<super::Prepared>>>,
     stop: Arc<AtomicBool>,
     task: Option<JoinHandle<Result<Buffer, Diagnostic>>>,
+    placing: Option<Placement<'a, T>>,
     assets: Vec<T>,
 }
 
-impl<T> Opening<T> {
+impl<'a, T> Opening<'a, T> {
     pub fn start(
         path: &Path,
         sources: SourceLimits,
@@ -539,9 +545,12 @@ impl<T> Opening<T> {
                 let handoff = |mesh| -> Result<(), Diagnostic> {
                     send.send(mesh).map_err(|_| "Open cancelled.")?;
                     wake();
-                    // Let the display release this model's prepared bytes
-                    // before starting the next conversion.
-                    placed.recv().map_err(|_| "Open cancelled.".into())
+                    // Reclaim the decoded pixels here, before converting the
+                    // next model. Large page releases stall window redraws.
+                    placed
+                        .recv()
+                        .map(drop)
+                        .map_err(|_| "Open cancelled.".into())
                 };
                 let document = Buffer::load(
                     project_root(&path)?,
@@ -565,6 +574,7 @@ impl<T> Opening<T> {
             resume: Some(resume),
             stop,
             task: Some(task),
+            placing: None,
             assets: Vec::new(),
         })
     }
@@ -572,22 +582,45 @@ impl<T> Opening<T> {
     pub fn cancel(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.resume.take();
+        self.placing = None;
+    }
+
+    pub fn uploading(&self) -> bool {
+        self.placing.is_some()
     }
 
     /// Call once per event-loop turn. Keep the old project until this and
     /// the new Editor binding both succeed. Drop the job on any error.
     pub fn poll(
         &mut self,
-        place: impl FnOnce(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
+        place: impl AsyncFnOnce(crate::cartridge::MeshAsset<'_>) -> Result<T, String> + 'a,
     ) -> Result<Option<(Project, Vec<T>)>, Diagnostic> {
         let task = self.task.as_ref().ok_or("Open already finished.")?;
-        if let Some(resume) = &self.resume
-            && let Ok(mesh) = self.ready.try_recv()
-        {
-            if let Some(mesh) = mesh {
-                self.assets.push(mesh.visit(place)?);
+        if let Some(resume) = &self.resume {
+            if self.placing.is_none()
+                && let Ok(mesh) = self.ready.try_recv()
+            {
+                if let Some(mesh) = mesh {
+                    self.placing = Some(Box::pin(async move {
+                        let asset = place(mesh.asset()?).await.map_err(Diagnostic::from)?;
+                        Ok((asset, mesh))
+                    }));
+                } else {
+                    resume.send(None).map_err(|_| "Project reader stopped.")?;
+                }
             }
-            resume.send(()).map_err(|_| "Project reader stopped.")?;
+            if let Some(placing) = &mut self.placing
+                && let Poll::Ready(asset) = placing
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+            {
+                let (asset, mesh) = asset?;
+                self.assets.push(asset);
+                self.placing = None;
+                resume
+                    .send(Some(mesh))
+                    .map_err(|_| "Project reader stopped.")?;
+            }
         }
         if !task.is_finished() {
             return Ok(None);
@@ -605,7 +638,7 @@ impl<T> Opening<T> {
     }
 }
 
-impl<T> Drop for Opening<T> {
+impl<T> Drop for Opening<'_, T> {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() {
             self.cancel();
@@ -776,10 +809,7 @@ impl Work<'_> {
 }
 
 impl super::Prepared {
-    fn visit<T>(
-        &self,
-        visit: impl FnOnce(crate::cartridge::MeshAsset<'_>) -> Result<T, String>,
-    ) -> Result<T, Diagnostic> {
+    fn asset(&self) -> Result<crate::cartridge::MeshAsset<'_>, Diagnostic> {
         let model = (!self.directory.is_empty())
             .then(|| super::model::Model::read(&mut self.directory.as_slice()))
             .transpose()?;
@@ -802,7 +832,7 @@ impl super::Prepared {
         if let Some(rig) = model.and_then(|m| m.rig) {
             rig.check_geometry(|i| parts[i].has_weights())?;
         }
-        visit(crate::cartridge::MeshAsset::new(parts, model)).map_err(Diagnostic::from)
+        Ok(crate::cartridge::MeshAsset::new(parts, model))
     }
 }
 
@@ -1298,7 +1328,7 @@ impl Project {
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Self, Diagnostic> {
         let document = Buffer::load(root, sources, history_bytes, cancel, |mesh| {
-            mesh.visit(|_| Ok(()))
+            mesh.asset().map(drop)
         })?;
         Ok(Self(Rc::new(RefCell::new(document))))
     }
@@ -1311,7 +1341,7 @@ impl Project {
             b.sources,
             b.limits.history_bytes,
             None,
-            |mesh| mesh.visit(|_| Ok(())),
+            |mesh| mesh.asset().map(drop),
         )?;
         Ok(())
     }

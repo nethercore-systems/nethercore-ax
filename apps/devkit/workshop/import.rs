@@ -23,11 +23,13 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
+    pin::Pin,
     process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Poll, Waker},
     thread::JoinHandle,
     time::Instant,
 };
@@ -225,22 +227,24 @@ impl Staged {
             .map_err(|_| "Not enough space to verify import. Close the preview and retry.".into())
     }
 
-    fn upload<T>(
-        &mut self,
-        assets: &mut Vec<T>,
-        place: impl FnOnce(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String>,
-    ) -> Result<bool> {
-        let Some(mesh) = self.preview.next_asset() else {
-            if assets.len() != self.ledger.sizes.len() {
-                return Err("Incomplete mesh report".into());
+    async fn upload<T>(
+        mut self: Box<Self>,
+        mut place: impl AsyncFnMut(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String>,
+    ) -> Result<(Box<Self>, Vec<T>)> {
+        let mut assets = Vec::new();
+        while let Some(mesh) = self.preview.next_asset() {
+            if !self.ledger.sizes.contains_key(mesh.id) {
+                return Err("Mesh report changed. Refresh again.".into());
             }
-            return Ok(true);
-        };
-        if !self.ledger.sizes.contains_key(mesh.id) {
-            return Err("Mesh report changed. Refresh again.".into());
+            assets.push(place(mesh).await?);
+            // Keep one placement per turn, including a fresh turn for
+            // final source verification after the last placement.
+            crate::surface::next_turn().await;
         }
-        assets.push(place(mesh)?);
-        Ok(false)
+        if assets.len() != self.ledger.sizes.len() {
+            return Err("Incomplete mesh report".into());
+        }
+        Ok((self, assets))
     }
 
     // The last upload has drained. Release the decoded preview here rather
@@ -275,13 +279,14 @@ impl Staged {
 
 // Device resources stay on the event loop. Keep the worker's reservations
 // with this candidate until the final check is joined, even on Stop.
-struct Placements<T> {
-    assets: Vec<T>,
+struct Charges {
     _read: OwnedReservation,
     _resident: OwnedReservation,
 }
 
-enum Stage<T> {
+type Upload<'a, T> = Pin<Box<dyn Future<Output = Result<(Box<Staged>, Vec<T>)>> + 'a>>;
+
+enum Stage<'a, T> {
     Launching(JoinHandle<std::io::Result<Child>>),
     Building(Child),
     Checking {
@@ -289,17 +294,18 @@ enum Stage<T> {
         read: OwnedReservation,
     },
     Uploading {
-        staged: Box<Staged>,
-        placed: Placements<T>,
+        task: Upload<'a, T>,
+        charges: Charges,
     },
     Finalizing {
         task: JoinHandle<std::result::Result<Checked, String>>,
-        placed: Placements<T>,
+        assets: Vec<T>,
+        _charges: Charges,
     },
 }
 
 pub(super) struct Import<'a, T = ()> {
-    stage: Option<Stage<T>>,
+    stage: Option<Stage<'a, T>>,
     stop: Arc<AtomicBool>,
     output: Option<Destination>,
     scratch: Scratch,
@@ -321,10 +327,7 @@ impl<T> Drop for Import<'_, T> {
                 let _ = task.join();
                 return;
             }
-            Some(Stage::Finalizing {
-                task,
-                placed: _placed,
-            }) => {
+            Some(Stage::Finalizing { task, _charges, .. }) => {
                 let _ = task.join();
                 return;
             }
@@ -387,8 +390,11 @@ impl<'a, T> Import<'a, T> {
         &mut self,
         app: &App,
         budgets: &Budgets,
-        place: impl FnOnce(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String>,
-    ) -> Result<Option<(Option<App>, Vec<T>)>> {
+        place: impl AsyncFnMut(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String> + 'a,
+    ) -> Result<Option<(Option<App>, Vec<T>)>>
+    where
+        T: 'a,
+    {
         match self.stage.as_mut().expect("active import") {
             Stage::Launching(_) | Stage::Building(_) => {
                 if !self.ready()? {
@@ -417,41 +423,49 @@ impl<'a, T> Import<'a, T> {
                 let staged = task.join().map_err(|_| "Source check stopped.")??;
                 let resident = staged.preview.retain(budgets)?;
                 self.stage = Some(Stage::Uploading {
-                    staged,
-                    placed: Placements {
-                        assets: Vec::new(),
+                    task: Box::pin(staged.upload(place)),
+                    charges: Charges {
                         _read: read,
                         _resident: resident,
                     },
                 });
             }
-            Stage::Uploading { staged, placed } => {
-                if !staged.upload(&mut placed.assets, place)? {
+            Stage::Uploading { task, .. } => {
+                let Poll::Ready(done) = task.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+                else {
                     return Ok(None);
-                }
-                // An inactive window can pause between placements. Only start
-                // the final check on the fresh turn after the last one.
+                };
+                let (staged, assets) = done?;
                 let project = app.project.as_ref().ok_or("Project closed")?;
                 let (root, limits) = project.preview_sources().map_err(|e| e.detail)?;
-                let Some(Stage::Uploading { staged, placed }) = self.stage.take() else {
+                let Some(Stage::Uploading { charges, .. }) = self.stage.take() else {
                     unreachable!()
                 };
                 let output = self.output.as_ref().map(|dest| dest.path.clone());
                 let stop = self.stop.clone();
                 let task = std::thread::Builder::new()
                     .spawn(move || staged.finish(output.as_deref(), &root, limits, &stop))?;
-                self.stage = Some(Stage::Finalizing { task, placed });
+                self.stage = Some(Stage::Finalizing {
+                    task,
+                    assets,
+                    _charges: charges,
+                });
             }
             Stage::Finalizing { task, .. } => {
                 if !task.is_finished() {
                     return Ok(None);
                 }
-                let Some(Stage::Finalizing { task, placed }) = self.stage.take() else {
+                let Some(Stage::Finalizing {
+                    task,
+                    assets,
+                    _charges,
+                }) = self.stage.take()
+                else {
                     unreachable!()
                 };
                 let checked = task.join().map_err(|_| "Source check stopped.")??;
                 let app = app.adopt(self.output.as_ref(), &self.revision, checked)?;
-                return Ok(Some((app, placed.assets)));
+                return Ok(Some((app, assets)));
             }
         }
         Ok(None)
@@ -757,11 +771,11 @@ fn import_process() -> Result<()> {
 
     // Release Cancel on either side of publication. Service each request immediately.
     let mut app = app;
-    let mut slot = None;
-    let mut assets = Vec::new();
-    let geometry = |m: ax_core::cartridge::MeshAsset<'_>| {
+    let geometry = async |m: ax_core::cartridge::MeshAsset<'_>| {
         Ok(m.parts.iter().map(|p| p.geometry().len()).sum::<usize>())
     };
+    let mut slot = None;
+    let mut assets = Vec::new();
     app.click("assets")?;
     app.click("nextMesh")?;
     let size = [1152, 768];
@@ -806,7 +820,9 @@ fn import_process() -> Result<()> {
             assert_eq!(app.state.get::<String>("request")?, "cancelImport");
             app.request_import(&mut slot, &jobs, &kit, &root)?;
             while slot.is_some() {
-                app.poll_import(&mut slot, &mut assets, &budgets, |_| panic!("cancelled"))?;
+                app.poll_import(&mut slot, &mut assets, &budgets, async |_| {
+                    panic!("cancelled")
+                })?;
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(app.state.get::<String>("message")?, "Refresh cancelled.");
@@ -892,6 +908,7 @@ fn import_process() -> Result<()> {
     for case in [
         "live",
         "cancel",
+        "cancelBand",
         "cancelAfter",
         "cancelReady",
         "partial",
@@ -913,6 +930,7 @@ fn import_process() -> Result<()> {
             // checked a different one. saved_current() alone would pass.
             std::fs::write(&manifest, [saved_manifest.as_slice(), b" "].concat())?;
         }
+        let placed = std::cell::Cell::new(0);
         let mut slot = start_export(&mut app)?;
         let job = slot.as_mut().unwrap();
         let dir = job.scratch.0.clone();
@@ -930,16 +948,21 @@ fn import_process() -> Result<()> {
         let writer = (case == "sourceAfter")
             .then(|| std::fs::OpenOptions::new().write(true).open(&src))
             .transpose()?;
-        if matches!(case, "cancelAfter" | "sourceAfter") {
-            let mut placed = 0;
-            while placed == 0 {
-                assert!(!app.poll_import(&mut slot, &mut assets, &budgets, |m| {
-                    placed += 1;
-                    geometry(m)
-                })?);
+        if matches!(case, "cancelBand" | "cancelAfter" | "sourceAfter") {
+            while placed.get() == 0 {
+                assert!(
+                    !app.poll_import(&mut slot, &mut assets, &budgets, async |m| {
+                        placed.set(placed.get() + 1);
+                        if case == "cancelBand" {
+                            crate::surface::next_turn().await;
+                            panic!("resumed cancelled upload");
+                        }
+                        geometry(m).await
+                    })?
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
-            assert_eq!(placed, 1, "{case}: expected one placement");
+            assert_eq!(placed.get(), 1, "{case}: expected one placement");
             assert!(slot.is_some());
             assert_eq!(std::fs::read(&output)?, prior);
             assert_eq!(assets, [240, 384]);
@@ -964,11 +987,13 @@ fn import_process() -> Result<()> {
         }
         app.dispatch("down", "", cancel, size)?;
         let expected = match case {
-            "live" | "cancel" | "cancelAfter" | "cancelReady" => {
+            "live" | "cancel" | "cancelBand" | "cancelAfter" | "cancelReady" => {
                 app.dispatch("up", "", cancel, size)?;
                 app.request_import(&mut slot, &jobs, &kit, &scratch.0)?;
                 while slot.is_some() {
-                    app.poll_import(&mut slot, &mut assets, &budgets, |_| panic!("cancelled"))?;
+                    app.poll_import(&mut slot, &mut assets, &budgets, async |_| {
+                        panic!("cancelled")
+                    })?;
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 assert_eq!(app.state.get::<String>("message")?, "Export cancelled.");
@@ -1134,7 +1159,7 @@ impl App {
             .preview_sources()
             .map_err(|e| e.detail)?;
         let _read = Staged::reserve(budgets)?;
-        let mut staged = Staged::read(
+        let staged = Staged::read(
             dir,
             &root,
             limits,
@@ -1142,9 +1167,9 @@ impl App {
             &AtomicBool::new(false),
         )?;
         let _resident = staged.preview.retain(budgets)?;
-        let mut assets = Vec::new();
         let mut place = place;
-        while !staged.upload(&mut assets, &mut place)? {}
+        let (staged, assets) =
+            pollster::block_on(Box::new(staged).upload(async |mesh| place(mesh)))?;
         let checked = staged.finish(
             output.map(|d| d.path.as_path()),
             &root,
@@ -1322,12 +1347,12 @@ impl App {
     }
     // Take the same slot as Cancel, on the event loop. A finished worker is
     // still cancellable until this point; no window or device owns its result.
-    pub(super) fn poll_import<T>(
+    pub(super) fn poll_import<'a, T: 'a>(
         &mut self,
-        slot: &mut Option<Import<'_, T>>,
+        slot: &mut Option<Import<'a, T>>,
         current: &mut Vec<T>,
         budgets: &Budgets,
-        place: impl FnMut(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String>,
+        place: impl AsyncFnMut(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String> + 'a,
     ) -> Result<bool> {
         let Some(job) = slot else { return Ok(false) };
         if job.stop.load(Ordering::Relaxed) {

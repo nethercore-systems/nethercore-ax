@@ -85,9 +85,10 @@ impl App {
         Self::bind(project)
     }
 
-    fn opened<T>(
-        job: &mut Opening<T>,
-        place: impl FnOnce(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String>,
+    fn opened<'a, T>(
+        job: &mut Opening<'a, T>,
+        place: impl AsyncFnOnce(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String>
+        + 'a,
     ) -> Result<Option<(Self, Vec<T>)>> {
         let Some((project, assets)) = job.poll(place).map_err(|e| e.detail)? else {
             return Ok(None);
@@ -399,6 +400,20 @@ fn placement<'a>(
     asset: &ax_core::cartridge::MeshAsset<'_>,
     skin: ax_graphics::Skinning,
 ) -> std::result::Result<Placement<'a>, String> {
+    surface::immediate(place_model(
+        device, queue, usage, budgets, asset, skin, false,
+    ))
+}
+
+async fn place_model<'a>(
+    device: &w::Device,
+    queue: &w::Queue,
+    usage: w::TextureUsages,
+    budgets: &'a Budgets,
+    asset: &ax_core::cartridge::MeshAsset<'_>,
+    skin: ax_graphics::Skinning,
+    cooperative: bool,
+) -> std::result::Result<Placement<'a>, String> {
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
     let mut count = 0;
@@ -466,23 +481,37 @@ fn placement<'a>(
         surface::MeshUploads::new(device, queue, budgets, usage, skin, &asset.images, || {
             asset.parts.iter()
         })?;
-    let prepared = asset.parts.iter().try_for_each(|mesh| {
-        // Editor views coexist while Refresh prepares a replacement. The
-        // cartridge is admitted separately, against a fresh Console budget.
-        let external = mesh
-            .images
-            .filter(|_| mesh.material_back == 0)
-            .map_or(0, |i| asset.images.extra_bytes(i, parts.len()));
-        let charge = budgets
-            .reserve(Pool::Display, mesh.planned_graphics() + external)
-            .map_err(|_| "Viewport asset size overflow")?;
-        let part = surface::allocate(device, || {
-            uploads.upload(mesh, parts.len(), |i| &parts[i].0)
-        })
-        .map_err(|_| "Insufficient device memory for the viewport")??;
-        parts.push((part, charge));
+    let prepared = async {
+        for mesh in &asset.parts {
+            // Editor views coexist while Refresh prepares a replacement. The
+            // cartridge is admitted separately, against a fresh Console budget.
+            let external = mesh
+                .images
+                .filter(|_| mesh.material_back == 0)
+                .map_or(0, |i| asset.images.extra_bytes(i, parts.len()));
+            let charge = budgets
+                .reserve(Pool::Display, mesh.planned_graphics() + external)
+                .map_err(|_| "Viewport asset size overflow")?;
+            let previous = |i: usize| &parts[i].0;
+            let oom = "Insufficient device memory for the viewport";
+            let part = if cooperative {
+                // Never keep an error scope open across another window redraw.
+                let mut part =
+                    std::pin::pin!(uploads.upload_part(mesh, parts.len(), previous, true));
+                std::future::poll_fn(|cx| {
+                    surface::allocate(device, || part.as_mut().poll(cx))
+                        .unwrap_or(std::task::Poll::Ready(Err(oom)))
+                })
+                .await?
+            } else {
+                surface::allocate(device, || uploads.upload(mesh, parts.len(), previous))
+                    .map_err(|_| oom)??
+            };
+            parts.push((part, charge));
+        }
         Ok::<_, &'static str>(())
-    });
+    }
+    .await;
     // On a refused replacement, retire queued writes before releasing
     // their scratch and returning to the last usable preview.
     let _stage = uploads.submit();
@@ -504,7 +533,7 @@ enum Wake {
 
 struct Screen<'a> {
     events: EventLoopProxy<Wake>,
-    opening: Option<(String, Opening<Placement<'a>>)>,
+    opening: Option<(String, Opening<'a, Placement<'a>>)>,
     save: Option<Save>,
     import: Option<import::Import<'a, Placement<'a>>>,
     window: Arc<Window>,
@@ -658,15 +687,18 @@ impl<'a> Screen<'a> {
 
     fn poll_work(&mut self, budgets: &'a Budgets, admission: &Budgets) -> Result<()> {
         let d = &self.native.display;
-        let place = |mesh: ax_core::cartridge::MeshAsset<'_>| {
-            placement(
-                &d.device,
-                &d.queue,
-                self.image_usage,
+        let (device, queue, usage) = (d.device.clone(), d.queue.clone(), self.image_usage);
+        let place = async move |mesh: ax_core::cartridge::MeshAsset<'_>| {
+            place_model(
+                &device,
+                &queue,
+                usage,
                 budgets,
                 &mesh,
                 ax_graphics::Skinning::BindPose,
+                true,
             )
+            .await
         };
         if let Some((title, job)) = &mut self.opening {
             match App::opened(job, place) {
@@ -1298,12 +1330,16 @@ impl ApplicationHandler<Wake> for Host<'_> {
                 events.exit();
                 return;
             }
-            // Another complete model can be placed on the next event turn.
+            // The next turn can continue the upload or place another model.
             // Polling a child or a source check still sleeps between checks.
             if screen
                 .import
                 .as_ref()
                 .is_some_and(import::Import::uploading)
+                || screen
+                    .opening
+                    .as_ref()
+                    .is_some_and(|(_, job)| job.uploading())
             {
                 events.set_control_flow(ControlFlow::Poll);
             } else {

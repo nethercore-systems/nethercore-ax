@@ -321,18 +321,49 @@ impl<'d, 'b> Staging<'d, 'b> {
         })
     }
 
-    fn stage(&mut self, bytes: usize) -> Result<()> {
+    fn window(&self, cooperative: bool) -> usize {
+        // Pace large Workshop copies without dividing ordinary images or
+        // rejecting an indivisible buffer or row larger than a turn.
+        if cooperative {
+            self.capacity.min(16 << 20)
+        } else {
+            self.capacity
+        }
+    }
+
+    async fn stage(&mut self, bytes: usize, turns: Option<&'b Budgets>) -> Result<()> {
         debug_assert!(bytes <= self.capacity);
-        if bytes > self.capacity - self.pending {
+        let window = self.window(turns.is_some());
+        if self.pending != 0 && bytes > window.saturating_sub(self.pending) {
             self.queue.submit([]);
             drain(self.device)?;
             self.pending = 0;
+            if let Some(budgets) = turns {
+                // Only suspend at a drained boundary. The previous preview
+                // can redraw using this scratch, or Stop can drop us here.
+                self.charge.shrink_to(0);
+                next_turn().await;
+                self.charge = budgets
+                    .reserve(Pool::Temporary, self.capacity)
+                    .map_err(|_| "mesh_staging")?;
+            }
         }
         self.pending += bytes;
         Ok(())
     }
 
     pub fn write_level(&mut self, image: &w::Texture, level: u32, pixels: &[u8]) -> Result<usize> {
+        immediate(self.transfer(image, level, pixels, &mut [], None))
+    }
+
+    async fn transfer(
+        &mut self,
+        image: &w::Texture,
+        level: u32,
+        pixels: &[u8],
+        alpha: &mut [bool],
+        turns: Option<&'b Budgets>,
+    ) -> Result<usize> {
         let mut size = image.size();
         size.width = (size.width >> level).max(1);
         size.height = (size.height >> level).max(1);
@@ -346,18 +377,27 @@ impl<'d, 'b> Staging<'d, 'b> {
             ..Default::default()
         };
         let bytes = pitch * size.height as usize * size.depth_or_array_layers as usize;
-        if bytes <= self.capacity {
-            self.stage(bytes)?;
-            self.queue.write_texture(dest, pixels, layout, size);
-            return Ok(bytes);
-        }
-
+        // Keep a single write when the whole array fits. Otherwise scan
+        // and copy the same bands of whole rows in each layer.
+        let window = self.window(turns.is_some()).max(pitch);
+        let depth = if bytes <= window {
+            size.depth_or_array_layers as usize
+        } else {
+            1
+        };
         let layer = stride as usize * size.height as usize;
-        let rows = self.capacity / pitch;
-        for (z, plane) in pixels.chunks_exact(layer).enumerate() {
+        let rows = window / pitch;
+        for (z, plane) in pixels.chunks_exact(layer * depth).enumerate() {
             for (i, band) in plane.chunks(rows * stride as usize).enumerate() {
-                let height = band.len() / stride as usize;
-                self.stage(pitch * height)?;
+                let height = band.len() / (stride as usize * depth);
+                self.stage(pitch * height * depth, turns).await?;
+                for (flag, slice) in alpha
+                    .iter_mut()
+                    .skip(z)
+                    .zip(band.chunks_exact(band.len() / depth))
+                {
+                    *flag = *flag || slice[3..].iter().step_by(4).any(|&a| a != 255);
+                }
                 dest.origin.y = (i * rows) as u32;
                 dest.origin.z = z as u32;
                 self.queue.write_texture(
@@ -367,13 +407,38 @@ impl<'d, 'b> Staging<'d, 'b> {
                     w::Extent3d {
                         width: size.width,
                         height: height as u32,
-                        depth_or_array_layers: 1,
+                        depth_or_array_layers: depth as u32,
                     },
                 );
             }
         }
         Ok(bytes)
     }
+}
+
+// The synchronous path never yields. Avoid allocating a waiter per mesh,
+// atlas or environment mip in Console.
+pub fn immediate<F: Future>(work: F) -> F::Output {
+    use std::task::{Context, Poll, Waker};
+    let Poll::Ready(value) = std::pin::pin!(work).poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        unreachable!("synchronous transfer yielded")
+    };
+    value
+}
+
+/// A cooperative placement is polled once per window turn.
+pub async fn next_turn() {
+    let mut resumed = false;
+    std::future::poll_fn(|cx| {
+        if std::mem::replace(&mut resumed, true) {
+            std::task::Poll::Ready(())
+        } else {
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await
 }
 
 /// The directory borrows admitted streams only during installation.
@@ -521,6 +586,20 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
     where
         'b: 'm,
     {
+        immediate(self.upload_part(asset, index, previous, false))
+    }
+
+    pub async fn upload_part<'m>(
+        &mut self,
+        asset: &StaticMesh<'data>,
+        index: usize,
+        previous: impl Fn(usize) -> &'m Uploaded<'b>,
+        cooperative: bool,
+    ) -> Result<Uploaded<'b>>
+    where
+        'b: 'm,
+    {
+        let turns = cooperative.then_some(self.budgets);
         let skin = skinning(asset, self.skin);
         let bytes = asset.geometry();
         let split = asset.vertices().len();
@@ -592,12 +671,8 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                         ImageView::Upload(size, depth, pixels) => (size, depth, pixels),
                     };
                     self.image_bytes += pixels.len();
-                    let bytes = pixels.len() / depth as usize;
-                    layers.extend(
-                        pixels
-                            .chunks_exact(bytes)
-                            .map(|p| p[3..].iter().step_by(4).any(|&a| a != 255)),
-                    );
+                    let start = layers.len();
+                    layers.resize(start + depth as usize, false);
                     // Stop before queuing writes against a failed allocation.
                     let texture = allocate(self.staging.device, || {
                         self.pipelines.material_image(w::Extent3d {
@@ -607,7 +682,10 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
                         })
                     })
                     .map_err(|_| "material_images")?;
-                    self.image_staging += self.staging.write_level(&texture, 0, pixels)?;
+                    self.image_staging += self
+                        .staging
+                        .transfer(&texture, 0, pixels, &mut layers[start..], turns)
+                        .await?;
                     views.push(ImageViews::new(texture));
                     self.image_uploads += 1;
                 }
@@ -622,7 +700,11 @@ impl<'d, 'data, 'b> MeshUploads<'d, 'data, 'b> {
         };
         let uniform = asset.material.and_then(|m| m.uniform());
         self.staging
-            .stage(upload_bytes + uniform.as_ref().map_or(0, size_of_val))?;
+            .stage(
+                upload_bytes + uniform.as_ref().map_or(0, size_of_val),
+                turns,
+            )
+            .await?;
         let (renderer, mut mesh) = if asset.has_surface() {
             self.pipelines
                 .surface(geometry, images, filters(asset), uniform.as_ref(), skin)
