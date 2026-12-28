@@ -483,17 +483,27 @@ fn document_native_work_shares_the_callback_budget() {
 
     let read = "project.read('ax.toml').source";
     let source = fs::read_to_string("examples/pickup/ax.toml").unwrap();
-    check(&project, 9933, read, Some(&source));
-    check(&project, 9934, read, Some(&source));
-    // 64 units left after the call: a 63-unit read also fits the return.
-    check(
-        &project_with_input_limit(63 << 10),
-        9935,
-        read,
-        Some(&source),
-    );
-    check(&project, 9935, read, None); // return interrupt
-    check(&project, 9936, read, None); // native reservation
+    // A tiny document costs one unit regardless of the file allowance.
+    for owner in [&project, &project_with_input_limit(63 << 10)] {
+        check(owner, 9997, read, Some(&source));
+        check(owner, 9998, read, None);
+    }
+
+    // Keep the grant fixed. Grow the actual document by one byte across
+    // the 63 KiB boundary without touching the sample on disk.
+    for size in [63 << 10, (63 << 10) + 1] {
+        let owner = project_with_input_limit(64 << 10);
+        let (editor, _lease) = owner.grant(Access::Edit).unwrap();
+        let padded = format!("{source:size$}");
+        assert_eq!(padded.len(), size);
+        editor.run(|lua| {
+            lua.globals().set("padded", padded.as_str())?;
+            lua.load("local d = project.read('ax.toml'); assert(project.edit('ax.toml', d.revision, padded))").exec()
+        }).unwrap();
+        check(&owner, 9934, read, Some(&padded));
+        check(&owner, 9935, read, (size == 63 << 10).then_some(&padded));
+        check(&owner, 9936, read, None);
+    }
 }
 
 #[test]
