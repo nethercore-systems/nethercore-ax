@@ -69,6 +69,27 @@ A developer module can import the same preset with `--@import pattern checker`. 
 
 The CPU host lends each consumer the complete set through `Batch::layers(record)`. Each layer carries its slot, dimensions and RGBA8 bytes. The example passes two flags through the ordinary mesh image encoder and loads the cartridge. Both cranes share their geometry. A short final row fails before a replacement can publish. This checks the handoff inside AX Core. Ordinary export still needs a verified bake or a qualified load recipe.
 
+### Read the UV axes and ruler
+
+Use the [developer grid](../authoring/textures/devgrid.luau) to spot a flipped texture or compare UV density on two meshes. The outlined square marks the upper left. Red points toward +U and the cyan notch points toward +V. Each repeat covers one UV unit on both axes, regardless of the mesh’s world size.
+
+Start with `ax-devkit copy winch game`. Append [devgrid.toml](../authoring/textures/devgrid.toml) to `game/ax.toml`. Copy `devgrid.luau`, `pattern.luau`, `rgba8.luau` and `paint.luau` from the same folder into `game`. Add `materials = { 2 = "devgrid" }` just below each `mesh = "crane"` line. In `game/main.luau` add `material = stand.material,` beside `materials` in the `ax.model` call. Save `return true` in `game/choose.luau`.
+
+```sh
+ax-devkit script game choose.luau winch.axrom --bake devgrid
+ax-devkit test game --scenario crates
+```
+
+The 128×128 tile has eight cells per axis, a brighter line every four cells and a numbered tick every cell. To double the tick spacing from 16 to 32 texels, add this line to `[materials.devgrid]` and bake again.
+
+```toml
+params = { cells = 4, major = 2, slate = [49, 34, 78, 255], line = [145, 97, 174, 255] }
+```
+
+- Choose 2–256 whole `cells`. Both `major` (bright lines) and `unit` (cells between labels) must be positive whole divisors of `cells`. Leave at least two ticks. For example, `unit = 2` on the default grid reads 0, 2, 4, 6.
+- Use a square at least 42 texels wide for the axes and ruler. Allow at least four texels per cell and 6, 10 or 14 texels per tick for one, two or three digits. Increase the size or space labels farther apart if they don’t fit.
+- `slate`, `line`, `bright`, `right` and `down` take four RGBA8 integers each (0–255). The matte ORM is constant. If you omit it, set metallic to 0 and roughness to 1 on the mesh. There is no seed.
+
 ## Lay a running bond
 
 Start with `ax-devkit copy winch game` or use your own mesh with repeating UVs. Append [brick.toml](../authoring/textures/brick.toml) to `game/ax.toml`. Copy [brick.luau](../authoring/textures/brick.luau), `white.luau`, `blend.luau`, `solid.luau`, `rgba.luau`, `paint.luau` and `relief.luau` from the same folder into `game`.

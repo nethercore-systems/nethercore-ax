@@ -899,3 +899,72 @@ fn running_bond() -> std::result::Result<(), Failure> {
     }
     Ok(())
 }
+
+#[test]
+fn developer_grid() -> std::result::Result<(), Failure> {
+    let (dir, settings) = preset("devgrid", &["pattern", "paint", "rgba8"]);
+    let bake = |doc: &str| bake_preset(dir.path(), "devgrid", doc);
+    let tile = bake(&settings)?;
+    let sample = |x, y| texel(&tile, Slot::Base, 128, x, y);
+    let slate = [30, 43, 60, 255];
+    let line = [78, 103, 129, 255];
+    let bright = [206, 229, 244, 255];
+    assert_eq!(sample(3, 3), bright);
+    assert_eq!(sample(18, 3), [255, 67, 57, 255]);
+    assert_eq!(sample(3, 18), [8, 220, 248, 255]);
+    assert!(
+        tile.layer(0, Slot::Orm)
+            .unwrap()
+            .chunks_exact(4)
+            .all(|word| word == [255, 255, 0, 255])
+    );
+
+    let coarse = bake(&format!("{settings}\nparams = {{ cells = 4, major = 2 }}"))?;
+    for (image, spacing) in [(&tile, 16), (&coarse, 32)] {
+        let row = |x| texel(image, Slot::Base, 128, x, 118);
+        let ticks = (0..128)
+            .filter(|&x| row(x) == bright && row((x + 1) % 128) == slate)
+            .collect::<Vec<_>>();
+        assert_eq!(ticks, (0..128).step_by(spacing).collect::<Vec<_>>());
+    }
+    for x in 0..128 {
+        let distance = (x + 1) % 64;
+        let color = if distance < 2 {
+            bright
+        } else if distance % 16 < 2 {
+            line
+        } else {
+            slate
+        };
+        assert_eq!(sample(x, 40), color);
+        if x < 117 {
+            assert_eq!(sample(40, x), color);
+        }
+    }
+
+    // Label every other cell. The top row of "10" starts at x=82.
+    let dense = bake(&format!("{settings}\nparams = {{ cells = 16, unit = 2 }}"))?;
+    let dot = |x, y| texel(&dense, Slot::Base, 128, x, y);
+    assert_eq!(dot(72, 118), line);
+    assert_eq!(dot(80, 118), bright);
+    assert_eq!(
+        [82, 83, 84, 85, 86, 87, 88].map(|x| dot(x, 120)),
+        [slate, bright, slate, slate, bright, bright, bright]
+    );
+
+    // At odd sizes a centre can fall exactly on the open edge of a line.
+    let odd = bake(&settings.replace("128", "127"))?;
+    for (x, color) in [(62, slate), (63, bright), (64, slate)] {
+        assert_eq!(texel(&odd, Slot::Base, 127, x, 40), color);
+    }
+    for params in ["major = 3", "unit = 3", "cells = 16"] {
+        assert!(matches!(
+            bake(&format!("{settings}\nparams = {{ {params} }}")),
+            Err(Failure {
+                problem: Problem::Script(_),
+                ..
+            })
+        ));
+    }
+    Ok(())
+}

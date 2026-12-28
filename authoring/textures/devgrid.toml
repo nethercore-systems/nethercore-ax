@@ -1,0 +1,20 @@
+[generators.devgrid]
+version = 1
+
+[generators.devgrid.params]
+cells = { type = "integer", default = 8, min = 2, max = 256 }
+major = { type = "integer", default = 4, min = 1 }
+unit = { type = "integer", default = 1, min = 1 }
+slate = { type = "integer", default = [30, 43, 60, 255], min = 0, max = 255 }
+line = { type = "integer", default = [78, 103, 129, 255], min = 0, max = 255 }
+bright = { type = "integer", default = [206, 229, 244, 255], min = 0, max = 255 }
+right = { type = "integer", default = [255, 67, 57, 255], min = 0, max = 255 }
+down = { type = "integer", default = [8, 220, 248, 255], min = 0, max = 255 }
+
+[materials.devgrid]
+generator = "devgrid"
+version = 1
+mode = "bake"
+width = 128
+height = 128
+layers = { base = "rgba8", orm = "rgba8" }
