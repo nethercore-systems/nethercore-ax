@@ -380,6 +380,13 @@ fn utf8_scans_charge_the_view_and_recover_after_refusal() {
 
     let mut game = draw_tests::start(
         r#"
+        local text = "\255ü\255Z"
+        local n, bad = utf8.len(text, "2.9", -2.9)
+        assert(n == nil and bad == 4)
+        n, bad = utf8.len(text, 3)
+        assert(n == nil and bad == 3)
+        assert(utf8.len(text, -4, 2) == 1 and utf8.len(text, -1) == 1)
+        assert(utf8.len(text, 1, -0.9) == 0)
         local s = "\128"
         for i=1,19 do s=s..s end
         return {init=function() end, update=function() end, draw=function()

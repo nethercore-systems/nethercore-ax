@@ -556,6 +556,8 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
         "local x='x'; for i=1,19 do x=x..x end; string.byte(x,1,-1)",
         "rawset(utf8,'len',error)",
         "utf8.len('abc',1,2147483648)",
+        "utf8.len('\\255',0)",
+        "utf8.len('\\255',1,2)",
         "utf8.offset('abc',-2147483649)",
         "utf8.offset('abc',1,0/0)",
         "utf8.offset('a\\128',1,2)",

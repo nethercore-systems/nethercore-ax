@@ -73,6 +73,21 @@ local function slice(op, scan)
     end
 end
 
+-- This byte can never belong to a scalar. Ask Luau about earlier starts
+-- in the original string so even a clipped scalar keeps its error position.
+local function scalar_count(s, first, last)
+    local bad = type(s) == "string" and string.find(s, "\255", first, true)
+    if bad then
+        local stop = math.modf(last or -1)
+        if stop < 0 then stop += #s + 1 end
+        if bad <= stop and stop <= #s then
+            local _, earlier = utf8.len(s, first, bad - 1)
+            return nil, earlier or bad
+        end
+    end
+    return utf8.len(s, first, last)
+end
+
 local function unary(op)
     return function(v) return op(word(v)) end
 end
@@ -1024,7 +1039,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
         len = string.len, byte = slice(string.byte), sub = slice(string.sub), format = format,
     })
     env.utf8 = table.freeze({
-        len = slice(utf8.len, charge_utf8), offset = slice(utf8.offset, charge_utf8),
+        len = slice(scalar_count, charge_utf8), offset = slice(utf8.offset, charge_utf8),
     })
     -- Primitive method lookup must use exactly the same grants as string.*.
     local methods = getmetatable("")
