@@ -214,7 +214,7 @@ pub fn open(
     instance: &w::Instance,
     surface: &w::Surface<'_>,
     choice: &Settings,
-    failed: impl Fn() + Send + Sync + Clone + 'static,
+    failed: impl Fn(&'static str) + Send + Sync + Clone + 'static,
 ) -> Result<(w::Adapter, w::Device, w::Queue), &'static str> {
     let mut devices = game_choices(adapters(instance, surface), surface);
     if let Some(preferred) = &choice.preferred
@@ -230,7 +230,7 @@ pub fn open(
         }
     }
     // Preserve the platform default on systems with only a fallback driver.
-    surface::device(instance, Some(surface), true, failed)
+    surface::select_device(instance, Some(surface), true, false, failed)
 }
 
 #[derive(Default)]
@@ -260,7 +260,7 @@ impl Menu {
             })
             .collect();
         let output = match default {
-            Some(adapter) => surface::open_adapter(adapter, false, failed),
+            Some(adapter) => surface::open_adapter(adapter, false, move |_| failed()),
             None => surface::device(&instance, Some(surface), false, failed),
         }?;
         self.instance = Some(instance);

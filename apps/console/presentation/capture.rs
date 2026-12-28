@@ -198,7 +198,7 @@ impl<'a> Capture<'a> {
 }
 
 pub(super) fn failure(mut error: Failure, tick: i32, resources: &str) -> Failure {
-    if error.reason == "gpu_wait"
+    if matches!(error.reason, "gpu_wait" | "device_error")
         && let Some(detail) = &mut error.detail
     {
         detail.push(' ');

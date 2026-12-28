@@ -454,17 +454,6 @@ fn behind(pixel: vec2f, alpha: f32) -> vec3f {
     return sum.rgb / sum.a;
 }
 
-// Fog only the light from this surface. The portion it transmits already
-// includes the air in front of the background. Additive light blocks no air.
-fn fogged(color: vec3f, through: vec3f, metres: f32) -> vec3f {
-    let start = frame.fog_range.x;
-    let finish = frame.fog_range.y;
-    if finish == 0.0 { return color; }
-    let amount = saturate((metres - start) / (finish - start));
-    let air = unpack4x8unorm(frame.words_rgb).wzy;
-    return mix(color, air * (1 - through), amount);
-}
-
 fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, light: vec3f, weight: f32, spec: Settings, front: bool) -> vec4f {
     let base = s.base_metal.rgb * rgba.rgb * select(vec3f(1), s.color.rgb, (f.flags & 1u) != 0u);
     let m = s.base_metal.a * orm.b;
@@ -489,25 +478,35 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     let dx = dpdxFine(unit); let dy = dpdyFine(unit);
     let opacity = coverage(s, f, rgba.a, back);
     if opacity == 0 { discard; }
-    // Perspective rays start at the eye. Orthographic rays start on the
-    // eye plane, so moving sideways at fixed depth does not add distance.
+    let flat = frame.mode == 0 || s.specular < 0;
+    let unlit = flat || (f.flags & 64u) != 0u;
+    let fog = frame.fog_range.y != 0.0;
+    // Clear unlit surfaces need neither the eye ray nor lighting.
     let parallel = all(vec3f(frame.clip[0].w, frame.clip[1].w, frame.clip[2].w) == vec3f(0));
-    let to_eye = (frame.eye - s.offset_sign.xyz) - s.point;
-    var ray = select(to_eye, -transpose(frame.clip)[2].xyz, parallel);
-    if frame.fog_range.y != 0.0 {
-        // A distant orthographic far plane can make the squared length
-        // vanish. Keep the largest component at one before normalization.
-        let a = abs(ray);
-        ray /= max(max(a.x, a.y), a.z);
+    var v: vec3f;
+    var air: vec3f;
+    var amount = 0.;
+    if !unlit || fog {
+        // Orthographic rays start on the eye plane, perspective rays at the eye.
+        let to_eye = (frame.eye - s.offset_sign.xyz) - s.point;
+        var ray = select(to_eye, -transpose(frame.clip)[2].xyz, parallel);
+        if fog {
+            // Distant orthographic far planes can underflow the squared length.
+            let a = abs(ray);
+            ray /= max(max(a.x, a.y), a.z);
+        }
+        v = normalize(ray);
+        if fog {
+            let start = frame.fog_range.x;
+            amount = saturate((dot(to_eye, v) - start) / (frame.fog_range.y - start));
+            air = unpack4x8unorm(frame.words_rgb).wzy;
+        }
     }
-    let v = normalize(ray);
-    let metres = dot(to_eye, v);
-    if frame.mode == 0 || s.specular < 0 {
-        return vec4f(fogged(s.base_metal.rgb, vec3f(0), metres), 1);
-    }
-    if (f.flags & 64u) != 0u {
-        let color = min(base * (1 + f.glow), vec3f(65504));
-        return vec4f(fogged(color, vec3f(0), metres) * opacity, opacity);
+    if unlit {
+        var color = s.base_metal.rgb;
+        if !flat { color = min(base * (1 + f.glow), vec3f(65504)); }
+        if fog { color = mix(color, air, amount); }
+        return vec4f(color * opacity, opacity);
     }
     let n = select(unit, face * inverseSqrt(max(dot(face,face), 1e-30)), length2 < 1e-12);
     let nv = max(dot(n,v), 0.0001);
@@ -571,7 +570,10 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     }
     // One premultiplied blend equation. Additive light has no coverage.
     let additive = (f.flags & 16u) != 0u;
-    let local = direct + emission + reflection + ao * indirect_diffuse;
-    let radiance = fogged(local, select(through, vec3f(1), additive), metres) + transmitted;
+    // Fog only the light from this surface. The transmitted portion already
+    // includes air in front of the background. Additive light blocks no air.
+    var local = direct + emission + reflection + ao * indirect_diffuse;
+    if fog { local = mix(local, air * (1 - select(through, vec3f(1), additive)), amount); }
+    let radiance = local + transmitted;
     return vec4f(min(radiance, vec3f(65504)) * opacity, select(opacity, 0., additive));
 }

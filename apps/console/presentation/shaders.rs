@@ -311,7 +311,7 @@ fn software_vulkan() -> std::result::Result<(), String> {
         statuses,
         [Miss, Hit, Hit, Hit, Miss, Hit, Hit, Miss, Replaced]
     );
-    assert!(!generation.0.load(Ordering::SeqCst));
+    assert!(generation.0.get().is_none());
     println!(
         "{}",
         json!({"adapter":info.name,"driver":info.driver_info,"format":format!("{FORMAT:?}"),"cache":statuses,"recovered":true,"draws_checked":draws})

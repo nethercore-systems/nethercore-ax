@@ -1463,6 +1463,7 @@ fn main() -> ExitCode {
                         | "device"
                         | "too_large"
                         | "gpu_wait"
+                        | "device_error"
                         | "audio_memory"
                         | "tracker_decode"
                         | "invalid_capture"

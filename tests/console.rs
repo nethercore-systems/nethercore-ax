@@ -150,9 +150,8 @@ impl Case {
         )
     }
 
-    fn invoke_options(&self, out: &str, args: &str, exit: i32) -> Duration {
-        let start = Instant::now();
-        let child = Command::new(CONSOLE)
+    fn execute(&self, out: &str, args: &str) -> std::process::Output {
+        Command::new(CONSOLE)
             .current_dir(&self.cwd)
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
@@ -160,7 +159,12 @@ impl Case {
             .args(args.split_ascii_whitespace())
             .args(["--out", out])
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn invoke_options(&self, out: &str, args: &str, exit: i32) -> Duration {
+        let start = Instant::now();
+        let child = self.execute(out, args);
         let elapsed = start.elapsed();
         assert_eq!(child.status.code(), Some(exit), "{out} {child:?}");
         assert!(child.stdout.is_empty() && child.stderr.len() <= 4096);
@@ -1334,6 +1338,47 @@ fn moved_mesh_changes_geometry_not_the_rules() {
         first["identity"]["rom_sha256"],
         edited["identity"]["rom_sha256"]
     );
+}
+
+#[test]
+fn texture_pickup_displays_both_confirmed_pictures() {
+    let mut c = Case::new("texture-pickup");
+    c.command = "check-texture";
+    c.put("both.bin", &script(b"PPHHRRPP")[..88 * 2]);
+    let child = c.execute("2", &format!("--session session.json --ticks 2 {BOTH}"));
+    let out = c.cwd.join("2");
+    let report: Value =
+        serde_json::from_slice(&fs::read(out.join("report.json")).unwrap()).unwrap();
+    if child.status.code() == Some(6) && report["reason"] == "adapter" {
+        assert_eq!(report["status"], "unsupported");
+        assert_eq!(report["artifacts"], json!([]));
+        return;
+    }
+    assert!(child.status.success(), "{child:?}");
+    assert_eq!(report["last_confirmed"], 1);
+    let artifacts = report["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 4);
+    for (i, artifact) in artifacts.iter().enumerate() {
+        let [w, h] = [[640usize, 256], [768, 320]][i / 2];
+        let tick = i % 2;
+        assert_eq!(artifact["frame"]["tick"], tick);
+        assert_eq!(artifact["frame"]["size"], json!([w, h]));
+        let pixels = fs::read(out.join(format!("frame-{}.raw", i + 1))).unwrap();
+        assert_eq!(pixels.len(), w * h * 4);
+        // Cyan and green at the two view centers. Contact on tick 1
+        // removes the pickup, revealing the red mesh in both seats.
+        for seat in [1, 3] {
+            let p = (h / 2 * w + seat * w / 4) * 4;
+            let [b, g, r, a] = pixels[p..p + 4] else {
+                unreachable!()
+            };
+            assert_eq!(
+                [b > 150, g > 150, r > 150, a == 255],
+                [tick == 0 && seat == 1, tick == 0, tick == 1, true],
+                "frame {i} at {p}"
+            );
+        }
+    }
 }
 
 #[test]

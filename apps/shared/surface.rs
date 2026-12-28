@@ -696,7 +696,7 @@ pub fn device(
     check: bool,
     failed: impl Fn() + Clone + Send + Sync + 'static,
 ) -> Result<(w::Adapter, w::Device, w::Queue)> {
-    select_device(instance, surface, check, false, failed)
+    select_device(instance, surface, check, false, move |_| failed())
 }
 
 pub fn select_device(
@@ -704,7 +704,7 @@ pub fn select_device(
     surface: Option<&w::Surface<'_>>,
     check: bool,
     software: bool,
-    failed: impl Fn() + Clone + Send + Sync + 'static,
+    failed: impl Fn(&'static str) + Clone + Send + Sync + 'static,
 ) -> Result<(w::Adapter, w::Device, w::Queue)> {
     let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
         force_fallback_adapter: software,
@@ -740,7 +740,7 @@ pub fn limits() -> w::Limits {
 pub fn open_adapter(
     adapter: w::Adapter,
     timing: bool,
-    failed: impl Fn() + Clone + Send + Sync + 'static,
+    failed: impl Fn(&'static str) + Clone + Send + Sync + 'static,
 ) -> Result<(w::Adapter, w::Device, w::Queue)> {
     let timestamps = w::Features::TIMESTAMP_QUERY | w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     let mut request = w::DeviceDescriptor {
@@ -753,8 +753,16 @@ pub fn open_adapter(
     let (device, queue) =
         pollster::block_on(adapter.request_device(&request)).map_err(|_| "device")?;
     let error = failed.clone();
-    device.on_uncaptured_error(Arc::new(move |_| error()));
-    device.set_device_lost_callback(move |_, _| failed());
+    // Backend messages can contain arbitrary labels and paths. Only forward
+    // the category, even when an error is followed by loss of the device.
+    device.on_uncaptured_error(Arc::new(move |cause| {
+        error(match cause {
+            w::Error::OutOfMemory { .. } => "GPU out of memory",
+            w::Error::Validation { .. } => "GPU validation error",
+            w::Error::Internal { .. } => "Internal GPU error",
+        })
+    }));
+    device.set_device_lost_callback(move |_, _| failed("GPU device lost"));
     Ok((adapter, device, queue))
 }
 

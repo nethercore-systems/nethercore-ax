@@ -32,10 +32,7 @@ use ax_graphics::{
 use glam::{Mat4, Vec2, Vec3};
 use std::{
     path::Path,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock, Weak},
     time::{Duration, Instant},
 };
 use wgpu::{self as w, TextureUsages as U};
@@ -50,7 +47,7 @@ use winit::{
 // One owner per installation. Neither a pending recording nor a device
 // callback can keep it alive or address the next device in the same slot.
 #[derive(Default)]
-pub struct Generation(Arc<AtomicBool>);
+pub struct Generation(Arc<OnceLock<&'static str>>);
 
 pub struct Recording {
     tick: i32,
@@ -59,7 +56,7 @@ pub struct Recording {
     pub(super) used_standard: bool,
     views: Vec<View>,
     charge: Option<OwnedReservation>,
-    owner: Weak<AtomicBool>,
+    owner: Weak<OnceLock<&'static str>>,
 }
 
 // Admission and encoding must use the very same camera and sampled pose.
@@ -253,14 +250,39 @@ impl Generation {
         }
     }
 
-    fn failure_callback(&self) -> impl Fn() + Clone + Send + Sync + 'static {
+    fn failure_callback(&self) -> impl Fn(&'static str) + Clone + Send + Sync + 'static {
         let owner = Arc::downgrade(&self.0);
-        move || {
-            if let Some(flag) = owner.upgrade() {
-                flag.store(true, Ordering::Release);
+        move |cause| {
+            if let Some(first) = owner.upgrade() {
+                let _ = first.set(cause);
             }
         }
     }
+
+    fn check_device(&self, stage: &str, report: &Value) -> Result<()> {
+        if let Some(cause) = self.0.get() {
+            return Err(fault("device_error").detail(format!(
+                "{cause} during {stage} on {}.",
+                adapter_label(report)
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn adapter_label(report: &Value) -> String {
+    let field = |key: &str| report[key].as_str().unwrap_or("unknown");
+    // Only a bounded printable device name goes to the CLI and Workshop.
+    let adapter: String = field("adapter")
+        .chars()
+        .take(96)
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .collect();
+    format!(
+        "{} {} adapter {adapter}",
+        field("backend"),
+        field("device_type")
+    )
 }
 pub(super) const CHECK_SIZES: [[u32; 2]; 2] = [[640, 256], [768, 320]];
 
@@ -1083,9 +1105,7 @@ impl<'a> Scene<'a> {
         } else {
             None
         };
-        if generation.0.load(Ordering::Acquire) {
-            return Err(fault("device_error"));
-        }
+        generation.check_device("installation", &report)?;
         rom.finish_upload();
         report["cpu_artwork"] =
             json!({"decoded":decoded,"retained":rom.upload_bytes(),"atlases_uploaded":count});
@@ -1148,28 +1168,16 @@ impl<'a> Scene<'a> {
     fn drain(&self) -> Result<()> {
         let start = Instant::now();
         surface::drain(&self.device).map_err(|reason| {
-            let field = |key: &str| self.report[key].as_str().unwrap_or("unknown");
-            // Only a bounded printable device name goes to the CLI and Workshop.
-            let adapter: String = field("adapter")
-                .chars()
-                .take(96)
-                .filter(|c| c.is_ascii_graphic() || *c == ' ')
-                .collect();
             Failure::host(reason, "graphics")
                 .phase("presentation")
                 .detail(format!(
-                    "GPU wait failed after {} ms (limit {} s per wait) on {} {} adapter {}.",
+                    "GPU wait failed after {} ms (limit {} s per wait) on {}.",
                     start.elapsed().as_millis(),
                     surface::GPU_WAIT.as_secs(),
-                    field("backend"),
-                    field("device_type"),
-                    adapter
+                    adapter_label(&self.report)
                 ))
         })?;
-        if self.generation.0.load(Ordering::Acquire) {
-            return Err(fault("device_error"));
-        }
-        Ok(())
+        self.generation.check_device("presentation", &self.report)
     }
 
     fn compatible(&self, a: &Command<'_>, b: &Command<'_>) -> bool {
@@ -2396,34 +2404,37 @@ pub fn show(
             })?;
             frame.check_mesh(has_mesh)
         };
-        // Validate the first picture before device admission. A missing
-        // adapter must not hide a later Game fault either.
+        // Draw once per requested picture, reusing the same recording. If
+        // setup fails or the device rejects a frame, finish the pending Game
+        // checks without the GPU and keep the host failure for a valid Game.
         let frame = &mut frames[0];
         draw(frame, checks.next().expect("at least one texture check"))?;
-        let mut scene = match Scene::offscreen_target(asset, budgets, generation, target) {
-            Ok(scene) => scene,
-            Err(error) => {
-                for check in checks {
-                    draw(frame, check)?;
-                }
-                return Err(error);
-            }
-        };
-        scene.scale = frame.screen.scale;
+        let mut scene = Scene::offscreen_target(asset, budgets, generation, target);
+        let mut observe = false;
+        if let Ok(active) = &mut scene {
+            active.scale = frame.screen.scale;
+            observe = active.report.get("mesh_allocations").is_some();
+        }
         let sample = |scene: &Scene<'_>| {
             let images = scene.report["image_uploads"].as_u64()? as usize;
             let meshes = scene.report["mesh_uploads"].as_u64()? as usize;
             mesh_allocations(&scene.device, meshes, images, scene.skies.len())
         };
-        let observe = scene.report.get("mesh_allocations").is_some();
         loop {
-            scene.frame(frame, frame.screen.size, None, &mut proof)?;
-            if observe && scene.submissions == 1 {
-                scene.report["mesh_allocations"]["first"] = json!(sample(&scene));
+            if let Ok(active) = &mut scene {
+                match active.frame(frame, frame.screen.size, None, &mut proof) {
+                    Err(error) if error.reason == "device_error" => scene = Err(error),
+                    Err(error) => return Err(error),
+                    Ok(()) if observe && active.submissions == 1 => {
+                        active.report["mesh_allocations"]["first"] = json!(sample(active));
+                    }
+                    Ok(()) => {}
+                }
             }
             let Some(check) = checks.next() else { break };
             draw(frame, check)?;
         }
+        let mut scene = scene?;
         if observe {
             scene.report["mesh_allocations"]["last"] = json!(sample(&scene));
             scene.assets.clear();
@@ -3496,6 +3507,31 @@ fn play_starts_at_sixteen_by_nine_with_room_for_window_borders() {
 }
 
 #[test]
+fn device_failure_keeps_the_first_category_and_capture_context() {
+    let generation = Generation::default();
+    let failed = generation.failure_callback();
+    failed("GPU validation error");
+    failed("GPU device lost");
+    let info = json!({
+        "backend":"Dx12", "device_type":"Cpu", "driver":"private",
+        "adapter":format!("test\n\t{}private", "x".repeat(96))
+    });
+    let error = generation.check_device("installation", &info).unwrap_err();
+    let error = capture::failure(error, 1, "slot:2: display");
+    assert_eq!(
+        (error.exit, error.reason, error.failed_tick),
+        (5, "device_error", Some(1))
+    );
+    let detail = error.detail.unwrap();
+    assert!(
+        detail.starts_with("GPU validation error during installation on Dx12 Cpu adapter test")
+    );
+    assert!(detail.ends_with("slot:2: display"));
+    assert!(!detail.contains("private"));
+    assert!(detail.bytes().all(|b| b.is_ascii_graphic() || b == b' '));
+}
+
+#[test]
 fn unsupported_attachments() {
     let output = w::TextureFormat::Bgra8UnormSrgb;
     for (missing, reason) in [
@@ -3822,7 +3858,8 @@ fn retained_installation() {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
     let mut hashes = vec![];
-    let mut retired: Option<(Recording, Box<dyn Fn()>)> = None;
+    type DelayedError = Box<dyn Fn(&'static str)>;
+    let mut retired: Option<(Recording, DelayedError)> = None;
     for pass in ["installed", "reloaded", "again"] {
         slot.read_rom(build.bytes(), Some(&context)).unwrap();
         let rom = slot.installed().unwrap();
@@ -3845,7 +3882,7 @@ fn retained_installation() {
         if let Some((stale, complete)) = retired.take() {
             // A queued draw and a delayed device error both target the old
             // generation, even on a byte-identical reload into the same slot.
-            complete();
+            complete("GPU device lost");
             assert!(stale.owner.upgrade().is_none());
             let err = scene
                 .frame(&stale, CHECK_SIZES[0], None, &mut proof)
@@ -3873,7 +3910,7 @@ fn retained_installation() {
             assert!(
                 matches!(Scene::open(&instance,None,&mut replacement,&b,true,attempt),Err(e) if e.reason=="mesh_staging")
             );
-            complete();
+            complete("GPU device lost");
             assert!(pending.upgrade().is_none());
             drop(pressure);
             drop(replacement);
@@ -4081,7 +4118,14 @@ fn retained_installation() {
                     (e.exit, e.phase, e.reason, e.failed_tick),
                     (5, "presentation", reason, Some(1))
                 );
-                assert_eq!(e.detail.as_deref(), Some("slot:2: display, scene, indices"));
+                let detail = e.detail.unwrap();
+                let resources = "slot:2: display, scene, indices";
+                if reason == "device_error" {
+                    assert!(detail.starts_with("GPU device lost during presentation on "));
+                    assert!(detail.ends_with(resources));
+                } else {
+                    assert_eq!(detail, resources);
+                }
             };
             // Cancel a real pending read rather than substituting mapped bytes.
             let staging = scene.device.create_buffer(&w::BufferDescriptor {
@@ -4099,7 +4143,7 @@ fn retained_installation() {
             map_ready(retry).unwrap();
             staging.unmap();
             // An error from the active generation, unlike a retired one, is fatal.
-            scene.generation.failure_callback()();
+            scene.generation.failure_callback()("GPU device lost");
             verify(scene.drain().unwrap_err(), "device_error");
         }
         hashes.extend(artifacts.into_iter().map(|a| a["sha256"].clone()));

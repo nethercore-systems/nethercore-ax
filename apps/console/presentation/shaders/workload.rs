@@ -574,6 +574,6 @@ fn canvas_work_v1() -> std::result::Result<(), String> {
         assert_eq!(budgets.usage(pool).live, 0);
     }
     println!("{}", json!({"after":usage(&budgets)}));
-    assert!(!generation.0.load(Ordering::SeqCst));
+    assert!(generation.0.get().is_none());
     Ok(())
 }
