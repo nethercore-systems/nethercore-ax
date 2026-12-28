@@ -13,6 +13,8 @@ use mlua::{Function, Result};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+mod calibration;
+
 // Probe allowances only, pending calibration.
 const HEAP: usize = 8 << 20;
 const WORK: u32 = 8_000_000;

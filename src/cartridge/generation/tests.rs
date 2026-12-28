@@ -122,6 +122,22 @@ fn layered_replacement() {
     );
     assert_eq!(live(&pools), before);
     cancel.store(false, Ordering::Relaxed);
+    // A local deadline also retires the entire candidate. It cannot change
+    // the classification of these same recipes on a fresh load.
+    let mut expired = Load::new(
+        &pools,
+        Limits {
+            watchdog: Duration::ZERO,
+            ..LIMITS
+        },
+        cancel.clone(),
+    );
+    assert_eq!(
+        expired.generate(&jobs).err().unwrap().problem,
+        Problem::Host(Stop::HostTimeout)
+    );
+    assert_eq!(live(&pools), before);
+    assert_eq!(old.layer(0, Slot::Base).unwrap(), [42; 68]);
     let new = load().generate(&jobs).unwrap();
     assert_eq!(new.layer(1, Slot::Emissive).unwrap()[1], 255);
     let capacities = errors.each_ref().map(String::capacity);

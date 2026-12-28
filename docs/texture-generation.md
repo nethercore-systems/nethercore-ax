@@ -292,7 +292,7 @@ The [texture invocation](../src/cartridge/generation/guest.rs) installs only `as
 
 A [load](../src/cartridge/generation.rs) shares one allowance across all requests. Each declaration and its inputs count before deduplication. Equal recipes with the same identity share a single set of output bytes within a batch. Different recipes cannot claim the same identity. AX reserves the candidate’s asset and graphics charges alongside any existing installation. Each distinct call uses the isolated compiler and a fresh, disposable VM. The caller receives the complete immutable batch only after every call succeeds. A rejected replacement leaves the previous one intact.
 
-The meter charges for planning, compilation inputs, bytecode, setup and Luau execution. Each creation, zero fill, fill, copy and output transfer prepays one unit per started 64-byte block in this experiment. That includes the implicit remainder in `buffer.copy` and `buffer.fill`. An entire MiB can otherwise cost just three Luau interrupts. Known budget failures identify the record and operation, usage, request, limit and remedy. Allocation failures inside the VM can also stop with a memory error. Cancellation and host timeouts abort locally. [Calibration](https://github.com/nethercore-systems/nethercore-ax/issues/400) will evaluate the amounts on complete cartridges.
+The meter charges for planning, compilation inputs, bytecode, setup and Luau execution. Each creation, zero fill, fill, copy and output transfer prepays one unit per started 64-byte block in this experiment. That includes the implicit remainder in `buffer.copy` and `buffer.fill`. An entire MiB can otherwise cost just three Luau interrupts. Known budget failures identify the record and operation, usage, request, limit and remedy. Allocation failures inside the VM can also stop with a memory error. Cancellation and host timeouts abort locally. See the [whole-load measurements](#whole-load-calibration) for mixed assets, startup and replacement costs.
 
 ## What a project saves
 
@@ -394,3 +394,47 @@ Windows x64 release on an i9-12900K, 512×512 RGBA8 with the shared scanline and
 | Deck, seed 7 | 1,868,412 | 115.36 ms | 8,391,391 B | 726 B | 72,595 B |
 
 The two checker implementations produce identical pixels. Copying two reusable rows saves about 96 ms here. On this simple image the sampler source alone costs 59 bytes more than the compressed pixels. The deck saves about 70 KiB before metadata. Each call uses a 1 MiB output and one 1 MiB copy into the candidate. The scratch column includes the reserved 8 MiB VM or compiler staging, whichever peaks higher. Including the isolated compiler’s process ceiling gives an upper bound of 142,606,353 bytes, separate from measured process memory and GPU use. The heap, watchdog and work allowances are test inputs.
+
+### Whole-load calibration
+
+**Bake slow surfaces when startup matters.** In [the load experiment](../src/cartridge/export/textures/calibration.rs) the two checkers produced identical bytes. The scanline version took 9 ms, the per-pixel version 36 ms. Generating three 128² concrete maps took 241 ms. Allocating and decoding the same pixels from one baked section took 0.22 ms. The generation tests below supply already linked recipes directly to AX Core. Shipping this path in a cartridge still requires [Player admission](https://github.com/nethercore-systems/nethercore-ax/issues/416).
+
+Run from the repository root with the pinned release toolchain.
+
+```sh
+cargo test --release --locked -p ax-core --lib cartridge::generation::tests
+cargo test --release --locked -p ax-core --lib -- --ignored --exact cartridge::export::textures::calibration::load_cost --test-threads=1 --nocapture
+```
+
+Run the second test in 30 fresh processes. Each case starts with a new load, then immediately repeats with fresh VMs and no persistent cache. Cold and repeat include compilation, setup, execution and copy-out. Linking, hashing, compression and GPU upload are outside the interval. Cold means first run of that case in the process, with no attempt to flush the OS cache. The baked comparison starts with framed bytes in memory and ends after allocation and decoding. Check equality outside the timer.
+
+Windows x64, i9-12900K, Rust 1.94.1, release, shared workstation at 39% average CPU use. Times are median / nearest-rank p95 (29th of 30), in ms. Peak is reserved parent scratch in bytes. Output is unique RGBA8 bytes, also the extra planned graphics charge. Last column gives compressed pixel bytes and median decode in µs. These figures exclude material metadata. The harness allows up to 16 records, 16 million units, an 8 MiB VM and 32 MiB parent scratch. The counted outputs range from one pixel to 8 MiB.
+
+| Load | Cold | Repeat | Work | Peak | Output | Baked B / µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1×1 fill | 9.3 / 11.9 | 8.9 / 11.5 | 51 | 8,389,741 | 4 | 17 / 13 |
+| 256² checker, rows | 9.3 / 12.2 | 9.5 / 12.3 | 16,830 | 8,391,169 | 262,144 | 744 / 111 |
+| 256² checker, pixels | 35.9 / 48.2 | 34.1 / 43.1 | 729,527 | 8,391,508 | 262,144 | 744 / 97 |
+| 256² deck, seed 7 | 35.5 / 51.2 | 35.4 / 45.3 | 467,324 | 8,391,391 | 262,144 | 24,238 / 240 |
+| 64² concrete, seed 7 | 98.8 / 129.7 | 101.5 / 123.1 | 2,770,846 | 8,406,450 | 49,152 | 14,039 / 81 |
+| 128² concrete, seed 7 | 240.6 / 267.2 | 242.2 / 286.4 | 7,125,918 | 8,406,450 | 196,608 | 49,701 / 219 |
+| One 256² band | 9.0 / 10.9 | 9.1 / 11.2 | 13,611 | 8,389,741 | 262,144 | 596 / 120 |
+| Same bytes, 16 bands | 143.6 / 170.3 | 147.7 / 175.6 | 14,320 | 8,389,981 | 262,144 | 596 / 124 |
+| 16 references to one band | 9.4 / 11.3 | 9.3 / 12.7 | 13,750 | 8,389,981 | 262,144 | 596 / 123 |
+| 16 seeds × two 256² layers | 157.0 / 183.6 | 154.2 / 181.4 | 414,528 | 8,389,981 | 8,388,608 | 3,860 / 2,268 |
+| Rows, deck, concrete twice | 298.8 / 381.2 | 289.7 / 345.1 | 7,610,340 | 8,406,498 | 720,896 | 74,548 / 500 |
+| Same mix replacing a live install | 296.7 / 353.3 | 292.1 / 323.0 | 7,610,340 | 8,406,498 | 720,896 | 74,548 / 506 |
+
+**What predicts cost.** Only 12,288 native buffer units pay for the zero, fill and copy of a 256² band in either layout. Including setup and planning gives 12,318 host and 1,293 Luau units for one band, 12,832 and 1,488 for 16. The mixed job spends 27,940 on host work and 7,582,400 in Luau. At scale four the concrete generator fills 65 rows of 64 grain samples, three octaves with four corner reads each. A 128² surface adds four pore corners, one grit sample and four normal neighbours per texel. Even with shared corners this took 7,118,976 Luau and 6,942 host units. The two checkers took 4,402 and 721,205 Luau units respectively.
+
+To separate the counters, sample remaining work around the successful VM call and subtract the sum of `Native::charge` inside it. Attribute the rest of the load to the host. An instrumented run matched all original digests and totals. With collection stopped, the largest `used_memory()` sample just before returning from a job was 1,059,304 B. This is a sample within the reservation. Even an empty 8 MiB scratch pool cannot hold the compiler reply staging (8 MiB + 1 B) plus 16 B per record. During execution the heap reservation replaces that staging and shares scratch with live bytecode. Including the compiler child’s separate 128 MiB process ceiling, the largest reservation envelope was 142,606,593 B. Physical memory use was not measured.
+
+**Repeated source.** In the instrumented split case, 16 calls to `compile_generator` took 128 ms combined. In a separate trial retain just the preceding successful wrapper, program and charge until the next call in the same batch. Reuse only on identical linked text. Clear on a miss and at batch end. Still create an isolated VM and charge all existing work on every distinct recipe. Alternate fresh compilation and this variant for 30 pairs. With 65% host load, cold median / p95 went from 177 / 189 to 14.5 / 16.1 ms for 16 bands. Padding the two-layer program to 4,096 source bytes per record gave 187 / 204 to 23.0 / 24.9 ms for the 8 MiB case. Both improved in every pair. A single band and the aliases each stayed around 11–12 ms. The experiment preserved all bytes and charges. Consider a disk cache only after including validated reads, writes and eviction in a repeat-launch study.
+
+**Installed costs.** In the overlap test, hold 255 MiB in each ordinary asset pool plus one generated 256² band. The mixed replacement adds 721,160 B resident including directories and 720,896 B graphics. Peak totals are 268,370,240 and 268,369,920 B. Every reservation returns to zero on teardown. The generation tests also exercise exact and one-short work, scratch, resident and graphics bounds. Cancellation and timeout release the candidate and preserve the prior pixels. A later load succeeds.
+
+For a device control, bake the documented concrete on both Winch cranes. Add the rigid glTF from `tools/test_gltf_material.py` with OPAQUE coverage and repeat the five 2×2 source PNGs to 4090². AX packs AO into ORM. On RTX 3080 Vulkan at 640×360 the 113,412 B ROM used 267,846,208 image bytes, 268,238,848 staging bytes and 267,929,196 B planned graphics. Resident usage peaked at 267,908,370 B and fell to 34,953 B after upload. These are AX charges. Driver allocations are opaque. The baked concrete bytes matched the generated layers. At 4096² the panel exceeded resident capacity. The previous ROM survived and still ran.
+
+**Trade-off.** The 100 ms cold p95 goal fits simple presets on this machine. Even 64² concrete missed it here. For the larger follow-up run 30 fresh processes at 32 million work and 16 MiB heap, using the same concrete at 256² and a single 1024² job with three full-buffer fills (base 127, ORM 211, normal 176). Raising 16 million work to 32 million let 256² concrete finish at 24,545,182 units and 798 / 937 ms cold. Its three maps occupy 786,432 B. Increasing the generator heap from 8 to 16 MiB let a 1024² three-layer solid fill finish at 589,876 units and 15.9 / 18.6 ms cold. The fill needs 12 MiB just for its pixels. Repeat medians / p95 were 844 / 1,038 ms and 16.0 / 19.5 ms respectively. Peak parent reservations were 16,795,058 and 16,778,295 B. A 1 ms watchdog on the 256² job stopped it locally. The same inputs succeeded on a fresh load.
+
+**Recommendation for [#400](https://github.com/nethercore-systems/nethercore-ax/issues/400).** Start with 32 million cumulative units, 32 MiB peak parent scratch including a 16 MiB generator VM, and the existing isolated compiler guard. Budget approximately 250,000 units per distinct compilation and 8,192 per fresh VM on top of the measured charges. Those weights correspond to roughly 8 ms and 0.26 ms at the observed cost of the concrete loop. Make the compilation charge independent of platform, scheduling and cache hits. Treat elapsed time as local feedback. A 16 million allowance would push 256² concrete to explicit bake even on a fast host. Keep ordinary image formats and remaining resident and graphics capacity. These trials give no reason for a separate preset, dimension, count or output quota. Gameplay, rollback, older baked games and DevKit baking keep their existing rules. This is calibration only.
