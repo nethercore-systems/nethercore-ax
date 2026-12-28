@@ -3,6 +3,9 @@
 use super::*;
 use ax_graphics::{MeshBatch, ShadowMaps, ShadowViews};
 
+#[cfg(test)]
+mod tests;
+
 const PREFERRED_SIDE: u32 = 1024;
 
 pub(super) struct Targets<'a> {
@@ -10,6 +13,57 @@ pub(super) struct Targets<'a> {
     side: u32,
     layers: usize,
     _depth: Reservation<'a>,
+    last: Option<Content<'a>>,
+}
+
+// Retain only the last writer of this array. Asset indices resolve against the
+// enclosing Scene, and identical recorded motions reproduce its sampled rows.
+struct Content<'a> {
+    meshes: Vec<MeshDraw>,
+    joints: Vec<[f32; 16]>,
+    lights: ShadowViews,
+    _charge: Reservation<'a>,
+}
+
+impl<'a> Content<'a> {
+    fn matches(&self, view: &View, lights: &mut ShadowViews) -> bool {
+        self.meshes == view.meshes
+            && self.joints == view.joints
+            && lights.reuse_layers(&self.lights)
+    }
+
+    fn snapshot(
+        prior: Option<Self>,
+        view: &View,
+        lights: ShadowViews,
+        budgets: &'a Budgets,
+    ) -> Option<Self> {
+        // Reuse the allocation while instances or their joints move.
+        if let Some(mut entry) = prior
+            .filter(|p| p.meshes.len() == view.meshes.len() && p.joints.len() == view.joints.len())
+        {
+            entry.meshes.copy_from_slice(&view.meshes);
+            entry.joints.copy_from_slice(&view.joints);
+            entry.lights = lights;
+            return Some(entry);
+        }
+        let bytes = size_of::<Self>()
+            + size_of_val(view.meshes.as_slice())
+            + size_of_val(view.joints.as_slice());
+        let charge = budgets.reserve(Pool::Display, bytes).ok()?;
+        let mut meshes = Vec::new();
+        let mut joints = Vec::new();
+        meshes.try_reserve_exact(view.meshes.len()).ok()?;
+        joints.try_reserve_exact(view.joints.len()).ok()?;
+        meshes.extend_from_slice(&view.meshes);
+        joints.extend_from_slice(&view.joints);
+        Some(Self {
+            meshes,
+            joints,
+            lights,
+            _charge: charge,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, serde::Serialize)]
@@ -22,13 +76,14 @@ enum Depth {
     JointsChanged,
     ProjectionsChanged,
     Reused,
+    PreviousFrame,
 }
 
 #[derive(Default)]
 pub(super) struct Frame<'f, 'a> {
     depth: [Depth; MAX_SLOTS],
     views: [Option<ShadowViews>; MAX_SLOTS],
-    targets: Option<&'f Targets<'a>>,
+    targets: Option<&'f mut Targets<'a>>,
     pub(super) charges: Option<(Reservation<'a>, Reservation<'a>)>,
     fallback: Option<&'static str>,
     pub requested: usize,
@@ -37,18 +92,41 @@ pub(super) struct Frame<'f, 'a> {
     pub bytes: usize,
 }
 
-impl Frame<'_, '_> {
+impl<'a> Frame<'_, 'a> {
     pub fn view(&self, i: usize) -> Option<(&ShadowMaps, &ShadowViews)> {
-        Some((&self.targets?.maps, self.views[i].as_ref()?))
+        Some((&self.targets.as_ref()?.maps, self.views[i].as_ref()?))
     }
 
     pub fn needs_depth(&self, i: usize) -> bool {
-        self.depth[i] != Depth::Reused
+        !matches!(self.depth[i], Depth::Reused | Depth::PreviousFrame)
+    }
+
+    // Called after encoding a live frame. The caller only puts these targets
+    // back into the Scene on a successful submission.
+    pub(super) fn remember(&mut self, views: &[View], budgets: &'a Budgets) {
+        if self.passes == 0 && self.fallback.is_none() {
+            return;
+        }
+        let writer = (0..views.len()).rfind(|&i| self.views[i].is_some() && self.needs_depth(i));
+        let Some(targets) = self.targets.as_mut() else {
+            return;
+        };
+        if self.fallback.is_some() {
+            targets.last = None;
+        } else if let Some(i) = writer {
+            let lights = self.views[i].take().unwrap();
+            // A partial final writer leaves unrelated layers in the array.
+            targets.last = if lights.projections().len() == targets.layers {
+                Content::snapshot(targets.last.take(), &views[i], lights, budgets)
+            } else {
+                None
+            };
+        }
     }
 
     pub fn report(&self, count: usize, uploaded: usize) -> Value {
-        let side = self.targets.map_or(0, |t| t.side as usize);
-        let layers = self.targets.map_or(0, |t| t.layers);
+        let side = self.targets.as_ref().map_or(0, |t| t.side as usize);
+        let layers = self.targets.as_ref().map_or(0, |t| t.layers);
         json!({"requested":self.requested, "passes":self.passes, "side":side,
             "depth_bytes":side*side*layers*4, "upload_bytes":uploaded, "views":&self.depth[..count],
             "fallback":self.fallback})
@@ -90,12 +168,13 @@ impl<'a> Scene<'a> {
     where
         'a: 'f,
     {
-        let requested = plan
-            .views
-            .iter()
-            .filter(|v| !v.meshes.is_empty())
-            .map(|v| v.shadows.iter().flatten().count())
-            .sum();
+        let mut requested = 0;
+        let mut peak = 0;
+        for view in plan.views.iter().filter(|v| !v.meshes.is_empty()) {
+            let count = view.shadows.iter().flatten().count();
+            requested += count;
+            peak = peak.max(count);
+        }
         let mut frame = Frame {
             requested,
             ..Default::default()
@@ -104,6 +183,13 @@ impl<'a> Scene<'a> {
         if requested == 0 {
             return frame;
         }
+
+        // Only skip projection culling if the complete first set pins the
+        // same array size and no later view can force a larger allocation.
+        let last = previous
+            .as_ref()
+            .filter(|t| t.side == PREFERRED_SIDE && t.layers == peak)
+            .and_then(|t| t.last.as_ref());
 
         // A rigid attachment follows its joint through the instance transform.
         // Only weighted vertices carry a palette into the depth pass.
@@ -159,10 +245,13 @@ impl<'a> Scene<'a> {
                 &view.local_lights,
                 bounds,
             );
-            // Only the preceding view's layers are still on the device.
-            // Compare the recorded scene, including private actors and poses,
+            // Only view zero can read the preceding frame. Compare the entire
+            // recording, including private actors, materials and pose edits,
             // then match actual projections independently of light order.
             frame.depth[i] = match i.checked_sub(1).and_then(|j| frame.views[j].as_ref()) {
+                None if i == 0 && last.is_some_and(|p| p.matches(view, &mut v)) => {
+                    Depth::PreviousFrame
+                }
                 None => Depth::First,
                 Some(_) if plan.views[i - 1].meshes != view.meshes => Depth::DrawsChanged,
                 Some(_) if plan.views[i - 1].joints != view.joints => Depth::JointsChanged,
@@ -199,9 +288,9 @@ impl<'a> Scene<'a> {
                     true
                 });
                 passes += v.projections().len();
-                layers = layers.max(v.projections().len());
                 uploads += uniforms * v.projections().len();
             }
+            layers = layers.max(v.projections().len());
             if v.projections().len() != view.shadows.iter().flatten().count() {
                 frame.fallback = Some("projection");
                 if v.projections().is_empty() {
@@ -215,7 +304,7 @@ impl<'a> Scene<'a> {
             bytes += v.bytes();
             frame.views[i] = Some(v);
         }
-        if passes == 0 {
+        if layers == 0 {
             return frame;
         }
         bytes += uploads * MeshPass::VIEW_BYTES;
@@ -250,9 +339,10 @@ impl<'a> Scene<'a> {
                     side,
                     layers,
                     _depth: depth,
+                    last: None,
                 });
             }
-            frame.targets = cache.as_ref();
+            frame.targets = cache.as_mut();
             frame.charges = Some((graphics, temp));
             frame.passes = passes;
             frame.uploads = uploads;

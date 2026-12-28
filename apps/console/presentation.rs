@@ -1902,7 +1902,7 @@ impl<'a> Scene<'a> {
             .transpose()
             .map_err(unsupported)?;
         let begin = Instant::now();
-        let shadows = self.prepare_shadows(&mut plan, &mut attachments.shadows);
+        let mut shadows = self.prepare_shadows(&mut plan, &mut attachments.shadows);
         mesh_plan_ns += begin.elapsed().as_nanos();
         #[cfg(windows)]
         let acquiring = Instant::now();
@@ -1964,6 +1964,9 @@ impl<'a> Scene<'a> {
         debug_assert!(stats.view_uploads <= view_uploads + shadows.uploads);
         debug_assert!(stats.upload_bytes <= scene_bytes + shadows.bytes);
         debug_assert!(stats.shadow_bytes <= shadows.bytes);
+        if keep {
+            shadows.remember(views, self.budgets);
+        }
         let mesh_encode_ns = begin.elapsed().as_nanos();
         if let (Some((resident, graphics)), Some(upload)) = (charges, &mut upload) {
             self.bitmap = Some((

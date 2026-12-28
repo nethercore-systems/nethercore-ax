@@ -48,6 +48,20 @@ pub(super) struct Monitor {
 }
 
 impl Monitor {
+    #[cfg(test)]
+    pub(super) fn measuring(device: &w::Device, queue: &w::Queue) -> Self {
+        Self {
+            level: Level::Compact,
+            timer: Timer::new(device, queue),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn sample(&self) -> Option<(Rendering, Option<f64>)> {
+        self.recent.back().map(|s| (s.render, s.gpu_ms))
+    }
+
     pub fn new(live: &Live, info: &w::AdapterInfo, device: &w::Device, queue: &w::Queue) -> Self {
         let fallback = live
             .settings

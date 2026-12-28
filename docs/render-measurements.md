@@ -166,7 +166,29 @@ A directional fits its orthographic map to the submitted casters in their curren
 
 Depth passes use the same indexed batches, instance buffers, joints, winding, base samples and [alpha rules](luau-reference.md#light-a-view) as color. Disabled casters stay in the color batch. Depth draws skip their instance ranges. With all casters disabled the request costs zero depth passes. Adjacent views reuse a complete set of identical light projections when their mesh draws (including material and casting choices) and joint overrides match in order. Match each projection once and bind its layer to the current camera’s light index. Light order, brightness, camera, HUD and sky may differ. Shading still follows submission order. Projectors add 16 bytes per receiving view plus 64 per shadowed light to the light buffer. Each depth pass adds the same 272 bytes per view-uniform upload as color. `mesh_pipelines`, `blend_pipelines` and `shadow_pipelines` count solid, blended and shadow variants respectively.
 
-The `views` list in `graphics.last_frame.shadows` records the depth plan in camera order. `first` starts a set when the preceding view has no maps. `reused` shares that preceding set. `draws_changed`, `joints_changed` and `projections_changed` identify the first mismatch. `none` means the view has no shadow request, no caster or no camera candidates. Check the same report for requested projections across all views, actual depth passes after reuse, side length, depth storage, uploads and any fallback. `mesh_passes`, `indexed_draws` and `mesh_pass_ns` include depth passes. Each provisional 1024² layer costs an estimated 4 MiB of host depth storage. The views take turns using one array. If the device allocation fails, try 512, 256 and 128. If none fits or the extra uploads are unavailable, keep all lights without shadows. A light with an unrepresentable projection loses only its own shadow. The requested color dimensions and simulation are unchanged. Compare captures at the same shadow setting and actual side length. Revisit the four-layer profile with hardware evidence in #35 and #38.
+The first camera of a live frame can also use the last depth set written to the same array. The Console compares the recorded mesh draws and joint overrides in order, including asset, material, cast flags and animation. It then matches all light projections by matrix and origin, keeping the current camera’s light indices. The first camera must cover the full array and no later camera may need more layers. The retained comparison data belongs to host display memory. If it cannot be retained, the next frame draws depth normally. A new array, resize, missing acquisition or fallback discards the match. Offscreen and check captures start fresh.
+
+The `views` list in `graphics.last_frame.shadows` records the depth plan in camera order. `first` starts a set. `previous_frame` reuses the last live frame’s layers in the first camera. `reused` shares the preceding camera’s set. `draws_changed`, `joints_changed` and `projections_changed` identify the first mismatch between adjacent cameras. Even with zero passes, every receiving camera still uploads its light keys and projections. `none` means the view has no shadow request, no caster or no camera candidates. Check the same report for requested projections across all views, actual depth passes after reuse, side length, depth storage, uploads and any fallback. `mesh_passes`, `indexed_draws` and `mesh_pass_ns` include depth passes. Each provisional 1024² layer costs an estimated 4 MiB of host depth storage. The views take turns using one array. If the device allocation fails, try 512, 256 and 128. If none fits or the extra uploads are unavailable, keep all lights without shadows. A light with an unrepresentable projection loses only its own shadow. The requested color dimensions and simulation are unchanged. Compare captures at the same shadow setting and actual side length. Revisit the four-layer profile with hardware evidence in #35 and #38.
+
+#### Live shadow reuse (#980)
+
+On Windows with a Vulkan adapter, run the [live depth check](../apps/console/presentation/shadows/tests.rs) on its own.
+
+```sh
+cargo test --release --locked --bin ax-console presentation::shadows::tests::live_depth -- --ignored --exact --nocapture
+```
+
+Two 320 × 256 Pickup views share one 1024² directional light. The first two submissions print the plan with the monitor off. The next 23 warm the live monitor. Then collect 120 CPU render samples and every fourth GPU timestamp. Alternate the eye or the first caster by 0.125 m on successive frames. The same test checks the last camera’s pixels with swapped light order, a different final writer, memory refusal, recovery and resize.
+
+On a shared Windows host (i9-12900K, RTX 3080, Vulkan) the release test ran in two pairs, reversing the order for the second pair. Mean host CPU load ranged from 34% to 51% per run. The original used the same sampling loop on `6903bdeb` before adding reuse. Times are p50 / p95 / p99 in microseconds over both runs per build, 240 CPU and 60 GPU samples per row. CPU excludes acquire, submit, present and wait. GPU includes the monitor.
+
+| Scene | CPU original | CPU updated | GPU original | GPU updated |
+| --- | --- | --- | --- | --- |
+| Static | 258.8 / 461.4 / 611.5 | 238.5 / 479.4 / 588.5 | 36.86 / 36.86 / 37.89 | 27.65 / 27.65 / 28.67 |
+| Camera moves | 276.3 / 508.0 / 587.1 | 220.8 / 391.3 / 486.0 | 36.86 / 37.89 / 37.89 | 27.65 / 27.65 / 28.67 |
+| Caster moves | 305.4 / 480.9 / 584.3 | 263.3 / 459.4 / 558.1 | 122.88 / 132.10 / 132.10 | 36.86 / 129.02 / 130.05 |
+
+Static and camera-only frames saved one draw and 272 upload bytes. Lighting still used 160 bytes. Two mesh records and no joint overrides added 696 bytes to Display. Moving frames kept all three indexed draws. Their GPU samples clustered around both 36 and 125 µs in both builds, so the median difference gives no reliable moving-scene improvement. These results cover this scene and adapter only.
 
 ### Thin glass (#655)
 
