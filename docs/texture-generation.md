@@ -423,7 +423,7 @@ The two checker implementations produce identical pixels. Copying two reusable r
 
 ### Whole-load calibration
 
-**Bake slow surfaces when startup matters.** In [the load experiment](../src/cartridge/export/textures/calibration.rs) the two checkers produced identical bytes. The scanline version took 9 ms, the per-pixel version 36 ms. Generating three 128² concrete maps took 241 ms. Allocating and decoding the same pixels from one baked section took 0.22 ms. The generation tests below supply already linked recipes directly to AX Core. Shipping this path in a cartridge still requires [Player admission](https://github.com/nethercore-systems/nethercore-ax/issues/416).
+**Bake slow surfaces when startup matters.** In [the load experiment](../src/cartridge/export/textures/calibration.rs) the two checkers produced identical bytes. The scanline version took 9 ms, the per-pixel version 36 ms. Generating three 128² concrete maps took 241 ms. Allocating and decoding the same pixels from one baked section took 0.22 ms. The generation tests below supply already linked recipes directly to AX Core. To ship a cartridge that generates textures at launch, [qualify its load-time recipes](#qualify-load-time-recipes).
 
 Run from the repository root with the pinned release toolchain.
 
