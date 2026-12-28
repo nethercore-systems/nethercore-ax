@@ -288,7 +288,7 @@ impl<'a> Job<'a> {
         } else {
             (build(project).map_err(Error::Build)?, usize::MAX)
         };
-        let bytes = session(project, &candidate, limit)?;
+        let bytes = session(project, &candidate, limit, session_file(project, None))?;
         Self::stage_session(dir, &bytes)?;
         Self::stage(dir, window, candidate)
     }
@@ -346,16 +346,22 @@ impl<'a> Job<'a> {
     }
 }
 
-// A supplied script always goes through Console admission. Only a missing
-// file selects local defaults. Never write the generated file into a project.
-fn session(dir: &Path, build: &Build, cap: usize) -> Result<Vec<u8>, Error> {
-    if fs::symlink_metadata(dir.join("session.json"))
-        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-    {
-        return Ok(serde_json::to_vec(&launch::Session::from(build.preview()))
-            .expect("a declared layout serializes as a session"));
+fn exists(root: &Path, name: &str) -> bool {
+    !fs::symlink_metadata(root.join(name)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+// An explicit session is required even when it names the default file.
+// Only omission and a missing session.json select the in-memory preview.
+fn session_file<'a>(dir: &Path, explicit: Option<&'a str>) -> Option<&'a str> {
+    explicit.or_else(|| exists(dir, "session.json").then_some("session.json"))
+}
+
+fn session(dir: &Path, build: &Build, cap: usize, file: Option<&str>) -> Result<Vec<u8>, Error> {
+    if let Some(name) = file {
+        return input(dir, name, cap.min(launch::SESSION_LIMIT));
     }
-    input(dir, "session.json", cap.min(launch::SESSION_LIMIT))
+    Ok(serde_json::to_vec(&launch::Session::from(build.preview()))
+        .expect("a declared layout serializes as a session"))
 }
 
 // Only the logical name may reach Workshop, never the host directory.

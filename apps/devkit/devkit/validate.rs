@@ -1,12 +1,12 @@
 //! Saved-project diagnostics. The optional analyzer sees only validated,
 // reachable Game sources in a private working directory, never the project.
-use super::{Scratch, input, launch, suite};
+use super::{Scratch, exists, input, launch, session_file, suite};
 use ax_core::cartridge::export::{self, AnalysisFile, Diagnostic};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Write},
+    io::Write,
     path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -40,7 +40,7 @@ impl Report {
         });
     }
 
-    fn project(&mut self, problem: Diagnostic) {
+    fn project(&mut self, problem: Diagnostic, session: &str) {
         if let Some(shader) = problem.shader {
             self.errors.push(Finding {
                 code: format!("shader.{}", shader.phase),
@@ -53,7 +53,7 @@ impl Report {
         let location = match problem.context {
             Some("samples" | "streams" | "trackers") => problem.field.as_deref(),
             Some(context) => Some(context),
-            None if problem.code == "session" => Some("session.json"),
+            None if problem.code == "session" => Some(session),
             None => problem.record.as_deref(),
         };
         self.error(problem.code, location.unwrap_or("ax.toml"), problem.detail);
@@ -90,12 +90,8 @@ impl Report {
     }
 }
 
-fn exists(root: &Path, name: &str) -> bool {
-    !fs::symlink_metadata(root.join(name)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-}
-
-fn session(root: &Path) -> Result<ax_core::game::Context> {
-    let data = input(root, "session.json", launch::SESSION_LIMIT)?;
+fn session(root: &Path, file: &str) -> Result<ax_core::game::Context> {
+    let data = input(root, file, launch::SESSION_LIMIT)?;
     let launch::Object(session): launch::Object<launch::Session> = serde_json::from_slice(&data)?;
     session
         .into_start(data.len())
@@ -112,13 +108,26 @@ fn session(root: &Path) -> Result<ax_core::game::Context> {
 
 pub fn run(root: &Path, analyzer: Option<&Path>, json: bool, out: &mut impl Write) -> Result<()> {
     let mut report = Report::default();
+    let tests = if exists(root, suite::DEFAULT) {
+        match suite::Specification::saved(root) {
+            Ok(spec) => Some(spec),
+            Err(error) => {
+                report.error("tests", suite::DEFAULT, error);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let roster = session_file(root, tests.as_ref().and_then(suite::Specification::session));
+    let session_name = roster.unwrap_or("preview");
     let mut session_ok = true;
-    let session = if exists(root, "session.json") {
-        match session(root) {
+    let session = if let Some(file) = roster {
+        match session(root, file) {
             Ok(value) => Some(value),
             Err(error) => {
                 session_ok = false;
-                report.error("session", "session.json", error);
+                report.error("session", file, error);
                 None
             }
         }
@@ -146,30 +155,30 @@ pub fn run(root: &Path, analyzer: Option<&Path>, json: bool, out: &mut impl Writ
             }
         }
     }
-    if exists(root, "tests.json") {
+    if let Some(spec) = &tests {
         let declarations = checks.project.as_ref().ok();
         let session = declarations
             .filter(|d| session_ok && !d.issues.iter().any(|issue| issue.code == "session"))
-            .map(|d| &d.session);
+            .map(|d| (session_name, &d.session));
         if session.is_none() {
             report.skipped.push(
                 "scenario seats and expectations because the session could not be resolved.".into(),
             );
         }
-        if let Err(error) = suite::validate(root, declarations, session) {
-            report.error("tests", "tests.json", error);
+        if let Err(error) = suite::validate(root, spec, declarations, session) {
+            report.error("tests", suite::DEFAULT, error);
         }
     }
     match checks.project {
         Err(issue) => {
-            report.project(issue);
+            report.project(issue, session_name);
             report
                 .skipped
                 .push("asset and layout checks that need valid declarations.".into());
         }
         Ok(data) => {
             for issue in data.issues {
-                report.project(issue);
+                report.project(issue, session_name);
             }
             for detail in data.warnings {
                 report.warnings.push(Finding {

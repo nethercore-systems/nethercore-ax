@@ -1351,6 +1351,70 @@ fn painted_error(app: &mut App, root: &Path, left: i32, expected: &str) -> Resul
 }
 
 #[test]
+fn named_suite_inputs() -> Result<()> {
+    use crate::devkit::suite;
+
+    let scratch = projects::Scratch::new()?;
+    let dir = scratch.0.join("game");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "pickup")
+        .unwrap()
+        .copy(&dir)?;
+    let spec = dir.join("full match.json");
+    let mut data: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("tests.json"))?)?;
+    let open = || suite::open(&dir, "full match.json", Some("tie"), false, None);
+    fs::write(&spec, data.to_string())?;
+    open()?;
+    data["session"] = serde_json::Value::Null;
+    fs::write(&spec, data.to_string())?;
+    let error = open().err().unwrap().to_string();
+    assert!(error.contains("full match.json") && error.contains("null"));
+
+    fs::rename(dir.join("session.json"), dir.join("crew night.json"))?;
+    data["session"] = "session.json".into();
+    fs::write(&spec, data.to_string())?;
+    assert!(open().err().unwrap().to_string().contains("session.json"));
+    // Validation of the default suite must require its explicit roster too.
+    fs::write(dir.join("tests.json"), data.to_string())?;
+    let mut report = Vec::new();
+    assert!(crate::devkit::validate::run(&dir, None, true, &mut report).is_err());
+    let report: serde_json::Value = serde_json::from_slice(&report)?;
+    assert_eq!(report["errors"][0]["location"], "session.json");
+    data["session"] = "crew night.json".into();
+    fs::write(&spec, data.to_string())?;
+    fs::write(dir.join("tests.json"), data.to_string())?;
+    crate::devkit::validate::run(&dir, None, true, &mut Vec::new())?;
+    let inputs = ["full match.json", "crew night.json"];
+    for file in inputs {
+        let path = dir.join(file);
+        fs::write(&path, fs::read_to_string(&path)? + " ")?;
+    }
+    let saved = open()?;
+    let mut run = suite::Run::default();
+    for file in ["tests.json", "session.json"] {
+        fs::write(dir.join(file), b"{}")?;
+    }
+    saved.verify_reload(&run.cancel)?;
+    // Equal-size edits to valid JSON must also invalidate the snapshot.
+    for file in inputs {
+        let path = dir.join(file);
+        let original = fs::read(&path)?;
+        let mut edit = original.clone();
+        *edit.last_mut().unwrap() = b'\t';
+        fs::write(&path, edit)?;
+        let reload = saved.verify_reload(&run.cancel).unwrap_err();
+        let finish = run.finish(&saved, true).unwrap_err();
+        for error in [reload, finish] {
+            assert!(error.to_string().contains(file));
+        }
+        fs::write(path, original)?;
+    }
+    run.verify_inputs(&saved)?;
+    Ok(())
+}
+
+#[test]
 fn test_selection() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = &scratch.0;
@@ -1378,7 +1442,7 @@ fn test_selection() -> Result<()> {
     }
     fs::write(&path, &data)?;
     // The CLI has no editor grant. It must still reject changed saved inputs.
-    let saved = crate::devkit::suite::open(&dir, None, false, None)?;
+    let saved = crate::devkit::suite::open(&dir, "tests.json", None, false, None)?;
     let run = crate::devkit::suite::Run::default();
     run.verify_inputs(&saved)?;
     for file in ["main.luau", "session.json", "tests.json"] {
@@ -1467,8 +1531,15 @@ fn test_selection() -> Result<()> {
     fs::write(&path, serde_json::to_vec(&spec)?)?;
     let dir = dir.canonicalize()?;
     let cancel = Arc::default();
-    let open =
-        || crate::devkit::suite::open(&dir, None, false, Some((SOURCES, Arc::clone(&cancel))));
+    let open = || {
+        crate::devkit::suite::open(
+            &dir,
+            "tests.json",
+            None,
+            false,
+            Some((SOURCES, Arc::clone(&cancel))),
+        )
+    };
     open()?.verify_reload(&cancel)?;
     let image = dir.join("picture.json");
     fs::write(&image, b"{}")?;
@@ -1832,7 +1903,7 @@ fn rider_assets_and_replacement() -> Result<()> {
         } else {
             // Both glTF files use mesh.bin. A missing staged dependency must
             // identify which source to restore, just as the compiler does.
-            let tests = crate::devkit::suite::open(&path, None, false, None)?;
+            let tests = crate::devkit::suite::open(&path, "tests.json", None, false, None)?;
             let run = crate::devkit::suite::Run::default();
             let sidecar = path.join("wing/mesh.bin");
             let bytes = fs::read(&sidecar)?;
@@ -2711,7 +2782,7 @@ fn paired_frames() -> Result<()> {
     let result: serde_json::Value =
         serde_json::from_slice(&fs::read(folder.join("case-0/report.json"))?)?;
     assert!(!folder.join("case-0/run.axr").exists());
-    let saved = crate::devkit::suite::open(&dir, None, true, None)?;
+    let saved = crate::devkit::suite::open(&dir, "tests.json", None, true, None)?;
     assert!(saved.matches_envelope(&result, crate::launch::WINDOW));
     for (key, wrong) in [
         ("runtime", "different compiler settings".into()),

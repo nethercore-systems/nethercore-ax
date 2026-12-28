@@ -26,10 +26,14 @@ mod media;
 mod retention;
 pub use media::Comparison;
 
+pub const DEFAULT: &str = "tests.json";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Suite {
     version: u16,
+    #[serde(default, deserialize_with = "launch::present")]
+    session: Option<String>,
     buttons: Vec<String>,
     scenarios: Vec<Object<Case>>,
 }
@@ -93,10 +97,10 @@ impl Delay {
 }
 
 impl Case {
-    fn check_players(&self, slots: u64) -> Result<(), Error> {
+    fn check_players(&self, file: &str, roster: &str, slots: u64) -> Result<(), Error> {
         if slots != self.held.len() as u64 {
             return Err(Error::Stage(format!(
-                "tests.json: {}: held has {} {}, session.json player_count is {slots}. Supply one input per player.",
+                "{file}: {}: held has {} {}, {roster} player_count is {slots}. Supply one input per player.",
                 self.name,
                 self.held.len(),
                 if self.held.len() == 1 {
@@ -133,10 +137,11 @@ impl Case {
     // case visits the same spans again on the worker to stage its recording.
     fn rows(
         &self,
+        file: &str,
         schema: &ActionSchema,
         mut emit: impl FnMut(std::ops::Range<u16>, &[Sample]),
     ) -> Result<(), Error> {
-        let invalid = |reason: String| Error::Stage(format!("tests.json: {}: {reason}", self.name));
+        let invalid = |reason: String| Error::Stage(format!("{file}: {}: {reason}", self.name));
         let mut rows = vec![Sample::default(); self.held.len()];
         let mut held = &self.held;
         let mut changes = self.changes.iter().peekable();
@@ -235,12 +240,12 @@ impl Case {
         Ok(())
     }
 
-    fn expand(&self, schema: &ActionSchema) -> Result<(Vec<u8>, Option<Delay>), Error> {
+    fn expand(&self, file: &str, schema: &ActionSchema) -> Result<(Vec<u8>, Option<Delay>), Error> {
         let mut bytes =
             Vec::with_capacity(usize::from(self.ticks) * self.held.len() * Sample::BYTE_LEN);
         let mut predicted = [Sample::default(); MAX_SLOTS];
         let mut delay = None;
-        self.rows(schema, |span, row| {
+        self.rows(file, schema, |span, row| {
             // Prefer a change during play. A final-tick change cannot be
             // corrected without extending the author's recording.
             let from = span.start;
@@ -284,10 +289,12 @@ struct Replay {
 
 // Bind each run to the saved inputs that produced its cartridge.
 pub struct Tests {
+    suite_file: String,
     suite: Suite,
     schema: Vec<u8>,
     spec: (usize, String),
     plans: BTreeMap<String, Result<String, String>>,
+    session_file: Option<String>,
     session: Vec<u8>,
     build: Build,
     sources: Inputs,
@@ -295,10 +302,30 @@ pub struct Tests {
     limit: SourceLimits,
 }
 
-struct Specification {
+pub(super) struct Specification {
     suite: Suite,
     spec: (usize, String),
     plans: BTreeMap<String, Result<String, String>>,
+}
+
+impl Specification {
+    pub(super) fn saved(project: &Path) -> Result<Self, Error> {
+        specification(project, DEFAULT, None, true, None, None)
+    }
+
+    pub(super) fn session(&self) -> Option<&str> {
+        self.suite.session.as_deref()
+    }
+}
+
+fn json_leaf(name: &str, field: &str) -> Result<(), Error> {
+    launch::leaf(name).map_err(|rule| Error::Stage(format!("{field}: {rule}")))?;
+    if !name.ends_with(".json") {
+        return Err(Error::Stage(format!(
+            "{field}: use a .json file in the project folder"
+        )));
+    }
+    Ok(())
 }
 
 fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), Error> {
@@ -310,6 +337,7 @@ fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), Error> {
 
 fn specification(
     project: &Path,
+    file: &str,
     selected: Option<&str>,
     capture: bool,
     limit: Option<SourceLimits>,
@@ -319,21 +347,25 @@ fn specification(
     let limits = limit.unwrap_or_else(|| usize::MAX.into());
     let document_bytes = limits.input_bytes.min(INPUT_BYTES);
     let suite_bytes = cartridge::export::import_memory().unwrap_or(INPUT_BYTES);
-    let data = input(project, "tests.json", suite_bytes)?;
+    json_leaf(file, "--suite")?;
+    let data = input(project, file, suite_bytes)?;
     let Object(suite): Object<Suite> =
-        serde_json::from_slice(&data).map_err(|e| Error::Stage(format!("tests.json: {e}")))?;
+        serde_json::from_slice(&data).map_err(|e| Error::Stage(format!("{file}: {e}")))?;
+    if let Some(name) = &suite.session {
+        json_leaf(name, &format!("{file}: session"))?;
+    }
     let spec = (data.len(), hash(&data));
     drop(data);
     if suite.version != 1 || suite.scenarios.is_empty() {
-        return Err(Error::Stage(
-            "tests.json: use version 1 and at least one scenario".into(),
-        ));
+        return Err(Error::Stage(format!(
+            "{file}: use version 1 and at least one scenario"
+        )));
     }
     let mut names = BTreeSet::new();
     let mut plans = BTreeMap::new();
     for (index, Object(case)) in suite.scenarios.iter().enumerate() {
         check_cancel(cancel)?;
-        let invalid = |rule: &str| Error::Stage(format!("tests.json: scenarios[{index}]: {rule}"));
+        let invalid = |rule: &str| Error::Stage(format!("{file}: scenarios[{index}]: {rule}"));
         launch::check_name(&case.name, false).map_err(|rule| invalid(&format!("name: {rule}")))?;
         if !names.insert(case.name.as_str()) {
             return Err(invalid(&format!("duplicate name: {}", case.name)));
@@ -370,7 +402,7 @@ fn specification(
                 return Err(invalid("replay needs checks"));
             }
             launch::check_observations(&r.watches, &r.checks, case.ticks)
-                .map_err(|e| Error::Stage(format!("tests.json: scenarios[{index}].replay.{e}")))?;
+                .map_err(|e| Error::Stage(format!("{file}: scenarios[{index}].replay.{e}")))?;
             if let Some(slot) = r.remote {
                 if case.held.len() == 1 {
                     return Err(invalid(
@@ -428,14 +460,14 @@ fn specification(
             .map_err(|rule| Error::Stage(format!("--scenario: {rule}")))?;
         if !names.contains(name) {
             return Err(Error::Stage(format!(
-                "scenario not found in tests.json: {name}"
+                "scenario not found in {file}: {name}"
             )));
         }
     }
     Ok(Specification { suite, spec, plans })
 }
 
-fn schema(suite: &Suite, actions: Option<&ActionSchema>) -> Result<Vec<u8>, Error> {
+fn schema(file: &str, suite: &Suite, actions: Option<&ActionSchema>) -> Result<Vec<u8>, Error> {
     let declared =
         actions.ok_or_else(|| Error::Stage("ax.toml: declare actions to run tests".into()))?;
     let declarations = declared.declarations();
@@ -444,43 +476,44 @@ fn schema(suite: &Suite, actions: Option<&ActionSchema>) -> Result<Vec<u8>, Erro
         .filter(|(_, kind)| *kind == ActionKind::Button)
         .map(|(name, _)| name.as_ref());
     if !buttons.eq(suite.buttons.iter().map(String::as_str)) {
-        return Err(Error::Stage(
-            "tests.json: buttons must match ax.toml button names in declaration order".into(),
-        ));
+        return Err(Error::Stage(format!(
+            "{file}: buttons must match ax.toml button names in declaration order"
+        )));
     }
     let schema = declared.recording_json();
     if schema.len() > launch::JSON_LIMIT {
-        return Err(Error::Stage(
-            "tests.json: input schema exceeds the Console limit".into(),
-        ));
+        return Err(Error::Stage(format!(
+            "{file}: input schema exceeds the Console limit"
+        )));
     }
     // Validate every case before any output, even with --scenario.
     for Object(case) in &suite.scenarios {
-        case.rows(declared, |_, _| {})?;
+        case.rows(file, declared, |_, _| {})?;
     }
     Ok(schema)
 }
 
 pub(super) fn validate(
     project: &Path,
+    spec: &Specification,
     checks: Option<&cartridge::export::DeclarationsCheck>,
-    session: Option<&ax_core::game::Context>,
+    session: Option<(&str, &ax_core::game::Context)>,
 ) -> Result<(), Error> {
-    let Specification { suite, plans, .. } = specification(project, None, true, None, None)?;
+    let Specification { suite, plans, .. } = spec;
     if let Some(checks) = checks {
-        schema(&suite, checks.actions.as_ref())?;
+        schema(DEFAULT, suite, checks.actions.as_ref())?;
     }
     for Object(case) in &suite.scenarios {
-        if let Some(session) = session {
-            case.check_players(session.teams.len() as u64)?;
+        if let Some((roster, session)) = session {
+            case.check_players(DEFAULT, roster, session.teams.len() as u64)?;
             if let Some(Object(expect)) = &case.expect {
                 expect.validate(session, case.ticks).map_err(|reason| {
-                    Error::Stage(format!("tests.json: {}: {reason}", case.name))
+                    Error::Stage(format!("{DEFAULT}: {}: {reason}", case.name))
                 })?;
             }
         }
         if let Some(file) = &case.audio {
-            let bytes = plan(&plans, project, INPUT_BYTES, file)?;
+            let bytes = plan(plans, project, INPUT_BYTES, file)?;
             launch::mix::Plan::parse(&bytes)
                 .and_then(|mix| {
                     mix.validate(case.ticks, case.held.len())
@@ -489,7 +522,7 @@ pub(super) fn validate(
                 .map_err(|detail| Error::Stage(format!("{file}: {detail}")))?;
         }
         if let Some(file) = &case.frames {
-            let bytes = plan(&plans, project, INPUT_BYTES, file)?;
+            let bytes = plan(plans, project, INPUT_BYTES, file)?;
             media::Pictures::parse(file, bytes, case)?;
         }
     }
@@ -498,6 +531,7 @@ pub(super) fn validate(
 
 pub fn open(
     project: &Path,
+    file: &str,
     selected: Option<&str>,
     capture: bool,
     editor: Option<(SourceLimits, Arc<AtomicBool>)>,
@@ -514,16 +548,19 @@ pub fn open(
     let project = root.as_path();
     let limits = limit.unwrap_or_else(|| usize::MAX.into());
     let Specification { suite, spec, plans } =
-        specification(project, selected, capture, limit, cancel.as_deref())?;
+        specification(project, file, selected, capture, limit, cancel.as_deref())?;
     let (build, sources) =
         Inputs::compile_with_cancel(project, limits, cancel).map_err(Error::Build)?;
-    let schema = schema(&suite, build.actions())?;
+    let schema = schema(file, &suite, build.actions())?;
+    let roster = session_file(project, suite.session.as_deref());
     Ok(Tests {
-        suite,
+        suite_file: file.into(),
         schema,
         spec,
         plans,
-        session: session(project, &build, limits.input_bytes)?,
+        session_file: roster.map(str::to_owned),
+        session: session(project, &build, limits.input_bytes, roster)?,
+        suite,
         build,
         sources,
         root,
@@ -592,18 +629,21 @@ impl Tests {
         self.sources
             .verify_with_cancel(&self.root, self.limit, Some(cancel))
             .map_err(|e| Error::Stage(format!("{e}. Reload tests.")))?;
-        let (size, actual) = cartridge::export::hash_until(
-            &self.root.join("tests.json"),
-            "tests.json",
-            self.spec.0,
-            || cancel.load(Ordering::Relaxed),
-        )
-        .map_err(Error::Stage)?;
+        let file = &self.suite_file;
+        let (size, actual) =
+            cartridge::export::hash_until(&self.root.join(file), file, self.spec.0, || {
+                cancel.load(Ordering::Relaxed)
+            })
+            .map_err(Error::Stage)?;
         if size != self.spec.0 as u64 || format!("{actual:x}") != self.spec.1 {
-            return Err(Error::Stage("tests.json changed. Reload tests.".into()));
+            return Err(Error::Stage(format!("{file} changed. Reload tests.")));
         }
-        if session(&self.root, &self.build, self.limit.input_bytes)? != self.session {
-            return Err(Error::Stage("session.json changed. Reload tests.".into()));
+        let roster = session_file(&self.root, self.suite.session.as_deref());
+        if roster != self.session_file.as_deref()
+            || session(&self.root, &self.build, self.limit.input_bytes, roster)? != self.session
+        {
+            let name = self.session_file.as_deref().unwrap_or("session.json");
+            return Err(Error::Stage(format!("{name} changed. Reload tests.")));
         }
         Ok(())
     }
@@ -632,12 +672,13 @@ pub struct Run {
 
 pub fn run(
     project: &Path,
+    file: &str,
     selected: Option<&str>,
     capture: bool,
     paced: bool,
     out: &mut impl Write,
 ) -> Result<(), Error> {
-    let tests = open(project, selected, capture, None)?;
+    let tests = open(project, file, selected, capture, None)?;
     let mut run = Run {
         capture,
         paced,
@@ -885,6 +926,8 @@ pub fn execute(
     run.verify_inputs(tests)?;
     run.check_cancel()?;
     let suite = &tests.suite;
+    let file = &tests.suite_file;
+    let roster = tests.session_file.as_deref().unwrap_or("preview");
     // Replay follows the failing case, even when another case requested pictures.
     if run.capture
         && replay.is_none()
@@ -892,10 +935,9 @@ pub fn execute(
             case.frames.is_some() && selected.is_none_or(|name| name == case.name)
         })
     {
-        return Err(Error::Stage(
-            "Capture unsupported. Select a scenario with frames in tests.json or turn capture off."
-                .into(),
-        ));
+        return Err(Error::Stage(format!(
+            "Capture unsupported. Select a scenario with frames in {file} or turn capture off."
+        )));
     }
     if let Err(error) = cartridge::check_packaged_size(tests.build.bytes()) {
         // Workshop displays the summary. The CLI gets the same ledger as export.
@@ -910,10 +952,10 @@ pub fn execute(
     let schema = &tests.schema;
     let path = executable()?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let file =
+    let binary =
         fs::File::open(&path).map_err(|e| Error::Stage(format!("cannot open {name}: {e}")))?;
     let digest =
-        launch::file_hash(file).map_err(|e| Error::Stage(format!("cannot hash {name}: {e}")))?;
+        launch::file_hash(binary).map_err(|e| Error::Stage(format!("cannot hash {name}: {e}")))?;
     let console = format!("{digest:x}");
     let mut nonce = [0; 8];
     getrandom::getrandom(&mut nonce)
@@ -957,6 +999,9 @@ pub fn execute(
     let shared = run.files.len();
 
     writeln!(out, "Test folder: {folder}").map_err(|e| Error::Output(folder.clone(), e))?;
+    let identity = format!("Suite {file:?}, session {roster:?}, ROM {rom}\n");
+    write!(out, "{identity}").map_err(|e| Error::Output(folder.clone(), e))?;
+    run.summary.push_str(&identity);
     // Leave room for the test results in Workshop's summary. The full
     // material list is available from Assets and the export report.
     if let Some(warning) = tests.build.report().warnings().next() {
@@ -974,13 +1019,16 @@ pub fn execute(
         if selected.is_some_and(|s| s != case.name) {
             continue;
         }
+        let scenario = format!("Scenario {:?}, {} ticks\n", case.name, case.ticks);
+        write!(out, "{scenario}").map_err(output)?;
+        run.summary.push_str(&scenario);
         if let Some((_, slots, _)) = &session {
-            case.check_players(*slots)?;
+            case.check_players(file, roster, *slots)?;
         }
         let start_case = run.files.len();
         let window = case.window();
         run.check_cancel()?;
-        let (data, automatic) = case.expand(tests.build.actions().unwrap())?;
+        let (data, automatic) = case.expand(file, tests.build.actions().unwrap())?;
         let bytes = &data;
         // A staged null asserts the match is still running. Omitting --expect
         // would let an early finish pass, including on detached replay.
@@ -991,7 +1039,7 @@ pub fn execute(
                 .as_ref()
                 .map(|Object(e)| e.result(case.held.len(), teams))
                 .transpose()
-                .map_err(|rule| Error::Stage(format!("tests.json: {}: {rule}", case.name)))?
+                .map_err(|rule| Error::Stage(format!("{file}: {}: {rule}", case.name)))?
         );
         let inputs = format!("inputs-{index}.bin");
         let expect = format!("expect-{index}.json");
@@ -1114,7 +1162,7 @@ pub fn execute(
                 let data = serde_json::to_vec(&plan).unwrap();
                 if data.len() > launch::REPLAY_PLAN_BYTES {
                     return Err(Error::Stage(format!(
-                        "tests.json: {}: replay plan is {} bytes, Console limit is {}. Reduce checks or split the scenario.",
+                        "{file}: {}: replay plan is {} bytes, Console limit is {}. Reduce checks or split the scenario.",
                         case.name,
                         data.len(),
                         launch::REPLAY_PLAN_BYTES
