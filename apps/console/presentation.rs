@@ -12,6 +12,8 @@ use super::{Budgets, Failure, Result, Value, View, files, json};
 pub(crate) use capture::Capture;
 #[cfg(test)]
 mod bitmap;
+#[cfg(all(test, windows))]
+mod bloom;
 #[cfg(test)]
 mod pose;
 #[cfg(test)]
@@ -470,6 +472,16 @@ enum Target {
     CheckTexture,
     Display,
     Capture(capture::Request),
+}
+
+impl Target {
+    fn blit(&self, device: &w::Device, format: w::TextureFormat) -> Blit {
+        match self {
+            #[cfg(windows)]
+            Self::Live(live) if live.settings.bloom => Blit::bloom(device, format),
+            _ => Blit::new(device, format, true),
+        }
+    }
 }
 
 // Interactive frames reuse one color/depth pair and, when downsampling,
@@ -964,15 +976,6 @@ impl<'a> Scene<'a> {
             Target::Live(live) => Some(monitor::Monitor::new(live, &info, &device, &queue)),
             _ => None,
         };
-        #[cfg(windows)]
-        let (menu, target) = match target {
-            Target::Live(live) => (live.menu, Target::Standard),
-            other => (None, other),
-        };
-        let capture = match target {
-            Target::Capture(request) => Some(request),
-            _ => None,
-        };
         let display = surface
             .map(|s| {
                 Display::unconfigured(&adapter, device.clone(), queue.clone(), s, [1, 1], check)
@@ -1062,7 +1065,16 @@ impl<'a> Scene<'a> {
             }
             atlases.push(atlas.info());
         }
-        let blit = Blit::new(&device, format, true);
+        let blit = target.blit(&device, format);
+        #[cfg(windows)]
+        let (menu, target) = match target {
+            Target::Live(live) => (live.menu, Target::Standard),
+            other => (None, other),
+        };
+        let capture = match target {
+            Target::Capture(request) => Some(request),
+            _ => None,
+        };
         let mut report = json!({"adapter": info.name,"device_type":format!("{:?}",info.device_type), "backend":format!("{:?}",info.backend), "driver":info.driver, "driver_info":info.driver_info,
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
             "image_bytes":uploads.image_bytes, "image_staging":uploads.image_staging, "image_uploads":uploads.image_uploads,

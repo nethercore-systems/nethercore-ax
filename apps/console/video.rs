@@ -160,6 +160,8 @@ impl Level {
 pub struct Settings {
     pub preferred: Option<String>,
     pub monitor: Level,
+    #[serde(default)]
+    pub bloom: bool,
 }
 
 pub fn key(info: &w::AdapterInfo) -> String {
@@ -282,6 +284,7 @@ impl Menu {
                 .collect::<Vec<_>>(),
         )?;
         room.set("adapter", selected)?;
+        room.set("bloom", self.settings.bloom)?;
         room.set(
             "monitor",
             match self.settings.monitor {
@@ -295,6 +298,7 @@ impl Menu {
     pub fn change(&self, index: i32) -> Option<Settings> {
         let mut settings = self.settings.clone();
         match index {
+            -2 => settings.bloom = !settings.bloom,
             -1 => settings.monitor = settings.monitor.next(),
             0 => settings.preferred = None,
             i => {

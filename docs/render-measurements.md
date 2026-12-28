@@ -239,6 +239,23 @@ To check the last local light independently of the fog color, light a white mesh
 
 In [the glass check](../tools/test_gltf_material.py), a cyan pane 2 m away transmits green and blue from a white wall at 4 m. The second view fades from 1 m to 5 m toward `0xff8000`. Its red comes from 25% fog at the pane. Green and blue come from the wall with 75% fog. Compare both views before tone mapping and check the magenta HUD after it.
 
+### Player bloom (#46)
+
+Select [Bloom in Console](console.md#graphics-on-windows) before opening a game. Each window chooses one tone-map pipeline. With bloom on, that pass reads the completed linear HDR view, including glass, before drawing the HUD. Each neighbor contributes only the part of each channel above 1. The four edge neighbors have weight 4/256 each, the four diagonal neighbors 2/256 each and the four axis neighbors two pixels away 1/256 each. Add these contributions before mapping `x/(1+x)`. Bloom needs no extra pass or image. With bloom off, the pass reads only the center.
+
+The [two-seat check](../apps/console/presentation/bloom.rs) uses the launcher’s Off → On → Off choices with the same recorded picture at 1001×607. Check the two sides of the seam and the spare column of the shared HDR target. At a red input of 1/16 next to an isolated 16, the addition is 15×4/256. That changes the display code from 69 to 132. At a distance of three pixels it stays 69.
+
+For the [outdoor panels](https://github.com/nethercore-systems/nethercore-ax/issues/890), `ax-devkit test outdoor-light --capture` gives the off control. Add `"texture":"scene"` to the frame request to see linear HDR. At 1920×1080, x=312 and y=567, the first pixel below the insert stayed RGB (69,94,111) with bloom off. With the same ROM and the launcher’s on setting it read (106,94,111) at confirmed tick 1 and (164,120,111) at tick 3. The other three panels agreed. The HDR images were unchanged.
+
+On Windows with a GeForce RTX 3080 and Vulkan, a release check alternated the settings on the same offscreen device at tick 3. Median GPU time includes the diagnostic HDR copy. Display bytes include readback.
+
+| Size | Pairs | Off | On | Display bytes in either mode |
+| --- | ---: | ---: | ---: | ---: |
+| 1920×1080 | 5 | 0.684 ms | 0.716 ms | 58,060,864 |
+| 3840×2160 | 4 | 2.683 ms | 2.810 ms | 232,243,264 |
+
+The first pair after resizing to 4K added 0.126 ms with bloom. The return to 1080p added 0.031 ms. Resident assets stayed at 72 bytes and game graphics at 1,304 bytes. All pools returned to zero after teardown.
+
 ## pickup-direct-v1: one directional light (#19)
 
 Pass a table instead of RGB24 to opt a draw into standard shading, e.g.

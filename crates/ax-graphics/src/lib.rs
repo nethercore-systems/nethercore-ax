@@ -1675,11 +1675,18 @@ pub fn attachment(view: &w::TextureView, clear: w::Color) -> w::RenderPassColorA
 pub struct Blit(w::RenderPipeline);
 impl Blit {
     pub fn new(device: &w::Device, format: w::TextureFormat, tone_map: bool) -> Self {
+        Self::fullscreen(device, format, if tone_map { "tonemap" } else { "display" })
+    }
+    /// Spread bright HDR samples in the same pass that maps a view to SDR.
+    pub fn bloom(device: &w::Device, format: w::TextureFormat) -> Self {
+        Self::fullscreen(device, format, "bloom")
+    }
+    fn fullscreen(device: &w::Device, format: w::TextureFormat, fragment: &str) -> Self {
         let shader = device.create_shader_module(w::include_wgsl!("blit.wgsl"));
         Self(pipeline(
             device,
             &shader,
-            ("vertex", if tone_map { "tonemap" } else { "display" }),
+            ("vertex", fragment),
             w::ColorTargetState::from(format),
             &[],
             None,
