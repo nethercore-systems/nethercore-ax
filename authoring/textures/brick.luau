@@ -18,30 +18,36 @@ return function(job)
     assert(rows >= 2 and rows % 2 == 0, "expected even rows")
     assert(columns >= 1 and columns % 1 == 0, "expected whole columns")
     assert(mortar > 0 and mortar < 1 and mortar*columns < rows, "mortar must leave a brick face")
-    local joint = mortar*n/rows
-    assert(joint >= 1 and n/rows - joint > 2 and n/columns - joint > 2,
+    -- Measure distances in texels scaled by the repeat count. Convert to
+    -- course heights only at the comparison, so exact ties stay mortar.
+    local function inCourses(distance, count)
+        return distance*rows/(n*count)
+    end
+    local function fits(count)
+        return mortar < inCourses(n - 2*count, count)
+    end
+    assert(mortar >= rows/n and fits(rows) and fits(columns),
         "increase resolution to separate the joints and brick faces")
 
     local shade = blend.ramp(0, solid(rgb(p.fired)), 1, solid(rgb(p.clay)))
     local colors = {[-1] = paint.color(rgb(p.grout))}
     local rough, matte = paint.orm(0.82, 0.97, 0), paint.orm(1, 0.72, 0)
 
-    -- Work in texels scaled by the repeat count. Equal distances on opposite
-    -- sides of a joint then make exactly the same decision, even on a tie.
-    local function cell(i, count, shift, half)
+    local function cell(i, count, shift)
         local x = (i + 0.5)*count - shift
         local t = x % n
-        if t <= half or n-t <= half then return -1 end
+        local edge = if t < n-t then t else n-t
+        if inCourses(2*edge, count) <= mortar then return -1 end
         return math.floor(x/n) % count
     end
 
     local function course(y)
-        return cell(y, rows, 0, joint*rows/2)
+        return cell(y, rows, 0)
     end
 
     local function column(x, row)
         if row < 0 then return -1 end
-        return cell(x, columns, (row % 2)*n/2, joint*columns/2)
+        return cell(x, columns, (row % 2)*n/2)
     end
 
     local function height(u, v)

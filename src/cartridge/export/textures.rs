@@ -874,6 +874,15 @@ fn running_bond() -> std::result::Result<(), Failure> {
     for x in [0, 24, 25, 49, 50, 74, 75, 99] {
         assert_eq!(texel(&ties, Slot::Base, 100, x, 4), mortar);
     }
+    // A 3/8-course joint on a 22-course tile hits centres on both axes.
+    // An intermediate conversion to texels used to round just below them.
+    let narrow =
+        settings.replace("128", "80") + "\nparams = { rows = 22, columns = 11, mortar = 0.375 }";
+    let exact = bake(&narrow)?;
+    for (x, y) in [(5, 17), (22, 1)] {
+        assert_eq!(texel(&exact, Slot::Base, 80, x, y), mortar);
+    }
+
     for invalid in [
         settings.replace("height = 128", "height = 64"),
         settings.replace("128", "64"),
