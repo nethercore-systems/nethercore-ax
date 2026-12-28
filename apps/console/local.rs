@@ -445,7 +445,15 @@ impl<Id: Copy + Eq> Seats<Id> {
         Ok(())
     }
 
-    pub fn window(&mut self, ns: u64, event: &WindowEvent, lobby: bool) -> Result<()> {
+    pub fn window(&mut self, ns: Option<u64>, event: &WindowEvent, lobby: bool) -> Result<()> {
+        // Crossing the client edge changes where the next raw input belongs
+        // even while pause has stopped the gameplay clock.
+        match event {
+            WindowEvent::CursorEntered { .. } => self.inside = true,
+            WindowEvent::CursorLeft { .. } => self.inside = false,
+            _ => {}
+        }
+        let Some(ns) = ns else { return Ok(()) };
         self.pointer.window(event, self.focused, self.inside);
         match event {
             WindowEvent::Focused(focus) => {
@@ -454,8 +462,6 @@ impl<Id: Copy + Eq> Seats<Id> {
                 }
                 self.focus(ns, *focus, snapshot)?;
             }
-            WindowEvent::CursorEntered { .. } => self.inside = true,
-            WindowEvent::CursorLeft { .. } => self.inside = false,
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic: false,

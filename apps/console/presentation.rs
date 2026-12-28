@@ -3112,11 +3112,10 @@ impl<'a> Host<'a> {
             .peer
             .as_ref()
             .is_none_or(|peer| peer.samples.is_empty())
-            && !self.pause.active()
             && let Some((origin, seats)) = &mut self.local
         {
             seats.window(
-                origin.elapsed().as_nanos() as u64,
+                (!self.pause.active()).then(|| origin.elapsed().as_nanos() as u64),
                 &event,
                 scene.prompt.is_some(),
             )?;

@@ -1120,7 +1120,7 @@ fn generated_transitions_reach_game_and_replay_across_dispatches() {
         s.command(0, KeyCode::F8, up).unwrap();
         s.device(0, 9, mouse(Pressed)).unwrap(); // outside the client area
         s.window(
-            0,
+            Some(0),
             &WindowEvent::CursorEntered {
                 device_id: DeviceId::dummy(),
             },
@@ -1467,11 +1467,9 @@ fn pointer_disconnect_preserves_pad_and_requires_neutral_rejoin() {
     assert_eq!(pair(&mut s, 5), ['H', 'P']);
 }
 
-#[test]
-fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
-    use ax_core::{game::MouseMode, input::Action};
-    use winit::event::{DeviceId, MouseButton};
-    let schema = ActionSchema::new(&[
+fn fire_and_look() -> ActionSchema {
+    use ax_core::input::Action;
+    ActionSchema::new(&[
         Action {
             name: "fire",
             kind: ActionKind::Button,
@@ -1481,7 +1479,57 @@ fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
             kind: ActionKind::Delta,
         },
     ])
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn paused_cursor_crossings_route_the_first_free_click_and_motion() {
+    let schema = fire_and_look();
+    let boundary = |inside| {
+        let device_id = DeviceId::dummy();
+        if inside {
+            WindowEvent::CursorEntered { device_id }
+        } else {
+            WindowEvent::CursorLeft { device_id }
+        }
+    };
+    let observed = [false, true].map(|launcher| {
+        [true, false].map(|inside| {
+            let mut s = Seats::<u8>::local(&schema, 1, 0).unwrap();
+            let up = state(false, false);
+            s.focus(0, true, up).unwrap();
+            s.window(Some(0), &boundary(!inside), false).unwrap();
+            s.row(0).unwrap();
+            s.open_menu(at(1)).unwrap();
+            let pending = s.pending.len();
+            s.window(None, &boundary(inside), !launcher).unwrap();
+            s.window(None, &WindowEvent::Focused(true), !launcher)
+                .unwrap();
+            let click = |state| DeviceEvent::Button { button: 0, state };
+            let motion = |delta| DeviceEvent::MouseMotion { delta };
+            for event in [click(Pressed), motion((90., 40.)), click(Released)] {
+                s.device(at(1), 2, event).unwrap();
+            }
+            assert!(!s.focused && s.pending.len() == pending);
+            if launcher {
+                s.resume_with(at(1), &Profile::default(), up).unwrap();
+            } else {
+                s.focus(at(1), true, up).unwrap();
+            }
+            s.device(at(1), 2, click(Pressed)).unwrap();
+            s.device(at(1), 2, motion((7., -3.))).unwrap();
+            let row = s.row(1).unwrap()[0];
+            (row.buttons.pressed, row.deltas[0])
+        })
+    });
+    assert_eq!(observed, [[(1, [7, 3]), (0, [0, 0])]; 2]);
+}
+
+#[test]
+fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
+    use ax_core::game::MouseMode;
+    use winit::event::{DeviceId, MouseButton};
+    let schema = fire_and_look();
     let mut s = Seats::<u8>::local(&schema, 1, 0).unwrap();
     let up = state(false, false);
     let button = |state| DeviceEvent::Button { button: 0, state };
@@ -1502,9 +1550,9 @@ fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
     s.pointer.request(MouseMode::Captured);
     assert!(!s.pointer.accepts(true));
     s.device(5, 2, button(Pressed)).unwrap();
-    s.window(6, &click(Pressed), false).unwrap();
+    s.window(Some(6), &click(Pressed), false).unwrap();
     s.relative(7, 2, [10, 30], [0; 2]).unwrap();
-    s.window(8, &click(Released), false).unwrap();
+    s.window(Some(8), &click(Released), false).unwrap();
     s.device(9, 2, button(Released)).unwrap();
     assert_eq!(s.row(0).unwrap(), &[Sample::default()]);
 
@@ -1526,10 +1574,8 @@ fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
     s.device(at(3), 2, button(Pressed)).unwrap();
     assert_eq!(s.row(3).unwrap()[0].buttons.pressed, 1);
     s.relative(at(4), 2, [40, 90], [0; 2]).unwrap();
-    s.suspend_mouse(at(4), |layout| {
-        layout.snapshot(false, |vk| vk == VK_LBUTTON)
-    })
-    .unwrap();
+    let held = |layout: &Layout| layout.snapshot(false, |vk| vk == VK_LBUTTON);
+    s.suspend_mouse(at(4), held).unwrap();
     for mode in [MouseMode::Confined, MouseMode::Captured] {
         s.pointer.request(mode);
         assert!(!s.pointer.accepts(true));
@@ -1539,13 +1585,27 @@ fn resuming_capture_consumes_the_click_and_discards_unfocused_aim() {
     assert_eq!(row.buttons.released, 1);
     assert_eq!(row.deltas[0], [0, 0]);
     s.device(at(5), 2, button(Released)).unwrap();
-    s.window(at(5), &click(Pressed), false).unwrap();
+    s.window(Some(at(5)), &click(Pressed), false).unwrap();
     s.device(at(5), 2, button(Pressed)).unwrap();
     s.device(at(5), 2, button(Released)).unwrap();
-    s.window(at(5), &click(Released), false).unwrap();
+    s.window(Some(at(5)), &click(Released), false).unwrap();
     assert_eq!(s.row(5).unwrap(), &[Sample::default()]);
     s.device(at(6), 2, button(Pressed)).unwrap();
     assert_eq!(s.row(6).unwrap()[0].buttons.pressed, 1);
+
+    // Resuming with a held button neither reclaims capture nor fires it.
+    s.open_menu(at(7)).unwrap();
+    s.window(None, &click(Pressed), true).unwrap();
+    s.window(None, &click(Released), true).unwrap();
+    s.focus(at(7), true, held).unwrap();
+    assert!(!s.pointer.accepts(s.inside));
+    assert_eq!(s.row(7).unwrap()[0].buttons.released, 1);
+    s.command(at(8), KeyCode::F8, held).unwrap();
+    s.device(at(8), 2, button(Pressed)).unwrap();
+    assert_eq!(s.row(8).unwrap(), &[Sample::default()]);
+    s.device(at(9), 2, button(Released)).unwrap();
+    s.device(at(9), 2, button(Pressed)).unwrap();
+    assert_eq!(s.row(9).unwrap()[0].buttons.pressed, 1);
 }
 
 #[test]
