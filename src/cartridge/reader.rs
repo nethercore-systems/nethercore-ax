@@ -1554,6 +1554,11 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 super::shader::check_ids(shaders.data(), names)
                     .map_err(|e| RomError(shader_at, e.into(), "re-export shaders", Cause::Rom))?;
             }
+            // Mesh names and admission scratch need not compete with the
+            // Texture VM for the same temporary pool.
+            drop(ids);
+            drop(_directory);
+            drop(_scratch);
             drop(_decoder);
             drop(package);
             drop(staging);

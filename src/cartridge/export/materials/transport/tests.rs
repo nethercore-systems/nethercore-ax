@@ -300,6 +300,22 @@ layers = {{ base = "rgba8" }}
     assert_eq!(packed.bytes, WHITE);
     assert_eq!(Directory::read(WHITE)?.upload()?, 4);
     let game = build(project)?;
+    // Both materials share one launch job. Check the compiler's exact fit
+    // against a real Player install without the stream acquisition buffer.
+    {
+        let reply = game::prepare_recipes(WHITE).unwrap();
+        let (bytes, body) = reply.split_first_chunk().unwrap();
+        let descriptors = usize::try_from(u64::from_le_bytes(*bytes))?;
+        let peak = descriptors + size_of::<(usize, usize)>() + generation::LAUNCH.heap;
+        let set: prepare::Prepared = bitcode::decode(body)?;
+        assert_eq!(set.encode(peak)?, reply);
+        assert!(set.encode(peak - 1).unwrap_err().contains("bake"));
+        let pools = Budgets::new(generation::LAUNCH_TEMPORARY);
+        let mut slot = CartridgeSlot::new(&pools);
+        slot.install(|_| Ok((game.bytes(), None)), None)?;
+        let temporary = pools.usage(Pool::Temporary);
+        assert_eq!((temporary.peak, temporary.live), (peak, 0));
+    }
     let pools = Budgets::new(generation::LAUNCH_TEMPORARY);
     let mut player = CartridgeSlot::new(&pools);
     player.read_rom(game.bytes(), None)?;

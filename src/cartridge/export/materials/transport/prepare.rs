@@ -6,6 +6,8 @@ use crate::cartridge::budget::{Budgets, Pool};
 use bitcode::{Decode, Encode};
 use sha2::Digest;
 
+const PIPE: usize = Game::COMPILER_REPLY + 1;
+
 #[derive(Default, Encode, Decode)]
 pub(super) struct Programs {
     pub driver: Vec<u8>,
@@ -14,7 +16,7 @@ pub(super) struct Programs {
 }
 
 #[derive(Encode, Decode)]
-struct Prepared {
+pub(super) struct Prepared {
     programs: Programs,
     roots: Vec<Root>,
     calls: Vec<Call>,
@@ -22,26 +24,30 @@ struct Prepared {
 
 impl Programs {
     pub(super) fn reply(self, roots: Vec<Root>, calls: Vec<Call>) -> Result<Vec<u8>, String> {
-        let set = Prepared {
+        Prepared {
             programs: self,
             roots,
             calls,
-        };
-        let working = set.workspace();
+        }
+        .encode(generation::LAUNCH_TEMPORARY)
+    }
+}
+
+impl Prepared {
+    pub(super) fn encode(&self, temporary: usize) -> Result<Vec<u8>, String> {
+        let working = self.workspace();
+        // Descriptors span both phases. The pipe closes before launch.
+        let peak = working.saturating_add(PIPE.max(generation::launch_scratch(self.calls.len())));
         let mut bytes = (working as u64).to_le_bytes().to_vec();
-        bytes.extend(bitcode::encode(&set));
-        if bytes.len() + 32 > Game::COMPILER_REPLY
-            || working + generation::LAUNCH.heap > generation::LAUNCH_TEMPORARY
-        {
+        bytes.extend(bitcode::encode(self));
+        if bytes.len() + 32 > Game::COMPILER_REPLY || peak > temporary {
             return Err(
                 "Texture compiler workspace exceeded. Share generators or bake explicitly.".into(),
             );
         }
         Ok(bytes)
     }
-}
 
-impl Prepared {
     // Size this in the bounded child before the host expands any collection.
     // Include the borrowed argument lists and one record per distinct job.
     fn workspace(&self) -> usize {
@@ -100,7 +106,7 @@ pub(in crate::cartridge) fn generate(
     let mut load = generation::Load::startup(budgets, Default::default());
     let (set, _workspace) = {
         let _pipe = load
-            .reserve("compiler", Pool::Temporary, Game::COMPILER_REPLY + 1)
+            .reserve("compiler", Pool::Temporary, PIPE)
             .map_err(|e| failure(e, "Texture"))?;
         let data = game::prepare_recipes(bytes).map_err(|fault| match fault {
             game::Fault::Invalid(why) => Error::Invalid(why),

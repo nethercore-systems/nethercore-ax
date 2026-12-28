@@ -286,6 +286,20 @@ enum ProgramKey<'s> {
     Index(usize),
 }
 
+fn program_bytes(jobs: usize) -> usize {
+    jobs.saturating_mul(size_of::<ProgramKey<'_>>())
+}
+
+fn directory_bytes(jobs: usize) -> usize {
+    jobs.saturating_mul(size_of::<(usize, usize)>())
+}
+
+// The program index is gone before execute. The job directory stays
+// live while each compiled guest runs in its own heap, one at a time.
+pub(super) fn launch_scratch(jobs: usize) -> usize {
+    program_bytes(jobs).max(directory_bytes(jobs).saturating_add(LAUNCH.heap))
+}
+
 impl Source<'_> {
     fn len(self) -> usize {
         match self {
@@ -323,11 +337,7 @@ impl<'a> Load<'a> {
         }
         {
             // All Texture 1 programs use the same compiler options.
-            let _index = self.reserve(
-                "programs",
-                Pool::Temporary,
-                records.len() * size_of::<ProgramKey<'_>>(),
-            )?;
+            let _index = self.reserve("programs", Pool::Temporary, program_bytes(records.len()))?;
             let mut sources = Vec::<ProgramKey<'_>>::new();
             sources
                 .try_reserve_exact(records.len())
@@ -563,11 +573,7 @@ impl<'a> Load<'a> {
         self.records += count;
         let depth = count.checked_ilog2().unwrap_or(0) as usize;
         self.charge("declarations", count.saturating_mul(1 + depth))?;
-        let _plan = self.reserve(
-            "directory",
-            Pool::Temporary,
-            count * size_of::<(usize, usize)>(),
-        )?;
+        let _plan = self.reserve("directory", Pool::Temporary, directory_bytes(count))?;
         let mut order = Vec::new();
         order
             .try_reserve_exact(count)
