@@ -204,6 +204,8 @@ Budget one reusable RGBA16F copy at the largest view extent, eight bytes per pix
 
 For a surface with local radiance `L`, fog fraction `f`, air color `H` and RGB transmission `T`, the linear result before coverage is `(1−f)L + f(1−T)H + T B`. The background `B` already includes its own fog. Opaque paint has zero transmission. Additive light contributes only `(1−f)L`. No extra scene pass or copy is needed.
 
+Clear views use the original solid and blended pipelines. The first fogged draw for a mesh layout compiles its fogged variant on demand, separately for solid and blended surfaces. This can delay that frame. Compare `frame.mesh_encode_ns` on first use and on a later toggle. Camera motion, fog settings, split views and resizing reuse those variants for the life of the installation. Add `graphics.fog_pipelines` to `mesh_pipelines`, `blend_pipelines` and `shadow_pipelines` for the total mesh pipeline count.
+
 In [the glass check](../tools/test_gltf_material.py), a cyan pane 2 m away transmits green and blue from a white wall at 4 m. The second view fades from 1 m to 5 m toward `0xff8000`. Its red comes from 25% fog at the pane. Green and blue come from the wall with 75% fog. Compare both views before tone mapping and check the magenta HUD after it.
 
 ## pickup-direct-v1: one directional light (#19)

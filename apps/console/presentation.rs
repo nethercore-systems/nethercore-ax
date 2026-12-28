@@ -1061,7 +1061,7 @@ impl<'a> Scene<'a> {
             "format":format!("{format:?}"), "depth":format!("{DEPTH:?}"), "hdr":format!("{HDR:?}"), "samples":1,
             "image_bytes":uploads.image_bytes, "image_staging":uploads.image_staging, "image_uploads":uploads.image_uploads,
             "mesh_assets":assets.len(), "mesh_pipelines":uploads.pipelines.variant_count(), "blend_pipelines":uploads.pipelines.variant_count(),
-            "shadow_pipelines":uploads.pipelines.variant_count(),
+            "shadow_pipelines":uploads.pipelines.variant_count(), "fog_pipelines":0,
             "mesh_uploads":uploads.mesh_uploads, "mesh_bytes":uploads.mesh_bytes, "upload_charges":usage(budgets), "setup_us":begin.elapsed().as_micros()});
         if uploads.pipelines.material_bytes() != 0 {
             report["material_bytes"] = json!(uploads.pipelines.material_bytes());
@@ -1972,6 +1972,10 @@ impl<'a> Scene<'a> {
         debug_assert!(stats.view_uploads <= view_uploads + shadows.uploads);
         debug_assert!(stats.upload_bytes <= scene_bytes + shadows.bytes);
         debug_assert!(stats.shadow_bytes <= shadows.bytes);
+        if stats.fog_pipelines != 0 {
+            let total = self.report["fog_pipelines"].as_u64().unwrap() + stats.fog_pipelines as u64;
+            self.report["fog_pipelines"] = json!(total);
+        }
         if keep {
             shadows.remember(views, self.budgets);
         }

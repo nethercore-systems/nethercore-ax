@@ -113,6 +113,7 @@ struct Surface {
     @location(9) @interpolate(flat) offset_sign: vec4f,
 }
 override casting: bool = false;
+override use_fog: bool = false;
 fn transform(p: vec3f, n: vec3f, d: Instance) -> Surface {
     let offset = d.offset_rough.xyz;
     let position = p + select(offset, offset - frame.eye, casting);
@@ -478,37 +479,34 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     let dx = dpdxFine(unit); let dy = dpdyFine(unit);
     let opacity = coverage(s, f, rgba.a, back);
     if opacity == 0 { discard; }
-    let flat = frame.mode == 0 || s.specular < 0;
-    let unlit = flat || (f.flags & 64u) != 0u;
-    let fog = frame.fog_range.y != 0.0;
-    // Clear unlit surfaces need neither the eye ray nor lighting.
-    let parallel = all(vec3f(frame.clip[0].w, frame.clip[1].w, frame.clip[2].w) == vec3f(0));
-    var v: vec3f;
+    // Specialize the forward pipeline. Clear views retain the original
+    // unlit returns and never evaluate the fog ray, even in a mixed game.
     var air: vec3f;
-    var amount = 0.;
-    if !unlit || fog {
+    var amount: f32;
+    var fog_view: vec3f;
+    if use_fog {
         // Orthographic rays start on the eye plane, perspective rays at the eye.
+        let parallel = all(vec3f(frame.clip[0].w, frame.clip[1].w, frame.clip[2].w) == vec3f(0));
         let to_eye = (frame.eye - s.offset_sign.xyz) - s.point;
-        var ray = select(to_eye, -transpose(frame.clip)[2].xyz, parallel);
-        if fog {
-            // Distant orthographic far planes can underflow the squared length.
-            let a = abs(ray);
-            ray /= max(max(a.x, a.y), a.z);
-        }
-        v = normalize(ray);
-        if fog {
-            let start = frame.fog_range.x;
-            amount = saturate((dot(to_eye, v) - start) / (frame.fog_range.y - start));
-            air = unpack4x8unorm(frame.words_rgb).wzy;
-        }
+        let ray = select(to_eye, -transpose(frame.clip)[2].xyz, parallel);
+        // Distant orthographic far planes can underflow the squared length.
+        let a = abs(ray);
+        fog_view = normalize(ray / max(max(a.x, a.y), a.z));
+        let start = frame.fog_range.x;
+        amount = saturate((dot(to_eye, fog_view) - start) / (frame.fog_range.y - start));
+        air = unpack4x8unorm(frame.words_rgb).wzy;
     }
-    if unlit {
-        var color = s.base_metal.rgb;
-        if !flat { color = min(base * (1 + f.glow), vec3f(65504)); }
-        if fog { color = mix(color, air, amount); }
-        return vec4f(color * opacity, opacity);
+    if frame.mode == 0 || s.specular < 0 {
+        return vec4f(select(s.base_metal.rgb, mix(s.base_metal.rgb, air, amount), use_fog), 1);
+    }
+    if (f.flags & 64u) != 0u {
+        let color = min(base * (1 + f.glow), vec3f(65504));
+        return vec4f(select(color, mix(color, air, amount), use_fog) * opacity, opacity);
     }
     let n = select(unit, face * inverseSqrt(max(dot(face,face), 1e-30)), length2 < 1e-12);
+    let parallel = all(vec3f(frame.clip[0].w, frame.clip[1].w, frame.clip[2].w) == vec3f(0));
+    let v = select(normalize(select((frame.eye - s.offset_sign.xyz) - s.point,
+                                    -transpose(frame.clip)[2].xyz, parallel)), fog_view, use_fog);
     let nv = max(dot(n,v), 0.0001);
     let roughness = s.roughness * orm.g;
     let alpha = roughness * roughness;
@@ -530,15 +528,16 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
         let sun = frame.suns[i];
         direct += visibility(s.offset_sign.xyz + s.point, 1u + i) * direct_light(brdf, sun.toward, sun.radiance);
     }
-    let local_words = frame.words_rgb & 255u;
-    if local_words != 0u {
+    // Only a fogged view packs color above the light word count.
+    let fog_words = frame.words_rgb & 255u;
+    if select(frame.words_rgb, fog_words, use_fog) != 0u {
         let params = bitcast<vec4f>(grid[0]);
         let xy = min(vec2u(s.clip.xy * params.xy), vec2u(15,8));
         // Fragment position.w is the reciprocal of interpolated clip W.
         let slice = select((-log2(s.clip.w) - params.w) * params.z, s.clip.z * 24.0, parallel);
         let z = u32(clamp(slice, 0.0, 23.0));
         let ids = grid[1u+xy.x] & grid[17u+xy.y] & grid[26u+z];
-        for (var word = 0u; word < local_words; word++) {
+        for (var word = 0u; word < select(frame.words_rgb, fog_words, use_fog); word++) {
             var bits = ids[word];
             while bits != 0u {
                 let index = word * 32u + firstTrailingBit(bits);
@@ -562,18 +561,15 @@ fn shade(s: Surface, f: Factors, rgba: vec4f, orm: vec3f, direction: vec3f, ligh
     }
     let indirect_diffuse = irradiance * (1 - fresnel.attenuation) * (1-m) * diffuse;
     var transmitted = vec3f(0);
-    var through = vec3f(0);
     if weight > 0 && m < 1 {
         let reflected = reflected_fraction(fresnel.attenuation, fresnel.f90, sqrt(sqrt(a2)), nv);
-        through = base * (1 - reflected) * (1-m) * weight;
+        if use_fog { air *= 1 - base * (1 - reflected) * (1-m) * weight; }
         transmitted = behind(s.clip.xy, alpha) * base * (1 - reflected) * (1-m) * weight;
     }
-    // One premultiplied blend equation. Additive light has no coverage.
-    let additive = (f.flags & 16u) != 0u;
-    // Fog only the light from this surface. The transmitted portion already
-    // includes air in front of the background. Additive light blocks no air.
-    var local = direct + emission + reflection + ao * indirect_diffuse;
-    if fog { local = mix(local, air * (1 - select(through, vec3f(1), additive)), amount); }
-    let radiance = local + transmitted;
-    return vec4f(min(radiance, vec3f(65504)) * opacity, select(opacity, 0., additive));
+    // The transmitted background already includes its air. Keep it in
+    // both endpoints of the fade. Additive light blocks no background.
+    let clear = direct + emission + reflection + ao * indirect_diffuse + transmitted;
+    let far = select(air, vec3f(0), (f.flags & 16u) != 0u) + transmitted;
+    let radiance = min(select(clear, (1.0 - amount) * clear + amount * far, use_fog), vec3f(65504));
+    return vec4f(radiance * opacity, select(opacity, 0., (f.flags & 16u) != 0u));
 }

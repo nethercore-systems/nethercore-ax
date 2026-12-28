@@ -8,7 +8,7 @@ pub use shadows::{SHADOW_LIMIT, ShadowLight, ShadowMaps, ShadowProjection, Shado
 pub mod display;
 use bytemuck::{Pod, Zeroable, cast_slice};
 use glam::{Mat4, Vec3};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use wgpu::{self as w, util::DeviceExt};
 
 pub const HDR: w::TextureFormat = w::TextureFormat::Rgba16Float;
@@ -349,6 +349,18 @@ fn pipeline(
     buffers: &[Option<w::VertexBufferLayout>],
     depth_stencil: Option<w::DepthStencilState>,
 ) -> w::RenderPipeline {
+    specialized_pipeline(device, shader, entries, target, buffers, depth_stencil, &[])
+}
+
+fn specialized_pipeline(
+    device: &w::Device,
+    shader: &w::ShaderModule,
+    entries: (&str, &str),
+    target: impl Into<Option<w::ColorTargetState>>,
+    buffers: &[Option<w::VertexBufferLayout>],
+    depth_stencil: Option<w::DepthStencilState>,
+    constants: &[(&str, f64)],
+) -> w::RenderPipeline {
     let (vertex, fragment) = entries;
     let targets = [target.into()];
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
@@ -374,7 +386,10 @@ fn pipeline(
         fragment: Some(w::FragmentState {
             module: shader,
             entry_point: Some(fragment),
-            compilation_options: Default::default(),
+            compilation_options: w::PipelineCompilationOptions {
+                constants,
+                ..Default::default()
+            },
             targets: if targets[0].is_some() { &targets } else { &[] },
         }),
         multiview_mask: None,
@@ -565,7 +580,49 @@ pub struct MeshRenderer {
     forward: w::RenderPipeline,
     blended: w::RenderPipeline,
     caster: w::RenderPipeline,
+    layout: Arc<MeshLayout>,
+}
+
+// Share forward bindings and both optional fog pipelines across all mesh
+// aliases of this layout. Camera values stay in the view uniform.
+#[derive(PartialEq)]
+struct MeshLayout {
+    shader: w::ShaderModule,
     bindings: ForwardBindings,
+    entries: (&'static str, &'static str),
+    buffers: [Option<w::VertexBufferLayout<'static>>; 3],
+    fog: [OnceLock<w::RenderPipeline>; 2],
+}
+
+impl MeshLayout {
+    fn depth(write: bool) -> w::DepthStencilState {
+        w::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(write),
+            depth_compare: Some(w::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }
+    }
+
+    fn color(&self, device: &w::Device, blended: bool, fog: bool) -> w::RenderPipeline {
+        specialized_pipeline(
+            device,
+            &self.shader,
+            self.entries,
+            w::ColorTargetState {
+                format: HDR,
+                blend: blended.then_some(w::BlendState {
+                    color: w::BlendState::PREMULTIPLIED_ALPHA_BLENDING.color,
+                    alpha: w::BlendComponent::REPLACE,
+                }),
+                write_mask: w::ColorWrites::ALL,
+            },
+            &self.buffers,
+            Some(Self::depth(!blended)),
+            if fog { &[("use_fog", 1.)] } else { &[] },
+        )
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -673,15 +730,16 @@ impl<'a> MeshPipelines<'a> {
 
     /// XYZ or XYZ followed by four joint indices and weights.
     pub fn positions(&mut self, geometry: Geometry<'_>, skin: Skinning) -> (MeshRenderer, Mesh) {
-        let attributes = w::vertex_attr_array![0=>Float32x3,4=>Uint32x4,5=>Float32x4];
+        const ATTRIBUTES: [w::VertexAttribute; 3] =
+            w::vertex_attr_array![0=>Float32x3,4=>Uint32x4,5=>Float32x4];
         let renderer = match skin {
             Skinning::Static => {
-                self.with_layout(("position_only", "fragment"), 12, &attributes[..1])
+                self.with_layout(("position_only", "fragment"), 12, &ATTRIBUTES[..1])
             }
             Skinning::BindPose => {
-                self.with_layout(("position_only", "fragment"), 44, &attributes[..1])
+                self.with_layout(("position_only", "fragment"), 44, &ATTRIBUTES[..1])
             }
-            Skinning::Animated => self.with_layout(("skinned", "fragment"), 44, &attributes),
+            Skinning::Animated => self.with_layout(("skinned", "fragment"), 44, &ATTRIBUTES),
         };
         (renderer, Mesh::buffers(self.device, geometry))
     }
@@ -699,11 +757,9 @@ impl<'a> MeshPipelines<'a> {
         } else {
             "fragment"
         };
-        let renderer = self.with_layout(
-            ("vertex", fragment),
-            STRIDE as u64,
-            &w::vertex_attr_array![0=>Float32x3,1=>Float32x3],
-        );
+        const ATTRIBUTES: [w::VertexAttribute; 2] =
+            w::vertex_attr_array![0=>Float32x3,1=>Float32x3];
+        let renderer = self.with_layout(("vertex", fragment), STRIDE as u64, &ATTRIBUTES);
         (renderer, mesh)
     }
     /// One retained array. The host can fill it in several bounded transfers.
@@ -774,11 +830,11 @@ impl<'a> MeshPipelines<'a> {
             (true, true, true) => "nearest_uv",
             (true, true, false) => "mapped_uv",
         };
-        let attributes = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,7=>Float32x2,8=>Float32x4,9=>Float32x4,4=>Uint32x4,5=>Float32x4];
+        const ATTRIBUTES: [w::VertexAttribute; 7] = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,7=>Float32x2,8=>Float32x4,9=>Float32x4,4=>Uint32x4,5=>Float32x4];
         let renderer = match skin {
-            Skinning::Static => self.with_layout(("surface", fragment), 64, &attributes[..5]),
-            Skinning::BindPose => self.with_layout(("surface", fragment), 96, &attributes[..5]),
-            Skinning::Animated => self.with_layout(("skinned_surface", fragment), 96, &attributes),
+            Skinning::Static => self.with_layout(("surface", fragment), 64, &ATTRIBUTES[..5]),
+            Skinning::BindPose => self.with_layout(("surface", fragment), 96, &ATTRIBUTES[..5]),
+            Skinning::Animated => self.with_layout(("skinned_surface", fragment), 96, &ATTRIBUTES),
         };
         (renderer, mesh)
     }
@@ -786,24 +842,20 @@ impl<'a> MeshPipelines<'a> {
         &mut self,
         entries: (&'static str, &'static str),
         array_stride: u64,
-        attributes: &[w::VertexAttribute],
+        attributes: &'static [w::VertexAttribute],
     ) -> MeshRenderer {
         let device = self.device;
         let (shader, bindings) = self.shader.get_or_insert_with(|| program(device));
         let variant = self.variants.entry((entries.0, entries.1, array_stride));
         let create = || {
-            let instance = w::vertex_attr_array![
+            const INSTANCE: [w::VertexAttribute; 6] = w::vertex_attr_array![
                 2=>Float32x4, 3=>Float32x4, 6=>Float32,
                 10=>Float32x3, 11=>Float32x3, 12=>Float32x3
             ];
             // Read flags and the three emissive float bits as a single
             // attribute to stay within 16 locations even for a skinned mesh.
-            let factors = w::vertex_attr_array![13=>Float32x4, 14=>Uint32x4, 15=>Uint32x4];
-            let target = w::ColorTargetState {
-                format: HDR,
-                blend: None,
-                write_mask: w::ColorWrites::ALL,
-            };
+            const FACTORS: [w::VertexAttribute; 3] =
+                w::vertex_attr_array![13=>Float32x4, 14=>Uint32x4, 15=>Uint32x4];
             let buffers = [
                 w::VertexBufferLayout {
                     array_stride,
@@ -813,47 +865,25 @@ impl<'a> MeshPipelines<'a> {
                 w::VertexBufferLayout {
                     array_stride: size_of::<Draw>() as u64,
                     step_mode: w::VertexStepMode::Instance,
-                    attributes: &instance,
+                    attributes: &INSTANCE,
                 },
                 w::VertexBufferLayout {
                     array_stride: size_of::<Surface>() as u64,
                     step_mode: w::VertexStepMode::Instance,
-                    attributes: &factors,
+                    attributes: &FACTORS,
                 },
             ]
             .map(Some);
-            let mut depth = w::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(w::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            };
-            let forward = pipeline(
-                device,
-                shader,
+            let layout = Arc::new(MeshLayout {
+                shader: shader.clone(),
+                bindings: bindings.clone(),
                 entries,
-                target.clone(),
-                &buffers,
-                Some(depth.clone()),
-            );
-            let blended = pipeline(
-                device,
-                shader,
-                entries,
-                w::ColorTargetState {
-                    blend: Some(w::BlendState {
-                        color: w::BlendState::PREMULTIPLIED_ALPHA_BLENDING.color,
-                        alpha: w::BlendComponent::REPLACE,
-                    }),
-                    ..target
-                },
-                &buffers,
-                Some(w::DepthStencilState {
-                    depth_write_enabled: Some(false),
-                    ..depth.clone()
-                }),
-            );
+                buffers,
+                fog: Default::default(),
+            });
+            let forward = layout.color(device, false, false);
+            let blended = layout.color(device, true, false);
+            let mut depth = MeshLayout::depth(true);
             depth.bias = w::DepthBiasState {
                 constant: 2,
                 slope_scale: 1.5,
@@ -870,14 +900,14 @@ impl<'a> MeshPipelines<'a> {
                 shader,
                 (entries.0, cast),
                 None,
-                &buffers,
+                &layout.buffers,
                 Some(depth),
             );
             MeshRenderer {
                 forward,
                 blended,
                 caster,
-                bindings: bindings.clone(),
+                layout,
             }
         };
         variant.or_insert_with(create).clone()
@@ -962,8 +992,20 @@ pub struct MeshBatch<'a> {
 }
 
 impl<'a> MeshBatch<'a> {
-    fn color_pipeline(&self) -> &'a w::RenderPipeline {
-        if self.order.blended {
+    fn color_pipeline(
+        &self,
+        device: &w::Device,
+        fog: bool,
+        stats: &mut MeshStats,
+    ) -> &'a w::RenderPipeline {
+        if fog {
+            let layout = &self.renderer.layout;
+            let blended = self.order.blended;
+            layout.fog[usize::from(blended)].get_or_init(|| {
+                stats.fog_pipelines += 1;
+                layout.color(device, blended, true)
+            })
+        } else if self.order.blended {
             &self.renderer.blended
         } else {
             &self.renderer.forward
@@ -1068,6 +1110,8 @@ struct Layer<'a> {
 
 #[derive(Default)]
 pub struct MeshStats {
+    /// Newly prepared fog color pipelines shared by this installation.
+    pub fog_pipelines: usize,
     pub uploaded_instances: usize,
     pub upload_bytes: usize,
     pub cluster_bytes: usize,
@@ -1085,6 +1129,7 @@ pub struct MeshStats {
 
 impl std::ops::AddAssign for MeshStats {
     fn add_assign(&mut self, pass: Self) {
+        self.fog_pipelines += pass.fog_pipelines;
         self.uploaded_instances += pass.uploaded_instances;
         self.upload_bytes += pass.upload_bytes;
         self.cluster_bytes += pass.cluster_bytes;
@@ -1134,7 +1179,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         layers: ViewLayers,
         submit: impl FnOnce(&mut MeshPass<'a, '_>) -> Result<(), E>,
     ) -> Result<MeshStats, E> {
-        let (layers, mut stats) = {
+        let (layers, mut stats, fog) = {
             let mut pass = MeshPass::color(device, encoder, target, view, layers, false);
             submit(&mut pass)?;
             pass.background();
@@ -1150,14 +1195,16 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             });
             // Include farther blended and additive light in the backdrop.
             // All panes in this view share one copy, including overlaps.
+            // Keep the same pipeline as each binding across that copy.
+            let fog = pass.frame.fog_range[1] != 0.;
             let mut queue = queue.into_iter().peekable();
             while let Some(layer) = queue.next_if(|l| !l.batch.order.transmission) {
-                pass.draw_layer(layer);
+                pass.draw_layer(layer, fog);
             }
             if queue.peek().is_none() {
                 return Ok(pass.finish());
             }
-            (queue, pass.finish())
+            (queue, pass.finish(), fog)
         };
         let [width, height] = target.viewport;
         encoder.copy_texture_to_texture(
@@ -1176,7 +1223,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         );
         let mut pass = MeshPass::color(device, encoder, target, view, ViewLayers::default(), true);
         for layer in layers {
-            pass.draw_layer(layer);
+            pass.draw_layer(layer, fog);
         }
         stats += pass.finish();
         Ok(stats)
@@ -1404,7 +1451,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         let pipeline = if self.caster {
             &renderer.caster
         } else {
-            batch.color_pipeline()
+            batch.color_pipeline(self.device, self.frame.fog_range[1] != 0., &mut self.stats)
         };
         let key = MeshBindings {
             pipeline,
@@ -1418,7 +1465,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             palette: palette.clone(),
         };
         if self.previous.as_ref().is_none_or(|(last, _)| *last != key) {
-            let group = self.bindings(&key, renderer);
+            let group = self.bindings(&key, &renderer.layout.bindings);
             self.stats.bind_groups += 1;
             self.previous = Some((key, group));
         }
@@ -1435,7 +1482,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         }
     }
 
-    fn bindings(&self, key: &MeshBindings<'a>, renderer: &MeshRenderer) -> w::BindGroup {
+    fn bindings(&self, key: &MeshBindings<'a>, defaults: &ForwardBindings) -> w::BindGroup {
         let uniform = self.uniform.as_ref().unwrap();
         let entry = |binding, resource| w::BindGroupEntry { binding, resource };
         let mut entries: [_; 18] = std::array::from_fn(|_| entry(0, uniform.as_entire_binding()));
@@ -1451,20 +1498,18 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             );
             entries[2] = entry(
                 6,
-                w::BindingResource::TextureView(self.maps.unwrap_or(&renderer.bindings.unshadowed)),
+                w::BindingResource::TextureView(self.maps.unwrap_or(&defaults.unshadowed)),
             );
-            entries[3] = entry(7, w::BindingResource::Sampler(&renderer.bindings.compare));
-            let cube = self
-                .sky
-                .map_or(&renderer.bindings.empty_sky, |(_, view)| view);
+            entries[3] = entry(7, w::BindingResource::Sampler(&defaults.compare));
+            let cube = self.sky.map_or(&defaults.empty_sky, |(_, view)| view);
             entries[4] = entry(8, w::BindingResource::TextureView(cube));
-            entries[5] = entry(9, w::BindingResource::Sampler(&renderer.bindings.linear));
+            entries[5] = entry(9, w::BindingResource::Sampler(&defaults.linear));
             entries[6] = entry(
                 10,
                 w::BindingResource::TextureView(if key.transmission {
                     self.backdrop.expect("queued glass backdrop")
                 } else {
-                    &renderer.bindings.empty_scene
+                    &defaults.empty_scene
                 }),
             );
             count = 7;
@@ -1539,9 +1584,12 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         self.stats
     }
 
-    fn draw_layer(&mut self, layer: Layer<'a>) {
+    fn draw_layer(&mut self, layer: Layer<'a>, fog: bool) {
+        let pipeline = layer
+            .batch
+            .color_pipeline(self.device, fog, &mut self.stats);
         self.issue(
-            layer.batch.color_pipeline(),
+            pipeline,
             &layer.group,
             &layer.batch,
             std::iter::once(0..layer.batch.count),

@@ -1342,7 +1342,30 @@ fn moved_mesh_changes_geometry_not_the_rules() {
 
 #[test]
 fn texture_pickup_displays_both_confirmed_pictures() {
-    let mut c = Case::new("texture-pickup");
+    pickup_pictures(Case::new("texture-pickup"), false);
+}
+
+#[test]
+fn texture_pickup_switches_fog_between_local_views() {
+    // Leave the front token unlit. The dim red standard material behind
+    // it needs the ambient light to cross the display threshold.
+    let entry = ENTRY
+        .replace(
+            "local s = view.sample",
+            r#"local s = view.sample
+        local hazy = if s.x[1] == s.pickup then 2 else 1
+        local fog = if view.slot == hazy then {color=0x0000ff, start=1, finish=2} else nil
+        ax.camera("orthographic", {0,0,4}, {0,0,0}, 2, 0.1, 10, fog)
+        ax.light("ambient", {intensity=4})"#,
+        )
+        .replace(
+            "ax.mesh(0.25, 0, 0, 16711680)",
+            "ax.mesh(0.25, 0, 0, {base=0x400000})",
+        );
+    pickup_pictures(Case::with_project("texture-fog", PROJECT, &entry), true);
+}
+
+fn pickup_pictures(mut c: Case, swap_fog: bool) {
     c.command = "check-texture";
     c.put("both.bin", &script(b"PPHHRRPP")[..88 * 2]);
     let child = c.execute("2", &format!("--session session.json --ticks 2 {BOTH}"));
@@ -1356,6 +1379,7 @@ fn texture_pickup_displays_both_confirmed_pictures() {
     }
     assert!(child.status.success(), "{child:?}");
     assert_eq!(report["last_confirmed"], 1);
+    assert_eq!(report["graphics"]["fog_pipelines"], usize::from(swap_fog));
     let artifacts = report["artifacts"].as_array().unwrap();
     assert_eq!(artifacts.len(), 4);
     for (i, artifact) in artifacts.iter().enumerate() {
@@ -1363,18 +1387,27 @@ fn texture_pickup_displays_both_confirmed_pictures() {
         let tick = i % 2;
         assert_eq!(artifact["frame"]["tick"], tick);
         assert_eq!(artifact["frame"]["size"], json!([w, h]));
+        if swap_fog {
+            assert_eq!(artifact["frame"]["standard_draws"], 2);
+        }
         let pixels = fs::read(out.join(format!("frame-{}.raw", i + 1))).unwrap();
         assert_eq!(pixels.len(), w * h * 4);
         // Cyan and green at the two view centers. Contact on tick 1
         // removes the pickup, revealing the red mesh in both seats.
+        // In the second game the blue fog follows the change of seat.
         for seat in [1, 3] {
             let p = (h / 2 * w + seat * w / 4) * 4;
             let [b, g, r, a] = pixels[p..p + 4] else {
                 unreachable!()
             };
+            let expected = if swap_fog && seat / 2 == tick {
+                [true, false, false, true]
+            } else {
+                [tick == 0 && seat == 1, tick == 0, tick == 1, true]
+            };
             assert_eq!(
                 [b > 150, g > 150, r > 150, a == 255],
-                [tick == 0 && seat == 1, tick == 0, tick == 1, true],
+                expected,
                 "frame {i} at {p}"
             );
         }
