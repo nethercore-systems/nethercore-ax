@@ -49,19 +49,26 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         refresh()
     end
 
+    local pending
+    local function changed(selectId)
+        s.message, edit, s.confirm, picker = '', nil, nil, nil
+        if selectId then s.selected = selectId end
+        refresh()
+    end
+
     local function change(op, source, selectId)
         local ok, err = project[op](file, doc.revision, source)
-        if not ok then
+        if ok == false then
+            pending = {focus=s.focus, group=s.group, selectId=selectId}
+            s.request,s.saving,s.message,s.focus='checkEdit',doc.revision,'Checking assets... Esc to cancel','cancelSave'
+        elseif not ok then
             if err.context == 'records' and err.field == 'id' then
                 s.message = 'ID 1-32: a-z then a-z 0-9 _ or -'
                 return
             end
             s.message = (err.record and err.record..' / ' or '')..(err.field and err.field..': ' or '')..err.detail
             return
-        end
-        s.message, edit, s.confirm, picker = '', nil, nil, nil
-        if selectId then s.selected = selectId end
-        refresh()
+        else changed(selectId) end
     end
 
     local defaults = {translation={0,0,0}, rotation={0,0,0,1}, scale={1,1,1}}
@@ -124,9 +131,20 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             s.close = not (s.dirty or s.typing) or s.confirm ~= nil
             if not s.close then s.confirm = 'Unsaved. Close again to discard.' end
         end
-        if event == 'saved' then
-            s.dirty,s.confirm,s.message = false,nil,'Saved.'
-            if s.costs then s.costs[3]=true end
+        if event == 'checked' or event == 'cancelled' then
+            s.saving,s.capture = nil,nil
+            if event == 'cancelled' then key = pending and 'Edit cancelled.' or 'Save cancelled.' end
+            if pending then
+                s.focus,s.group = pending.focus,pending.group
+                if key then s.message = key else changed(pending.selectId) end
+                pending = nil
+            else
+                s.focus,s.message = 'save',key or 'Saved.'
+                if not key then
+                    s.dirty,s.confirm = false,nil
+                    if s.costs then s.costs[3]=true end
+                end
+            end
             return rows
         end
         if s.opening then
@@ -437,7 +455,8 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             return rows
         end
         if s.saving then
-            if ui.update(rows,s,event,x,y,ancestor)=='cancelSave' then s.request='cancelSave' end
+            -- An Enter repeat from the submitting gesture must not click Cancel.
+            if not (pending and event=='Enter') and ui.update(rows,s,event,x,y,ancestor)=='cancelSave' then s.request='cancelSave' end
             return rows
         end
         if edit then

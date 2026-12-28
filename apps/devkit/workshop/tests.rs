@@ -572,6 +572,104 @@ fn pointer_motion_only_delivers_a_drag() -> Result<()> {
 }
 
 #[test]
+fn deferred_room_edit() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("room");
+    copy_room(&root)?;
+    let manifest = root.join("ax.toml");
+    let saved = fs::read(&manifest)?;
+    let mesh = root.join("globe/mesh.json");
+    let bytes = fs::read(&mesh)?;
+    let replace = |data: &[u8], time| -> Result<()> {
+        fs::write(&mesh, data)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&mesh)?
+            .set_modified(time)?;
+        Ok(())
+    };
+    let app = App::start(Some(&root))?;
+    app.click("node:plinth")?;
+    app.enter("translation1", "1")?;
+    app.enter("translation1", "2")?;
+    app.click("undo")?;
+    let project = app.project.as_ref().unwrap();
+    let before = project.revision();
+    let budgets = Budgets::new(32 << 20);
+    let mut job = None;
+
+    // A changed file version forces a content check, even on fast local drives.
+    let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    replace(&bytes, time)?;
+    app.click("translation1")?;
+    app.dispatch("text", "3", [0.; 2], SIZE)?;
+    app.deliver("Enter", "", [0.; 2], SIZE, &budgets)?;
+    app.request_save(&mut job)?;
+    app.dispatch("Enter", "", [0.; 2], SIZE)?;
+    app.highlighted("cancelSave", SIZE)?;
+    app.check("not s.request and s.saving and d.dirty and r.plinth.translation[1]==1")?;
+    app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    app.request_save(&mut job)?;
+    assert!(job.is_none());
+    app.check("not s.saving and s.focus=='translation1'")?;
+    app.dispatch("Escape", "", [0.; 2], SIZE)?;
+
+    // Dragging shows a temporary position. The original must remain on screen
+    // if the artwork changed while the window was inactive before its first poll.
+    let [x, y] = app.point("drag")?;
+    let original = app.state.get::<Table>("world")?;
+    app.dispatch("down", "", [x, y], SIZE)?;
+    app.dispatch("move", "", [x + 80., y], SIZE)?;
+    assert_ne!(app.state.get::<Table>("world")?, original);
+    app.deliver("up", "", [x + 80., y], SIZE, &budgets)?;
+    app.request_save(&mut job)?;
+    assert_eq!(app.state.get::<Table>("world")?, original);
+    app.check("s.saving and not s.capture and r.plinth.translation[1]==1")?;
+    let mut changed = bytes.clone();
+    changed[0] ^= 1;
+    replace(&changed, time)?;
+    while !app.poll_save(&mut job)? {
+        std::thread::yield_now();
+    }
+    app.check("not s.saving and s.message:find('mesh.json changed',1,true) and r.plinth.translation[1]==1")?;
+    assert_eq!(app.state.get::<Table>("world")?, original);
+    assert_eq!(project.revision(), before);
+
+    replace(&bytes, time)?;
+    let start_redo = |job: &mut Option<Save>| -> Result<()> {
+        let p = app.point("redo")?;
+        app.dispatch("down", "", p, SIZE)?;
+        app.deliver("up", "", p, SIZE, &budgets)?;
+        app.request_save(job)?;
+        app.check("s.saving and r.plinth.translation[1]==1")
+    };
+    start_redo(&mut job)?;
+    app.dispatch("close", "", [0.; 2], SIZE)?;
+    app.request_save(&mut job)?;
+    app.check("not s.close and s.confirm and not s.saving")?;
+    assert_eq!(project.revision(), before);
+    app.click("redo")?;
+    app.check("d.dirty and r.plinth.translation[1]==2")?;
+    app.click("undo")?;
+    app.check("d.dirty and r.plinth.translation[1]==1")?;
+    // Another lease returns to the same text. Its revision is still different.
+    replace(&bytes, time + std::time::Duration::from_secs(10))?;
+    start_redo(&mut job)?;
+    let (vm, _grant) = project.grant(ax_core::cartridge::export::document::Access::Edit)?;
+    vm.run(|lua| lua.load(
+        "for _,op in {'undo','redo'} do local d=project.read('ax.toml'); assert(project[op]('ax.toml',d.revision)) end"
+    ).exec())?;
+    let newer = project.revision();
+    while !app.poll_save(&mut job)? {
+        std::thread::yield_now();
+    }
+    app.check("s.message:find('document changed') and r.plinth.translation[1]==1")?;
+    assert_eq!(project.revision(), newer);
+    assert_eq!(fs::read(manifest)?, saved);
+    Ok(())
+}
+
+#[test]
 fn editable_room() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = scratch.0.join("room");

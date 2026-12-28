@@ -7,7 +7,7 @@ mod source;
 mod tests;
 use ax_core::cartridge::export::{
     SourceLimits,
-    document::{Access, Grant, Opening, Project, Save},
+    document::{Grant, Opening, Project, Save},
 };
 use ax_core::{
     cartridge::budget::{Budgets, Pool, Reservation},
@@ -98,7 +98,7 @@ impl App {
 
     fn bind(project: Option<Rc<Project>>) -> Result<Self> {
         let (vm, lease) = if let Some(p) = &project {
-            let (vm, grant) = p.grant(Access::EditAndSave)?;
+            let (vm, grant) = p.workshop()?;
             (vm, Some(grant))
         } else {
             (Project::editor()?, None)
@@ -246,31 +246,24 @@ impl App {
         self.state.set("request", mlua::Nil)?;
         if request == "cancelSave" {
             slot.take();
-            return self.end_save(Some("Save cancelled."));
+            return self.end_save("cancelled", None);
+        }
+        let lease = self._lease.as_ref().ok_or("Project closed")?;
+        if request == "checkEdit" {
+            *slot = Some(lease.take_edit().ok_or("Missing edit check")?);
+            return Ok(());
         }
         let revision = self.state.get::<String>("saving")?;
-        match self
-            ._lease
-            .as_ref()
-            .ok_or("Project closed")?
-            .save(&revision)
-        {
+        match lease.save(&revision) {
             Ok(save) => *slot = Some(save),
-            Err(e) => self.end_save(Some(&e.detail))?,
+            Err(e) => self.end_save("checked", Some(&e.detail))?,
         }
         Ok(())
     }
 
-    fn end_save(&self, error: Option<&str>) -> Result<()> {
-        self.state.set("saving", mlua::Nil)?;
-        self.state.set("capture", mlua::Nil)?;
-        self.state.set("focus", "save")?;
-        if let Some(error) = error {
-            self.state.set("message", error)?;
-        } else {
-            self.vm
-                .run(|_| self.handler.call::<()>(("saved", "", 0, 0, 0, 0)))?;
-        }
+    fn end_save(&self, event: &str, error: Option<&str>) -> Result<()> {
+        self.vm
+            .run(|_| self.handler.call::<()>((event, error, 0, 0, 0, 0)))?;
         Ok(())
     }
 
@@ -282,7 +275,7 @@ impl App {
             Err(e) => Some(e.detail),
         };
         slot.take();
-        self.end_save(error.as_deref())?;
+        self.end_save("checked", error.as_deref())?;
         Ok(true)
     }
 
@@ -296,7 +289,10 @@ impl App {
     ) -> Result<Vec<Quad>> {
         let budgets = Budgets::new(32 << 20);
         let rows = self.deliver(event, key, point, size, &budgets)?.0;
-        if self.state.get::<Option<String>>("request")?.as_deref() == Some("save") {
+        if matches!(
+            self.state.get::<Option<String>>("request")?.as_deref(),
+            Some("save" | "checkEdit")
+        ) {
             let mut save = None;
             self.request_save(&mut save)?;
             while save.is_some() && !self.poll_save(&mut save)? {
@@ -723,13 +719,33 @@ impl<'a> Screen<'a> {
         let changed = self
             .app
             .poll_import(&mut self.import, &mut self.assets, admission, place)?;
-        if self.app.poll_save(&mut self.save)? || changed {
-            self.window.request_redraw();
+        match self.app.poll_save(&mut self.save) {
+            Ok(done) if done || changed => self.window.request_redraw(),
+            Ok(_) => (),
+            Err(_) => {
+                self.restart_editor()?;
+                self.window.request_redraw();
+                return Ok(());
+            }
         }
         if self.app.poll()? {
             self.compare = None;
             self.window.request_redraw();
         }
+        Ok(())
+    }
+
+    // A deferred edit refreshes the same Luau document as an immediate one.
+    // Recover from a stopped callback in either place without replaying it.
+    fn restart_editor(&mut self) -> Result<()> {
+        self.opening.take();
+        self.import.take();
+        self.save.take();
+        self.app.restart()?;
+        self.model = None;
+        self.deferred = true;
+        self.window
+            .set_title("Nethercore AX DevKit — Editor restarted. Resize to continue.");
         Ok(())
     }
 
@@ -831,14 +847,7 @@ impl<'a> Screen<'a> {
         {
             Ok(output) => output,
             Err(_) => {
-                self.opening.take();
-                self.import.take();
-                self.save.take();
-                self.app.restart()?;
-                self.model = None;
-                self.deferred = true;
-                self.window
-                    .set_title("Nethercore AX DevKit — Editor restarted. Resize to continue.");
+                self.restart_editor()?;
                 if kind != "paint" {
                     self.window.request_redraw();
                 }
@@ -861,7 +870,9 @@ impl<'a> Screen<'a> {
                         job.cancel();
                     }
                 }
-                Some("save" | "cancelSave") => self.app.request_save(&mut self.save)?,
+                Some("save" | "checkEdit" | "cancelSave") => {
+                    self.app.request_save(&mut self.save)?
+                }
                 Some("romMesh") => self.preview(None, budgets)?,
                 Some("refresh" | "cancelImport" | "export" | "replace" | "cancelExport") => {
                     self.app.request_import(
