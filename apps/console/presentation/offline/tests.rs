@@ -623,13 +623,14 @@ fn peer_progress() {
     println!("startup {:?} frames {}", origin.elapsed(), dir.display());
     // Feed actual Pickup updates through the peer pacing and display path.
     // Mark the boundary here; direct_peer independently proves restoration.
+    let polls = std::cell::Cell::new(0);
     let mut peer = Peer {
         work: &mut WindowWork::default(),
-        ready_route: None,
+        ready_route: Some("Direct"),
         roster: &[],
         realign: &Default::default(),
         slots: &[1, 2],
-        end_frame: Some(18),
+        end_frame: None,
         samples: &[],
         step: Box::new(|request| {
             let sample = match request {
@@ -638,7 +639,11 @@ fn peer_progress() {
                     frame.draw_peer(&mut live.game, &saved, &live.locals, screen, &budgets)?;
                     return Ok(None);
                 }
-                PeerFrame::Controls(_) | PeerFrame::Labels(_) => unreachable!(),
+                PeerFrame::Controls(false) => {
+                    polls.set(polls.get() + 1);
+                    return Ok(None);
+                }
+                PeerFrame::Controls(true) | PeerFrame::Labels(_) => unreachable!(),
             };
             let tick = live.game.frame();
             live.game.dispatch_checked(
@@ -659,6 +664,35 @@ fn peer_progress() {
             Ok(Some((tick, inspection)))
         }),
     };
+    // A hidden first prompt polls the room without claiming controls or
+    // spending the one-second retry reserved for required submissions.
+    let mut prompt = super::super::PeerDisplay {
+        required: true,
+        ..Default::default()
+    };
+    let mut pump = |seconds, size, minimized, occluded| -> Result<()> {
+        prompt.occluded = occluded;
+        let visible = prompt.visible(size, Some(minimized));
+        if !prompt.wait_for_prompt(&mut peer, visible)? {
+            prompt.refresh(&mut current, &mut peer, screen)?;
+            let now = origin + Duration::from_secs(seconds);
+            prompt.submit(&mut scene, &current, now, |_, _| Ok(()))?;
+        }
+        Ok(())
+    };
+    pump(0, [0, 0], false, false).unwrap();
+    pump(2, screen.size, true, false).unwrap();
+    pump(3, screen.size, false, true).unwrap();
+    assert_eq!(polls.get(), 3);
+    // After one real refusal, minimizing cannot disarm the deadline.
+    pump(4, screen.size, false, false).unwrap();
+    let err = pump(5, screen.size, true, false).unwrap_err();
+    assert_eq!(err.reason, "presentation_timeout");
+    assert_eq!(polls.get(), 3);
+    assert!(prompt.required);
+    peer.ready_route = None;
+    peer.end_frame = Some(18);
+    assert!(!display.wait_for_prompt(&mut peer, false).unwrap());
     let mut elapsed = Duration::ZERO;
     let mut last_pad_tick = None;
     while !display.finished(&current, peer.end_frame) {

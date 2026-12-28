@@ -2541,6 +2541,17 @@ impl PeerDisplay {
     fn redraw_allowed(&self, size: [u32; 2], minimized: Option<bool>) -> bool {
         !self.required && self.visible(size, minimized)
     }
+
+    // A hidden first prompt can hear from the room but cannot signal Loaded.
+    // After a visible refusal the original submission deadline still applies.
+    fn wait_for_prompt(&self, peer: &mut Peer<'_>, visible: bool) -> Result<bool> {
+        if visible || self.retry.is_some() || peer.ready_route.is_none() {
+            return Ok(false);
+        }
+        (peer.step)(super::direct::PeerFrame::Controls(false))?;
+        Ok(true)
+    }
+
     fn finished(&self, current: &Recording, end_frame: Option<i32>) -> bool {
         !self.required && Some(current.tick + 1) == end_frame
     }
@@ -2817,6 +2828,8 @@ impl<'a> Host<'a> {
         let (origin, seats) = self.local.as_mut().unwrap();
         let peer = self.peer.as_mut().unwrap();
         let current = &mut self.frames[0];
+        let wait_for_controls =
+            || ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16));
         if !self.display.required
             && let Some(route) = peer.ready_route
             && let Some(prompt) = &mut scene.prompt
@@ -2831,9 +2844,7 @@ impl<'a> Host<'a> {
                 if seats.title_change(true, true) {
                     window.set_title(&seats.ready_title(peer.slots, route));
                 }
-                events.set_control_flow(ControlFlow::WaitUntil(
-                    Instant::now() + Duration::from_millis(16),
-                ));
+                events.set_control_flow(wait_for_controls());
                 return Ok(());
             };
             *origin = start;
@@ -2905,6 +2916,10 @@ impl<'a> Host<'a> {
             }
         }
         if self.display.required {
+            if scene.prompt.is_some() && self.display.wait_for_prompt(peer, visible)? {
+                events.set_control_flow(wait_for_controls());
+                return Ok(());
+            }
             self.display.refresh(current, peer, screen)?;
             if let Some(next) =
                 self.display
