@@ -184,6 +184,24 @@ assert(drops, err)
 
 In this placement the shot reaches ID 6 after about 7.923 m. Starting at −3 gives 0.923 m. At Y = 1.521 or 1.9 m to the side in Z it clears. The box lands on the crown after 0.225 of the move. To move the dock, change its centre or orientation before the next query. Each call reads the current values again.
 
+## When a hit starts at zero
+
+**A walker sticks to a ramp.** Check whether the box already touches the ramp before changing the direction or length of the step. Keep the same shape, pose, target, mask and exclusions. For [ramp 413](https://github.com/nethercore-systems/nethercore-ax/issues/17#issuecomment-8114066769), run this inside `update` with the linked `ramp` definition.
+
+```luau
+local centre = {13.5, 0.9295308828353882, 16.87649917602539}
+local walker = {"box", {0.36,0.9,0.36}, {0,0,0,1}}
+local hits, why = ax.query({"overlap",3,centre,walker,{0,0,0},{ramp},1,{},1})
+assert(hits, why)
+local touching = hits[1] ~= nil
+```
+
+Here `touching` is true even with about 1 mm of clearance at the uphill corner. The upward and backward sweeps both start at fraction zero. That fraction gives no penetration depth.
+
+For this slope, start at Y = 0.9385308828353882 to leave 10 mm. A 13 mm horizontal step climbs about 4.4 mm. Sweep horizontally, move if clear, then sweep 20 mm down for support. For walkable ground at a positive fraction `f`, add `0.010 - 0.020 * f` to Y to restore the gap. Check headroom before rising. Adjust the gap and reach for your stride and slope.
+
+**A bank shot has no reflection normal.** In [two consecutive rays](https://github.com/nethercore-systems/nethercore-ax/issues/17#issuecomment-7914433033) a shot clips past a wall, then the next origin rounds onto its side. That ray starts at distance zero with no entering face. Ask for a normal and reflect only when one exists. If the shot started clear and you know it is leaving the wall, repeat the same segment with that ID excluded to find the next wall. A shot spawned inside the wall can also lack a normal.
+
 ## Results and validation
 
 Use two components in 2D, three in 3D. Use dense sequences for vectors, targets and compact rows without extra keys, scale fields or numeric strings. IDs are unique positive u32s; exclusions are positive u32s (duplicates harmless). Category and mask are u32 bitsets. Use mask 4294967295 and empty exclusions for every nonzero category. All targets must validate, including excluded ones. Keep only nonexcluded IDs with a nonzero category/mask intersection.
