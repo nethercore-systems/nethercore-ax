@@ -194,6 +194,14 @@ local function remove(t, i)
     return value
 end
 
+-- Luau 748 rounds each coordinate to float before flooring to a signed cell.
+-- At the two outer midpoints ties round to -2^31 (valid) and +2^31 (invalid).
+local function noise_coordinate(v)
+    assert(type(v) == "number" and v >= -2147483776 and v < 2147483584,
+        "math.noise expects coordinates that round to signed 32-bit cells")
+    return v
+end
+
 local numbers = table.freeze({
     pi = math.pi, huge = math.huge, nan = math.nan, e = math.e,
     phi = math.phi, sqrt2 = math.sqrt2, tau = math.tau,
@@ -204,6 +212,10 @@ local numbers = table.freeze({
     sin = math.sin, cos = math.cos, tan = math.tan,
     asin = math.asin, acos = math.acos, atan = math.atan, atan2 = math.atan2,
     isfinite = math.isfinite, isinf = math.isinf, isnan = math.isnan,
+    noise = function(x, y, z)
+        return math.noise(noise_coordinate(x), if y == nil then 0 else noise_coordinate(y),
+            if z == nil then 0 else noise_coordinate(z))
+    end,
     random = function(...)
         local n = select("#", ...)
         assert(n <= 2)

@@ -207,7 +207,7 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
                             library.to_bytes(),
                             CStr::from_ptr(lua_tostring(l, -2)).to_bytes()
                         ),
-                        (b"math", b"random")
+                        (b"math", b"random" | b"noise")
                             | (b"string", b"byte" | b"sub" | b"format")
                             | (b"utf8", b"len" | b"offset")
                             | (b"table", b"getn" | b"insert" | b"remove")
@@ -321,9 +321,11 @@ fn restore_replays_game_rng_not_document_state() {
         assert(not string.rep and not ("").rep and not table.clear)
         local clone, len, fmt, label = table.clone, string.len, ("").format, tostring
         local count, at = utf8.len, utf8.offset
+        local noise = math.noise
         assert(random_u16 == ax.random_u16)
         return {init=function() end, draw=function() end, update=function()
             assert(not project and not editor_clock)
+            assert(noise == math.noise and noise(0.1, -2.3, 4.7) == -0.2979402542114258)
             local x='x'
             for i=1,19 do x=x..x end
             local input = ax.input(1)
@@ -1083,6 +1085,26 @@ fn game_operations_match_the_linked_interpreter() {
         value("next"),
     );
     draw_tests::start(&source, Delivery::OfflineReplay);
+}
+
+#[test]
+fn game_noise_uses_the_same_native_cells_on_both_hosts() {
+    // Only safe coordinates reach the unguarded upstream interpreter.
+    let cases = r#"
+        local noise = math.noise
+        assert(noise(0.25) == 0.146484375 and noise(256.25, nil, nil) == noise(0.25))
+        assert(noise(0.1, nil, -0.3) == noise(0.1, 0, -0.3))
+        assert(noise(-0.25, 0) == -0.3017578125 and 1/noise(-0.0) == math.huge)
+        -- No modulo before narrowing. A large translation loses the fraction.
+        assert(noise(16777216.25) == 0 and noise(1.401298464324817e-45) > 0)
+        assert(noise(-2147483776, -2.3, 4.7) == -0.21384263038635254)
+        assert(noise(0.1, 2147483583.9999998, 4.7) == 0.03754377365112305)
+    "#;
+    raw(&format!("{cases} return {{}}"));
+    draw_tests::start(
+        &format!("{cases} local function f() end return {{init=f, update=f, draw=f}}"),
+        Delivery::OfflineReplay,
+    );
 }
 
 #[test]

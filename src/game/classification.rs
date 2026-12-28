@@ -407,6 +407,12 @@ fn decision(profile: &str, path: &str) -> Value {
                 "docs/core-vm.md #342",
             )
         }
+        "math.noise" if game => (
+            "modified",
+            "math",
+            "native noise with numeric coordinates checked before rounding to signed cells",
+            "docs/core-vm.md #342",
+        ),
         "math.random" if game => (
             "modified",
             "random",

@@ -77,7 +77,9 @@ ax.model("store", world, {nodes = parts})
 
 These are the only Game operations in `string` and `table`. A copy allocates space for all array and hash slots, including unused capacity. Clearing entries can leave capacity allocated. Prefer a small table of changes when the source is large.
 
-The read-only `math` table includes `abs`, `ceil`, `floor`, `round`, `min`, `max`, `clamp`, `sign`, `sqrt`, `pow`, `modf`, `fmod`, `lerp`, `map`, `deg`, `rad`, `isfinite`, `isinf`, `isnan`, `pi`, `tau`, `sqrt2`, `e`, `phi`, `huge` and `nan`. Use numeric arguments. Noise remains unavailable.
+The read-only `math` table includes `abs`, `ceil`, `floor`, `round`, `min`, `max`, `clamp`, `sign`, `sqrt`, `pow`, `modf`, `fmod`, `lerp`, `map`, `noise`, `deg`, `rad`, `isfinite`, `isinf`, `isnan`, `pi`, `tau`, `sqrt2`, `e`, `phi`, `huge` and `nan`. Use numeric arguments.
+
+`math.noise(x, y?, z?)` samples Luau’s smooth 3D noise. Omitted or `nil` Y and Z default to zero. For a drifting HUD label, try `local dx = math.round(18 * math.noise(tick / 51, 0.75, -2.3))`. The same coordinates give the same value without advancing the random stream. Use small fractional steps. Large coordinates lose detail as they round to [32-bit floats](core-vm.md#game-numeric-libraries). AX accepts numbers from −2147483776 inclusive to 2147483584 exclusive.
 
 `math.lerp(start, finish, t)` interpolates between two values. `math.map(x, low, high, first, last)` converts between ranges. Both extrapolate. For a progress bar, keep the input range nonempty and clamp the fraction before drawing.
 
