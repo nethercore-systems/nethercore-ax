@@ -197,10 +197,15 @@ fn revision(digest: &sha2::digest::Output<Sha256>) -> String {
 }
 
 fn unchanged(root: &Path, sources: &Sources, limit: usize) -> Result<(), String> {
-    let mut remaining = limit.min(crate::game::Game::COMPILER_INPUT);
+    // Match modules::Linker. Each file has a host allowance and the whole
+    // dependency closure must fit the compiler input.
+    let mut remaining = crate::game::Game::COMPILER_INPUT;
     for (name, (size, hash)) in sources {
-        if !name.strip_suffix(".luau").is_some_and(super::file_stem) || *size > remaining {
+        if !name.strip_suffix(".luau").is_some_and(super::file_stem) {
             return Err("invalid source list".into());
+        }
+        if *size > limit.min(remaining) {
+            return Err(format!("{name} exceeds the source allowance"));
         }
         document::verify_content(&root.join(name), name, *size, hash, Default::default())
             .map_err(|e| e.detail)?;
@@ -218,8 +223,14 @@ fn set_revision(text: &str, id: &str, key: &str) -> Result<String, String> {
     if let Some(span) = item.get("last_bake").and_then(Item::span) {
         updated.replace_range(span, &quoted);
     } else if let Some(table) = item.as_inline_table() {
-        let at = table.span().ok_or("missing inline material")?.start + 1;
-        updated.insert_str(at, &format!(" last_bake = {quoted}, "));
+        // A dotted child in an inline table has no braces of its own.
+        let (container, prefix) = if table.is_dotted() {
+            (&doc["materials"], format!("{id}."))
+        } else {
+            (item, String::new())
+        };
+        let at = container.span().ok_or("missing inline material")?.start + 1;
+        updated.insert_str(at, &format!(" {prefix}last_bake = {quoted}, "));
     } else {
         // Reuse the exact dotted prefix, including quotes, on the same table.
         let at = item
@@ -449,6 +460,10 @@ mod tests {
                 "materials.'x'.last_bake = \"b1\"\nmaterials.'x'.generator='g'",
             ),
             (
+                "materials = {y = {}, 'x'.generator='g', x.version=1}",
+                "materials = { x.last_bake = \"b1\", y = {}, 'x'.generator='g', x.version=1}",
+            ),
+            (
                 "materials.x={generator='g'}",
                 "materials.x={ last_bake = \"b1\", generator='g'}",
             ),
@@ -468,9 +483,13 @@ mod tests {
         crate::ax_compile_worker();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
+        let mut limits = SourceLimits::from(usize::MAX);
+        limits.code_bytes = 0;
         for file in ["checker", "grid", "rgba8", "paint"] {
             let name = format!("{file}.luau");
-            fs::copy(Path::new("authoring/textures").join(&name), root.join(name)).unwrap();
+            let bytes =
+                fs::copy(Path::new("authoring/textures").join(&name), root.join(name)).unwrap();
+            limits.code_bytes = limits.code_bytes.max(bytes as usize);
         }
         let config = root.join("ax.toml");
         let project = fs::read_to_string("examples/winch/ax.toml").unwrap()
@@ -491,8 +510,10 @@ height = 4
 layers = { orm = "rgba8", base = "rgba8" }
 "#;
         fs::write(&config, &project).unwrap();
-        let prepare = || super::prepare(root, "scale", usize::MAX.into());
+        let prepare = || super::prepare(root, "scale", limits);
         let normal = prepare().unwrap();
+        assert!(normal.inputs.values().map(|(n, _)| n).sum::<usize>() > limits.code_bytes);
+        assert!(unchanged(root, &normal.inputs, limits.code_bytes - 1).is_err());
         let pools = Budgets::new(32 << 20);
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut host = generation::Load::new(
@@ -548,7 +569,12 @@ layers = { orm = "rgba8", base = "rgba8" }
             fs::read_to_string(&helper).unwrap() + "\n-- revision\n",
         )
         .unwrap();
-        assert_ne!(dense.identity, prepare().unwrap().identity);
+        assert_ne!(
+            dense.identity,
+            super::prepare(root, "scale", usize::MAX.into())
+                .unwrap()
+                .identity
+        );
         fs::remove_file(helper).unwrap();
         assert!(prepare().is_err());
         assert_eq!(pools.usage(Pool::Temporary).live, 0);
