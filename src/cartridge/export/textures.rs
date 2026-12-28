@@ -15,7 +15,7 @@ use std::path::Path;
 
 mod calibration;
 
-// Probe allowances only, pending calibration.
+// Local probe allowances for the single-recipe tests.
 const HEAP: usize = 8 << 20;
 const WORK: u32 = 8_000_000;
 

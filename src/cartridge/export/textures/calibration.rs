@@ -1,5 +1,4 @@
-//! Cold-load experiments only. Run the ignored test in release mode. No test
-//! allowance here is a cartridge limit or a timeout for a player's machine.
+//! Run the ignored test in release mode. Wall time never decides eligibility.
 use super::*;
 use std::time::Instant;
 
@@ -30,11 +29,16 @@ fn row(id: u8, recipe: Recipe<'_>) -> Record<'_> {
     }
 }
 
-fn measure(name: &str, records: &[Record<'_>], prior: Option<&Record<'_>>) -> String {
+fn measure_with(
+    limits: Limits,
+    name: &str,
+    records: &[Record<'_>],
+    prior: Option<&Record<'_>>,
+) -> String {
     let mut previous = None;
     for phase in ["cold", "warm"] {
         let pools = Budgets::new(32 << 20);
-        let load = || Load::new(&pools, TRIAL, Default::default());
+        let load = || Load::new(&pools, limits, Default::default());
         // Model a nearly full set of imported assets. Keep a real, independent
         // generated job installed too. Neither shares the new load's allowance.
         let held = prior.map(|old| {
@@ -100,6 +104,10 @@ fn measure(name: &str, records: &[Record<'_>], prior: Option<&Record<'_>>) -> St
         }
     }
     previous.unwrap().0
+}
+
+fn measure(name: &str, records: &[Record<'_>], prior: Option<&Record<'_>>) -> String {
+    measure_with(TRIAL, name, records, prior)
 }
 
 #[test]
@@ -192,14 +200,55 @@ fn load_cost() {
         job.recipe.source = &padded;
     }
     assert_eq!(pixels, measure("padded", &pair, None));
-    let mixed = [
-        row(0, checker),
-        row(1, custom),
-        row(2, concrete),
-        row(2, concrete),
-    ];
+    let mix = |n| {
+        let stone = Recipe {
+            size: [n; 2],
+            ..concrete
+        };
+        [
+            row(0, checker),
+            row(1, custom),
+            row(2, stone),
+            row(2, stone),
+        ]
+    };
+    let mixed = mix(128);
     assert_eq!(
         measure("mixed", &mixed, None),
         measure("overlap", &mixed, Some(&row(0, band)))
     );
+
+    // Check headroom at the chosen allowance. Reserve the proposed fixed
+    // startup weights up front for these known source and invocation counts.
+    // Production metering belongs to Player admission.
+    let launch = |sources: u32, vms: u32| Limits {
+        work: 25_000_000 - 250_000 * sources - 8_192 * vms,
+        heap: 16 << 20,
+        ..TRIAL
+    };
+    for (name, n) in [("mix144", 144), ("mix176", 176), ("mix192", 192)] {
+        measure_with(launch(3, 3), name, &mix(n), None);
+    }
+    let other = Recipe {
+        seed: Some(8),
+        ..concrete
+    };
+    measure_with(
+        launch(1, 2),
+        "pair128",
+        &[row(0, concrete), row(1, other)],
+        None,
+    );
+    let large = Recipe {
+        size: [256; 2],
+        ..concrete
+    };
+    measure_with(launch(1, 1), "wall256", &[row(0, large)], None);
+    let fill = Recipe {
+        source: "return function(j) buffer.fill(j.layers.base,0,127) buffer.fill(j.layers.orm,0,211) buffer.fill(j.layers.normal,0,176) end",
+        size: [1024; 2],
+        layers: WALL,
+        ..band
+    };
+    measure_with(launch(1, 1), "broad", &[row(0, fill)], None);
 }

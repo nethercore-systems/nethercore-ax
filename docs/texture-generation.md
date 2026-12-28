@@ -406,9 +406,9 @@ cargo test --release --locked -p ax-core --lib cartridge::generation::tests
 cargo test --release --locked -p ax-core --lib -- --ignored --exact cartridge::export::textures::calibration::load_cost --test-threads=1 --nocapture
 ```
 
-Run the second test in 30 fresh processes. Each case starts with a new load, then immediately repeats with fresh VMs and no persistent cache. Cold and repeat include compilation, setup, execution and copy-out. Linking, hashing, compression and GPU upload are outside the interval. Cold means first run of that case in the process, with no attempt to flush the OS cache. The baked comparison starts with framed bytes in memory and ends after allocation and decoding. Check equality outside the timer.
+Run the second test in 30 fresh processes to measure the following workloads. Use the printed work counts before the fixed startup weights unless indicated below. Each case starts with a new load, then immediately repeats with fresh VMs and no persistent cache. Cold and repeat include compilation, setup, execution and copy-out. Linking, hashing, compression and GPU upload are outside the interval. Cold means first run of that case in the process, with no attempt to flush the OS cache. The baked comparison starts with framed bytes in memory and ends after allocation and decoding. Check equality outside the timer.
 
-Windows x64, i9-12900K, Rust 1.94.1, release, shared workstation at 39% average CPU use. Times are median / nearest-rank p95 (29th of 30), in ms. Peak is reserved parent scratch in bytes. Output is unique RGBA8 bytes, also the extra planned graphics charge. Last column gives compressed pixel bytes and median decode in µs. These figures exclude material metadata. The harness allows up to 16 records, 16 million units, an 8 MiB VM and 32 MiB parent scratch. The counted outputs range from one pixel to 8 MiB.
+Windows x64, i9-12900K, Rust 1.94.1, release, shared workstation at 39% average CPU use. Times are median / nearest-rank p95 (29th of 30), in ms. Peak is reserved parent scratch in bytes. Output is unique RGBA8 bytes, also the extra planned graphics charge. Last column gives compressed pixel bytes and median decode in µs. These figures exclude material metadata. For this first set of experiments the harness allows up to 16 records, 16 million units, an 8 MiB VM and 32 MiB parent scratch. The counted outputs range from one pixel to 8 MiB.
 
 | Load | Cold | Repeat | Work | Peak | Output | Baked B / µs |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -416,7 +416,7 @@ Windows x64, i9-12900K, Rust 1.94.1, release, shared workstation at 39% average 
 | 256² checker, rows | 9.3 / 12.2 | 9.5 / 12.3 | 16,830 | 8,391,169 | 262,144 | 744 / 111 |
 | 256² checker, pixels | 35.9 / 48.2 | 34.1 / 43.1 | 729,527 | 8,391,508 | 262,144 | 744 / 97 |
 | 256² deck, seed 7 | 35.5 / 51.2 | 35.4 / 45.3 | 467,324 | 8,391,391 | 262,144 | 24,238 / 240 |
-| 64² concrete, seed 7 | 98.8 / 129.7 | 101.5 / 123.1 | 2,770,846 | 8,406,450 | 49,152 | 14,039 / 81 |
+| 64² concrete, seed 7 | 98.7 / 129.7 | 101.5 / 123.1 | 2,770,846 | 8,406,450 | 49,152 | 14,039 / 81 |
 | 128² concrete, seed 7 | 240.6 / 267.2 | 242.2 / 286.4 | 7,125,918 | 8,406,450 | 196,608 | 49,701 / 219 |
 | One 256² band | 9.0 / 10.9 | 9.1 / 11.2 | 13,611 | 8,389,741 | 262,144 | 596 / 120 |
 | Same bytes, 16 bands | 143.6 / 170.3 | 147.7 / 175.6 | 14,320 | 8,389,981 | 262,144 | 596 / 124 |
@@ -437,4 +437,17 @@ For a device control, bake the documented concrete on both Winch cranes. Add the
 
 **Trade-off.** The 100 ms cold p95 goal fits simple presets on this machine. Even 64² concrete missed it here. For the larger follow-up run 30 fresh processes at 32 million work and 16 MiB heap, using the same concrete at 256² and a single 1024² job with three full-buffer fills (base 127, ORM 211, normal 176). Raising 16 million work to 32 million let 256² concrete finish at 24,545,182 units and 798 / 937 ms cold. Its three maps occupy 786,432 B. Increasing the generator heap from 8 to 16 MiB let a 1024² three-layer solid fill finish at 589,876 units and 15.9 / 18.6 ms cold. The fill needs 12 MiB just for its pixels. Repeat medians / p95 were 844 / 1,038 ms and 16.0 / 19.5 ms respectively. Peak parent reservations were 16,795,058 and 16,778,295 B. A 1 ms watchdog on the 256² job stopped it locally. The same inputs succeeded on a fresh load.
 
-**Recommendation for [#400](https://github.com/nethercore-systems/nethercore-ax/issues/400).** Start with 32 million cumulative units, 32 MiB peak parent scratch including a 16 MiB generator VM, and the existing isolated compiler guard. Budget approximately 250,000 units per distinct compilation and 8,192 per fresh VM on top of the measured charges. Those weights correspond to roughly 8 ms and 0.26 ms at the observed cost of the concrete loop. Make the compilation charge independent of platform, scheduling and cache hits. Treat elapsed time as local feedback. A 16 million allowance would push 256² concrete to explicit bake even on a fast host. Keep ordinary image formats and remaining resident and graphics capacity. These trials give no reason for a separate preset, dimension, count or output quota. Gameplay, rollback, older baked games and DevKit baking keep their existing rules. This is calibration only.
+**Decision for [#400](https://github.com/nethercore-systems/nethercore-ax/issues/400).** Allow [25 million units per cartridge load](machine.md#asset-generator-budget) and 32 MiB peak temporary memory including a 16 MiB generator VM. A 16 million allowance would require baking the large concrete. Raising it to 32 million would give a slow job more room without improving startup. There is no separate quota on texture count, dimensions, presets or output bytes. Gameplay, rollback, older baked games and offline baking are unchanged.
+
+**Warn about slow starts.** Aim for roughly 500 ms from Play to first frame on the development PC. The [host boot mark](https://github.com/nethercore-systems/nethercore-ax/issues/896) can cover about 1.5 s on slower machines. When a launch is slow, show the author how long the load took, which jobs cost the most and how to bake those materials. Keep loading past the animation when needed. A missed timing goal cannot invalidate a cartridge or silently switch storage modes. These are targets for Player and DevKit. The measurements below cover generation alone.
+
+The launch checks reserve 250,000 units per distinct compilation and 8,192 per fresh VM before metering the same jobs. These proposed weights correspond to roughly 8 ms and 0.26 ms at the observed cost of the concrete loop. Charge independently of platform, scheduling and cache hits. The 256² concrete then needs 24,803,374 units, leaving 196,626 for everything else. It fits the work allowance but already exceeds the 500 ms goal.
+
+Vary only the concrete size in the mixed case above, or use two distinct 128² concrete jobs with seeds 7 and 8. Rotate the starting case across 30 fresh processes at 40% average CPU use. Each line includes the startup weights in work. Cold and repeat show median / p95 in ms. The timing trial used a 32 million ceiling. Repeating the cases with the checked-in 25 million allowance and startup charges gave identical output and execution counts.
+
+| Load | Work | Cold | Repeat | Cold runs within 500 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Mix with 144² concrete | 9,927,284 | 356 / 388 | 344 / 394 | 30 of 30 |
+| Mix with 176² concrete | 13,556,340 | 471 / 540 | 470 / 559 | 25 of 30 |
+| Mix with 192² concrete | 15,643,028 | 541 / 639 | 535 / 635 | 4 of 30 |
+| Two 128² concrete finishes | 14,518,222 | 513 / 582 | 508 / 574 | 12 of 30 |

@@ -12,6 +12,10 @@ For development, use a short AX header and a separately versioned, length-delimi
 
 [ADR 0015](adr/0015-generated-assets.md) treats checked-in generated assets as ordinary export inputs. Release builds verify freshness without running project scripts.
 
+## Asset Generator Budget
+
+One cartridge load shares **25,000,000 work units** and **32 MiB peak temporary memory**, including up to **16 MiB for the generator VM**. Count planning, compiler setup, VM startup, execution and output transfer. Jobs, aliases and different authors all draw from the same allowance. The isolated compiler keeps its own process safeguard. Finished resources use ordinary format, resident and graphics limits. These are the [chosen limits](texture-generation.md#whole-load-calibration) for [Player admission](https://github.com/nethercore-systems/nethercore-ax/issues/416). They do not limit offline baking.
+
 ## Provisional machine targets
 
 The [development profile](https://github.com/nethercore-systems/nethercore-ax/issues/639) includes the [21 December work and frame rate targets](https://github.com/nethercore-systems/nethercore-ax/issues/40#issuecomment-7905504697). Representative hardware measurements and the compatibility freeze remain open.
