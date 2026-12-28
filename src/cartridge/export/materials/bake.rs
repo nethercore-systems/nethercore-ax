@@ -96,6 +96,15 @@ impl Selection {
 pub fn prepare(project: &Path, id: &str, limits: SourceLimits) -> Result<Selection, Diagnostic> {
     let limits = limits.bounded();
     let text = limited_input(project, "ax.toml", limits.input_bytes)?;
+    select(project, id, limits, text)
+}
+
+fn select(
+    project: &Path,
+    id: &str,
+    limits: SourceLimits,
+    text: String,
+) -> Result<Selection, Diagnostic> {
     let doc =
         Document::parse(text.as_str()).map_err(|e| Diagnostic::new("project", e.to_string()))?;
     let catalog = Catalog::read(doc.as_table())?;
@@ -258,9 +267,38 @@ impl Selection {
     /// Explicit generation only. Publish one immutable set before switching
     /// the document reference. A lost race leaves the old revision readable.
     pub fn bake(self, load: &mut generation::Load<'_>) -> Result<String, String> {
-        let batch = self
-            .generate(load)
-            .map_err(|e| format!("{}: {e:?}. {}", self.id, e.remedy()))?;
+        self.write(load, None).map(|(key, _)| key)
+    }
+
+    // A tool can have an uncommitted document. Compare against the original
+    // on disk, then let the tool publish the updated text with its other edits
+    // only after a successful export. Never save an intermediate revision.
+    fn write(
+        self,
+        load: &mut generation::Load<'_>,
+        original: Option<&str>,
+    ) -> Result<(String, String), String> {
+        let batch = self.generate(load).map_err(|e| {
+            use generation::Problem;
+            let reason = match &e.problem {
+                Problem::Invalid(why) => why.to_string(),
+                Problem::Script(why) => why.clone(),
+                Problem::Compiler => "compiler unavailable".into(),
+                Problem::Host(stop) => stop.to_string(),
+                Problem::Limit {
+                    counter,
+                    used,
+                    requested,
+                    limit,
+                } => format!("{counter} needs {requested} with {used} already used. Limit {limit}"),
+            };
+            format!(
+                "{} failed for {}. {reason}. {}",
+                e.contributor,
+                self.id,
+                e.remedy()
+            )
+        })?;
         let layers = batch.layers(0).unwrap();
         let mut bytes = receipt(&self.settings, &self.inputs, layers)?;
         let len = layers
@@ -289,7 +327,7 @@ impl Selection {
         let verify = || {
             if limited_input(&self.project, "ax.toml", self.limits.input_bytes)
                 .map_err(|e| e.detail)?
-                != self.config
+                != original.unwrap_or(&self.config)
             {
                 return Err("ax.toml changed during bake".into());
             }
@@ -308,9 +346,11 @@ impl Selection {
                         e.detail
                     )
                 })?;
+            document::observe_input(&self.project, &name, len, || digest.into())
+                .map_err(|e| e.detail)?;
             verify()
         };
-        if updated == self.config {
+        if original.is_some() || updated == self.config {
             commit()?;
         } else {
             super::super::publication::replace(
@@ -321,8 +361,21 @@ impl Selection {
                 commit,
             )?;
         }
-        Ok(key)
+        Ok((key, updated))
     }
+}
+
+pub(in crate::cartridge::export) fn stage_edit(
+    project: &Path,
+    id: &str,
+    limits: SourceLimits,
+    original: &str,
+    candidate: &str,
+    load: &mut generation::Load<'_>,
+) -> Result<(String, String), Diagnostic> {
+    select(project, id, limits, candidate.to_owned())?
+        .write(load, Some(original))
+        .map_err(|why| Diagnostic::at("materials", id, "last_bake", &why))
 }
 
 fn read_revision(

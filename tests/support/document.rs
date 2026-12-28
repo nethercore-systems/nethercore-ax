@@ -503,6 +503,248 @@ layers = { orm="rgba8", normal="rgba8", emissive="rgba8", specular="rgba8", tran
     assert_eq!(build(dir).unwrap().bytes(), ordinary.bytes());
 }
 
+fn authoring_command(dir: &std::path::Path, rom: &std::path::Path) -> Command {
+    let mut cmd = Command::new(super::DEVKIT);
+    cmd.env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .arg("script")
+        .arg(dir)
+        .arg("choose.luau")
+        .arg(rom);
+    cmd
+}
+
+fn tool_reply(out: std::process::Output, ok: bool) -> serde_json::Value {
+    assert_eq!(out.status.code(), Some(if ok { 0 } else { 1 }), "{out:?}");
+    assert!(out.stdout.len() < 16384);
+    let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["version"], 1);
+    assert_eq!(reply["ok"], ok);
+    reply
+}
+
+#[test]
+fn explicit_authoring_tool() {
+    use std::process::Stdio;
+    let c = Case::empty("explicit-tool");
+    fs::create_dir(&c.cwd).unwrap();
+    let dir = c.root.join("source");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("ax.toml");
+    let script = dir.join("choose.luau");
+    let rom = c.cwd.join("game.axrom");
+    let manifest = RECORDS.replace("\"number\"", "{ type = 'number', min = 1, max = 40 }");
+    fs::write(dir.join("main.luau"), RULES).unwrap();
+    fs::write(dir.join("mesh.json"), MESH).unwrap();
+    c.put("session.json", super::SESSION);
+    let command = || authoring_command(&dir, &rom);
+    let tool = r#"
+        assert(not require and not os and not io and not ax)
+        -- Repeated small reads must not spend the whole host file grant.
+        for i = 1, 512 do
+            assert(project.read("ax.toml").scene.records.west.properties.amount == 25)
+        end
+        local seed = 17
+        local d = assert(project.read("ax.toml"))
+        local value = 1 + (seed * 7) % 40
+        local text = d.source:gsub("amount = 25", "amount = "..value, 1)
+        assert(project.edit("ax.toml", d.revision, text))
+    "#;
+    fs::write(&script, tool).unwrap();
+    let create = || {
+        fs::write(&file, &manifest).unwrap();
+        let result = tool_reply(command().output().unwrap(), true);
+        assert_eq!(result["build"]["rom_sha256"], hash(&rom));
+        assert_eq!(
+            result["build"]["rom_bytes"],
+            fs::metadata(&rom).unwrap().len()
+        );
+        assert_eq!(result["build"]["saved"], true);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            manifest.replace("amount = 25", "amount = 40")
+        );
+        result
+    };
+    assert_eq!(create(), create());
+    let previous = hash(&rom);
+    fs::write(&file, &manifest).unwrap();
+    let intact = || {
+        assert_eq!(hash(&rom), previous);
+        assert_eq!(fs::read_to_string(&file).unwrap(), manifest);
+        assert!(!file.with_added_extension("partial").exists());
+        assert!(!rom.with_added_extension("partial").exists());
+    };
+    for (tail, code) in [
+        ("project.read('../other.toml')", "scope"),
+        (
+            "project.save('ax.toml', project.read('ax.toml').revision)",
+            "denied",
+        ),
+        ("error(string.rep('!', 65536))", "script"),
+        ("return false", "script"),
+    ] {
+        fs::write(&script, format!("{tool}\n{tail}")).unwrap();
+        let refusal = tool_reply(command().output().unwrap(), false);
+        assert_eq!(refusal["error"]["code"], code, "{refusal}");
+        if code == "scope" {
+            assert_eq!(refusal["error"]["field"], "../other.toml");
+        }
+        intact();
+    }
+
+    fs::write(&script, format!("{tool}\nwhile true do end")).unwrap();
+    let mut child = command()
+        .arg("--cancel-on-eof")
+        .stderr(Stdio::piped())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(child.try_wait().unwrap().is_none());
+    drop(child.stdin.take());
+    let reply = tool_reply(child.wait_with_output().unwrap(), false);
+    assert_eq!(reply["error"]["code"], "cancelled", "{reply}");
+    intact();
+
+    fs::write(&script, tool).unwrap();
+    for path in [&file, &rom] {
+        let pending = path.with_added_extension("partial");
+        fs::write(&pending, "other job").unwrap();
+        let reply = tool_reply(command().output().unwrap(), false);
+        assert_eq!(reply["error"]["code"], "publish", "{reply}");
+        assert_eq!(fs::read_to_string(&pending).unwrap(), "other job");
+        fs::remove_file(pending).unwrap();
+        intact();
+    }
+    fs::write(dir.join("main.luau"), "invalid syntax").unwrap();
+    let reply = tool_reply(command().output().unwrap(), false);
+    assert_eq!(reply["error"]["code"], "compile", "{reply}");
+    intact();
+
+    // An ordinary export ignores the unselected tool. Both games run cold.
+    fs::write(dir.join("main.luau"), RULES).unwrap();
+    fs::write(&script, "error('never run')").unwrap();
+    let edited = c.run("edited", "4", "--neutral", 0);
+    let mut want = score(40, 10);
+    want["tick"] = json!(0);
+    assert_eq!(edited["result"], want);
+    let out = export_command().arg(&dir).arg(&rom).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let original = c.run("ordinary", "4", "--neutral", 0);
+    want["outcome"]["values"]["1"] = json!(25);
+    assert_eq!(original["result"], want);
+    assert_eq!(
+        edited["identity"]["inputs_sha256"],
+        original["identity"]["inputs_sha256"]
+    );
+}
+
+#[test]
+fn tool_bakes_edited_material() {
+    let c = Case::empty("tool-finish");
+    fs::create_dir(&c.cwd).unwrap();
+    let dir = c.root.join("winch");
+    let copy = Command::new(super::DEVKIT)
+        .current_dir(&c.root)
+        .args(["copy", "winch", "winch"])
+        .output()
+        .unwrap();
+    assert!(copy.status.success(), "{copy:?}");
+    for file in ["checker.luau", "grid.luau", "paint.luau", "rgba8.luau"] {
+        fs::copy(
+            std::path::Path::new("authoring/textures").join(file),
+            dir.join(file),
+        )
+        .unwrap();
+    }
+    // Use the actual public recipe and its authoring tool.
+    let guide = include_str!("../../docs/texture-generation.md");
+    let sample = |section: &str, fence: &str| {
+        guide
+            .split_once(section)
+            .unwrap()
+            .1
+            .split_once(fence)
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0
+    };
+    let recipe = sample("## Check scale and seams", "```toml")
+        .replace("[materials.scale]", "[materials.scale]\nmode = 'bake'");
+    let file = dir.join("ax.toml");
+    let manifest = fs::read_to_string(&file).unwrap().replace(
+        "mesh = \"crane\"",
+        "mesh = \"crane\"\nmaterials = { 2 = 'scale' }",
+    ) + &recipe;
+    let script = dir.join("choose.luau");
+    let tool = sample("## Bake a material", "```luau");
+    let rom = c.cwd.join("game.axrom");
+    let bake = |ok| {
+        tool_reply(
+            authoring_command(&dir, &rom)
+                .args(["--bake", "scale"])
+                .output()
+                .unwrap(),
+            ok,
+        )
+    };
+    fs::write(&script, tool).unwrap();
+    let create = || {
+        fs::write(&file, &manifest).unwrap();
+        let report = bake(true);
+        assert_eq!(report["build"]["rom_sha256"], hash(&rom));
+        let product = &report["build"]["bake"];
+        assert_eq!(product["material"], "scale");
+        let key = product["revision"].as_str().unwrap();
+        assert!(fs::read_to_string(&file).unwrap().contains(key));
+        let bytes = fs::read(dir.join(format!("{key}.axbake"))).unwrap();
+        let (_, pixels) = bytes.split_at(bytes.iter().position(|&b| b == b'\n').unwrap() + 1);
+        let (base, orm) = pixels.split_at(128 * 128 * 4);
+        let cell = |x: usize| (2 * x + 1) * 14 / 256;
+        for (i, rgba) in base.chunks_exact(4).enumerate() {
+            let even = (cell(i % 128) + cell(i / 128)).is_multiple_of(2);
+            assert_eq!(
+                rgba,
+                if even {
+                    [28, 44, 156, 255]
+                } else {
+                    [240, 213, 24, 255]
+                }
+            );
+        }
+        assert_eq!(orm, [255, 255, 0, 255].repeat(128 * 128));
+        report
+    };
+    assert_eq!(create(), create());
+    assert_eq!(bake(true)["build"]["saved"], false);
+    let saved = hash(&file);
+    let prior = hash(&rom);
+    fs::write(
+        &script,
+        r#"
+        local d = assert(project.read("ax.toml"))
+        local text = d.source:gsub("cells = 14", "cells = 65")
+        return project.edit("ax.toml", d.revision, text)
+    "#,
+    )
+    .unwrap();
+    let issue = &bake(false)["error"];
+    assert_eq!(issue["context"], "materials");
+    assert_eq!(issue["record"], "scale");
+    assert_eq!(issue["field"], "cells");
+    assert_eq!(hash(&file), saved);
+    assert_eq!(hash(&rom), prior);
+    // A stored reference must export without invoking even a now-invalid tool.
+    fs::write(&script, "not valid").unwrap();
+    let out = export_command().arg(&dir).arg(&rom).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(hash(&rom), prior);
+}
+
 #[test]
 fn records_document_round_trip() {
     let c = Case::new("document");

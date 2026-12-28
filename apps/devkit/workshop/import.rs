@@ -1,7 +1,7 @@
 //! One cancellable DevKit export per open Workshop. No importer runs on a
 //! background VM thread. The event loop alone commits the validated result.
 use super::{App, Budgets, INPUT_BYTES, Pool, Reservation, Result, projects::Scratch};
-use crate::devkit::IMPORT_TIMEOUT as TIMEOUT;
+use crate::devkit::{DIAGNOSTIC, IMPORT_TIMEOUT as TIMEOUT};
 use ax_core::cartridge::{
     MAX_PACKAGED_BYTES, Preview,
     budget::{OwnedReservation, Package, Packages},
@@ -29,7 +29,6 @@ use std::{
 };
 
 const LEDGER: usize = 2 * INPUT_BYTES;
-const DIAGNOSTIC: usize = 2048;
 const REPLY: usize = LEDGER + DIAGNOSTIC;
 const STAGING: usize = MAX_PACKAGED_BYTES + REPLY;
 // The parent owns the staged output and ledger. An export also needs the

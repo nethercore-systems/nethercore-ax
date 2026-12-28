@@ -19,6 +19,8 @@ use std::{
 };
 use toml_edit::{Document, Item};
 
+pub mod script;
+
 const NAME: &str = "ax.toml";
 
 // Test and Assets record dependencies. Observe the actual
@@ -419,12 +421,12 @@ pub struct Limits {
     pub history_bytes: usize,
 }
 
-impl Limits {
-    fn units(self) -> u32 {
-        u32::try_from(self.input_bytes.div_ceil(1024))
-            .unwrap_or(u32::MAX)
-            .max(1)
-    }
+// The host's file allowance can span gigabytes. A larger grant must
+// never make a read or edit of the same document cost more work.
+fn document_units(bytes: usize) -> u32 {
+    u32::try_from(bytes.div_ceil(1024))
+        .unwrap_or(u32::MAX)
+        .max(1)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -582,7 +584,7 @@ impl Grant {
                 // VM or dispatch deadline is involved in reading the artwork.
                 let meter = Meter::budget(crate::host::FIXTURE_WORK);
                 let work = Work {
-                    meter: Some((&meter, snapshot.limits.units())),
+                    meter: Some((&meter, document_units(current.len()))),
                     cancel: Some(&stop),
                 };
                 snapshot.validate(&current, work, true)?;
@@ -970,24 +972,42 @@ impl Buffer {
         self.unchanged()
     }
 
-    fn commit(&mut self, work: Work) -> Result<(), Diagnostic> {
-        let current = self.versions[self.cursor].clone();
+    fn publish(
+        &self,
+        text: &str,
+        verify: impl FnOnce() -> Result<(), Diagnostic>,
+    ) -> Result<(), Diagnostic> {
         replace(
             &self.root.join(NAME),
-            current.as_bytes(),
+            text.as_bytes(),
             true,
             |e| Diagnostic::new("io", e),
             || {
                 self.unchanged()?;
-                // A synchronous tool must not publish after its deadline.
-                if let Some((meter, _)) = work.meter {
-                    meter.interrupt().map_err(|_| "save interrupted")?;
-                }
-                Ok(())
+                verify()
             },
-        )?;
+        )
+    }
+
+    fn commit(&mut self, work: Work) -> Result<(), Diagnostic> {
+        let current = self.versions[self.cursor].clone();
+        self.publish(&current, || {
+            // A synchronous tool must not publish after its deadline.
+            if let Some((meter, _)) = work.meter {
+                meter.interrupt().map_err(|_| "save interrupted")?;
+            }
+            Ok(())
+        })?;
         self.saved = current;
         Ok(())
+    }
+
+    fn history_target(&self, op: &str) -> Option<usize> {
+        if op == "undo" {
+            self.cursor.checked_sub(1)
+        } else {
+            (self.cursor + 1 < self.versions.len()).then_some(self.cursor + 1)
+        }
     }
 
     fn change(
@@ -1043,13 +1063,9 @@ impl Buffer {
                 self.revision = next;
             }
             "undo" | "redo" => {
-                let i = if op == "undo" {
-                    self.cursor.checked_sub(1)
-                } else {
-                    Some(self.cursor + 1)
-                }
-                .filter(|&i| i < self.versions.len())
-                .ok_or_else(|| Diagnostic::new("history_empty", "no such version"))?;
+                let i = self
+                    .history_target(op)
+                    .ok_or_else(|| Diagnostic::new("history_empty", "no such version"))?;
                 self.validate(&self.versions[i].clone(), work, false)?;
                 self.revision = revision()?;
                 self.cursor = i;
@@ -1109,9 +1125,12 @@ fn refused(lua: &Lua, error: Diagnostic) -> mlua::Result<(Value, Option<Table>)>
     let t = lua.create_table()?;
     t.set("code", error.code)?;
     t.set("context", error.context)?;
-    t.set("record", error.record)?;
-    t.set("field", error.field)?;
-    t.set("detail", error.detail)?;
+    t.set("record", error.record.as_deref())?;
+    t.set("field", error.field.as_deref())?;
+    t.set("detail", &*error.detail)?;
+    if let Some(first) = lua.app_data_ref::<script::Refusal>() {
+        first.borrow_mut().get_or_insert(error);
+    }
     Ok((Value::Nil, Some(t)))
 }
 
@@ -1119,7 +1138,10 @@ impl Project {
     /// Charge trusted Editor callbacks before parsing or copying a document.
     pub fn charge_source(&self, lua: &Lua, source: &mlua::LuaString) -> mlua::Result<()> {
         let limits = self.0.borrow().limits;
-        charge_native(lua, limits.units())?;
+        charge_native(
+            lua,
+            document_units(source.as_bytes().len().min(limits.input_bytes)),
+        )?;
         if source.as_bytes().len() > limits.input_bytes {
             return Err(mlua::Error::runtime("document too large"));
         }
@@ -1138,7 +1160,7 @@ impl Project {
     /// Explicit list requests and edits still check live files.
     pub fn initial_catalog(&self, lua: &Lua) -> mlua::Result<Table> {
         let b = self.0.borrow();
-        charge_native(lua, b.limits.units())?;
+        charge_native(lua, document_units(b.saved.len()))?;
         charge_native(
             lua,
             (b.declarations.streams.len()
@@ -1198,7 +1220,16 @@ impl Project {
         sources: SourceLimits,
         history_bytes: usize,
     ) -> Result<Self, Diagnostic> {
-        let document = Buffer::load(project_root(root)?, sources, history_bytes, None, |mesh| {
+        Self::open_tool(project_root(root)?, sources, history_bytes, None)
+    }
+
+    fn open_tool(
+        root: PathBuf,
+        sources: SourceLimits,
+        history_bytes: usize,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, Diagnostic> {
+        let document = Buffer::load(root, sources, history_bytes, cancel, |mesh| {
             mesh.visit(|_| Ok(()))
         })?;
         Ok(Self(Rc::new(RefCell::new(document))))
@@ -1264,7 +1295,13 @@ impl Project {
 
     /// Workshop can browse bundled sources before a project is granted.
     pub fn editor() -> mlua::Result<HostVm> {
-        let vm = HostVm::fixture(Profile::Editor { allow_clock: false }, false)?;
+        Self::environment(HostVm::fixture(
+            Profile::Editor { allow_clock: false },
+            false,
+        )?)
+    }
+
+    fn environment(vm: HostVm) -> mlua::Result<HostVm> {
         vm.run(|lua| {
             let env = Bindings::Document.environment(lua)?;
             #[cfg(test)]
@@ -1276,7 +1313,10 @@ impl Project {
 
     /// Bind only to a fresh metered Editor VM, before any trusted Luau runs.
     pub fn grant(&self, access: Access) -> mlua::Result<(HostVm, Grant)> {
-        let vm = Self::editor()?;
+        self.bind(Self::editor()?, access)
+    }
+
+    fn bind(&self, vm: HostVm, access: Access) -> mlua::Result<(HostVm, Grant)> {
         let grant = Grant {
             access: Rc::new(access),
             project: Rc::downgrade(&self.0),
@@ -1301,12 +1341,32 @@ impl Project {
                             );
                         }
                         if (op == "list" && !name.is_nil())
-                            || (op != "list" && !matches!(name, Value::String(s) if s == NAME))
+                            || (op != "list" && !matches!(&name, Value::String(s) if s == NAME))
                         {
-                            return refused(lua, Diagnostic::new("scope", "unknown document"));
+                            let mut issue =
+                                Diagnostic::new("scope", "Only ax.toml is granted to this tool.");
+                            if let Value::String(s) = &name {
+                                issue.field =
+                                    Some(Diagnostic::address(&s.to_string_lossy()).into_owned());
+                            }
+                            return refused(lua, issue);
                         }
                         let mut b = project.borrow_mut();
-                        charge_native(lua, b.limits.units())?;
+                        let bytes = match (op, &candidate) {
+                            ("edit", Value::String(s)) => {
+                                s.as_bytes().len().min(b.limits.input_bytes)
+                            }
+                            ("undo" | "redo", _) => {
+                                b.history_target(op).map_or(0, |i| b.versions[i].len())
+                            }
+                            _ => b.versions[b.cursor].len(),
+                        };
+                        let units = document_units(if op == "read" {
+                            bytes
+                        } else {
+                            bytes.max(b.saved.len())
+                        });
+                        charge_native(lua, units)?;
                         if op != "read" {
                             charge_native(
                                 lua,
@@ -1314,7 +1374,7 @@ impl Project {
                                     as u32,
                             )?;
                             let meter = lua.app_data_ref::<Rc<Meter>>().expect("active dispatch");
-                            let reply = if op == "list" { 0 } else { b.limits.units() };
+                            let reply = if op == "list" { 0 } else { units };
                             let work = Work {
                                 meter: Some((&meter, reply)),
                                 cancel: None,

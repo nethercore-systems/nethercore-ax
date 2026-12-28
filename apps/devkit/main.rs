@@ -43,6 +43,14 @@ const USAGE: launch::Usage = launch::Usage {
             "Check saved sources, assets, session and tests without running Game. Supply a trusted analyzer path for Game types.",
         ),
         (
+            "script",
+            &[" PROJECT_DIR TOOL.luau OUTPUT.axrom [--bake MATERIAL_ID] [--cancel-on-eof]"],
+            "Run one trusted project tool and export its edits. TOOL is relative to PROJECT_DIR.
+The tool may read and edit ax.toml. Use --bake to generate one named material
+from those edits. AX saves after validation and compilation.
+Read the JSON result on stdout. With --cancel-on-eof close stdin to cancel.",
+        ),
+        (
             "copy",
             &[" NAME NEW_DIR"],
             "Copy editable sources to a new folder in the current directory. Use a built-in name from ax-devkit examples.",
@@ -235,6 +243,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = io::stdout().lock();
     let job = match args.as_slice() {
         [] => return workshop::run(),
+        [cmd, options @ ..] if cmd == "script" => return devkit::script::run(options, &mut out),
         [cmd, project, options @ ..] if cmd == "test" => {
             let mut selected = None;
             let mut capture = false;

@@ -1027,6 +1027,13 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
     let limits = limits.into().bounded();
     let limit = limits.input_bytes;
     let config = limited_input(project, "ax.toml", limit).map_err(|e| e.detail)?;
+    build_document(project, limits, &config)
+}
+
+// The explicit Editor command can check its complete candidate before saving.
+// All code, asset and ROM checks are the same as for a saved project.
+fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<Build, String> {
+    let limit = limits.input_bytes;
     let Declarations {
         preview,
         actions,
@@ -1042,7 +1049,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         scene,
         mut materials,
         ..
-    } = encode_manifest(&config).map_err(|e| e.detail)?;
+    } = encode_manifest(config).map_err(|e| e.detail)?;
     let (source, original_source_bytes, compiled_bytes, source_map) =
         modules::link(project, limits.code_bytes, None)?;
     let word = |n| {
@@ -1077,7 +1084,7 @@ pub fn build_with_limit(project: &Path, limits: impl Into<SourceLimits>) -> Resu
         .map_err(|e| e.detail)?;
 
     let baked = materials
-        .baked(project, &config, limits)
+        .baked(project, config, limits)
         .map_err(|e| e.detail)?;
     let products: materials::Products = baked
         .iter()

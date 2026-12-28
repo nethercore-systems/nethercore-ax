@@ -1,6 +1,6 @@
 # Generating a texture in Luau
 
-**Development contract 1.** With this checkout you can [bake a material](#bake-a-material) and export a playable cartridge. AX Core runs the explicit bake. DevKit can validate and export the saved result. The [headless authoring command](https://github.com/nethercore-systems/nethercore-ax/issues/402), [Workshop action](https://github.com/nethercore-systems/nethercore-ax/issues/403) and [generation at load](https://github.com/nethercore-systems/nethercore-ax/issues/407) are separate work. Try these [examples](../authoring/textures) locally.
+**Development contract 1.** With this checkout you can [bake a material](#bake-a-material) and export a playable cartridge. DevKit runs an explicitly selected tool. The [Workshop action](https://github.com/nethercore-systems/nethercore-ax/issues/403) and [generation at load](https://github.com/nethercore-systems/nethercore-ax/issues/407) are separate work. Try these [examples](../authoring/textures) locally.
 
 ```sh
 cargo test --locked --release -p ax-core --lib -- cartridge::export::textures cartridge::export::materials cartridge::generation --test-threads=1 --nocapture
@@ -175,20 +175,29 @@ The default `mode = "load"` selects generation at load. This path cannot ship ye
 
 ## Bake a material
 
-Try `cargo test --locked -p ax-core --lib -- cartridge::export::materials --test-threads=1` in this checkout. This runs the checker directly and through a seeded project module on Winch. It also checks an interrupted save, a missing file and an edit during generation.
+Start with `ax-devkit copy winch game`. Put the [checker and its three helpers](#check-scale-and-seams-on-a-mesh) in `game`. Append that section's TOML example to `game/ax.toml`. Add `mode = "bake"` under `[materials.scale]`. In both `[scene.records.left]` and `[scene.records.right]`, add `materials = { 2 = "scale" }`. In `game/main.luau`, add `material = stand.material,` next to `materials` in the existing `ax.model` options.
 
-For a project using the [scale checker](#check-scale-and-seams-on-a-mesh), set `mode = "bake"` under `[materials.scale]`. In a copy of Winch, put `materials = { 2 = "scale" }` on the left scene record. Pass `material = stand.material` alongside `materials` in the existing `ax.model` options. Save your edits first.
+Save this [document tool](console.md#edit-the-source-without-a-window) as `game/choose.luau`. It appends a palette and a new scale once. Leave `[materials.scale]` last in the file for this example.
 
-From the isolated authoring process, use its approved project directory, source limits and [generation host](../src/cartridge/generation.rs). The compiler must already be initialized. This is the AX Core call, pending the DevKit command.
-
-```rust
-use ax_core::cartridge::export::bake;
-
-let selected = bake::prepare(project, "scale", source_limits)?;
-let revision = selected.bake(&mut host)?;
+```luau
+local d = assert(project.read("ax.toml"))
+if d.materials.scale.params == nil then
+    local change = [[
+params = { cells = 14, dark = [28, 44, 156, 255], light = [240, 213, 24, 255] }
+]]
+    return project.edit("ax.toml", d.revision, d.source .. "\n" .. change)
+end
 ```
 
-Check in the changed `ax.toml` and `<revision>.axbake` alongside the generator and its imports. AX writes one immutable file containing the [receipt](adr/0015-generated-assets.md) followed by all declared RGBA8 planes. The receipt covers the texture tool version, module names and exact file digests, effective settings, seed, dimensions, slots and each output digest. No PNG conversion is required. After checking the staged result and the original inputs AX switches only `last_bake`. An interrupted write can leave an unreferenced file. Prior revisions remain readable.
+```text
+ax-devkit script game choose.luau winch.axrom --bake scale
+ax-devkit inspect rom winch.axrom
+ax-devkit test game --scenario crates
+```
+
+Both cranes now share a blue and yellow checker with 14 cells per side. Inspect `scene.records` for the slot assignments and `material_block` for the single output and its views. Run the same command again. The reported `build.bake.revision` and ROM digest stay the same. To rebake an already edited material without changing its settings, the selected tool can just `return true`. Save the script with your project if you want to repeat the edit from scratch.
+
+Check in the changed `ax.toml` and `<revision>.axbake` alongside the generator and its imports. AX writes one immutable file containing the [receipt](adr/0015-generated-assets.md) followed by all declared RGBA8 planes. The receipt covers the texture tool version, module names and exact file digests, effective settings, seed, dimensions, slots and each output digest. No PNG conversion is required. After checking the staged result and the original inputs AX saves the edits and the new `last_bake` reference together. An interrupted write can leave an unreferenced file. Prior revisions remain readable.
 
 A fresh checkout can now run `ax-devkit validate game --json` and `ax-devkit export game winch.axrom` with the project in `game`. Neither command runs the generator. The cartridge carries the selected pixels. Changing a used helper, seed or effective setting requires an explicit rebake. Restore a missing file or bake it again. If a file is damaged, move it aside first. AX never overwrites a conflicting revision.
 

@@ -1,5 +1,6 @@
 //! Only a fresh stage can launch Console. CLI waits; Workshop polls.
 use crate::{examples, launch};
+pub mod script;
 pub mod suite;
 pub mod validate;
 use ax_core::cartridge::{
@@ -16,6 +17,7 @@ use std::{
 };
 
 pub(crate) use launch::INPUT_BYTES;
+pub(crate) const DIAGNOSTIC: usize = 2048;
 pub(crate) const IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub struct Scratch(pub PathBuf);

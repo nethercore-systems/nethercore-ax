@@ -263,6 +263,29 @@ The Luau runners collect 25 and 10 on tick 0. In `records/ax.toml`, change only 
 
 ### Edit the source without a window
 
+Run one trusted Luau file with `ax-devkit script PROJECT_DIR TOOL.luau OUTPUT.axrom`. Give the tool's path relative to the project. No window, renderer, audio device or editor extension is required. An ordinary export ignores unselected tools.
+
+To try this from the checkout, make a directory named `study`. Copy [records.toml](../examples/pickup/records.toml) as `ax.toml`, [records.luau](../examples/pickup/records.luau) as `main.luau`, and [mesh.json](../examples/pickup/mesh.json) unchanged. Place [session.json](../examples/pickup/session.json) beside the `study` directory. Save this as `study/choose.luau`.
+
+```luau
+local d = assert(project.read("ax.toml"))
+local seed = 17
+local value = 1 + (seed * 7) % 40
+local text = d.source:gsub("amount = 25", "amount = " .. value, 1)
+return project.edit("ax.toml", d.revision, text)
+```
+
+```text
+ax-devkit script study choose.luau game.axrom
+ax-console run game.axrom --session session.json --ticks 4 --neutral --out check-score
+```
+
+Seed 17 sets west's value to 40. Check for a 40–10 result at tick 0. The tool gets the Editor's `Edit` grant below. Return true or no values to accept. AX refuses the run if a project operation fails, even if the script ignores its diagnostic. `project.save` is unavailable inside the tool. Use [`--bake MATERIAL_ID`](texture-generation.md#bake-a-material) to generate one selected material from your edits before export.
+
+Standard output holds one JSON object with `version: 1` and `ok`. Success includes `build.saved` (whether the document changed), `build.rom_bytes` and `build.rom_sha256`. Failure exits nonzero and includes `error.code`, `error.detail` and, where available, `error.context`, `error.record` and `error.field`. The detail is at most 2,048 UTF-8 bytes. To cancel from a parent process, add `--cancel-on-eof`, keep the child's standard input pipe open and close it to stop the run.
+
+AX checks the complete build and the inputs before replacing either file. A refusal or cancellation before commit leaves the previous document and ROM intact. Once commit begins, let the command finish. Each file is replaced separately. If the final ROM rename fails after the document was saved, `saved: true` and `saved_without_rom` tell you to retry ordinary export.
+
 Run `cargo test --locked --release -p ax-core --test console --test script_export records -- --nocapture --test-threads=1` from the repository root. The [authoring check](../tests/support/document.rs) starts with west unbound and a developer range of 1–40. The [Luau command](../examples/pickup/edit.luau) moves west, changes 25 to 40 and binds it to east's `pickup` in one edit. A second VM undoes and redoes it. A blocked save leaves 25:10 playable; retry, reopen and ordinary export produce 40:10 at tick 2 with unchanged geometry. The check also measures a grouped edit of two custom records among 255, not a UI drag or a performance target.
 
 The trusted host opens [one project](../src/cartridge/export/document.rs) with per-input and history byte allowances. `Project::grant` creates a fresh metered Editor VM and a revocable lease before trusted code runs. `Read` grants `project.list()` (document names and mesh ID → source name) and `project.read("ax.toml")` (source text, detached typed scene, generator declarations and materials when present, opaque revision and dirty flag). `Edit` adds `project.edit(name, revision, fullSource)`, `undo(name, revision)` and `redo(name, revision)` on that same table. Only `EditAndSave` adds `save(name, revision)`. The host drops the lease on teardown. Opening a project never loads a tool.
