@@ -439,6 +439,17 @@ assert(p.stripes(1, -1, 0, 0)(0, 0) == 0)
 assert(p.stripes(1, -1, 1, 0)(-1e-20, 0) == 1)
 assert(p.stripes(1, 1, 0.5, 0.25)(4503599627370496, 0.25) == 0)
 
+-- The same texel at a duty boundary on both sides of the origin.
+local edge = p.stripes(1, 0, 0.225, 0.1)
+for i = -2, 1 do assert(edge(i + 0.125, 0) == 0) end
+-- The quarter remains representable here, but not after multiplying by 3.
+local lines, bands = p.grid(3, 0.125, 3), p.stripes(0, 3, 0.5, 0)
+for i = -1, 1 do
+    local x = i*1125899906842624 + 0.25
+    assert(lines(x, 0.5) == 0 and lines(0.5, -x) == 0)
+    assert(bands(0, x) == 0 and bands(0, -x) == 1)
+end
+
 local ramp = p.linear(0, 0, 1, 0)
 assert(ramp(0.5, 1) == 0.5 and ramp(-1, 0) == 0 and ramp(2, 0) == 1)
 assert(p.linear(1, 0, 0, 0)(0.25, -1) == 0.75)

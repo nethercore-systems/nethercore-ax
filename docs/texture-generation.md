@@ -92,7 +92,7 @@ end
 | `linear(ax, ay, bx, by)` | Project onto the line from A to B and clamp to [0, 1]. A is 0 and B is 1. Use distinct endpoints. |
 | `radial(cx, cy, r)` | Return distance from the centre divided by a positive radius, capped at 1. The radius is in UV units. On a rectangular texture the same UV distance covers different texel counts on each axis. |
 
-Use the upper-left texel centres above. The [CPU checks](../src/cartridge/export/textures.rs) require exact matches for the line classes, the quarter-turn examples and the RGBA8 bytes in both scan directions. The radial reference allows 10⁻¹² absolute error. Run `cargo test --locked -p ax-core --lib -- cartridge::export::textures::pattern`.
+Use the upper-left texel centres above. For grids and stripes, shifting by whole tiles preserves the pattern as long as the coordinates retain their fractions and the scaled values stay finite. The [CPU checks](../src/cartridge/export/textures.rs) require exact matches for the line classes, the quarter-turn examples and the RGBA8 bytes in both scan directions. The radial reference allows 10⁻¹² absolute error. Run `cargo test --locked -p ax-core --lib -- cartridge::export::textures::pattern`.
 
 ## A painted panel with a glowing indicator
 

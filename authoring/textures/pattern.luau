@@ -30,22 +30,34 @@ local function transform(sx: number, sy: number, q: number, du: number, dv: numb
     end
 end
 
+-- Keep the same signed remainder on both sides of a seam. Subtract whole
+-- turns before scaling, while a large coordinate still has its fraction.
+local function nearest(x: number): number
+    local i = math.floor(x)
+    return if x > i + 0.5 then i + 1 else i
+end
+
+local function turn(x: number): number
+    return x - nearest(x)
+end
+
 -- Measure in cells. Test the distance to the line directly, even just below zero.
 local function grid(n: number, w: number, k: number, ...): Field
     assert(select("#", ...) == 0 and k ~= nil, "expected cells, half-width and major interval")
     assert(n >= 1 and n <= 256 and n % 1 == 0, "expected 1..256 cells")
     assert(w >= 0 and w < 0.5, "expected a half-width in [0, 0.5)")
     assert(k >= 1 and k % 1 == 0 and n % k == 0, "major interval must divide cell count")
-    local function line(x: number)
-        local j = math.floor(finite(x))
-        if x - j > 0.5 then j += 1 end
+    local function line(u: number)
+        finite(n*u)
+        local x = n*turn(u)
+        local j = nearest(x)
         local delta = x - j
         if delta <= -w or delta >= w then return 0 end
         return if j % k == 0 then 2 else 1
     end
     return function(...: number)
         local u, v = point(...)
-        local a, b = line(n*u), line(n*v)
+        local a, b = line(u), line(v)
         return if a > b then a else b
     end
 end
@@ -57,15 +69,10 @@ local function stripes(a: number, b: number, duty: number, phase: number, ...): 
         "expected a nonzero pair of integer frequencies in -256..256")
     assert(duty >= 0 and duty <= 1 and phase >= 0 and phase <= 1, "invalid stripe duty or phase")
     phase %= 1
-    -- Remove whole periods before adding, so a large shift cannot erase the other axis.
-    local function fraction(x: number)
-        return if x < 0 then x + math.floor(-x) else x - math.floor(x)
-    end
     return function(...: number)
         local u, v = point(...)
-        local x, y = a*u, b*v
-        finite(x + y)
-        local t = fraction(x) + fraction(y) + phase
+        finite(a*u + b*v)
+        local t = turn(a*turn(u)) + turn(b*turn(v)) + phase
         return if duty == 1 or t - math.floor(t) < duty then 1 else 0
     end
 end
