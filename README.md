@@ -3,27 +3,35 @@
 [![CI](https://github.com/nethercore-systems/nethercore-ax/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/nethercore-systems/nethercore-ax/actions/workflows/check.yml)
 [![License: MIT or Apache 2.0](https://img.shields.io/badge/license-MIT%20or%20Apache%202.0-blue)](#license)
 
-Nethercore AX is a virtual console in early development for small, competitive 3D multiplayer games. Think Quake III Arena for movement and timing, Dreamcast for scale. [Find the latest Dev kit or Windows Console](#dev-downloads) or [download a Windows Console prerelease](https://github.com/nethercore-systems/nethercore-ax/releases) for trusted playtests.
+Nethercore AX is a virtual console for small, competitive 3D games. Write the rules in Luau and ship one `.axrom` cartridge of **up to 16 MiB**. AX handles multiplayer input, rollback, rendering and audio. Builds can change during early development.
 
-AX specifies the machine, not how you build your game. Your Luau code owns movement, entities and rules; there’s no required scene graph or ECS. The host is designed to rewind and replay simulation ticks when input arrives late, without game-specific save and restore code. The target is 120 ticks per second for up to 16 players, not a qualified performance claim.
+[Play on Windows](#open-nethercore-ax-console-on-windows) · [Download DevKit](#dev-downloads) · [Change a game](docs/first-duel.md) · [Luau reference](docs/luau-reference.md)
 
-A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB** is the aim for ordinary arcade games. Source projects have no AX size cap. The [development exporter](docs/adr/0004-cartridge-budget-and-export.md#export-a-script-project) packages a Luau entry, its declarations and assets.
+## Try the cartridges
 
-**Playing?** Open a trusted `.axrom` in [Nethercore AX Console for Windows](#open-nethercore-ax-console-on-windows). That’s the only game file you need.
+[![Pearlescent blue concept car on a mirrored turntable in AX Shader Studio. Watch the film.](docs/showcase/studio.png)][studio-film]
 
-**Invited to a [private playtest](docs/peer-input.md#private-playtests)?** Open the matching Windows Console and select **Join playtest**. Paste the private invitation, verify the host and review the build before accepting. Console can receive the game directly from the host or reuse a matching local copy.
+**AX Shader Studio** · 4.04 MiB · [Watch 1 min 25 s][studio-film] · [Play][studio-rom] · [Edit][studio-code]
 
-**Making a game?** With DevKit and the matching Console, [list examples, play the Windows pickup round and change its score](docs/console.md#play-and-copy-staged-examples). No checkout or build tools needed. Open a project or copy an example in [Workshop](docs/console.md#export-from-workshop-on-windows). Run [`ax-devkit validate` on a saved project](docs/luau-reference.md#game-editor-setup) for diagnostics or use `ax-devkit types` for Game signatures and examples. You can also [edit a project by script](docs/console.md#edit-the-source-without-a-window) and bake procedural textures. Try [brickwork with a painted stripe](docs/texture-generation.md#lay-a-running-bond) or [pitted concrete](docs/texture-generation.md#pour-concrete) on the cranes in Winch. The public playtest download includes only Console.
+Click to open the layers, drag to orbit and scroll to zoom. Pick one of eight paint colors. Right-click to release the pointer. Choose Pearl, Weathered, Salvage, Ion or Print. Switch the material, lighting, instruments and color grade independently. Two 1024 × 1024 maps give the paint its grain at load time.
 
-[Change a sprite and text palette](docs/canvas-shaders.md) in a copy of Riders, then run the exported effect in Console.
+| [![Original and glazed doughnuts in Sugar Shift](docs/showcase/sugar.png)][sugar-film] | [![Delivery bay, waybill and route map in Night Freight](docs/showcase/freight.png)][freight-rom] |
+| --- | --- |
+| **Sugar Shift** · 114 KiB · [Watch 24 s][sugar-film] · [Play][sugar-rom] · [Edit][sugar-code] | **Night Freight** · 9.4 KiB · [Play][freight-rom] · [Edit][freight-code] |
+| Compare each shader with the original. Press Space to toggle the effect and X to change it. Watch which pass turns the score into ink. | Deliver nine loads in 45 seconds. Move with WASD and send with Space. The cartridge generates 108 MiB of texture data for the nine bays. |
 
-[Grade the scene and pixelate the display](docs/screen-shaders.md) in Flight with Screen shaders.
+**Play** downloads one cartridge. Open it in the [tested Windows Console][tested-kit] and choose **Play locally**. **Edit** downloads the source, assets and a guide. [Check downloads](#dev-downloads) · [All showcase files and checksums][showcase]
 
-[Paint an imported model and shade its lights](docs/surface-shaders.md) on the moving cranes in Winch.
+## Build for AX
 
-[Luau author reference](docs/luau-reference.md) · [Editor completion](docs/luau-reference.md#game-editor-setup) · [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Local contributor preflight](CONTRIBUTING.md#fresh-checkout) · [Security](SECURITY.md)
+- **Organize your game** however you like. AX imposes no scene graph or entity system. When input arrives late, AX rewinds and replays the affected ticks. The target is 120 ticks per second for up to 16 players. Performance depends on the game and hardware.
+- **Import animated glTF models** and use PBR materials, reflections, glass and shadows. Change a material with [Surface](docs/surface-shaders.md) or how it responds to each [Light](docs/surface-shaders.md#direct-light). Style a sprite with [Canvas](docs/canvas-shaders.md) or the final image with [Screen](docs/screen-shaders.md).
+- **[Generate textures at load time](docs/texture-generation.md#qualify-load-time-recipes)** or pack finished images. Try [brickwork](docs/texture-generation.md#lay-a-running-bond) or [concrete](docs/texture-generation.md#pour-concrete). The [exporter](docs/adr/0004-cartridge-budget-and-export.md#export-a-script-project) limits the compressed cartridge. Aim for 1–8 MiB for a typical arcade game. Source projects have no AX size cap.
+- **Play locally**, [host a private playtest](docs/peer-input.md#private-playtests) or [replay a match with sound](docs/console.md#watch-a-recording). For an invitation, open the host’s exact build and choose **Join playtest**. Check the host and build before accepting a game.
 
-[Change Pickup’s reward and replay an exported ROM](docs/first-duel.md) without a window, or [watch a recorded match with sound](docs/console.md#watch-a-recording).
+[Copy an example](docs/console.md#play-and-copy-staged-examples) in [Workshop](docs/console.md#export-from-workshop-on-windows) or [edit it by script](docs/console.md#edit-the-source-without-a-window). Use `ax-devkit validate` to check the saved project and `ax-devkit types` for [editor completion](docs/luau-reference.md#game-editor-setup).
+
+[Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Local preflight](CONTRIBUTING.md#fresh-checkout) · [Security](SECURITY.md)
 
 ## Dev downloads
 
@@ -55,7 +63,7 @@ To [play with friends](docs/peer-input.md#private-playtests), check the seats an
 
 For [testing multiple windows on one PC](docs/peer-input.md#host-and-join-on-windows-260), select a multiplayer group, then open **Advanced**. Adjust **Network seats** for three or more players and choose **Test in … windows on this PC**. In each new Console, open the same ROM and choose **Join**.
 
-**My games** lists each playable build once. Invited guests can keep a copy or play once. Use **Fix or remove** to retry unavailable games or **Remove games** to clean up the list. Forgetting a local game leaves the original in place. See [the library](docs/console.md#my-games-on-windows) for storage details. Reset reopens the selected cartridge and checks its contents. If you replaced or moved the file, open it again from the menu. Choose **Local progress** to [swap player profiles or carry a save to a new build](docs/console.md#local-progress-on-windows). Reset and return finish pending writes. Only the game decides when to save. For scripts, [wait for Console and check its exit code](docs/console.md#wait-for-console-on-windows). Contributors can [verify the two applications](docs/console.md#check-the-distribution) separately.
+**My games** lists each playable build once. Invited guests can keep a copy or play once. Open **Fix or remove** to retry a game or choose **Clean up all stale shortcuts** to forget stale entries across pages. Forgetting a local game leaves the original in place. See [the library](docs/console.md#my-games-on-windows) for storage details. Reset reopens the selected cartridge and checks its contents. If you replaced or moved the file, open it again from the menu. Choose **Local progress** to [swap player profiles or carry a save to a new build](docs/console.md#local-progress-on-windows). Reset and return finish pending writes. Only the game decides when to save. For scripts, [wait for Console and check its exit code](docs/console.md#wait-for-console-on-windows). Contributors can [verify the two applications](docs/console.md#check-the-distribution) separately.
 
 ## Change a material in Workshop on Windows
 
@@ -91,4 +99,17 @@ Confirm `ExitCode` is `0` and `colors/receipt/report.json` contains both RGB24 s
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option.
+The AX code is available under [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option.
+
+Shader Studio adapts [Car Concept](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/44b6f9bdb08a5b16e92b91857ec3c87de9401dfa/Models/CarConcept) by Eric Chadwick, Darmstadt Graphics Group GmbH, 2024, under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The adaptation changes geometry, textures, paint and staging. The [project][studio-code] includes the credits and conversion notes.
+
+[tested-kit]: https://github.com/nethercore-systems/nethercore-ax/releases/tag/dev-c84bd723d20981d494fb060f2473a00ef0c1f8f0-52514278733-1
+[showcase]: https://github.com/nethercore-systems/nethercore-ax/releases/tag/showcase-c84bd723d209
+[studio-film]: https://github.com/nethercore-systems/nethercore-ax/releases/download/showcase-c84bd723d209/AX-Shader-Studio.mp4
+[studio-rom]: https://github.com/nethercore-systems/nethercore-ax/releases/download/showcase-c84bd723d209/AX-Shader-Studio.axrom
+[studio-code]: https://github.com/nethercore-systems/nethercore-ax/releases/download/showcase-c84bd723d209/AX-Shader-Studio.zip
+[sugar-film]: https://github.com/nethercore-systems/nethercore-ax/releases/download/showcase-c84bd723d209/Sugar-Shift.mp4
+[sugar-rom]: https://github.com/nethercore-systems/nethercore-ax/releases/download/showcase-c84bd723d209/Sugar-Shift.axrom
+[sugar-code]: https://github.com/nethercore-systems/nethercore-ax/releases/download/showcase-c84bd723d209/Sugar-Shift.zip
+[freight-rom]: https://github.com/nethercore-systems/nethercore-ax/releases/download/showcase-c84bd723d209/Night-Freight.axrom
+[freight-code]: https://github.com/nethercore-systems/nethercore-ax/releases/download/showcase-c84bd723d209/AX-Night-Freight.zip
