@@ -18,6 +18,8 @@ Keep authoring responsive. Use shared host safeguards for files and memory. Isol
 
 ## Prove it and ship it
 
+Rely on AX's deterministic simulation for routine work. Writers and reviewers test the changed behavior and reuse established platform evidence. Add a focused replay or host comparison only for a concrete risk to confirmed state, an observed divergence or an explicit acceptance requirement. Follow the [periodic pacing checks](CONTRIBUTING.md#publication-and-main-ci) for longer runs.
+
 Exercise the real workflow early. Run affected checks and a failing control. Keep regression coverage, budget and performance checks, and human gates. Run private diagnostics in automatically cleaned temporary directories and reuse build outputs across revisions. Keep captures only for an explicit handoff or review. Change expected results only for the behavior being corrected. Use [change-specific evidence](docs/design-philosophy.md#change-specific-evidence) for gameplay, presentation, design and retirement.
 
 Move affected issues to In Progress at dispatch and again on repair. Use Review only during active review. Verify each transition. One fresh independent reviewer checks each issue, contract, full diff and production evidence against pinned head and base. Reject duplicated ownership, unrelated scope or weaker checks. Cite the unmet requirement and evidence. Return repairs to the original writer on the same branch; requalify on head or base change.

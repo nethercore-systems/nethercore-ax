@@ -1251,7 +1251,12 @@ fn pickup_cadence() {
         // Visible in ordinary workspace CI, separate from the straight trace.
         writeln!(std::io::stderr(), "Game {mode}: ticks={} frames={frames} dispatches={dispatches} catch_up={catch_up} max_update_burst={burst:?} max_frame_check={longest_draw:?}", game.frame()).unwrap();
     }
+}
 
+#[test]
+#[ignore = "extended pacing and catch-up coverage via ./tools/check.sh cadence"]
+fn pickup_cadence_stress() {
+    let schema = schema();
     // Cumulative two-step Pickup, not the editable round's restart rule.
     let no_draw = PICKUP.replace("draw = function()", "draw = function() do return end");
     // Only the first contact can go to slot 2; subsequent ties go to slot 1.
