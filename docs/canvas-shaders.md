@@ -76,7 +76,7 @@ Visible neighbors batch when their pipeline, source atlas, used texture bindings
 
 ## Canvas version 1
 
-Each hook is optional. The host calls your function and supplies both WGSL entry points. A Canvas file with helpers alone draws normally. For whole-view effects, use a [Screen shader](screen-shaders.md). Surface declarations still support helpers only.
+Each hook is optional. The host calls your function and supplies both WGSL entry points. A Canvas file with helpers alone draws normally. For whole-view effects, use a [Screen shader](screen-shaders.md). To paint a model or change its response to each light, use a [Surface shader](surface-shaders.md).
 
 | Function | Inputs | Return |
 | --- | --- | --- |
@@ -138,7 +138,7 @@ fn canvas_fragment(v: Canvas) -> vec4f {
 }
 ```
 
-The host prepares up to eight pipeline variants per installation in asset ID order. It allows 16 compile attempts, including failures. Each frame shares one allowance across all views, including 4,096 custom draws and four logical canvases of coverage. Count each custom quad and each selected Screen stage as one draw. A vertex hook can cover the same pixel twice, so both triangles count. [Frame work and sampling](render-measurements.md#what-the-host-meters) also count. Reduce the reported quantity or leave the effect off less important draws. Unused helper files need no pipeline.
+Canvas and Screen share up to eight pipeline variants per installation in asset ID order. They share 16 compile attempts, including failures. Each frame shares one allowance across all views, including 4,096 custom draws and four logical canvases of coverage. Count each custom quad and each selected Screen stage as one draw. A vertex hook can cover the same pixel twice, so both triangles count. [Frame work and sampling](render-measurements.md#what-the-host-meters) also count. Reduce the reported quantity or leave the effect off less important draws. Unused helper files need no pipeline.
 
 ## Read a failure
 

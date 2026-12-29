@@ -4,6 +4,7 @@ mod clusters;
 pub mod screen;
 mod shadows;
 pub mod sky;
+pub mod surface;
 pub use clusters::{Clusters, LOCAL_LIGHT_LIMIT, LocalLight};
 pub use shadows::{SHADOW_LIMIT, ShadowLight, ShadowMaps, ShadowProjection, ShadowViews};
 pub mod display;
@@ -573,6 +574,10 @@ impl Lights {
         self.ambient = (Vec3::from(self.ambient) + color).to_array();
     }
 
+    pub fn directional_count(&self) -> usize {
+        self.count as usize
+    }
+
     pub fn add_directional(&mut self, toward: Vec3, radiance: Vec3) -> Option<usize> {
         let index = self.count as usize;
         let sun = self.suns.get_mut(index)?;
@@ -654,6 +659,7 @@ impl ScenePipeline {
 
 #[derive(Clone, PartialEq)]
 pub struct MeshRenderer {
+    layout: MeshLayout,
     color: Arc<[ScenePipeline; 2]>,
     caster: w::RenderPipeline,
     bindings: ForwardBindings,
@@ -670,7 +676,12 @@ struct ForwardBindings {
 
 // Keep one forward layout across views. Missing maps bind tiny unread defaults.
 fn program(device: &w::Device) -> (w::ShaderModule, ForwardBindings) {
-    let shader = device.create_shader_module(w::include_wgsl!("mesh.wgsl"));
+    let shader = device.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("mesh.wgsl"),
+        source: w::ShaderSource::Wgsl(concat!(include_str!("mesh.wgsl"), include_str!("surface/standard.wgsl"),
+            "\nconst ax_painted = false;\nfn ax_paint(s: MeshVertex, p: Paint) -> Paint { return p; }\n"
+        ).into()),
+    });
     let unshadowed = ShadowMaps::array(&ShadowMaps::texture(device, 1, 1));
     let compare = device.create_sampler(&w::SamplerDescriptor {
         compare: Some(w::CompareFunction::LessEqual),
@@ -738,8 +749,8 @@ impl MeshLayout {
             (true, true, false) => "mapped_uv",
         };
         match skin {
-            Skinning::Static => Self("surface", fragment, 64),
-            Skinning::BindPose => Self("surface", fragment, 96),
+            Skinning::Static => Self("textured", fragment, 64),
+            Skinning::BindPose => Self("textured", fragment, 96),
             Skinning::Animated => Self("skinned_surface", fragment, 96),
         }
     }
@@ -816,21 +827,15 @@ impl<'a> MeshPipelines<'a> {
 
     /// XYZ or XYZ followed by four joint indices and weights.
     pub fn positions(&mut self, geometry: Geometry<'_>, skin: Skinning) -> (MeshRenderer, Mesh) {
-        let attributes = w::vertex_attr_array![0=>Float32x3,4=>Uint32x4,5=>Float32x4];
-        let renderer = match skin {
-            Skinning::Static => self.with_layout(
-                MeshLayout("position_only", "fragment", 12),
-                &attributes[..1],
-            ),
-            Skinning::BindPose => self.with_layout(
-                MeshLayout("position_only", "fragment", 44),
-                &attributes[..1],
-            ),
-            Skinning::Animated => {
-                self.with_layout(MeshLayout("skinned", "fragment", 44), &attributes)
-            }
+        let layout = match skin {
+            Skinning::Static => MeshLayout("position_only", "fragment", 12),
+            Skinning::BindPose => MeshLayout("position_only", "fragment", 44),
+            Skinning::Animated => MeshLayout("skinned", "fragment", 44),
         };
-        (renderer, Mesh::buffers(self.device, geometry))
+        (
+            self.with_layout(layout),
+            Mesh::buffers(self.device, geometry),
+        )
     }
     /// Little-endian XYZ and normal, with u32 triangle indices.
     pub fn smooth(
@@ -840,10 +845,7 @@ impl<'a> MeshPipelines<'a> {
     ) -> (MeshRenderer, Mesh) {
         let mut mesh = Mesh::buffers(self.device, geometry);
         mesh.uniform = data.map(|m| self.uniform(m));
-        let renderer = self.with_layout(
-            MeshLayout::smooth(data.is_some()),
-            &w::vertex_attr_array![0=>Float32x3,1=>Float32x3],
-        );
+        let renderer = self.with_layout(MeshLayout::smooth(data.is_some()));
         (renderer, mesh)
     }
     /// One retained array. The host can fill it in several bounded transfers.
@@ -903,128 +905,136 @@ impl<'a> MeshPipelines<'a> {
             }
         });
         let layout = MeshLayout::surface(mesh.images.is_some(), linear, material.is_some(), skin);
-        let attributes = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,7=>Float32x2,8=>Float32x4,9=>Float32x4,4=>Uint32x4,5=>Float32x4];
-        let attributes = match skin {
-            Skinning::Static | Skinning::BindPose => &attributes[..5],
-            Skinning::Animated => &attributes[..],
-        };
-        (self.with_layout(layout, attributes), mesh)
+        (self.with_layout(layout), mesh)
     }
-    fn with_layout(
-        &mut self,
-        layout: MeshLayout,
-        attributes: &[w::VertexAttribute],
-    ) -> MeshRenderer {
+
+    fn with_layout(&mut self, layout: MeshLayout) -> MeshRenderer {
         let device = self.device;
         let (shader, bindings) = self.shader.get_or_insert_with(|| program(device));
-        let variant = self.variants.entry(layout);
-        let create = || {
-            let MeshLayout(vertex, fragment, array_stride) = layout;
-            let entries = (vertex, fragment);
-            let constants = if self
-                .glass
-                .as_ref()
-                .is_some_and(|set| !set.contains(&layout))
-            {
-                &[("allows_transmission", 0.)][..]
-            } else {
-                &[]
-            };
-            let instance = w::vertex_attr_array![
-                2=>Float32x4, 3=>Float32x4, 6=>Float32,
-                10=>Float32x3, 11=>Float32x3, 12=>Float32x3
-            ];
-            // Read flags and the three emissive float bits as a single
-            // attribute to stay within 16 locations even for a skinned mesh.
-            let factors = w::vertex_attr_array![13=>Float32x4, 14=>Uint32x4, 15=>Uint32x4];
-            let target = w::ColorTargetState {
-                format: HDR,
-                blend: None,
-                write_mask: w::ColorWrites::ALL,
-            };
-            let buffers = [
-                w::VertexBufferLayout {
-                    array_stride,
-                    step_mode: w::VertexStepMode::Vertex,
-                    attributes,
-                },
-                w::VertexBufferLayout {
-                    array_stride: size_of::<Draw>() as u64,
-                    step_mode: w::VertexStepMode::Instance,
-                    attributes: &instance,
-                },
-                w::VertexBufferLayout {
-                    array_stride: size_of::<Surface>() as u64,
-                    step_mode: w::VertexStepMode::Instance,
-                    attributes: &factors,
-                },
-            ]
-            .map(Some);
-            let mut depth = w::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(w::CompareFunction::Less),
-                stencil: Default::default(),
-                bias: Default::default(),
-            };
-            let forward = ScenePipeline::new(self.samples, |count| {
-                specialized_pipeline(
-                    device,
-                    shader,
-                    entries,
-                    target.clone(),
-                    &buffers,
-                    Some(depth.clone()),
-                    (constants, count),
-                )
-            });
-            let blended = ScenePipeline::new(self.samples, |count| {
-                specialized_pipeline(
-                    device,
-                    shader,
-                    entries,
-                    w::ColorTargetState {
-                        blend: Some(w::BlendState {
-                            color: w::BlendState::PREMULTIPLIED_ALPHA_BLENDING.color,
-                            alpha: w::BlendComponent::REPLACE,
-                        }),
-                        ..target.clone()
-                    },
-                    &buffers,
-                    Some(w::DepthStencilState {
-                        depth_write_enabled: Some(false),
-                        ..depth.clone()
-                    }),
-                    (constants, count),
-                )
-            });
-            depth.bias = w::DepthBiasState {
-                constant: 2,
-                slope_scale: 1.5,
-                clamp: 0.,
-            };
-            let cast = match entries.1 {
-                "fragment" | "authored_solid" => "cast_solid",
-                "nearest" | "mapped" => "cast_mapped",
-                "nearest_uv" | "mapped_uv" => "cast_uv",
-                _ => unreachable!(),
-            };
-            let caster = specialized_pipeline(
+        self.variants
+            .entry(layout)
+            .or_insert_with(|| {
+                let glass = self.glass.as_ref().is_none_or(|set| set.contains(&layout));
+                let color = [false, true].map(|blend| {
+                    ScenePipeline::new(self.samples, |samples| {
+                        layout.pipeline(device, shader, glass, Some((samples, blend)), false)
+                    })
+                });
+                MeshRenderer {
+                    layout,
+                    color: Arc::new(color),
+                    caster: layout.pipeline(device, shader, glass, None, false),
+                    bindings: bindings.clone(),
+                }
+            })
+            .clone()
+    }
+}
+
+impl MeshLayout {
+    // All ordinary and specialized draws read identical geometry and instance
+    // streams. Only the fragment entry, blend, depth and sample state vary.
+    fn pipeline(
+        self,
+        device: &w::Device,
+        shader: &w::ShaderModule,
+        glass: bool,
+        color: Option<(u32, bool)>,
+        custom: bool,
+    ) -> w::RenderPipeline {
+        let Self(vertex, fragment, array_stride) = self;
+        let constants = if glass {
+            &[][..]
+        } else {
+            &[("allows_transmission", 0.)][..]
+        };
+        let position = w::vertex_attr_array![0=>Float32x3,4=>Uint32x4,5=>Float32x4];
+        let full = w::vertex_attr_array![0=>Float32x3,1=>Float32x3,7=>Float32x2,8=>Float32x4,9=>Float32x4,4=>Uint32x4,5=>Float32x4];
+        let attributes = match vertex {
+            "position_only" => &position[..1],
+            "skinned" => &position[..],
+            "vertex" => &full[..2],
+            "textured" => &full[..5],
+            "skinned_surface" => &full[..],
+            _ => unreachable!(),
+        };
+        let instance = w::vertex_attr_array![
+            2=>Float32x4, 3=>Float32x4, 6=>Float32,
+            10=>Float32x3, 11=>Float32x3, 12=>Float32x3
+        ];
+        // Read flags and the three emissive float bits as a single
+        // attribute to stay within 16 locations even for a skinned mesh.
+        let factors = w::vertex_attr_array![13=>Float32x4, 14=>Uint32x4, 15=>Uint32x4];
+        let buffers = [
+            w::VertexBufferLayout {
+                array_stride,
+                step_mode: w::VertexStepMode::Vertex,
+                attributes,
+            },
+            w::VertexBufferLayout {
+                array_stride: size_of::<Draw>() as u64,
+                step_mode: w::VertexStepMode::Instance,
+                attributes: &instance,
+            },
+            w::VertexBufferLayout {
+                array_stride: size_of::<Surface>() as u64,
+                step_mode: w::VertexStepMode::Instance,
+                attributes: &factors,
+            },
+        ]
+        .map(Some);
+        let mut depth = w::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(w::CompareFunction::Less),
+            stencil: Default::default(),
+            bias: Default::default(),
+        };
+        if let Some((samples, blended)) = color {
+            depth.depth_write_enabled = Some(!blended);
+            return specialized_pipeline(
                 device,
                 shader,
-                (entries.0, cast),
-                None,
+                (vertex, fragment),
+                w::ColorTargetState {
+                    format: HDR,
+                    blend: blended.then_some(w::BlendState {
+                        color: w::BlendState::PREMULTIPLIED_ALPHA_BLENDING.color,
+                        alpha: w::BlendComponent::REPLACE,
+                    }),
+                    write_mask: w::ColorWrites::ALL,
+                },
                 &buffers,
                 Some(depth),
-                (constants, 1),
+                (constants, samples),
             );
-            MeshRenderer {
-                color: Arc::new([forward, blended]),
-                caster,
-                bindings: bindings.clone(),
-            }
+        }
+        depth.bias = w::DepthBiasState {
+            constant: 2,
+            slope_scale: 1.5,
+            clamp: 0.,
         };
-        variant.or_insert_with(create).clone()
+        let cast = match (fragment, custom) {
+            ("fragment" | "authored_solid", false) => "cast_solid",
+            ("nearest" | "mapped", false) => "cast_mapped",
+            ("nearest_uv" | "mapped_uv", false) => "cast_uv",
+            ("fragment", true) => "ax_solid",
+            ("authored_solid", true) => "ax_authored",
+            ("nearest", true) => "ax_nearest",
+            ("mapped", true) => "ax_mapped",
+            ("nearest_uv", true) => "ax_nearest_uv",
+            ("mapped_uv", true) => "ax_mapped_uv",
+            _ => unreachable!(),
+        };
+        specialized_pipeline(
+            device,
+            shader,
+            (vertex, cast),
+            None,
+            &buffers,
+            Some(depth),
+            (constants, 1),
+        )
     }
 }
 
@@ -1097,6 +1107,7 @@ pub struct MeshBatch<'a> {
     order: MeshOrder,
     renderer: &'a MeshRenderer,
     mesh: &'a Mesh,
+    effect: Option<&'a surface::Draw>,
     draws: w::Buffer,
     surfaces: Option<w::Buffer>,
     palette: Option<w::Buffer>,
@@ -1106,7 +1117,15 @@ pub struct MeshBatch<'a> {
 }
 
 impl<'a> MeshBatch<'a> {
+    pub fn with_effect(mut self, effect: Option<&'a surface::Draw>) -> Self {
+        self.effect = effect;
+        self
+    }
+
     fn color_pipeline(&self, multisampled: bool) -> &'a w::RenderPipeline {
+        if let Some(color) = self.effect.and_then(|e| e.color.as_ref()) {
+            return &color.pipeline;
+        }
         self.renderer.color[usize::from(self.order.blended)].get(multisampled)
     }
 
@@ -1171,6 +1190,7 @@ impl<'a> MeshStreams<'a> {
             order,
             renderer,
             mesh,
+            effect: None,
             palette,
             stride: (palettes.len() / instances) as u32,
             first,
@@ -1561,7 +1581,10 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         }
         self.prepare_uniform();
         let pipeline = if self.caster {
-            &renderer.caster
+            batch
+                .effect
+                .and_then(|e| e.depth.as_ref())
+                .map_or(&renderer.caster, |p| &p.pipeline)
         } else {
             batch.color_pipeline(self.multisampled)
         };
@@ -1572,7 +1595,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             material: mesh
                 .uniform
                 .as_ref()
-                .filter(|_| !self.caster || mesh.images.is_some()),
+                .filter(|_| !self.caster || mesh.images.is_some() || pipeline != &renderer.caster),
             transmission: batch.order.transmission,
             palette: palette.clone(),
         };
@@ -1645,7 +1668,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             bind(2, base, true);
             bind(3, orm, false);
             bind(12, glass, false);
-            if !self.caster {
+            if !self.caster || key.pipeline != &renderer.caster {
                 bind(13, normal, false);
                 bind(14, emission, true);
                 bind(15, occlusion, false);
@@ -1727,6 +1750,16 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             self.stats.pipeline_binds += 1;
         }
         pass.set_bind_group(0, group, &[]);
+        if let Some(effect) = batch.effect {
+            let hook = if self.caster {
+                &effect.depth
+            } else {
+                &effect.color
+            };
+            if let Some(p) = hook {
+                p.bind(pass);
+            }
+        }
         pass.set_vertex_buffer(0, mesh.vertices.slice(..));
         let span = |stride: usize| {
             let start = u64::from(batch.first) * stride as u64;

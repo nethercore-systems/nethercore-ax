@@ -903,9 +903,9 @@ fn pack_shaders(
     files: &std::collections::BTreeMap<String, String>,
     atlases: &[Sheet],
     limit: usize,
-) -> Result<Vec<u8>, Diagnostic> {
+) -> Result<(Vec<u8>, bool), Diagnostic> {
     if files.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let bytes = super::shader::encode(
         files,
@@ -914,18 +914,20 @@ fn pack_shaders(
         workspace().min(RESIDENT_BYTES),
     )
     .map_err(|e| Diagnostic::new("shaders", format!("ax.toml [shaders]: {e}")))?;
-    super::shader::admit(&bytes, manifest, &Budgets::new(workspace())).map_err(|mut error| {
-        if error.phase != "workspace"
-            && let Ok(file) = limited_input(project, &error.file, limit)
-        {
-            error.locate(&file);
-        }
-        Diagnostic {
-            shader: Some(error.clone()),
-            ..Diagnostic::located("shaders", Some(&error.shader), "source", error.to_string())
-        }
-    })?;
-    Ok(bytes)
+    let surface = super::shader::admit(&bytes, manifest, &Budgets::new(workspace())).map_err(
+        |mut error| {
+            if error.phase != "workspace"
+                && let Ok(file) = limited_input(project, &error.file, limit)
+            {
+                error.locate(&file);
+            }
+            Diagnostic {
+                shader: Some(error.clone()),
+                ..Diagnostic::located("shaders", Some(&error.shader), "source", error.to_string())
+            }
+        },
+    )?;
+    Ok((bytes, surface))
 }
 
 fn pack_atlases(
@@ -1113,13 +1115,25 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
     let mut directory = Vec::new();
     let mut images = mesh::ImageBank::default();
     let mut uniforms = Vec::new();
+    // The shader can be selected by any placement. Check once before import
+    // but keep the original mesh and material diagnostic order.
+    let shaders = pack_shaders(project, &manifest, &shaders, &atlases, limit);
+    let surface = matches!(shaders, Ok((_, true)));
     for input in mesh {
         let mut usage = materials.targets.get_mut(&input.id);
         if let Some(usage) = &mut usage
             && let Some(issue) = usage.unavailable.take()
         {
             return Err(input
-                .unavailable(project, artwork, &usage.slots, issue)
+                .unavailable(
+                    project,
+                    artwork,
+                    MeshTargets {
+                        slots: &usage.slots,
+                        surface,
+                    },
+                    issue,
+                )
                 .detail);
         }
         if usage.is_some() {
@@ -1132,7 +1146,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
                 &mut primitives,
                 &mut directory,
                 &mut images,
-                (usage, &mut uniforms),
+                (usage, &mut uniforms, surface),
             )
             .map_err(|e| e.detail)?;
         meshes.push(report);
@@ -1161,8 +1175,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
             plan.uniform_bytes(&finishes, |part| uniforms[part]) + plan.generated_upload;
     }
     let mut bytes = codec::MAGIC.to_vec();
-    let shader_data =
-        pack_shaders(project, &manifest, &shaders, &atlases, limit).map_err(|e| e.detail)?;
+    let (shader_data, _) = shaders.map_err(|e| e.detail)?;
     let envelope: u16 = if !finishes.is_empty() {
         14
     } else if !shader_data.is_empty() {
@@ -1342,6 +1355,12 @@ struct MeshInput {
     source: &'static str,
 }
 
+#[derive(Clone, Copy)]
+struct MeshTargets<'a> {
+    slots: &'a materials::Targets,
+    surface: bool,
+}
+
 fn reparse(_meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -1365,7 +1384,7 @@ impl MeshInput {
         &self,
         root: &Path,
         limit: usize,
-        targets: &materials::Targets,
+        targets: MeshTargets<'_>,
     ) -> Result<(Imported, usize), Diagnostic> {
         let dir;
         let root = if let Some(folder) = &self.folder {
@@ -1382,7 +1401,7 @@ impl MeshInput {
             e
         })?;
         let slots = input.model.as_ref().map_or(1, |m| m.materials.len().max(1));
-        if let Some((&slot, _)) = targets.last_key_value()
+        if let Some((&slot, _)) = targets.slots.last_key_value()
             && slot as usize > slots
         {
             return Err(format!("{}: material slot is absent ({slot})", self.name()).into());
@@ -1397,14 +1416,14 @@ impl MeshInput {
         &self,
         root: &Path,
         limit: usize,
-        targets: &materials::Targets,
+        targets: MeshTargets<'_>,
     ) -> Result<(Imported, usize), Diagnostic> {
         if matches!(self.source, gltf::NAME | gltf::GLB) {
             gltf::load(root, self.source, limit, self.retain, targets)
         } else {
             let text = mesh_json(root, self.source, limit)?;
             let part = mesh::json(&text)?;
-            if targets.contains_key(&1) && part.surface.is_none() {
+            if targets.slots.contains_key(&1) && part.surface.is_none() {
                 return Err(
                     "mesh.json: material slot 1 requires a surface with UVs and tangents".into(),
                 );
@@ -1427,7 +1446,7 @@ impl MeshInput {
         &self,
         root: &Path,
         limit: usize,
-        targets: &materials::Targets,
+        targets: MeshTargets<'_>,
         mut issue: Diagnostic,
     ) -> Diagnostic {
         if let Err(cause) = self.prepare(root, limit, targets) {
@@ -1440,7 +1459,7 @@ impl MeshInput {
         &self,
         root: &Path,
         limit: usize,
-        targets: &materials::Targets,
+        targets: MeshTargets<'_>,
     ) -> Result<Prepared, Diagnostic> {
         let (input, _) = self.load(root, limit, targets)?;
         let error = |why| format!("{}: {why}", self.name());
@@ -1473,11 +1492,11 @@ impl MeshInput {
         sections: &mut Vec<Vec<u8>>,
         directory: &mut Vec<u8>,
         images: &mut mesh::ImageBank,
-        (usage, uniforms): (Option<&mut materials::Usage>, &mut Vec<bool>),
+        (usage, uniforms, surface): (Option<&mut materials::Usage>, &mut Vec<bool>, bool),
     ) -> Result<MeshReport, Diagnostic> {
         let plain = materials::Targets::new();
-        let (input, original) =
-            self.load(root, limit, usage.as_ref().map_or(&plain, |u| &u.slots))?;
+        let slots = usage.as_ref().map_or(&plain, |u| &u.slots);
+        let (input, original) = self.load(root, limit, MeshTargets { slots, surface })?;
         let error = |why| format!("{}: {why}", self.name());
         let animation_index_bytes = input.animation_index_bytes();
         if let Some(usage) = usage {

@@ -18,6 +18,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use wgpu as w;
 
+mod mesh;
+pub use mesh::{SurfaceCache, SurfaceRun};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Graphics {
     pub layout: &'static str,
@@ -57,9 +60,15 @@ struct Pipeline {
 // Either screen stage may be selected at draw time. Prepare both formats
 // together at install, counting both against the same physical pipeline cap.
 #[derive(Clone)]
-struct Prepared {
-    display: w::RenderPipeline,
-    hdr: Option<w::RenderPipeline>,
+enum Prepared {
+    Image {
+        display: w::RenderPipeline,
+        hdr: Option<w::RenderPipeline>,
+    },
+    Surface {
+        module: w::ShaderModule,
+        depth_textures: usize,
+    },
 }
 
 pub struct ShaderMaterial {
@@ -160,12 +169,23 @@ impl CanvasRun<'_> {
     }
 
     pub fn record(self, frame: &mut Frame, atlases: &[AtlasInfo], edits: &[Edit]) -> u64 {
-        self.material.with_parameters(
-            &self.material.pipeline.display,
-            self.seconds,
-            edits,
-            |hook| frame.view_with_hooks(self.size, *self.canvas, self.draws, atlases, hook),
-        )
+        let Prepared::Image { display, .. } = &self.material.pipeline else {
+            unreachable!()
+        };
+        self.material
+            .with_parameters(self.seconds, edits, |words, textures| {
+                frame.view_with_hooks(
+                    self.size,
+                    *self.canvas,
+                    self.draws,
+                    atlases,
+                    Hook {
+                        pipeline: display,
+                        words,
+                        textures,
+                    },
+                )
+            })
     }
 }
 
@@ -183,13 +203,30 @@ impl ScreenRun<'_> {
         rect: [u32; 4],
         edits: &[Edit],
     ) -> Option<screen::Draw> {
+        let Prepared::Image {
+            display,
+            hdr: Some(hdr),
+        } = &self.material.pipeline
+        else {
+            return None;
+        };
         let pipeline = match stage {
-            ScreenStage::Hdr => self.material.pipeline.hdr.as_ref()?,
-            ScreenStage::Display => &self.material.pipeline.display,
+            ScreenStage::Hdr => hdr,
+            ScreenStage::Display => display,
         };
         self.material
-            .with_parameters(pipeline, self.seconds, edits, |hook| {
-                screen::Draw::upload(device, buffer, bitmap, rect, hook)
+            .with_parameters(self.seconds, edits, |words, textures| {
+                screen::Draw::upload(
+                    device,
+                    buffer,
+                    bitmap,
+                    rect,
+                    Hook {
+                        pipeline,
+                        words,
+                        textures,
+                    },
+                )
             })
     }
 }
@@ -197,10 +234,9 @@ impl ScreenRun<'_> {
 impl ShaderMaterial {
     fn with_parameters<T>(
         &self,
-        pipeline: &w::RenderPipeline,
         seconds: u32,
         edits: &[Edit],
-        draw: impl FnOnce(Hook<'_>) -> T,
+        draw: impl FnOnce(&[u32], &[(u32, u32)]) -> T,
     ) -> T {
         // These bounds have already been checked at export, load and install.
         // Work on one stack copy so neither a previous draw nor the mutable
@@ -226,11 +262,7 @@ impl ShaderMaterial {
                 });
             }
         }
-        draw(Hook {
-            pipeline,
-            textures,
-            words,
-        })
+        draw(words, textures)
     }
 }
 
@@ -251,7 +283,12 @@ impl<'a> ShaderCache<'a> {
         self.entries
             .iter()
             .flatten()
-            .map(|entry| 1 + usize::from(entry.pipeline.hdr.is_some()))
+            .map(|entry| {
+                1 + usize::from(matches!(
+                    entry.pipeline,
+                    Prepared::Image { hdr: Some(_), .. }
+                ))
+            })
             .sum()
     }
 
@@ -314,7 +351,11 @@ impl<'a> ShaderCache<'a> {
             let added = 1 + usize::from(shader.domain == Domain::Screen);
             let installed = if replacing { 0 } else { self.variants() };
             cost::limit(
-                "installed pipeline variants",
+                if shader.domain == Domain::Surface {
+                    "installed Surface modules"
+                } else {
+                    "installed pipeline variants"
+                },
                 (installed + added) as u64,
                 VARIANTS as u64,
             )
@@ -407,6 +448,8 @@ impl Source<'_> {
             issue.graphics = Some(Graphics {
                 layout: if screen {
                     "Viewport input + values + declared textures"
+                } else if self.shader.domain == Domain::Surface {
+                    "Mesh + evaluated surface + declared textures"
                 } else {
                     "Bitmap instance + atlas + lookup + declared textures"
                 },
@@ -432,6 +475,12 @@ impl Source<'_> {
                 .find_map(|m| m.location.as_ref().map(|p| p.offset));
             return Err(fail("module", error, at, format));
         }
+        if self.shader.domain == Domain::Surface {
+            return Ok(Prepared::Surface {
+                module,
+                depth_textures: self.depth_textures,
+            });
+        }
         let build = |target| {
             let (pipeline, error) = scoped(device, || {
                 if screen {
@@ -452,6 +501,6 @@ impl Source<'_> {
         } else {
             None
         };
-        Ok(Prepared { display, hdr })
+        Ok(Prepared::Image { display, hdr })
     }
 }

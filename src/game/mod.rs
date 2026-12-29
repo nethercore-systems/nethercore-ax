@@ -183,6 +183,9 @@ pub enum Motion {
 pub struct MaterialFactors {
     pub tint: u32,
     pub emission_scale: f32,
+    /// Snapshot shared by all primitives in this edited slot. A u16 index
+    /// fits the draw work limit without widening ordinary mesh commands.
+    pub shader: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -200,6 +203,10 @@ pub struct MeshDraw {
 }
 
 impl MeshDraw {
+    pub fn shader(&self) -> Option<usize> {
+        self.factors?.shader.map(usize::from)
+    }
+
     // Use a spare flag in the recording rather than widening every draw.
     // This placement control never reaches the GPU material.
     const NO_CAST: u32 = 32;
@@ -245,6 +252,12 @@ pub struct ShaderRun {
 }
 
 #[derive(Debug, PartialEq)]
+pub struct SurfaceEffect {
+    pub shader: usize,
+    pub edits: std::ops::Range<usize>,
+}
+
+#[derive(Debug, PartialEq)]
 pub struct ScreenEffect {
     pub stage: crate::cartridge::shader::ScreenStage,
     pub shader: usize,
@@ -254,6 +267,7 @@ pub struct ScreenEffect {
 #[derive(Default, Debug, PartialEq)]
 pub struct ShaderRuns {
     pub runs: Vec<ShaderRun>,
+    pub surfaces: Vec<SurfaceEffect>,
     pub screen: Vec<ScreenEffect>,
     pub edits: Vec<crate::cartridge::shader::Edit>,
 }
@@ -261,6 +275,7 @@ pub struct ShaderRuns {
 impl ShaderRuns {
     fn bytes(&self) -> usize {
         self.runs.capacity() * size_of::<ShaderRun>()
+            + self.surfaces.capacity() * size_of::<SurfaceEffect>()
             + self.screen.capacity() * size_of::<ScreenEffect>()
             + self.edits.capacity() * size_of::<crate::cartridge::shader::Edit>()
     }
@@ -401,6 +416,7 @@ impl View {
             (size_of::<[f32; 16]>(), 6),
             (size_of::<ax_graphics::canvas::Quad>(), Self::HUD_QUAD),
             (size_of::<ShaderRun>(), Self::HUD_QUAD),
+            (size_of::<SurfaceEffect>(), Self::HUD_QUAD),
             (size_of::<ScreenEffect>(), Self::HUD_QUAD),
             (size_of::<crate::cartridge::shader::Edit>(), Self::HUD_QUAD),
         ];

@@ -801,7 +801,13 @@ impl Document {
         basis: glam::DMat3,
         data: &[u8],
         source: &mut mesh::Source,
-        (paint, material, set, maps): (&mut Paint, &mesh::ImportedMaterial, u32, mesh::Maps),
+        (paint, material, set, maps, hook): (
+            &mut Paint,
+            &mesh::ImportedMaterial,
+            u32,
+            mesh::Maps,
+            bool,
+        ),
         remaining: &mut usize,
     ) -> Result<(), String> {
         let attrs = &primitive.attributes;
@@ -849,7 +855,10 @@ impl Document {
             Ok(accessor)
         };
         let count = source.positions.len();
-        let keep = mapped || source.skin.is_some() || color.is_some();
+        let keep = mapped
+            || source.skin.is_some()
+            || color.is_some()
+            || (hook && (uv.is_some() || (n.is_some() && t.is_some())));
         // Positions and indices are already charged. Unused UVs and tangents
         // are still checked but do not need an array of their own.
         let attributes = if keep { 52 } else { 12 };

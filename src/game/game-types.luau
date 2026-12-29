@@ -51,7 +51,7 @@ export type AXLocal = {
     translation: {number}?, rotation: {number}?, scale: {number}?,
     visible: boolean?, cast_shadow: boolean?,
 }
-export type AXFinish = {tint: number?, emission_scale: number?}
+export type AXFinish = {tint: number?, emission_scale: number?, shader: AXShaderInstance?}
 export type AXFinishes = {[string | number]: AXFinish}
 export type AXModel = {
     clips: {[string]: number}?, nodes: {[string]: AXLocal}?, pose: {AXJoint}?,

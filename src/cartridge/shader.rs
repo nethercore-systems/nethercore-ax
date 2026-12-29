@@ -4,7 +4,7 @@ mod wgsl;
 pub(super) use wgsl::admit;
 pub use wgsl::{
     CacheStatus, CanvasRun, ScreenRun, ShaderCache, ShaderFrame, ShaderIssue, ShaderLimit,
-    ShaderMaterial,
+    ShaderMaterial, SurfaceCache, SurfaceRun,
 };
 
 use serde::{Deserialize, Serialize};
@@ -486,10 +486,10 @@ pub(crate) fn draw_index(bytes: &[u8], id: &str, expected: Domain) -> ResultStr<
     let (index, _, mut row) = dir.find(id).ok_or("unknown shader")?;
     word(&mut row)?;
     if domain(&mut row)? != expected {
-        return Err(if expected == Domain::Screen {
-            "screen requires a Screen shader"
-        } else {
-            "sprites and text require a Canvas shader"
+        return Err(match expected {
+            Domain::Surface => "mesh materials require a Surface shader",
+            Domain::Screen => "screen requires a Screen shader",
+            Domain::Canvas => "sprites and text require a Canvas shader",
         });
     }
     Ok(index)

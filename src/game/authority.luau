@@ -511,7 +511,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
         if not slot or slot == 0 then record("clip", id, key, slot, caller) end
         return slot
     end
-    -- Copy the two scalar factors now. The game can reuse its options for
+    -- Snapshot factors and shader values now. The game can reuse its options for
     -- another instance before the host reads this view's commands.
     local function material_controls(data, id, values, caller)
         assert(type(values) == "table", "expected materials table")
@@ -524,7 +524,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             end
             if edits[slot] then record("material", id, key, slot, caller) end
             assert(type(change) == "table", "expected material controls")
-            local tint, scale = 0xffffff, 1
+            local tint, scale, shader = 0xffffff, 1, nil
             for field, value in next, change do
                 if field == "tint" then
                     assert(integer(value, 0, 0xffffff), "expected RGB24 tint")
@@ -532,12 +532,16 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                 elseif field == "emission_scale" then
                     assert(type(value) == "number" and value >= 0 and value <= 1, "expected emission scale from 0 to 1")
                     scale = value
+                elseif field == "shader" then
+                    local send = materials and materials[value]
+                    assert(send, "expected a draw-local shader material or instance")
+                    shader = send("surface", slot)
                 else
-                    error("expected tint or emission_scale")
+                    error("expected tint, emission_scale or shader")
                 end
             end
             record("modulate", meshes[0] + 1, caller)
-            edits[slot] = {tint, scale}
+            edits[slot] = {tint, scale, shader}
         end
         return if next(values) then edits else nil
     end
@@ -642,13 +646,14 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                 }
                 if not materials then materials = {} end
                 local function submit(op, first)
-                    record(op, id, first)
+                    local token = record(op, id, first)
                     if overrides ~= shared then
                         for key, value in shared do
                             if overrides[key] == nil then record(op, id, key, value) end
                         end
                     end
                     for key, value in overrides do record(op, id, key, value) end
+                    return token
                 end
                 materials[result] = submit
                 result.screen = function(stage)

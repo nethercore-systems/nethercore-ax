@@ -90,7 +90,7 @@ class Distribution(unittest.TestCase):
                     if not suffix and os.name != 'nt':
                         self.assertTrue(os.access(path, os.X_OK))
                 for name in (tracked - notices) | {'START.md', 'docs/ax-game.d.luau', 'docs/texture-generation.md',
-                                                  'docs/screen-shaders.md'}:
+                                                  'docs/screen-shaders.md', 'docs/surface-shaders.md'}:
                     self.assertEqual((folder / name).read_bytes(), (kit.ROOT / name).read_bytes())
                 for unpacked in [folder, player] if suffix else [folder]:
                     for name in notices:

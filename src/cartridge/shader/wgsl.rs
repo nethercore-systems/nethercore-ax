@@ -13,7 +13,10 @@ mod cost;
 mod gpu;
 mod policy;
 pub use cost::ShaderLimit;
-pub use gpu::{CacheStatus, CanvasRun, ScreenRun, ShaderCache, ShaderFrame, ShaderMaterial};
+pub use gpu::{
+    CacheStatus, CanvasRun, ScreenRun, ShaderCache, ShaderFrame, ShaderMaterial, SurfaceCache,
+    SurfaceRun,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShaderIssue {
@@ -120,11 +123,19 @@ impl fmt::Display for ShaderIssue {
 
 type Result<T> = std::result::Result<T, Box<ShaderIssue>>;
 
-pub(in crate::cartridge) fn admit(bytes: &[u8], manifest: &[u8], budgets: &Budgets) -> Result<()> {
+/// Report whether draw can select a Surface function that consumes mesh attributes.
+pub(in crate::cartridge) fn admit(
+    bytes: &[u8],
+    manifest: &[u8],
+    budgets: &Budgets,
+) -> Result<bool> {
+    let mut surface = false;
     for shader in super::iter(bytes) {
-        Source::new(shader, manifest, budgets)?.check()?;
+        if let Some((source, work)) = Source::new(shader, manifest, budgets)?.check()? {
+            surface |= source.shader.domain == Domain::Surface && work.fragment.ops != 0;
+        }
     }
-    Ok(())
+    Ok(surface)
 }
 
 // Defaults and per-instance replacements must use the exact same layout.
@@ -169,6 +180,7 @@ struct Source<'a> {
     words: Vec<u32>,
     offsets: Vec<u32>,
     bindings: Vec<(u32, u32)>,
+    depth_textures: usize,
 }
 
 fn bounded(text: &str, limit: usize) -> String {
@@ -186,6 +198,7 @@ impl<'a> Source<'a> {
             words: vec![0],
             offsets: Vec::new(),
             bindings: Vec::new(),
+            depth_textures: 0,
             charge: budgets.hold_temporary(0).expect("empty reservation"),
         };
         // Use canonical types throughout the host code. WGSL shorthand
@@ -196,15 +209,30 @@ impl<'a> Source<'a> {
                 0,
             )?,
             Domain::Screen => source.extend(ax_graphics::screen::INPUT, 0)?,
-            Domain::Surface => {}
+            Domain::Surface => source.extend(ax_graphics::surface::INPUT, 0)?,
         }
-        source.extend(
-            "@group(1) @binding(0) var<storage,read> ax_data: array<u32>;
+        if shader.domain == Domain::Surface {
+            // Clustered lights already occupy the fragment storage binding.
+            // Keep this small block uniform, with a shared camera for depth.
+            let mut words = 1usize;
+            for p in shader.parameters() {
+                if !matches!(p.default, Value::Texture2d(_)) {
+                    pack(p.default, |bits| words += bits.len());
+                }
+            }
+            source.extend(&format!("struct AxValues {{ clip: mat4x4<f32>, eye: vec3<f32>, blended: u32, values: array<vec4<u32>, {}> }}
+@group(1) @binding(0) var<uniform> ax_data: AxValues;
+fn ax_time() -> f32 {{ return bitcast<f32>(ax_data.values[0][0]); }}
+", words.div_ceil(4)), size_of::<u32>())?;
+        } else {
+            source.extend(
+                "@group(1) @binding(0) var<storage,read> ax_data: array<u32>;
 var<private> ax_base: u32;
 fn ax_time() -> f32 { return bitcast<f32>(ax_data[ax_base]); }
 ",
-            size_of::<u32>(),
-        )?;
+                size_of::<u32>(),
+            )?;
+        }
         let mut getter = String::new();
         for p in shader.parameters() {
             getter.clear();
@@ -274,14 +302,21 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         self.offsets.push(word as u32);
         let ty = pack(p.default, |bits| self.words.extend_from_slice(bits));
         write!(text, "fn ax_param_{name}() -> {ty} {{ return ").unwrap();
+        let at = |i: usize| {
+            if self.shader.domain == Domain::Surface {
+                format!("ax_data.values[{}][{}]", i / 4, i % 4)
+            } else {
+                format!("ax_data[ax_base + {i}u]")
+            }
+        };
         match p.default {
-            Value::Bool(_) => write!(text, "ax_data[ax_base + {word}u] != 0u").unwrap(),
-            Value::Integer(_) => write!(text, "bitcast<i32>(ax_data[ax_base + {word}u])").unwrap(),
-            Value::Scalar(_) => write!(text, "bitcast<f32>(ax_data[ax_base + {word}u])").unwrap(),
+            Value::Bool(_) => write!(text, "{} != 0u", at(word)).unwrap(),
+            Value::Integer(_) => write!(text, "bitcast<i32>({})", at(word)).unwrap(),
+            Value::Scalar(_) => write!(text, "bitcast<f32>({})", at(word)).unwrap(),
             _ => {
-                write!(text, "{ty}(bitcast<f32>(ax_data[ax_base + {word}u])").unwrap();
+                write!(text, "{ty}(bitcast<f32>({})", at(word)).unwrap();
                 for word in word + 1..self.words.len() {
-                    write!(text, ",bitcast<f32>(ax_data[ax_base + {word}u])").unwrap();
+                    write!(text, ",bitcast<f32>({})", at(word)).unwrap();
                 }
                 text.push(')');
             }
@@ -304,7 +339,8 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
     ) -> Box<ShaderIssue> {
         let stage = match entry {
             "canvas_vertex" => "vertex",
-            "canvas_fragment" | "screen" => "fragment",
+            "canvas_fragment" | "screen" | "surface" => "fragment",
+            "light" if self.shader.domain == Domain::Surface => "fragment",
             _ => "module",
         };
         let mut issue = Box::new(ShaderIssue {
@@ -485,14 +521,31 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         let (module, info) = self.parse().map_err(|issue| self.explain(issue))?;
         let work = policy::check(&mut self, &module, &info)?;
         let (vertex, fragment) = (work.vertex.ops != 0, work.fragment.ops != 0);
-        if !vertex && !fragment {
+        let light = work.light.ops != 0;
+        if !vertex && !fragment && !light {
             return Ok(None);
         }
         policy::check_types(&mut self, &module)?;
         // Do not put host entry points or internal sampling helpers in
         // scope until all guest expressions and calls have been checked.
         drop((module, info));
-        if self.shader.domain == Domain::Screen {
+        if self.shader.domain == Domain::Surface {
+            use ax_graphics::surface;
+            self.extend("\n", 0)?;
+            if !fragment {
+                self.extend("fn surface(v: Surface) -> Surface { return v; }\n", 0)?;
+            }
+            self.extend(surface::MESH, self.bindings.len())?;
+            self.extend(surface::STAGES, 0)?;
+            self.extend(
+                if light {
+                    surface::LIGHT
+                } else {
+                    surface::STANDARD
+                },
+                0,
+            )?;
+        } else if self.shader.domain == Domain::Screen {
             self.extend(ax_graphics::screen::STAGES, self.bindings.len())?;
         } else {
             let mut stages = String::new();
@@ -504,16 +557,31 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         cost::varyings(&self, &linked)?;
         // wgpu infers the layout from resources actually used by either stage.
         // Match by binding number, even when an earlier texture is unused.
+        let caster = linked
+            .functions
+            .iter()
+            .find_map(|(h, f)| (f.name.as_deref() == Some("surface")).then_some(&info[h]));
         let mut used = vec![false; self.bindings.len()];
+        let mut depth = 0u32;
         for (h, var) in linked.global_variables.iter() {
             if let Some(binding) = var.binding
                 && binding.group == 2
             {
                 used[binding.binding as usize] =
                     (0..linked.entry_points.len()).any(|i| !info.get_entry_point(i)[h].is_empty());
+                if caster.is_some_and(|f| !f[h].is_empty()) {
+                    depth |= 1 << binding.binding;
+                }
             }
         }
         self.bindings.retain(|&(slot, _)| used[slot as usize]);
+        // The inferred depth layout omits e.g. a ramp sampled only by light.
+        // Keep the caster subset first. Edits still address binding numbers.
+        if depth != 0 {
+            self.bindings
+                .sort_unstable_by_key(|&(slot, _)| depth & (1 << slot) == 0);
+            self.depth_textures = depth.count_ones() as usize;
+        }
         Ok(Some((self, work)))
     }
 }

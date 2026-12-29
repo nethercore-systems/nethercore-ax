@@ -931,7 +931,7 @@ impl Buffer {
         let (warning, inputs) = Inputs::record(&buffer.root, cancel.clone(), || {
             let limit = sources.artwork_bytes;
             super::skies::pack(&buffer.root, &buffer.declarations.skies, limit, None)?;
-            super::pack_shaders(
+            let (_, surface) = super::pack_shaders(
                 &buffer.root,
                 &buffer.declarations.manifest,
                 &buffer.declarations.shaders,
@@ -949,7 +949,14 @@ impl Buffer {
                     return Err(Diagnostic::new("cancelled", "Open cancelled."));
                 }
                 check_root(&buffer.root)?;
-                let mut prepared = mesh.prepare(&buffer.root, limit, &Default::default())?;
+                let mut prepared = mesh.prepare(
+                    &buffer.root,
+                    limit,
+                    super::MeshTargets {
+                        slots: &Default::default(),
+                        surface,
+                    },
+                )?;
                 if warning.is_none() {
                     warning = prepared.warning.take();
                 }

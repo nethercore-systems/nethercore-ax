@@ -114,6 +114,7 @@ fn caster_change(meshes: &[MeshDraw], joints: &[[f32; 16]], view: &View) -> Opti
 #[derive(Default)]
 pub(super) struct Frame<'f, 'a> {
     depth: [Depth; MAX_SLOTS],
+    custom: [bool; MAX_SLOTS],
     views: [Option<ShadowViews>; MAX_SLOTS],
     targets: Option<&'f mut Targets<'a>>,
     pub(super) charges: Option<(Reservation<'a>, Reservation<'a>)>,
@@ -148,7 +149,7 @@ impl<'a> Frame<'_, 'a> {
         } else if let Some(i) = writer {
             let lights = self.views[i].take().unwrap();
             // A partial final writer leaves unrelated layers in the array.
-            targets.last = if lights.projections().len() == targets.layers {
+            targets.last = if lights.projections().len() == targets.layers && !self.custom[i] {
                 Content::snapshot(targets.last.take(), &views[i], lights, budgets)
             } else {
                 None
@@ -245,6 +246,24 @@ impl<'a> Scene<'a> {
             }
             let mut stride = None;
             let mut uniforms = 0;
+            // Opaque and light-only hooks cannot change binary coverage.
+            // A mask, a blend, or the metalness of glass can. Even equal
+            // snapshot indices can then differ by time, camera or fallback.
+            let custom = |cmd: &Command<'_>| {
+                let Some(slot) = cmd.draw.shader() else {
+                    return false;
+                };
+                let id = view.effects.surfaces[slot].shader;
+                self.effects
+                    .materials
+                    .get(id)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|m| m.has_surface())
+                    && (cmd.order.blended
+                        || cmd.order.transmission
+                        || self.assets[cmd.draw.asset].part.mesh.material().1.flags & Surface::MASK
+                            != 0)
+            };
             let mut bounds = view
                 .shadows
                 .iter()
@@ -253,6 +272,7 @@ impl<'a> Scene<'a> {
                 .then_some([Vec3::INFINITY, Vec3::NEG_INFINITY]);
             // Parallel rays outside the caster footprint have nothing to hit.
             for cmd in batch.iter().filter(|c| c.draw.casts_shadow()) {
+                frame.custom[i] |= custom(cmd);
                 let (footprint, offset, basis, pose) = caster(cmd);
                 let n = pose.len();
                 if stride.replace(n) != Some(n) {
@@ -280,10 +300,14 @@ impl<'a> Scene<'a> {
             // Only view zero can read the preceding frame. Match actual
             // projections independently of light order after checking casters.
             frame.depth[i] = match i.checked_sub(1).and_then(|j| frame.views[j].as_ref()) {
-                None if i == 0 && last.is_some_and(|p| p.matches(view, &mut v)) => {
+                None if i == 0
+                    && !frame.custom[i]
+                    && last.is_some_and(|p| p.matches(view, &mut v)) =>
+                {
                     Depth::PreviousFrame
                 }
                 None => Depth::First,
+                Some(_) if frame.custom[i] || frame.custom[i - 1] => Depth::DrawsChanged,
                 Some(prior) => {
                     let prev = &plan.views[i - 1];
                     match caster_change(&prev.meshes, &prev.joints, view) {
@@ -300,23 +324,44 @@ impl<'a> Scene<'a> {
                 let mut layer = 0;
                 v.retain(|projection| {
                     let bit = 1 << layer;
-                    for cmd in batch.iter_mut().filter(|c| c.draw.casts_shadow()) {
+                    let project = |cmd: &Command<'_>| {
                         let (footprint, offset, basis, pose) = caster(cmd);
-                        let Ok((visible, _)) = footprint.project(
-                            projection.clip,
-                            offset - projection.origin,
-                            basis,
-                            pose,
-                            None,
-                        ) else {
-                            // A valid camera transform can still overflow for one light.
-                            for cmd in batch.iter_mut() {
+                        let hook = frame.custom[i] && custom(cmd);
+                        footprint
+                            .project(
+                                projection.clip,
+                                offset - projection.origin,
+                                basis,
+                                pose,
+                                hook.then_some([PREFERRED_SIDE; 2]),
+                            )
+                            .map(|(visible, coverage)| {
+                                visible.then(|| {
+                                    if hook {
+                                        surfaces::fraction(coverage)
+                                    } else {
+                                        0
+                                    }
+                                })
+                            })
+                    };
+                    for cmd in batch.iter_mut().filter(|c| c.draw.casts_shadow()) {
+                        let Ok(area) = project(cmd) else {
+                            // Only on overflow, undo this layer's visible prefix.
+                            // Recompute its exact charge instead of growing every command.
+                            for cmd in batch.iter_mut().filter(|c| c.casters & bit != 0) {
                                 cmd.casters &= !bit;
+                                if cmd.caster_area != 0
+                                    && let Ok(Some(area)) = project(cmd)
+                                {
+                                    cmd.caster_area -= area;
+                                }
                             }
                             return false;
                         };
-                        if visible {
+                        if let Some(area) = area {
                             cmd.casters |= bit;
+                            cmd.caster_area += area;
                         }
                     }
                     layer += 1;
