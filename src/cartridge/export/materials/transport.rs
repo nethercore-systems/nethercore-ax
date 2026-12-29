@@ -2,7 +2,7 @@
 //! Luau or expanding guest-sized collections. Only the compiler child
 //! opens the source archive. Bakes never enter this path.
 use super::super::{SourceLimits, limited_input, modules};
-use super::{Catalog, Parameter, Setting, file_stem, mesh, resolve, valid_id};
+use super::{Catalog, Diagnostic, Parameter, Setting, file_stem, mesh, resolve, valid_id};
 use crate::cartridge::{
     generation::{self, Param, Slot},
     model,
@@ -354,15 +354,63 @@ impl Catalog {
         let result = self
             .select(project, config, limits, drop)?
             .verified(project, limits)?;
-        for target in self.targets.values_mut() {
-            if target.bindings.iter().all(|(_, _, id)| {
-                let recipe = &self.recipes[id];
-                recipe.mode != "bake" || recipe.revision.is_some()
-            }) {
-                target.unavailable = None;
-            }
-        }
+        self.clear_load_sites();
         Ok(result)
+    }
+
+    // A missing bake takes precedence over any pending load at the same mesh.
+    fn load_sites(&mut self) -> impl Iterator<Item = &mut Option<Diagnostic>> {
+        self.targets.values_mut().filter_map(|target| {
+            target
+                .bindings
+                .iter()
+                .all(|(_, _, id)| {
+                    let recipe = &self.recipes[id];
+                    recipe.mode != "bake" || recipe.revision.is_some()
+                })
+                .then_some(&mut target.unavailable)
+        })
+    }
+
+    fn clear_load_sites(&mut self) {
+        for site in self.load_sites() {
+            *site = None;
+        }
+    }
+
+    // A single binding can keep its original scene and mesh diagnostics.
+    // Otherwise report the set once. AXQ1 cannot identify a stale placement,
+    // even when two placements refer to the same material or share a job.
+    pub(in crate::cartridge::export) fn load_issue(&mut self, reason: &str) -> Option<Diagnostic> {
+        let mut loads = self
+            .targets
+            .values()
+            .flat_map(|t| &t.bindings)
+            .map(|(_, _, id)| id)
+            .filter(|id| self.recipes[*id].mode != "bake");
+        let id = loads.next()?;
+        let next = loads.next();
+        let unique = next.into_iter().chain(loads).all(|other| other == id);
+        let material = unique.then(|| id.clone());
+        if next.is_none()
+            && let Some(issue) = self.load_sites().flatten().next()
+        {
+            issue.detail.push(' ');
+            issue.detail.push_str(reason);
+            return None;
+        }
+        self.clear_load_sites();
+        let name = material
+            .as_ref()
+            .map_or(String::new(), |id| format!(" for {id} (load)"));
+        let detail = format!(
+            "{reason} No verified material output is available{name}. Run ax-devkit qualify PROJECT_DIR to check all load-time materials together."
+        );
+        Some(Diagnostic {
+            context: Some("materials"),
+            record: material,
+            ..Diagnostic::new("invalid", detail)
+        })
     }
 }
 

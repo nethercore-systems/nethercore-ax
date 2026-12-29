@@ -108,7 +108,57 @@ end"#,
     assert!(package(&changed).err().unwrap().contains("stale"));
     assert!(encode_manifest(&same.replace("version = 1", "version = 2")).is_err());
 
+    // A change on either side invalidates one proof for the project.
     let path = root.join("ax.toml");
+    let proof = root.join("ax.textureproof");
+    let saved = fs::read(&proof)?;
+    for edit in [
+        config.replace("seed = 7", "seed = 8"),
+        config.replace("default = 2,", "default = 4,"),
+    ] {
+        fs::write(&path, &edit)?;
+        let refusal = build(root).err().unwrap();
+        let check = validate(root, None, false).project.unwrap();
+        assert_eq!(check.issues.len(), 1);
+        let issue = &check.issues[0];
+        assert_eq!(issue.detail, refusal);
+        assert_eq!(issue.context, Some("materials"), "{refusal}");
+        assert!(issue.record.is_none() && issue.field.is_none());
+        assert!(
+            refusal.contains("stale ax.textureproof")
+                && refusal.contains("ax-devkit qualify PROJECT_DIR")
+        );
+        assert!(!refusal.contains("left") && !refusal.contains("right"));
+        assert!(!refusal.contains("scale") && !refusal.contains("stripes"));
+        assert_eq!(fs::read_to_string(&path)?, edit);
+        assert_eq!(fs::read(&proof)?, saved);
+    }
+    // A missing bake on this same mesh is still a separate, local fault.
+    let mixed = config.replace("seed = 7", "seed = 8")
+        + r#"
+[scene.records.third]
+kind = "region"
+mesh = "crane"
+materials = { 2 = "badge" }
+[materials.badge]
+generator = "checker"
+version = 1
+width = 4
+height = 4
+mode = "bake"
+layers = { base = "rgba8" }
+"#;
+    fs::write(&path, &mixed)?;
+    let issues = validate(root, None, false).project.unwrap().issues;
+    assert_eq!(issues.len(), 2, "{issues:?}");
+    assert_eq!(issues[0].context, Some("materials"));
+    assert!(issues[0].record.is_none() && issues[0].detail.contains("ax.textureproof"));
+    assert_eq!(issues[1].record.as_deref(), Some("third"));
+    assert!(
+        issues[1].detail.contains("badge (bake)") && !issues[1].detail.contains("ax.textureproof")
+    );
+    fs::write(&path, &config)?;
+    assert_eq!(cart.bytes(), build(root)?.bytes());
     let mut bake_one = |name: &str| -> Result<(), Box<dyn std::error::Error>> {
         let doc = fs::read_to_string(&path)?;
         let header = format!("[materials.{name}]");
@@ -381,7 +431,11 @@ layers = {{ base = "rgba8" }}
     }
     bytes[12] ^= 1;
     fs::write(&path, bytes)?;
-    assert!(build(project).err().unwrap().contains("stale"));
+    let stale = build(project).err().unwrap();
+    assert!(
+        stale.contains("stale") && !stale.contains("slot"),
+        "{stale}"
+    );
 
     // Only explicit qualification runs guest code during export preparation. The import and local here
     // shadow host names. Computed member reads stay subject to VM grants.
