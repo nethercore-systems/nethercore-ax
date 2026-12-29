@@ -3,7 +3,7 @@
 [![CI](https://github.com/nethercore-systems/nethercore-ax/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/nethercore-systems/nethercore-ax/actions/workflows/check.yml)
 [![License: MIT or Apache 2.0](https://img.shields.io/badge/license-MIT%20or%20Apache%202.0-blue)](#license)
 
-Nethercore AX is a virtual console in early development for small, competitive 3D multiplayer games. Think Quake III Arena for movement and timing, Dreamcast for scale. [Download a Windows Console prerelease](https://github.com/nethercore-systems/nethercore-ax/releases) for trusted playtests.
+Nethercore AX is a virtual console in early development for small, competitive 3D multiplayer games. Think Quake III Arena for movement and timing, Dreamcast for scale. [Find the latest Dev kit or Windows Console](#dev-downloads) or [download a Windows Console prerelease](https://github.com/nethercore-systems/nethercore-ax/releases) for trusted playtests.
 
 AX specifies the machine, not how you build your game. Your Luau code owns movement, entities and rules; there’s no required scene graph or ECS. The host is designed to rewind and replay simulation ticks when input arrives late, without game-specific save and restore code. The target is 120 ticks per second for up to 16 players, not a qualified performance claim.
 
@@ -20,6 +20,26 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 [Luau author reference](docs/luau-reference.md) · [Editor completion](docs/luau-reference.md#game-editor-setup) · [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Local contributor preflight](CONTRIBUTING.md#fresh-checkout) · [Security](SECURITY.md)
 
 [Change Pickup’s reward and replay an exported ROM](docs/first-duel.md) without a window, or [watch a recorded match with sound](docs/console.md#watch-a-recording).
+
+## Dev downloads
+
+Open [official AX releases](https://github.com/nethercore-systems/nethercore-ax/releases) and choose the newest **Dev** prerelease. Downloads are public and need no account. Dev follows a recent passing `main`. Breaking changes are expected. For an invitation, use the host's exact build. A matching commit alone does not guarantee a matching build.
+
+| Goal | Asset |
+| --- | --- |
+| Play on Windows x86-64 | `ax-console-windows-x86_64.zip` |
+| Create on Windows x86-64 | `ax-dev-windows-x86_64.zip` |
+| Create on Linux x86-64 | `ax-dev-linux-x86_64.tar.gz` |
+
+Download **dev.json**, **dev.jsonl** and your archive from the same release. Before extracting, verify the signed manifest with a current GitHub CLI. Verification can require network access, GitHub authentication and current trust roots. Replace `FULL_COMMIT` with the 40-character commit from the official release tag.
+
+```sh
+gh attestation verify dev.json --bundle dev.jsonl --repo nethercore-systems/nethercore-ax --source-ref refs/heads/main --source-digest FULL_COMMIT --signer-workflow nethercore-systems/nethercore-ax/.github/workflows/dev.yml --deny-self-hosted-runners
+```
+
+Check that the verified `revision` and `build` match the commit and tag. Find your filename under `hosts` → your platform → `archives`. Compare the byte count and full SHA-256 with the downloaded file. Use `Get-Item FILE` and `Get-FileHash FILE -Algorithm SHA256` in PowerShell or `wc -c FILE` and `sha256sum FILE` on Linux. Stop on any mismatch or failed verification. Extract the whole archive. Creator kits include [START.md](START.md) and a matching pair in `apps`. Keep them together. Dev has no automatic installer or updater.
+
+To return to a build, save its tag, manifest and bundle. Look up `dev-<full-commit>-<publisher-run>-<publisher-attempt>` in Releases and repeat verification. The publisher keeps prior releases. GitHub links can change or disappear. Use the signed release and asset IDs and digests to identify exact files, and keep a local copy you can verify.
 
 ## Open Nethercore AX Console on Windows
 
