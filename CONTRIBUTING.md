@@ -25,7 +25,9 @@ Before pushing, complete preflight and independent review on the pinned local he
 
 Require a PR, squash-only merging, strict up-to-date checks, resolved threads and applicable human approvals. Keep deletion and force-push protection with no bypasses. Recheck the base and head immediately before merge; requalify on drift. Verify the landed tree and parent.
 
-Every push to `main` and manual dispatch runs full Windows and Ubuntu checks, including distribution and cross-host trace comparison. PRs do not trigger them. Track each landed SHA and start the next local batch while checks run. Block the next ordinary merge until both hosts and `compare-traces` pass on the prior main SHA. Missing, cancelled or failed checks are not green. Prioritize regressions; only a locally qualified repair may land against a known regression. Preserve unrelated work. Require green exact-revision checks for milestones, releases and any criterion requiring hosted proof.
+Every push to `main` and manual dispatch runs Windows and Ubuntu checks, including distribution and cross-host trace comparison. PRs do not trigger them. Track each landed SHA and start the next local batch while checks run. Block the next ordinary merge until both hosts and `compare-traces` pass on the prior main SHA. Missing, cancelled or failed checks are not green. Prioritize regressions; only a locally qualified repair may land against a known regression. Preserve unrelated work. Require green exact-revision checks for milestones, releases and any criterion requiring hosted proof.
+
+Ordinary tests cover four short redraw modes. Both hosts also run the [extended Pickup exercise](docs/core-vm.md#replay-pickup-on-both-hosts) every tenth **Check** run and on every manual **Check**. Run `./tools/check.sh cadence` locally for changes to tick scheduling, catch-up or the exercise itself, and when investigating pacing divergence. Link that result for review. Other changes can rely on the existing checks.
 
 ## Targeted checks
 

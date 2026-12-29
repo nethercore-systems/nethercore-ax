@@ -186,7 +186,9 @@ The [distribution check](console.md#check-the-distribution) runs the [editable r
 
 CI sets `AX_PICKUP_TRACE=pickup-races.trace` for `tools/console_check.py` and compares the recorded sessions, input digests, watch names, every confirmed row and results across Windows and Linux. Each Console first checks its own recording against the game’s expected values. Executables and their recordings stay paired.
 
-`cargo test --locked --release -p ax-core --lib game::draw_tests::pickup_cadence -- --exact --nocapture` compares straight Game rows with real-time delivery, with and without redraws, and 720-tick runs with a simulated pause and catch-up. The CI summary records dispatch, frame and burst counts. For the prediction window and confirmed result run `cargo test --locked -p ax-core --lib game::draw_tests::correction -- --nocapture`. Delays of 6, 9, 12 and 18 ticks repeat 6, 9, 12 and 17 updates. The last stalls once. Compare live publication and offline replay separately. For independent processes see [direct peers](peer-input.md).
+The ordinary `pickup_cadence` test checks four ticks with redraws disabled, slow, irregular and uncapped. For [extended pacing checks](../CONTRIBUTING.md#publication-and-main-ci), run `./tools/check.sh cadence`. It compares straight Game rows with six real-time runs and six 720-tick runs with a simulated pause and catch-up. Each long run must report 365 dispatches, five frames and 359 catch-up dispatches. CI includes these observations in the run summary when selected.
+
+For the prediction window and confirmed result run `cargo test --locked -p ax-core --lib game::draw_tests::correction -- --nocapture`. Delays of 6, 9, 12 and 18 ticks repeat 6, 9, 12 and 17 updates. The last stalls once. Compare live publication and offline replay separately. For independent processes see [direct peers](peer-input.md).
 
 ## Restore a live Luau tick boundary
 
