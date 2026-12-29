@@ -35,8 +35,8 @@ const USAGE: launch::Usage = launch::Usage {
     commands: &[
         (
             "builds",
-            &[" check [--exact DEV_TAG] [--json]"],
-            "Check signed Dev metadata from official AX Releases for this host. No install or app download.",
+            &[" check [--exact DEV_TAG] [--json]", " install [--exact DEV_TAG] [--json]", " list [--json]"],
+            "Check signed Dev metadata, stage a complete kit without activation, or list staged kits offline.\nUse --exact with a full Dev tag. An installed copy is rechecked before reuse.",
         ),
         ("examples", &[""], "List built-in projects and controls."),
         (
@@ -235,11 +235,19 @@ impl fmt::Display for Error {
     }
 }
 
-fn build_request(args: &[std::ffi::OsString]) -> Result<Option<&str>, builds::Error> {
+#[derive(Debug, PartialEq, Eq)]
+enum BuildRequest<'a> {
+    Check(Option<&'a str>),
+    Install(Option<&'a str>),
+    List,
+}
+
+fn build_request(args: &[std::ffi::OsString]) -> Result<BuildRequest<'_>, builds::Error> {
     let mut args = args.iter();
-    if args.next().is_none_or(|cmd| cmd != "check") {
-        return Err(builds::Error::Usage);
-    }
+    let action = args
+        .next()
+        .and_then(|s| s.to_str())
+        .ok_or(builds::Error::Usage)?;
     let mut exact = None;
     let mut json = false;
     while let Some(arg) = args.next() {
@@ -255,51 +263,117 @@ fn build_request(args: &[std::ffi::OsString]) -> Result<Option<&str>, builds::Er
             _ => return Err(builds::Error::Usage),
         }
     }
-    Ok(exact)
+    match action {
+        "check" => Ok(BuildRequest::Check(exact)),
+        "install" => Ok(BuildRequest::Install(exact)),
+        "list" if exact.is_none() => Ok(BuildRequest::List),
+        _ => Err(builds::Error::Usage),
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum BuildReport {
+    MetadataVerified(builds::Checked),
+    Staged {
+        #[serde(flatten)]
+        kit: builds::Installed,
+        reused: bool,
+    },
+    Listed(builds::Listing),
+    Error {
+        reason: builds::Error,
+        message: String,
+    },
+}
+
+impl BuildRequest<'_> {
+    fn run(self) -> Result<BuildReport, builds::Error> {
+        Ok(match self {
+            Self::Check(exact) => BuildReport::MetadataVerified(builds::check(exact)?),
+            Self::Install(exact) => {
+                let (kit, reused) = builds::install(exact)?;
+                BuildReport::Staged { kit, reused }
+            }
+            Self::List => BuildReport::Listed(builds::list()?),
+        })
+    }
 }
 
 fn report_builds(
-    result: Result<builds::Checked, builds::Error>,
+    result: Result<BuildReport, builds::Error>,
     json: bool,
     out: &mut impl Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use BuildReport::*;
+    let report = result.unwrap_or_else(|reason| Error {
+        reason,
+        message: reason.to_string(),
+    });
     if json {
-        #[derive(serde::Serialize)]
-        #[serde(tag = "status", rename_all = "snake_case")]
-        enum Report<'a> {
-            MetadataVerified(&'a builds::Checked),
-            Error {
-                reason: builds::Error,
-                message: String,
-            },
-        }
-        let report = match &result {
-            Ok(build) => Report::MetadataVerified(build),
-            Err(error) => Report::Error {
-                reason: *error,
-                message: error.to_string(),
-            },
-        };
         serde_json::to_writer(&mut *out, &report)?;
         writeln!(out)?;
-        result?;
     } else {
-        let build = result?;
-        writeln!(
-            out,
-            "Verified Dev metadata for {} ({})",
-            build.build, build.target
-        )?;
-        writeln!(out, "Release {}  {}", build.release.id, build.release.url)?;
-        writeln!(
-            out,
-            "Kit {} bytes  SHA-256 {}\n{}",
-            build.kit.size, build.kit.sha256, build.kit.url
-        )?;
-        for (name, app) in build.applications {
-            writeln!(out, "{name}  SHA-256 {}", app.sha256)?;
+        match &report {
+            MetadataVerified(build) => {
+                writeln!(
+                    out,
+                    "Verified Dev metadata for {} ({})",
+                    build.build, build.target
+                )?;
+                writeln!(out, "Release {}  {}", build.release.id, build.release.url)?;
+                writeln!(
+                    out,
+                    "Kit {} bytes  SHA-256 {}\n{}",
+                    build.kit.size, build.kit.sha256, build.kit.url
+                )?;
+                for (name, app) in &build.applications {
+                    writeln!(out, "{name}  SHA-256 {}", app.sha256)?;
+                }
+                writeln!(out, "No programs downloaded or installed.")?;
+            }
+            Staged { kit, reused } => {
+                let action = if *reused { "Already staged" } else { "Staged" };
+                writeln!(
+                    out,
+                    "{action} {} ({}) in {}",
+                    kit.build,
+                    kit.target,
+                    kit.path.display()
+                )?;
+                writeln!(
+                    out,
+                    "No change to the current installation. No programs launched."
+                )?;
+            }
+            Listed(list) => {
+                writeln!(out, "AX Dev kits in {}", list.store.display())?;
+                if list.builds.is_empty() {
+                    writeln!(out, "No staged builds.")?;
+                }
+                for entry in &list.builds {
+                    match entry {
+                        builds::Entry::Staged(kit) => writeln!(
+                            out,
+                            "Staged {} ({})  {}",
+                            kit.build,
+                            kit.target,
+                            kit.path.display()
+                        )?,
+                        builds::Entry::Invalid {
+                            build,
+                            path,
+                            message,
+                            ..
+                        } => writeln!(out, "Invalid {build}  {}  {message}", path.display())?,
+                    }
+                }
+            }
+            Error { .. } => {}
         }
-        writeln!(out, "No programs downloaded or installed.")?;
+    }
+    if let Error { reason, .. } = report {
+        return Err(reason.into());
     }
     Ok(())
 }
@@ -322,7 +396,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let [cmd, action, flag] = args.as_slice()
         && cmd == "builds"
-        && action == "check"
+        && matches!(action.to_str(), Some("check" | "install" | "list"))
         && (flag == "-h" || flag == "--help")
     {
         args.remove(1);
@@ -336,7 +410,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let job = match args.as_slice() {
         [] => return workshop::run(),
         [cmd, options @ ..] if cmd == "builds" => {
-            let result = build_request(options).and_then(builds::check);
+            let result = build_request(options).and_then(BuildRequest::run);
             return report_builds(result, options.iter().any(|v| v == "--json"), &mut out);
         }
         [cmd, project] if cmd == "qualify" => {

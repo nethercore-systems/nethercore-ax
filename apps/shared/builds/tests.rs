@@ -89,7 +89,7 @@ fn latest_requires_every_page_and_a_unique_publication_time() {
     ));
 }
 
-fn sample() -> Value {
+pub(super) fn sample() -> Value {
     let run = |name: &str, id: u64| {
         json!({"workflow": format!("{REPO}/.github/workflows/{name}.yml"),
         "run":id,"attempt":1,"url":format!("{WEB}/actions/runs/{id}/attempts/1")})
@@ -109,7 +109,7 @@ fn sample() -> Value {
 }
 
 // Model the public tag endpoint separately from the signed bytes.
-fn directory(m: &Value, data: &[u8], bundle: &[u8]) -> Value {
+pub(super) fn directory(m: &Value, data: &[u8], bundle: &[u8]) -> Value {
     let mut assets = Vec::new();
     let build = m["build"].as_str().unwrap();
     let mut add = |name: &str, id: u64, size: u64, digest: &str| {
@@ -192,7 +192,12 @@ fn signed_fields_bind_both_kits_and_the_separate_player() {
     assert!(error.get("kit").is_none());
     for (host, kit) in [(WINDOWS, WIN_KIT), (LINUX, LINUX_KIT)] {
         out.clear();
-        crate::report_builds(bind(m.clone(), host), true, &mut out).unwrap();
+        crate::report_builds(
+            bind(m.clone(), host).map(crate::BuildReport::MetadataVerified),
+            true,
+            &mut out,
+        )
+        .unwrap();
         let success: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(success["status"], "metadata_verified");
         assert_eq!(success["kit"], m["hosts"][host]["archives"][kit]);
@@ -221,6 +226,7 @@ fn exact(release: &Value, data: &[u8], bundle: &[u8], redirect: &str) -> Result<
         };
         Ok(Response::new(Body::builder().data(body)))
     })
+    .map(|release| release.checked)
 }
 
 const CDN_FILE: &str = "https://release-assets.githubusercontent.com/github-production-release-asset/1481374669/example";

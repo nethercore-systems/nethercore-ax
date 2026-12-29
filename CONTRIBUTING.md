@@ -45,6 +45,10 @@ If interrupted, check whether that exact publication already completed. Leave pa
 
 The [DevKit metadata check](docs/console.md#check-an-official-dev-build) uses pinned `ureq` with rustls for bounded anonymous HTTPS and `sigstore-verify` for offline bundle verification. Both use the existing AWS-LC provider. The verifier supplies the embedded production trust root. Update it through a reviewed dependency change with the lockfile and notices. Check the publisher identity against `dev.yml` and rerun the signed control before shipping a change. Put the example tag's original `dev.json` and `dev.jsonl` in a directory named by `AX_PUBLIC_CONTROL` and run `cargo test --locked --offline -p ax-core --bin ax-devkit builds:: -- --include-ignored`. The control uses simulated GitHub responses and reads only those two files.
 
+For [staging](docs/console.md#stage-a-creator-kit-and-list-local-builds), `zip` reads Windows ZIP files and `tar` reads Linux tar streams. Both use `flate2` with its Rust backend. `tempfile` creates a fresh sibling directory for publication under a local install lock. Keep the reader aligned with `tools/kit_support.py` and each archive's own `SHA256SUMS`, including older kits with different notices. Reject files outside the producer's layout, links, duplicate names and mismatched execution modes.
+
+The reader allows 30 seconds for metadata, up to 50 pages of 100 releases, 8 MiB per directory response and 256 KiB each for the manifest and bundle. It allows five minutes for one signed kit download, up to 256 MiB compressed, 512 MiB unpacked and 1,024 files. Check these safeguards against both actual host archives when the distribution grows. They do not change cartridge limits.
+
 ### Headless Linux
 
 Use a fresh checkout on an Ubuntu 24.04 x86-64 VM with the build prerequisites above and standard CPython 3.14. Use a host without a display session or access to a physical GPU, audio device or controller. Leave the Vulkan loader variables unset. Run the release distribution once, as in the [Linux job](.github/workflows/check.yml). CPU traces and the Pulse and Cue offline mixes run before graphics setup.

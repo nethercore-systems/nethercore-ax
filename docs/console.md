@@ -29,6 +29,21 @@ This explicit command reads public GitHub release metadata without credentials. 
 
 Failure returns a nonzero exit code and, with `--json`, a single object on stdout with `status` set to `error`, a `reason` code and a `message`. An incomplete list or a tie for newest cannot select a build. Retry later or use `--exact` to check just the requested tag. A missing or unverified build never selects another release. Ordinary play and project checks stay offline.
 
+### Stage a creator kit and list local builds
+
+Use `ax-devkit builds install` to download and stage the newest verified kit for this host. Pass the same full tag to request an exact release. **Installation only stages files.** It never opens a program, changes the default, modifies a project or replaces your running copy.
+
+```text
+ax-devkit builds install --exact dev-737037064609a1f19b0227920b5237d1f3d12b84-52454817114-1 --json
+ax-devkit builds list --json
+```
+
+Each full tag has a separate folder under `%LOCALAPPDATA%\Nethercore\AX\Builds` on Windows or `$XDG_DATA_HOME/Nethercore/AX/Builds` on Linux. Linux uses `$HOME/.local/share` when the data home is unset or relative. The `kit` folder contains `START.md`, the tools in `apps`, and the matching guides, examples and notices. Keep the original archive and release records beside `kit` for offline checks. Work on copies of examples outside this folder.
+
+An install result with `status` set to `staged` includes `build`, `target`, the kit `path`, both application paths (`console` and `devkit`) and `reused`. With `--exact`, a healthy copy is verified and reused offline. Without it, DevKit must first confirm the newest release online. It checks the archive length and SHA-256 before decoding, then checks the application pair and the full file list against that release. Allow space for the download and unpacked files. Only a complete kit becomes visible. Retry an interrupted download or a busy install after the other operation ends.
+
+`builds list` always runs offline. It rechecks the stored attestation, archive and unpacked kit for each tag. The JSON result has `status` set to `listed`, the `store` path and a `builds` array. Each entry has `state` set to `staged` or `invalid`. Invalid entries include a path and reason. DevKit leaves changed or occupied folders alone. Preserve any work there before moving the affected tag folder out of the store and retrying that exact tag.
+
 ## Play and copy staged examples
 
 For a Dev kit, start with [START.md](../START.md) in the extracted folder. Keep both programs in `apps`. The examples listed by DevKit are embedded. Follow the commands in your writable copy if a source link in this guide points into the repository. The kit also includes [Frames](../examples/frames) and the [texture helpers](../authoring/textures).
