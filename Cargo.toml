@@ -58,6 +58,10 @@ hmac = "0.12"
 aws-lc-rs = { version = "=1.19.0", default-features = false, features = ["aws-lc-sys"] }
 # Private invitations and cartridge delivery. Keep default traffic local and offline.
 rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
+# Explicit Dev metadata checks only. Verify the publisher's offline bundle
+# and use public HTTPS with the same AWS-LC provider as the native apps.
+sigstore-verify = { version = "=0.18.0", default-features = false, features = ["aws-lc-rs"] }
+ureq = { version = "=3.6.1", default-features = false, features = ["rustls"] }
 rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs"] }
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
 subtle = "2.6"
