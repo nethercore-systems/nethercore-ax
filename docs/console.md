@@ -149,7 +149,9 @@ Console remembers a local game when you leave or reset it after its first frame 
 
 **My games** shows remembered games immediately while Console checks their files in the background. Choose one at any time. Console validates the full cartridge when you open it and checks for a changed file before hosting. Choose **Fix or remove** to review missing, unreadable, unsupported, invalid or changed files. For an unreadable game, check file access or free memory and choose **Retry**. A legacy cartridge without a control layout needs a new export. Use **Open cartridge** and play a matching copy to repair a missing entry. If you replaced a local file with a newer export, choose **Retry** and play it to remember the new build.
 
-Choose **Remove games** (or **Fix or remove**) and select a build. **Forget game** keeps the original file. **Delete game** removes only a Console-managed download after confirmation. Neither action deletes your saves.
+Choose **Remove games** or **Fix or remove**. When the background check finishes, **Clean up all stale shortcuts** shows how many entries across all pages point to missing games or to changed or invalid local files. Choose **Forget shortcuts** to confirm. Console rechecks each candidate and keeps repaired games. It leaves game files, downloads and saves alone. If a shortcut could not be removed, check file access and try again. Reopen Console to refresh changes from another window.
+
+To manage one build, select its row. **Forget game** keeps the original file. **Delete game** removes only that Console-managed download after confirmation. Neither action deletes your saves. You stay in the list to manage the next game. Choose **Done** or press **Esc** to return to **My games**.
 
 An invited player can choose **Play once** or **Save to library and play**. To repair a download, play another exact copy or rejoin the host and save it again. If a locked download prevents repair, the good copy still plays. Console warns you and keeps the original entry.
 
