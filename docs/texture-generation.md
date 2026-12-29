@@ -187,7 +187,7 @@ Expect two jobs in `material_block.generation`. Three octaves of grain vary the 
 
 The generator reuses interpolated rows of grain and pores, reads adjacent heights directly for the normals and packs the dry surface once. On Windows x64 with the `a42ae3dd` tools, one shared finish went from 24,803,374 to 11,632,195 work units. The two seeds previously exceeded the [shared limit](machine.md#asset-generator-budget). Together they now use 23,037,792 units, leaving 1,962,208.
 
-The 19,066-byte ROM produced the same six maps as the original seeds run separately, totaling 1,572,864 bytes in memory. Peak temporary reservation was 16,794,768 bytes. The slower of two qualification passes took 707 ms for generation alone, so DevKit warned about startup time.
+The 19,066-byte ROM produced the same six maps as the original seeds run separately, totaling 1,572,864 bytes in memory. Peak temporary reservation was 16,794,768 bytes. The slower of two qualification passes took 751 ms for generation alone, so DevKit warned about startup time.
 
 - Set `seed` to a whole number from 0 through 4,294,967,295. A different seed moves the pits.
 - `scale` sets the number of broad cells per edge, from 1 to 32. Use square tiles. Allow at least 8 texels per broad cell for the grain and 16 when pits are enabled. For example, scale 4 with pits needs at least 64×64.

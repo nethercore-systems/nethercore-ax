@@ -30,7 +30,7 @@ local function step(edge, x)
     return if finite(x) >= finite(edge) then 1 else 0
 end
 
-local function checkedSpan(lo, hi)
+local function checkedSpan(lo: number, hi: number)
     assert(type(lo) == "number" and type(hi) == "number" and math.isfinite(lo) and math.isfinite(hi),
         "non-finite ramp input")
     assert(lo < hi, "expected increasing edges")
