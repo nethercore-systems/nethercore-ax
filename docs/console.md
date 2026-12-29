@@ -16,6 +16,19 @@ ADR 0028 permits same-executable reproduction only. Keep the source ROM and orde
 | Numeric, RNG, iteration, fault, work, source or API semantics may differ | Reject mixing unless the owner approves a new simulation/replay identity. Additive APIs need a minimum supporting revision; incompatible semantics need a new contract or refusal. |
 | Envelope, recording, sample or wire interpretation changes | Version only the affected format; reject unsupported versions. Compiled module policy remains with #217. Never transfer snapshots between instances. |
 
+## Check an official Dev build
+
+From a trusted DevKit on x86-64 Windows or Linux, run `ax-devkit builds check` to find the most recently published Dev prerelease. To request a retained build, copy its full tag from [AX Releases](https://github.com/nethercore-systems/nethercore-ax/releases).
+
+```text
+ax-devkit builds check --json
+ax-devkit builds check --exact dev-737037064609a1f19b0227920b5237d1f3d12b84-52454817114-1 --json
+```
+
+This explicit command reads public GitHub release metadata without credentials. It verifies the signed `dev.json` against the AX publisher on `main` and checks the three published archive records. A successful JSON result has `status` set to `metadata_verified` and identifies the build, revision, release, target, kit size, SHA-256 and URL, and both application digests. It downloads no programs, checks no local files and changes no installation. Verify the [actual download](https://github.com/nethercore-systems/nethercore-ax#dev-downloads) separately. Keep your current kit for existing projects and replays.
+
+Failure returns a nonzero exit code and, with `--json`, a single object on stdout with `status` set to `error`, a `reason` code and a `message`. An incomplete list or a tie for newest cannot select a build. Retry later or use `--exact` to check just the requested tag. A missing or unverified build never selects another release. Ordinary play and project checks stay offline.
+
 ## Play and copy staged examples
 
 For a Dev kit, start with [START.md](../START.md) in the extracted folder. Keep both programs in `apps`. The examples listed by DevKit are embedded. Follow the commands in your writable copy if a source link in this guide points into the repository. The kit also includes [Frames](../examples/frames) and the [texture helpers](../authoring/textures).

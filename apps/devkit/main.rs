@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+#[path = "../shared/builds/mod.rs"]
+mod builds;
 mod devkit;
 mod examples;
 #[path = "../shared/launch.rs"]
@@ -31,6 +33,11 @@ const USAGE: launch::Usage = launch::Usage {
   -h, --help                    Show this help or use COMMAND --help
   --version                     Show runtime and executable SHA-256",
     commands: &[
+        (
+            "builds",
+            &[" check [--exact DEV_TAG] [--json]"],
+            "Check signed Dev metadata from official AX Releases for this host. No install or app download.",
+        ),
         ("examples", &[""], "List built-in projects and controls."),
         (
             "types",
@@ -228,8 +235,77 @@ impl fmt::Display for Error {
     }
 }
 
+fn build_request(args: &[std::ffi::OsString]) -> Result<Option<&str>, builds::Error> {
+    let mut args = args.iter();
+    if args.next().is_none_or(|cmd| cmd != "check") {
+        return Err(builds::Error::Usage);
+    }
+    let mut exact = None;
+    let mut json = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--json") if !json => json = true,
+            Some("--exact") if exact.is_none() => {
+                exact = Some(
+                    args.next()
+                        .and_then(|v| v.to_str())
+                        .ok_or(builds::Error::Usage)?,
+                );
+            }
+            _ => return Err(builds::Error::Usage),
+        }
+    }
+    Ok(exact)
+}
+
+fn report_builds(
+    result: Result<builds::Checked, builds::Error>,
+    json: bool,
+    out: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if json {
+        #[derive(serde::Serialize)]
+        #[serde(tag = "status", rename_all = "snake_case")]
+        enum Report<'a> {
+            MetadataVerified(&'a builds::Checked),
+            Error {
+                reason: builds::Error,
+                message: String,
+            },
+        }
+        let report = match &result {
+            Ok(build) => Report::MetadataVerified(build),
+            Err(error) => Report::Error {
+                reason: *error,
+                message: error.to_string(),
+            },
+        };
+        serde_json::to_writer(&mut *out, &report)?;
+        writeln!(out)?;
+        result?;
+    } else {
+        let build = result?;
+        writeln!(
+            out,
+            "Verified Dev metadata for {} ({})",
+            build.build, build.target
+        )?;
+        writeln!(out, "Release {}  {}", build.release.id, build.release.url)?;
+        writeln!(
+            out,
+            "Kit {} bytes  SHA-256 {}\n{}",
+            build.kit.size, build.kit.sha256, build.kit.url
+        )?;
+        for (name, app) in build.applications {
+            writeln!(out, "{name}  SHA-256 {}", app.sha256)?;
+        }
+        writeln!(out, "No programs downloaded or installed.")?;
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = env::args_os().skip(1).collect();
+    let mut args: Vec<_> = env::args_os().skip(1).collect();
     // Workshop already runs imports in its own bounded disposable host.
     // Keep a single worker reservation and a single cancellation target.
     if let [cmd, project, output, flag] = args.as_slice()
@@ -244,6 +320,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             io::stdout().lock(),
         );
     }
+    if let [cmd, action, flag] = args.as_slice()
+        && cmd == "builds"
+        && action == "check"
+        && (flag == "-h" || flag == "--help")
+    {
+        args.remove(1);
+    }
     if let Some(info) = launch::cli_info(&args, USAGE) {
         return Ok(info?);
     }
@@ -252,6 +335,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = io::stdout().lock();
     let job = match args.as_slice() {
         [] => return workshop::run(),
+        [cmd, options @ ..] if cmd == "builds" => {
+            let result = build_request(options).and_then(builds::check);
+            return report_builds(result, options.iter().any(|v| v == "--json"), &mut out);
+        }
         [cmd, project] if cmd == "qualify" => {
             let report = devkit::authoring(|memory| {
                 ax_core::cartridge::export::qualify(Path::new(project), memory)
