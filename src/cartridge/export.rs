@@ -1096,6 +1096,11 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
         .map_err(|e| e.detail)?;
 
     let generated = materials.verified(project, config, limits);
+    if let Err(reason) = &generated
+        && let Some(issue) = materials.load_issue(reason)
+    {
+        return Err(issue.detail);
+    }
     let baked = materials
         .baked(project, config, limits)
         .map_err(|e| e.detail)?;
@@ -1114,13 +1119,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
             && let Some(issue) = usage.unavailable.take()
         {
             return Err(input
-                .unavailable(
-                    project,
-                    artwork,
-                    &usage.slots,
-                    issue,
-                    generated.as_ref().err().map(String::as_str),
-                )
+                .unavailable(project, artwork, &usage.slots, issue)
                 .detail);
         }
         if usage.is_some() {
@@ -1430,12 +1429,7 @@ impl MeshInput {
         limit: usize,
         targets: &materials::Targets,
         mut issue: Diagnostic,
-        generation: Option<&str>,
     ) -> Diagnostic {
-        if let Some(why) = generation {
-            issue.detail.push(' ');
-            issue.detail.push_str(why);
-        }
         if let Err(cause) = self.prepare(root, limit, targets) {
             issue.detail.push_str(&format!(" {}", cause.detail));
         }

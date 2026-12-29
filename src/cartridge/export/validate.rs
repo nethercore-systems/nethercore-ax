@@ -53,7 +53,11 @@ fn declarations(
     let config = limited_input(root, "ax.toml", limits.input_bytes)?;
     let mut data = encode_manifest(&config)?;
     let mut issues = Vec::new();
-    let generation = data.materials.verified(root, &config, limits).err();
+    if let Err(reason) = data.materials.verified(root, &config, limits)
+        && let Some(issue) = data.materials.load_issue(&reason)
+    {
+        issues.push(issue);
+    }
     if let Err(issue) = data.materials.baked(root, &config, limits) {
         issues.push(issue);
     }
@@ -124,13 +128,7 @@ fn declarations(
     for mesh in data.mesh {
         let slots = if let Some(usage) = targets.remove(&mesh.id) {
             if let Some(issue) = usage.unavailable {
-                issues.push(mesh.unavailable(
-                    root,
-                    limit,
-                    &usage.slots,
-                    issue,
-                    generation.as_deref(),
-                ));
+                issues.push(mesh.unavailable(root, limit, &usage.slots, issue));
                 continue;
             }
             usage.slots
