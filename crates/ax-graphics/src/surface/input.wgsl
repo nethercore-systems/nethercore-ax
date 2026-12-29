@@ -7,3 +7,11 @@ struct Surface {
     emission: vec3<f32>, metallic: f32,
     specular: f32, occlusion: f32,
 }
+
+// All directions point away from the surface, in world space. The standard
+// response includes the cosine but no light color, attenuation or visibility.
+struct Light {
+    direction: vec3<f32>, view: vec3<f32>, normal: vec3<f32>,
+    albedo: vec3<f32>, roughness: f32, metallic: f32, specular: f32,
+    standard: vec3<f32>,
+}

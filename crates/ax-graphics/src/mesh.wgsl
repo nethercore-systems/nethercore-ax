@@ -395,11 +395,15 @@ fn visibility(position: vec3<f32>, key: u32) -> f32 {
 const min_a2 = 0.08 * 0.08 * 0.08 * 0.08;
 struct Brdf {
     n: vec3<f32>, v: vec3<f32>, nv: f32, base: vec3<f32>, m: f32, a2: f32, reflection: Fresnel,
+    albedo: vec3<f32>, roughness: f32, specular: f32,
 }
 fn direct_light(b: Brdf, l: vec3<f32>, radiance: vec3<f32>) -> vec3<f32> {
+    let nl = clamp(dot(b.n,l), 0, 1);
+    return ax_direct(b, l, radiance, nl, ggx(b,l,nl));
+}
+fn ggx(b: Brdf, l: vec3<f32>, nl: f32) -> vec3<f32> {
     let n = b.n; let v = b.v; let nv = b.nv;
     let base = b.base; let m = b.m; let a2 = b.a2; let f = b.reflection;
-    let nl = clamp(dot(n,l), 0, 1);
     if nl == 0 { return vec3<f32>(0); }
     let h = (l + v) * inverseSqrt(max(dot(l+v, l+v), 1e-10));
     let nh = clamp(dot(n,h), 0, 1);
@@ -414,7 +418,7 @@ fn direct_light(b: Brdf, l: vec3<f32>, radiance: vec3<f32>) -> vec3<f32> {
     let fresnel = f.f0 + (f.f90-f.f0)*edge;
     let reflected = f.attenuation + (f.f90-f.attenuation)*edge;
     let diffuse = (1-reflected)*(1-m)*base/3.14159265;
-    return radiance*nl*(diffuse + distribution*visibility*fresnel);
+    return diffuse + distribution*visibility*fresnel;
 }
 fn local_light(b: Brdf, s: MeshVertex, index: u32) -> vec3<f32> {
     let offset = 50u + 3u * index;
@@ -548,7 +552,7 @@ fn shade(s: MeshVertex, p: Paint, front: bool) -> vec4<f32> {
     let fresnel = Fresnel(f0, mix(vec3<f32>(maximum), base, m), mix(strength, 1.0, m));
     // Transmission replaces diffuse light, leaving the GGX reflection intact.
     let diffuse = base * (1-weight);
-    let brdf = Brdf(n, v, nv, diffuse, m, a2, fresnel);
+    let brdf = Brdf(n, v, nv, diffuse, m, a2, fresnel, base, roughness, p.specular);
     var direct = vec3<f32>(0);
     for (var i = 0u; i < min(frame.count, 4u); i++) {
         let sun = frame.suns[i];

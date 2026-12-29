@@ -159,7 +159,7 @@ Round projected positions after converting to canvas coordinates. Sprite and tex
 
 ### Inspect shader parameters in draw
 
-[Change a sprite and text palette](canvas-shaders.md) with a Canvas material. For a [Screen effect](screen-shaders.md), call `m.screen("hdr")` or `m.screen("display")` on the material or instance during draw, at most once per stage in each view. You can also inspect and change typed parameters without attaching an effect. The following example uses those values in ordinary draw calls.
+[Change a sprite and text palette](canvas-shaders.md) with a Canvas material. For a [Screen effect](screen-shaders.md), call `m.screen("hdr")` or `m.screen("display")` on the material or instance during draw, at most once per stage in each view. For [Surface and direct-light hooks](surface-shaders.md), pass a material or instance as the `shader` of an imported finish in `ax.model` or `ax.mesh`. You can also inspect and change typed parameters without attaching an effect. The following example uses those values in ordinary draw calls.
 
 Add a project-relative file to `ax.toml`.
 
@@ -557,7 +557,7 @@ if r and r.mesh then
 end
 ```
 
-Omitting the argument keeps the imported finish. You can pass another record's table for the same mesh. With `ax.model`, use `material` for the saved selection and `materials` for per-slot tint and emission controls. Both work with independent poses and clips.
+Omitting the argument keeps the imported finish. You can pass another record's table for the same mesh. With `ax.model`, use `material` for the saved selection and `materials` for per-slot tint, emission and [Surface shaders](surface-shaders.md). Both work with independent poses and clips.
 
 Each selected slot replaces its whole set of maps. Missing maps use glTF defaults. Numeric factors, UV transforms, sampling and alpha settings still come from that slot. A zero emissive factor stays dark even with an emissive image. In `ax-devkit inspect rom`, follow `scene.records` to `material_block.outputs` for image layers and `material_block.views` for the resolved primitive and factors.
 

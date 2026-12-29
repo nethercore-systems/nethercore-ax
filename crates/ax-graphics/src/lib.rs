@@ -574,6 +574,10 @@ impl Lights {
         self.ambient = (Vec3::from(self.ambient) + color).to_array();
     }
 
+    pub fn directional_count(&self) -> usize {
+        self.count as usize
+    }
+
     pub fn add_directional(&mut self, toward: Vec3, radiance: Vec3) -> Option<usize> {
         let index = self.count as usize;
         let sun = self.suns.get_mut(index)?;
@@ -674,7 +678,7 @@ struct ForwardBindings {
 fn program(device: &w::Device) -> (w::ShaderModule, ForwardBindings) {
     let shader = device.create_shader_module(w::ShaderModuleDescriptor {
         label: Some("mesh.wgsl"),
-        source: w::ShaderSource::Wgsl(concat!(include_str!("mesh.wgsl"),
+        source: w::ShaderSource::Wgsl(concat!(include_str!("mesh.wgsl"), include_str!("surface/standard.wgsl"),
             "\nconst ax_painted = false;\nfn ax_paint(s: MeshVertex, p: Paint) -> Paint { return p; }\n"
         ).into()),
     });

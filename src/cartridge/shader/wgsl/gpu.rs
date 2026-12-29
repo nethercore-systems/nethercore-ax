@@ -65,7 +65,10 @@ enum Prepared {
         display: w::RenderPipeline,
         hdr: Option<w::RenderPipeline>,
     },
-    Surface(w::ShaderModule),
+    Surface {
+        module: w::ShaderModule,
+        depth_textures: usize,
+    },
 }
 
 pub struct ShaderMaterial {
@@ -473,7 +476,10 @@ impl Source<'_> {
             return Err(fail("module", error, at, format));
         }
         if self.shader.domain == Domain::Surface {
-            return Ok(Prepared::Surface(module));
+            return Ok(Prepared::Surface {
+                module,
+                depth_textures: self.depth_textures,
+            });
         }
         let build = |target| {
             let (pipeline, error) = scoped(device, || {

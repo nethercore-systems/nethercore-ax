@@ -9,7 +9,9 @@ fn ax_paint(s: MeshVertex, p: Paint) -> Paint {
     let screen = clip.xy * vec2<f32>(0.5, -0.5) / max(clip.w, 1e-8) + 0.5;
     let parallel = all(transpose(ax_data.clip)[3].xyz == vec3<f32>(0));
     let ray = select((ax_data.eye - s.offset_sign.xyz) - s.point, -transpose(ax_data.clip)[2].xyz, parallel);
-    let view = normalize(ray);
+    // Orthographic far planes can make the unscaled squared length underflow.
+    let scale = max(max(abs(ray.x), abs(ray.y)), abs(ray.z));
+    let view = normalize(ray / max(scale, 1e-30));
     let face = cross(dpdy(s.point), dpdx(s.point));
     let n = select(p.normal, geometric_normal(face), dot(s.normal,s.normal) < 1e-12);
     let t = geometric_normal(s.tangent.xyz - n * dot(s.tangent.xyz, n));

@@ -20,6 +20,7 @@ pub(super) struct Frame<'a> {
     _directory: Option<Reservation<'a>>,
     ledger: ShaderFrame,
     per_view: u64,
+    light_pixels: u64,
     attempted: usize,
     pub bind_groups: usize,
     pub uploaded: usize,
@@ -49,6 +50,7 @@ impl<'a> Frame<'a> {
             _directory: directory,
             ledger: ShaderFrame::new(size, tick),
             per_view: (1280u64 * 720).div_ceil(views.len() as u64),
+            light_pixels: 0,
             attempted: 0,
             bind_groups: 0,
             uploaded: 0,
@@ -73,17 +75,18 @@ impl<'a> Frame<'a> {
         groups: impl Iterator<Item = &'b [Command<'b>]>,
         view: &View,
     ) {
+        let lights = (camera.lights.directional_count() + view.local_lights.len()) as u64;
         for (index, batch) in groups.enumerate() {
             let first = &batch[0];
             let Some(slot) = first.draw.shader() else {
                 continue;
             };
             let source = &view.effects.surfaces[slot];
-            self.attempted += 1;
             let Some(Some(material)) = scene.effects.materials.get(source.shader) else {
+                self.attempted += 1;
                 self.first_refusal.get_or_insert_with(|| {
                     json!({"view":i,"slot":source.shader,
-                    "reason":"no prepared hook; check surface_shaders and the surface function"})
+                    "reason":"no prepared hook; check surface_shaders and the surface or light function"})
                 });
                 continue;
             };
@@ -91,23 +94,34 @@ impl<'a> Frame<'a> {
             let mut color = 0;
             let mut depth = 0;
             let mut draws = 0;
+            let mut light_pixels = 0;
+            let flags =
+                |cmd: &Command<'_>| scene.assets[cmd.draw.asset].part.mesh.material().1.flags;
             for cmd in batch {
                 if cmd.camera {
-                    color += (u64::from(fraction(cmd.coverage)) * self.per_view).div_ceil(1024);
+                    let area = (u64::from(fraction(cmd.coverage)) * self.per_view).div_ceil(1024);
+                    color += area;
+                    if material.has_light() && flags(cmd) & Surface::UNLIT == 0 {
+                        light_pixels += area * lights;
+                    }
                     draws += 1;
                 }
-                if casting && cmd.casters != 0 {
+                if casting && cmd.caster_area != 0 && cmd.casters != 0 {
                     depth += u64::from(cmd.caster_area) * 1024;
                     draws += u64::from(cmd.casters.count_ones());
                 }
             }
+            if draws == 0 || (!material.has_surface() && light_pixels == 0) {
+                continue;
+            }
+            self.attempted += 1;
             let edits = &view.effects.edits[source.edits.clone()];
-            let run = match next.admit_surface(material, edits, draws, color, depth) {
+            let run = match next.admit_surface(material, edits, draws, color, depth, light_pixels) {
                 Ok(r) => r,
                 Err(reason) => {
                     self.first_refusal.get_or_insert_with(|| {
                         json!({"view":i,"shader":material.id,
-                        "limit":reason,"reason":reason.to_string()})
+                        "limit":reason,"lights":lights,"light_pixels":light_pixels,"reason":reason.to_string()})
                     });
                     continue;
                 }
@@ -128,6 +142,7 @@ impl<'a> Frame<'a> {
                 continue;
             }
             self.ledger = next;
+            self.light_pixels += light_pixels;
         }
     }
 
@@ -188,7 +203,8 @@ impl<'a> Frame<'a> {
         metrics["surface"] = json!({
             "batches":self.draws.len(),"fallbacks":self.attempted-self.draws.len(),
             "variants":variants,"attempts":attempts,"upload_bytes":self.uploaded,
-            "draws":draws,"coverage":coverage,"operations":operations,"samples":samples,
+            "draws":draws,"coverage":coverage,"light_pixels":self.light_pixels,
+            "operations":operations,"samples":samples,
             "first_refusal":self.first_refusal
         });
     }

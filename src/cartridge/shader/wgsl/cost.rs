@@ -76,6 +76,7 @@ impl Work {
 pub(super) struct Stages {
     pub vertex: Work,
     pub fragment: Work,
+    pub light: Work,
 }
 
 impl Stages {
@@ -89,6 +90,7 @@ impl Stages {
         let stage = match name {
             "canvas_vertex" => &mut self.vertex,
             "canvas_fragment" | "screen" | "surface" => &mut self.fragment,
+            "light" if source.shader.domain == super::Domain::Surface => &mut self.light,
             _ => return Ok(()),
         };
         // Include unused declarations and repeated atlas references. Time
@@ -191,12 +193,14 @@ impl FrameCost {
         draws: u64,
         camera: u64,
         casters: u64,
+        light_pixels: u64,
     ) -> std::result::Result<(), ShaderLimit> {
         let area = camera.saturating_add(casters);
         let mut next = *self;
         next.draws = next.draws.saturating_add(draws);
         next.coverage = next.coverage.saturating_add(area);
         next.work.add(stages.fragment.times(area));
+        next.work.add(stages.light.times(light_pixels));
         limit("Surface draws", next.draws, DRAWS)?;
         limit("Surface coverage", next.coverage, 16 * CANVAS)?;
         limit("Surface operations", next.work.ops, 2048 * CANVAS)?;
@@ -295,9 +299,45 @@ mod tests {
     }
 
     #[test]
+    fn surface_and_light_budgets_are_atomic() {
+        let mut f = FrameCost::default();
+        let stages = Stages {
+            fragment: Work {
+                ops: 64,
+                samples: 2,
+            },
+            light: Work {
+                ops: 240,
+                samples: 2,
+            },
+            ..Default::default()
+        };
+        // One view, one shadow. Eight direct lights run on color only.
+        f.surface(stages, 2, CANVAS, CANVAS, 8 * CANVAS).unwrap();
+        assert_eq!(f.work.ops, 2048 * CANVAS);
+        assert_eq!(f.work.samples, 20 * CANVAS);
+        let saved = f;
+        let over = f.surface(stages, 1, 1, 0, 1).unwrap_err();
+        assert_eq!(over.quantity, "Surface operations");
+        assert_eq!(over.requested, over.allowed + 304);
+        assert_eq!(f, saved);
+        let ramp = Stages {
+            light: Work {
+                ops: 32,
+                samples: 1,
+            },
+            ..Default::default()
+        };
+        let mut f = FrameCost::default();
+        f.surface(ramp, 1, CANVAS, 0, 24 * CANVAS).unwrap();
+        let over = f.surface(ramp, 1, 1, 0, 1).unwrap_err();
+        assert_eq!(over.quantity, "Surface samples");
+        assert_eq!(over.requested, over.allowed + 1);
+        f.surface(ramp, 1, CANVAS, 0, 0).unwrap();
+    }
+
+    #[test]
     fn multiply_the_work_without_wraparound() {
-        // Canvas has no per-light hook. The same multiplication must cover
-        // the entire local-light set if a later domain evaluates per light.
         let light = Work { ops: 4, samples: 1 };
         let worst = light.times(ax_graphics::LOCAL_LIGHT_LIMIT as u64);
         assert_eq!(

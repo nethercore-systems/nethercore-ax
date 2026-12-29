@@ -45,7 +45,7 @@ pub(super) fn check_linkage(source: &Source<'_>, m: &n::Module) -> Result<()> {
                 && let Some(name) = m.functions[callee].name.as_deref()
                 && !matches!(
                     name,
-                    "canvas_vertex" | "canvas_fragment" | "screen" | "surface"
+                    "canvas_vertex" | "canvas_fragment" | "screen" | "surface" | "light"
                 )
             {
                 return Err(source.shadow(name, m.functions.get_span(callee)));
@@ -150,18 +150,23 @@ pub(super) fn check(
                 "pass plain values to helpers and keep WGSL diagnostics enabled",
             ));
         }
-        if matches!(
-            name,
-            "canvas_vertex" | "canvas_fragment" | "surface" | "screen"
-        ) {
+        // In Canvas and Screen a pre-existing helper named light stays a helper.
+        let light = source.shader.domain == Domain::Surface && name == "light";
+        if light
+            || matches!(
+                name,
+                "canvas_vertex" | "canvas_fragment" | "surface" | "screen"
+            )
+        {
             let input = match (source.shader.domain, name) {
                 (Domain::Canvas, "canvas_vertex" | "canvas_fragment") => "Canvas",
                 (Domain::Screen, "screen") => "Screen",
                 (Domain::Surface, "surface") => "Surface",
+                (Domain::Surface, "light") => "Light",
                 _ => {
                     return Err(reject(
                         span,
-                        "use canvas_vertex or canvas_fragment in domain canvas, screen in domain screen, or surface in domain surface",
+                        "use canvas_vertex or canvas_fragment in domain canvas, screen in domain screen, or surface and light in domain surface",
                     ));
                 }
             };
@@ -174,7 +179,11 @@ pub(super) fn check(
                     } else {
                         m.types[ret.ty].inner
                             == (T::Vector {
-                                size: n::VectorSize::Quad,
+                                size: if light {
+                                    n::VectorSize::Tri
+                                } else {
+                                    n::VectorSize::Quad
+                                },
                                 scalar: n::Scalar::F32,
                             })
                     }
@@ -186,6 +195,8 @@ pub(super) fn check(
                         "use fn canvas_vertex(v: Canvas) -> Canvas"
                     } else if name == "surface" {
                         "use fn surface(v: Surface) -> Surface"
+                    } else if light {
+                        "use fn light(v: Light) -> vec3f"
                     } else if name == "screen" {
                         "use fn screen(v: Screen) -> vec4f"
                     } else {
@@ -202,6 +213,15 @@ pub(super) fn check(
                 return Err(reject(
                     span,
                     "this operation or helper is unavailable in this stage; use derivatives only in fragment hooks",
+                ));
+            }
+            // The per-light loop can diverge inside a quad. Of the admitted
+            // numeric expressions only derivatives require fragment execution.
+            // Naga propagates this restriction through helper calls.
+            if light && !info[h].available_stages.contains(ShaderStages::VERTEX) {
+                return Err(reject(
+                    span,
+                    "use derivatives in surface, outside the per-light loop",
                 ));
             }
         }

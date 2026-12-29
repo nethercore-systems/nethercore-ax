@@ -6,6 +6,8 @@ use wgpu as w;
 pub const INPUT: &str = include_str!("surface/input.wgsl");
 pub const MESH: &str = include_str!("mesh.wgsl");
 pub const STAGES: &str = include_str!("surface/stages.wgsl");
+pub const STANDARD: &str = include_str!("surface/standard.wgsl");
+pub const LIGHT: &str = include_str!("surface/light.wgsl");
 // A fully mapped glass material, shadow, sky and backdrop use eleven.
 pub const TEXTURES: usize = 16 - 11;
 
@@ -73,7 +75,7 @@ impl Draw {
         camera: Camera,
         pipelines: [Option<w::RenderPipeline>; 2],
         words: &[u32],
-        textures: &[(u32, u32)],
+        [color_maps, depth_maps]: [&[(u32, u32)]; 2],
     ) -> Option<Self> {
         {
             let mut data = buffer.get_mapped_range_mut(..).ok()?;
@@ -88,8 +90,8 @@ impl Draw {
         }
         buffer.unmap();
         let mut entries = Vec::new();
-        entries.try_reserve_exact(textures.len()).ok()?;
-        let mut make = |pipeline: Option<w::RenderPipeline>| {
+        entries.try_reserve_exact(color_maps.len()).ok()?;
+        let mut make = |pipeline: Option<w::RenderPipeline>, textures: &[(u32, u32)]| {
             let Some(pipeline) = pipeline else {
                 return Some(None);
             };
@@ -107,8 +109,8 @@ impl Draw {
         };
         let [color, depth] = pipelines;
         Some(Self {
-            color: make(color)?,
-            depth: make(depth)?,
+            color: make(color, color_maps)?,
+            depth: make(depth, depth_maps)?,
         })
     }
 

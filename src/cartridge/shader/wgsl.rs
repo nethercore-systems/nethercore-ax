@@ -172,6 +172,7 @@ struct Source<'a> {
     words: Vec<u32>,
     offsets: Vec<u32>,
     bindings: Vec<(u32, u32)>,
+    depth_textures: usize,
 }
 
 fn bounded(text: &str, limit: usize) -> String {
@@ -189,6 +190,7 @@ impl<'a> Source<'a> {
             words: vec![0],
             offsets: Vec::new(),
             bindings: Vec::new(),
+            depth_textures: 0,
             charge: budgets.hold_temporary(0).expect("empty reservation"),
         };
         // Use canonical types throughout the host code. WGSL shorthand
@@ -330,6 +332,7 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         let stage = match entry {
             "canvas_vertex" => "vertex",
             "canvas_fragment" | "screen" | "surface" => "fragment",
+            "light" if self.shader.domain == Domain::Surface => "fragment",
             _ => "module",
         };
         let mut issue = Box::new(ShaderIssue {
@@ -510,7 +513,8 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         let (module, info) = self.parse().map_err(|issue| self.explain(issue))?;
         let work = policy::check(&mut self, &module, &info)?;
         let (vertex, fragment) = (work.vertex.ops != 0, work.fragment.ops != 0);
-        if !vertex && !fragment {
+        let light = work.light.ops != 0;
+        if !vertex && !fragment && !light {
             return Ok(None);
         }
         policy::check_types(&mut self, &module)?;
@@ -518,9 +522,21 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         // scope until all guest expressions and calls have been checked.
         drop((module, info));
         if self.shader.domain == Domain::Surface {
+            use ax_graphics::surface;
             self.extend("\n", 0)?;
-            self.extend(ax_graphics::surface::MESH, self.bindings.len())?;
-            self.extend(ax_graphics::surface::STAGES, 0)?;
+            if !fragment {
+                self.extend("fn surface(v: Surface) -> Surface { return v; }\n", 0)?;
+            }
+            self.extend(surface::MESH, self.bindings.len())?;
+            self.extend(surface::STAGES, 0)?;
+            self.extend(
+                if light {
+                    surface::LIGHT
+                } else {
+                    surface::STANDARD
+                },
+                0,
+            )?;
         } else if self.shader.domain == Domain::Screen {
             self.extend(ax_graphics::screen::STAGES, self.bindings.len())?;
         } else {
@@ -533,16 +549,31 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         cost::varyings(&self, &linked)?;
         // wgpu infers the layout from resources actually used by either stage.
         // Match by binding number, even when an earlier texture is unused.
+        let caster = linked
+            .functions
+            .iter()
+            .find_map(|(h, f)| (f.name.as_deref() == Some("surface")).then_some(&info[h]));
         let mut used = vec![false; self.bindings.len()];
+        let mut depth = 0u32;
         for (h, var) in linked.global_variables.iter() {
             if let Some(binding) = var.binding
                 && binding.group == 2
             {
                 used[binding.binding as usize] =
                     (0..linked.entry_points.len()).any(|i| !info.get_entry_point(i)[h].is_empty());
+                if caster.is_some_and(|f| !f[h].is_empty()) {
+                    depth |= 1 << binding.binding;
+                }
             }
         }
         self.bindings.retain(|&(slot, _)| used[slot as usize]);
+        // The inferred depth layout omits e.g. a ramp sampled only by light.
+        // Keep the caster subset first. Edits still address binding numbers.
+        if depth != 0 {
+            self.bindings
+                .sort_unstable_by_key(|&(slot, _)| depth & (1 << slot) == 0);
+            self.depth_textures = depth.count_ones() as usize;
+        }
         Ok(Some((self, work)))
     }
 }

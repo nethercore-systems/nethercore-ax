@@ -494,6 +494,7 @@ fn surface_finishes_survive_pressure_and_sample_changes() {
     let mut manifest = fs::read_to_string(&file)
         .unwrap()
         .replace("pane=", "[models]\npane=");
+    manifest.push_str("\n[atlases]\n17='sky.png'\n");
     for i in 1..=5 {
         manifest.push_str(&format!("\n[shaders.paint{i}]\nfile='paint{i}.toml'\n"));
         fs::write(
@@ -507,7 +508,13 @@ fn surface(v:Surface)->Surface {{
     s.emission=vec3f({i},0,0);
     return s;
 }}
+// Only the forward layout may bind this map.
+fn light(v:Light)->vec3f {{
+    return v.standard * ax_param_ramp(vec2f(0)).rgb;
+}}
 """
+[parameters]
+ramp={{default={{texture2d=17}}}}
 "#
             ),
         )
@@ -603,6 +610,8 @@ return {init=noop, update=noop, draw=draw}
             let stats = &m["surface"];
             assert_eq!(stats["fallbacks"], 0, "{stats}");
             assert_eq!(stats["batches"], 5);
+            assert_eq!(stats["light_pixels"], stats["samples"]);
+            assert!(stats["samples"].as_u64().unwrap() > 0);
             assert_eq!(m["transmission"]["instances"], json!([5]));
             let expected = if frame >= 2 && samples > 1 { 15 } else { 10 };
             assert_eq!(stats["attempts"], expected, "{m}");

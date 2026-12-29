@@ -461,6 +461,19 @@ fn surface_materials_snapshot_once_per_imported_slot() {
             "fn surface(v: Surface) -> Surface { let raw = frame.eye; return v; }",
             "frame",
         ),
+        (
+            "fn light(v: Light) -> vec4f {return vec4f(v.standard,1);}",
+            "fn light(v: Light) -> vec3f",
+        ),
+        (
+            "fn slope(x:f32)->f32{return fwidth(x);}
+             fn light(v:Light)->vec3f{return v.standard * slope(v.normal.x);}",
+            "use derivatives in surface",
+        ),
+        (
+            "fn light(v: Light) -> vec3f { return shadow_maps[0]; }",
+            "shadow_maps",
+        ),
     ] {
         set(source);
         let issue = export::build(dir).err().unwrap();
@@ -475,6 +488,9 @@ fn surface_materials_snapshot_once_per_imported_slot() {
         s.emission = abs(refract(-v.view, v.normal, 0.67)) * ax_time();
         s.roughness = ax_param_gain() + fwidth(v.uv.x);
         return s;
+    }
+    fn light(v: Light) -> vec3f {
+        return v.standard + v.albedo * saturate(dot(v.normal, v.direction));
     }");
     script(
         dir,
@@ -771,6 +787,7 @@ fn accept_independent_canvas_stages_and_helpers() {
             "// fn mix()\nfn mixer(mix:f32)->f32 {{return mix;}}\nfn fade()->f32 {{return mix(0.0,1.0,mixer(0.5));}}\n{fragment}"
         ),
         format!("alias vec2u = vec2i;\n{fragment}"),
+        format!("fn light(x:f32)->f32{{return x;}}\n{fragment}"),
         format!("fn abs(x:f32)->f32{{return x;}}\n{fragment}"),
         "fn mix(a:f32,b:f32)->f32{return a+b;}".to_string(),
     ] {

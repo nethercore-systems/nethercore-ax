@@ -19,6 +19,8 @@ A finished cartridge has a hard **16 MiB** limit after compression; **1–8 MiB*
 
 [Grade the scene and pixelate the display](docs/screen-shaders.md) in Flight with Screen shaders.
 
+[Paint an imported model and shade its lights](docs/surface-shaders.md) on the moving cranes in Winch.
+
 [Luau author reference](docs/luau-reference.md) · [Editor completion](docs/luau-reference.md#game-editor-setup) · [Machine specification](docs/machine.md) · [Design philosophy](docs/design-philosophy.md) · [Development roadmap](https://github.com/orgs/nethercore-systems/projects/1/views/1) · [Contributing](CONTRIBUTING.md) · [Local contributor preflight](CONTRIBUTING.md#fresh-checkout) · [Security](SECURITY.md)
 
 [Change Pickup’s reward and replay an exported ROM](docs/first-duel.md) without a window, or [watch a recorded match with sound](docs/console.md#watch-a-recording).

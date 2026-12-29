@@ -77,6 +77,16 @@ pub struct SurfaceRun<'a> {
     seconds: u32,
 }
 
+impl ShaderMaterial {
+    pub fn has_surface(&self) -> bool {
+        self.stages.fragment.ops != 0
+    }
+
+    pub fn has_light(&self) -> bool {
+        self.stages.light.ops != 0
+    }
+}
+
 impl ShaderFrame {
     pub fn admit_surface<'a>(
         &mut self,
@@ -85,8 +95,10 @@ impl ShaderFrame {
         draws: u64,
         camera: u64,
         casters: u64,
+        light_pixels: u64,
     ) -> Result<SurfaceRun<'a>, ShaderLimit> {
-        self.cost.surface(material.stages, draws, camera, casters)?;
+        self.cost
+            .surface(material.stages, draws, camera, casters, light_pixels)?;
         Ok(SurfaceRun {
             material,
             edits,
@@ -118,7 +130,11 @@ impl SurfaceRun<'_> {
         camera: Camera,
         variants: [Option<Variant>; 2],
     ) -> Result<Draw, &'static str> {
-        let Prepared::Surface(module) = &self.material.pipeline else {
+        let Prepared::Surface {
+            module,
+            depth_textures,
+        } = &self.material.pipeline
+        else {
             return Err("expected Surface module");
         };
         let [color, depth] = variants;
@@ -131,7 +147,15 @@ impl SurfaceRun<'_> {
         self.material
             .with_parameters(self.seconds, self.edits, |words, textures| {
                 let (draw, error) = scoped(device, || {
-                    Draw::upload(device, buffer, bitmap, camera, pipelines, words, textures)
+                    Draw::upload(
+                        device,
+                        buffer,
+                        bitmap,
+                        camera,
+                        pipelines,
+                        words,
+                        [textures, &textures[..*depth_textures]],
+                    )
                 });
                 if error.is_some() {
                     return Err("Surface binding creation failed");
