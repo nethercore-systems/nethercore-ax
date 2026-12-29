@@ -1,5 +1,5 @@
-//! GitHub is the release directory. Only the two metadata files are downloaded.
-use super::{API, Asset, Checked, Error, Release, Result, valid_tag, verified};
+//! Check and install share exactly one public release and attestation reader.
+use super::{API, Archive, Asset, Checked, Error, Release, Result, valid_tag, verified};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,7 +10,7 @@ use ureq::{Agent, Body, http::Response};
 
 // A 100-release page includes prose and every asset. The signed manifest and
 // bundle are much smaller (3 KiB and 11 KiB on the initial Dev releases).
-const PAGE_BYTES: u64 = 8 << 20;
+pub(super) const PAGE_BYTES: u64 = 8 << 20;
 const METADATA_BYTES: u64 = 256 << 10;
 const TIME: Duration = Duration::from_secs(30);
 const CDN: &str =
@@ -119,12 +119,12 @@ fn page(mut response: Response<Body>) -> Result<(Vec<Candidate>, bool)> {
     Ok((entries, more))
 }
 
-fn metadata(file: &Asset, get: &mut impl FnMut(&str) -> Result<Response<Body>>) -> Result<Vec<u8>> {
-    if file.size > METADATA_BYTES {
-        return Err(Error::WrongAsset);
-    }
+fn asset(
+    url: &str,
+    get: &mut impl FnMut(&str) -> Result<Response<Body>>,
+) -> Result<Response<Body>> {
     // The release URL has already been checked against the official tag and literal filename.
-    let mut response = get(&file.browser_download_url)?;
+    let mut response = get(url)?;
     if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
         let location = response
             .headers()
@@ -137,13 +137,7 @@ fn metadata(file: &Asset, get: &mut impl FnMut(&str) -> Result<Response<Body>>) 
     if response.status() != 200 {
         return Err(Error::WrongAsset);
     }
-    let data = body(&mut response, file.size)?;
-    if data.len() as u64 != file.size
-        || format!("sha256:{:x}", Sha256::digest(&data)) != file.digest
-    {
-        return Err(Error::WrongAsset);
-    }
-    Ok(data)
+    Ok(response)
 }
 
 fn body(response: &mut Response<Body>, limit: u64) -> Result<Vec<u8>> {
@@ -155,7 +149,7 @@ fn body(response: &mut Response<Body>, limit: u64) -> Result<Vec<u8>> {
         .map_err(failure)
 }
 
-pub(super) fn read(exact: Option<&str>, platform: &str) -> Result<Checked> {
+fn requests(time: Duration) -> impl FnMut(&str) -> Result<Response<Body>> {
     let agent: Agent = Agent::config_builder()
         .https_only(true)
         .proxy(None)
@@ -163,8 +157,8 @@ pub(super) fn read(exact: Option<&str>, platform: &str) -> Result<Checked> {
         .user_agent("Nethercore-AX")
         .build()
         .into();
-    let deadline = Instant::now() + TIME;
-    lookup(exact, platform, |url| {
+    let deadline = Instant::now() + time;
+    move |url| {
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .ok_or(Error::Timeout)?;
@@ -175,14 +169,27 @@ pub(super) fn read(exact: Option<&str>, platform: &str) -> Result<Checked> {
             .build()
             .call()
             .map_err(failure)
-    })
+    }
+}
+
+pub(super) fn read(exact: Option<&str>, platform: &str) -> Result<Publication> {
+    lookup(exact, platform, requests(TIME))
+}
+
+pub(super) fn download(kit: &Archive) -> Result<impl std::io::Read + use<>> {
+    let response = asset(&kit.url, &mut requests(Duration::from_secs(300)))?;
+    Ok(response
+        .into_body()
+        .into_with_config()
+        .limit(kit.size + 1)
+        .reader())
 }
 
 pub(super) fn lookup(
     exact: Option<&str>,
     platform: &str,
     mut get: impl FnMut(&str) -> Result<Response<Body>>,
-) -> Result<Checked> {
+) -> Result<Publication> {
     let candidate;
     let (tag, id) = match exact {
         Some(tag) if valid_tag(tag) => (tag, None),
@@ -196,10 +203,53 @@ pub(super) fn lookup(
     if response.status() != 200 {
         return Err(Error::WrongRelease);
     }
-    let release: Release = serde_json::from_slice(&body(&mut response, PAGE_BYTES)?)
-        .map_err(|_| Error::WrongRelease)?;
+    publication(
+        tag,
+        id,
+        platform,
+        body(&mut response, PAGE_BYTES)?,
+        |file| body(&mut asset(&file.browser_download_url, &mut get)?, file.size),
+    )
+}
+
+pub(super) struct Publication {
+    pub checked: Checked,
+    pub directory: Vec<u8>,
+    pub manifest: Vec<u8>,
+    pub bundle: Vec<u8>,
+}
+
+// The directory snapshot can check agreement offline. It never replaces the
+// signed manifest, and cannot establish which release is newest today.
+pub(super) fn publication(
+    tag: &str,
+    id: Option<u64>,
+    platform: &str,
+    directory: Vec<u8>,
+    mut read: impl FnMut(&Asset) -> Result<Vec<u8>>,
+) -> Result<Publication> {
+    let release: Release = serde_json::from_slice(&directory).map_err(|_| Error::WrongRelease)?;
     release.validate(tag, id)?;
-    let data = metadata(release.asset("dev.json")?, &mut get)?;
-    let bundle = metadata(release.asset("dev.jsonl")?, &mut get)?;
-    verified(&data, &bundle)?.bind(&release, platform)
+    let mut metadata = |name: &str| {
+        let file = release.asset(name)?;
+        if file.size > METADATA_BYTES {
+            return Err(Error::WrongAsset);
+        }
+        let data = read(file)?;
+        if data.len() as u64 != file.size
+            || format!("sha256:{:x}", Sha256::digest(&data)) != file.digest
+        {
+            return Err(Error::WrongAsset);
+        }
+        Ok(data)
+    };
+    let manifest = metadata("dev.json")?;
+    let bundle = metadata("dev.jsonl")?;
+    let checked = verified(&manifest, &bundle)?.bind(&release, platform)?;
+    Ok(Publication {
+        checked,
+        directory,
+        manifest,
+        bundle,
+    })
 }

@@ -62,6 +62,9 @@ rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_r
 # and use public HTTPS with the same AWS-LC provider as the native apps.
 sigstore-verify = { version = "=0.18.0", default-features = false, features = ["aws-lc-rs"] }
 ureq = { version = "=3.6.1", default-features = false, features = ["rustls"] }
+# DevKit stages only this host's signed creator archive. Both formats use Rust deflate.
+flate2 = { version = "=1.2.0", default-features = false, features = ["rust_backend"] }
+tempfile = "3"
 rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs"] }
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
 subtle = "2.6"
@@ -86,7 +89,6 @@ robust = "=1.2.0"
 
 [dev-dependencies]
 font8x8 = "0.3"
-tempfile = "3"
 
 [build-dependencies]
 getrandom = "0.2"
@@ -96,8 +98,10 @@ serde_json = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+tar = { version = "=0.4.47", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+zip = { version = "=9.10.1", default-features = false, features = ["deflate-flate2"] }
 if-addrs = "=0.16.0"
 clipboard-win = "=5.5.0"
 windows = { version = "0.62", features = ["Gaming_Input", "Win32_System_WinRT"] }

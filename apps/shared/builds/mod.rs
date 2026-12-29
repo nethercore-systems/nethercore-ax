@@ -1,5 +1,7 @@
-//! Read-only AX Dev metadata. No application, project, installer or UI dependencies.
+//! Official AX builds. A staged kit is never an instruction to run it.
+mod archive;
 mod github;
+mod store;
 #[cfg(test)]
 mod tests;
 
@@ -10,6 +12,7 @@ use sigstore_verify::{
     types::Bundle,
 };
 use std::{collections::BTreeMap, fmt};
+pub use store::{Entry, Installed, Listing, install, list};
 
 const REPO: &str = "nethercore-systems/nethercore-ax";
 const WEB: &str = "https://github.com/nethercore-systems/nethercore-ax";
@@ -33,12 +36,17 @@ pub enum Error {
     WrongAsset,
     InvalidManifest,
     Unverified,
+    InvalidArchive,
+    Changed,
+    Storage,
+    StorageFull,
+    Busy,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Usage => "Use ax-devkit builds check [--exact DEV_TAG] [--json].",
+            Self::Usage => "Use ax-devkit builds check or install [--exact DEV_TAG] [--json], or builds list [--json].",
             Self::InvalidTag => "Copy the full dev-<commit>-<publisher run>-<attempt> tag from AX Releases.",
             Self::UnsupportedHost => "AX Dev kits require x86-64 Windows or Linux.",
             Self::Network => "Could not read public AX Releases. Check your connection and try again.",
@@ -51,11 +59,28 @@ impl fmt::Display for Error {
             Self::WrongAsset => "A required AX release asset is missing or has a different identity.",
             Self::InvalidManifest => "The Dev manifest does not match the expected publisher, revision or targets.",
             Self::Unverified => "Cannot verify the AX publisher attestation. Check the release with a trusted current DevKit.",
+            Self::InvalidArchive => "The creator archive is incomplete or does not match its signed build and file list.",
+            Self::Changed => "The stored kit is incomplete, changed or occupied. Check its path with ax-devkit builds list. Nothing was replaced.",
+            Self::Storage => "Cannot access the local AX build store. Check its location, permissions and available space.",
+            Self::StorageFull => "Not enough space to stage this kit. Free space and retry.",
+            Self::Busy => "Another install is in progress. Wait for it to finish and retry.",
         })
     }
 }
 
 impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::StorageFull => Self::StorageFull,
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof => {
+                Self::InvalidArchive
+            }
+            _ => Self::Storage,
+        }
+    }
+}
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -141,7 +166,7 @@ pub struct Link {
     pub url: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct File {
     pub size: u64,
@@ -318,11 +343,14 @@ fn verified(data: &[u8], bundle: &[u8]) -> Result<Manifest> {
     Ok(manifest)
 }
 
+fn platform() -> Result<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Ok(WINDOWS),
+        ("linux", "x86_64") => Ok(LINUX),
+        _ => Err(Error::UnsupportedHost),
+    }
+}
+
 pub fn check(exact: Option<&str>) -> Result<Checked> {
-    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => WINDOWS,
-        ("linux", "x86_64") => LINUX,
-        _ => return Err(Error::UnsupportedHost),
-    };
-    github::read(exact, platform)
+    Ok(github::read(exact, platform()?)?.checked)
 }
