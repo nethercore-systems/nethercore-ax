@@ -18,6 +18,8 @@ ADR 0028 permits same-executable reproduction only. Keep the source ROM and orde
 
 ## Play and copy staged examples
 
+For a Dev kit, start with [START.md](../START.md) in the extracted folder. Keep both programs in `apps`. The examples listed by DevKit are embedded. Follow the commands in your writable copy if a source link in this guide points into the repository. The kit also includes [Frames](../examples/frames) and the [texture helpers](../authoring/textures).
+
 On Windows, open DevKit and choose **Examples** in Workshop. Select **Scenes** to place objects, **Materials** to change one instance, **Local play** for Pickup, **3D room** for split views, **3D race** for a shared camera or **Articulated models** for animation. Browse the source tabs in the read-only example. Choose **Run** or **Check**, whichever appears. To edit, choose **Duplicate**, enter a fresh folder name and press Enter. [Save and export your copy](#export-from-workshop-on-windows).
 
 Run `ax-devkit --help` or `ax-console --help` for an offline walkthrough. Each tool’s `--version` prints its own executable SHA-256, Luau runtime and tick rate. The Console hash matches `identity.player_sha256` in a run receipt.
@@ -906,7 +908,9 @@ cargo build --locked --release -p ax-core --bin ax-console --bin ax-devkit
 python tools/console_check.py "${CARGO_TARGET_DIR:-target}/release"
 ```
 
-Use a system temporary directory outside the checkout. The check creates and removes a private installation containing only `ax-console` and `ax-devkit` (`.exe` on Windows), runs embedded projects with an empty PATH and prints revision, application and ROM hashes, exits and scores. Additional process controls deliberately put a decoy Console on PATH. CI retains `apps.sha256` and `distribution.log`, not the executables. This does not qualify Explorer, graphics, physical controls or a human playtest.
+Use a system temporary directory outside the checkout. The check creates the native Dev archive, verifies its contents and runs embedded projects from the extracted `apps` folder with an empty PATH. Only `ax-console` and `ax-devkit` (`.exe` on Windows) belong in that folder. The Windows checks also run Console from its standalone ZIP. Additional process controls deliberately put a decoy Console on PATH. The check prints revision, application and ROM hashes, exits and scores. It does not qualify Explorer, graphics, physical controls or a human playtest.
+
+The temporary installations are removed on exit. Add `--archives target/dev` to retain the checked archives and `receipt.json` in a fresh directory. The receipt records the revision, target, byte lengths and SHA-256 values of the applications and archives. See the [CI handoff](../CONTRIBUTING.md#dev-archives) for retention and eligibility.
 
 For the isolated [binary regression](../tests/console.rs) and [compiler controls](../apps/console/compile_tests.rs), run `cargo test --locked --release -p ax-core --bin ax-console --test console -- --nocapture --test-threads=1`. These check detached launches and pacing, refusal before Game load and recovery with the same ROM.
 

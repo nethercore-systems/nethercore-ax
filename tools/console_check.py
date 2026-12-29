@@ -1,7 +1,9 @@
 """Qualify a clean native Console + DevKit installation, then test process edges."""
+import argparse
 import json
 import os
 from pathlib import Path
+import platform
 from random import Random
 import shutil
 import struct
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import wave
 
+import kit_support
 from pickup_support import SESSION, digest, passed, pickup_trace, recording, write_pickup_inputs
 from render_support import png
 
@@ -47,12 +50,15 @@ def check_files(install, expected):
             raise ValueError(f'wrong stage identity: {name}')
 
 
-def stage_pair(source, install):
-    install.mkdir()
-    expected = {name: digest((source / name).read_bytes()) for name in APPS}
-    for name in APPS:
-        shutil.copy2(source / name, install / name)
-    check_files(install, expected)
+def applications(source):
+    return {name: kit_support.read(source / name) for name in APPS}
+
+
+def stage_pair(source, root, revision):
+    apps = applications(source)
+    expected = {name: digest(data) for name, data in apps.items()}
+    kit_support.stage(root, revision, apps)
+    check_files(root / 'kit/apps', expected)
     return expected
 
 
@@ -457,11 +463,8 @@ layers = { base = "rgba8" }
     assert (root / 'painted/game.axrom').read_bytes() == game
 
 
-def check_distribution(bin_dir, root, env):
-    install = root / 'apps'
-    hashes = stage_pair(bin_dir, install)
+def check_distribution(install, root, env, hashes, debug_console):
     console, kit = (install / name for name in APPS)
-    print('Stage', sp.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(), hashes)
 
     def run(args, code=0):
         return cli(kit, root, env, args, code)
@@ -714,7 +717,7 @@ def check_distribution(bin_dir, root, env):
     run('copy pickup edited')
     # The offline editor input must match the kit and never enter a cartridge.
     types = run('types').stdout
-    assert types == (Path(__file__).resolve().parents[1] / 'docs/ax-game.d.luau').read_bytes()
+    assert types == (install.parent / 'docs/ax-game.d.luau').read_bytes() == Path('docs/ax-game.d.luau').read_bytes()
     (root / 'edited/ax-game.d.luau').write_bytes(types)
     run('export edited with-types.axrom')
     prior = set(root.glob('ax-test-*'))
@@ -888,7 +891,7 @@ def check_distribution(bin_dir, root, env):
         detached.mkdir()
         for name in ('game.axrom', 'case-2.axr'):
             shutil.copyfile(failed / name, detached / name)
-        for exe, code, name in [(console, 1, 'same'), (bin_dir.parent / 'debug' / console.name, 2, 'other')]:
+        for exe, code, name in [(console, 1, 'same'), (debug_console, 2, 'other')]:
             p = sp.run([exe, 'run', 'game.axrom', '--replay', 'case-2.axr', '--out', name],
                        cwd=detached, env=env, capture_output=True, timeout=45)
             assert p.returncode == code and not p.stdout and p.stderr, p
@@ -1064,10 +1067,10 @@ def check_distribution(bin_dir, root, env):
     return late_trace
 
 
-def check_devkit(bin_dir, root, env):
+def check_devkit(install, root, env, debug_console):
     kit = root / ('ax-devkit' + SUFFIX)
     console = root / ('ax-console' + SUFFIX)
-    shutil.copy2(bin_dir / kit.name, kit)
+    shutil.copy2(install / kit.name, kit)
     # A real Console on PATH and in the project must not rescue a missing sibling.
     project = root / 'source'
     isolated = dict(env, PATH=str(project))
@@ -1077,7 +1080,7 @@ def check_devkit(bin_dir, root, env):
 
     assert b'export PROJECT_DIR' in run('examples').stdout
     run('copy queries source')
-    shutil.copy2(bin_dir / console.name, project / console.name)
+    shutil.copy2(install / console.name, project / console.name)
     run('export source standalone.axrom')
     rom = root / 'standalone.axrom'
     good = rom.read_bytes()
@@ -1113,16 +1116,15 @@ def check_devkit(bin_dir, root, env):
     assert not (root / 'missing/receipt').exists()
     # CI builds both profiles. A real but stale sibling must fail before
     # admission, even with valid inputs and a matching Console on PATH.
-    other = bin_dir.parent / 'debug' / console.name
-    assert digest(other.read_bytes()) != digest((bin_dir / console.name).read_bytes())
-    shutil.copy2(other, console)
+    assert digest(debug_console.read_bytes()) != digest((install / console.name).read_bytes())
+    shutil.copy2(debug_console, console)
     for command in ('try queries', 'check source', 'play source'):
         name = 'mixed-' + command.split()[0]
         failure = run(f'{command} {name}', 1)
         assert b'matching ax-console' in failure.stderr and b'Receipt:' not in failure.stdout
         assert (root / name / 'game.axrom').read_bytes() == rom.read_bytes()
         assert not (root / name / 'receipt').exists()
-    shutil.copy2(bin_dir / console.name, console)
+    shutil.copy2(install / console.name, console)
     run('try queries mixed-try', 1)
     assert not (root / 'mixed-try/receipt').exists()
     run('try queries matched')
@@ -1223,7 +1225,7 @@ def check_races(console, play, env, late):
             f.write(json.dumps(traces, sort_keys=True, indent=2).encode() + b'\n')
 
 
-def check(bin_dir, root):
+def check(bin_dir, root, revision):
     data = metadata()
     check_bins(data)
     assert bin_dir == Path(data['target_directory']).resolve() / 'release'
@@ -1231,12 +1233,19 @@ def check(bin_dir, root):
     env = dict(os.environ, PATH='')
     for key in ('DISPLAY', 'WAYLAND_DISPLAY'):
         env.pop(key, None)
-    late = check_distribution(bin_dir, root, env)
+    hashes = stage_pair(bin_dir, root, revision)
+    print('Stage', revision, hashes)
+    install = root / 'kit/apps'
+    debug_console = bin_dir.parent / 'debug' / APPS[0]
+    late = check_distribution(install, root, env, hashes, debug_console)
     play = root / 'moved game'
-    play.mkdir()
-    exe = play / ('ax-console' + SUFFIX)
-    shutil.copy2(bin_dir / exe.name, exe)
-    exporter = bin_dir / ('ax-devkit' + SUFFIX)
+    exe = play / APPS[0]
+    if not WINDOWS:
+        play.mkdir()
+        shutil.copy2(install / exe.name, exe)
+    # On Windows this is the standalone download, never a replacement from the kit.
+    assert digest(exe.read_bytes()) == hashes[exe.name]
+    exporter = install / APPS[1]
     cart = root / 'game.axrom'
     sp.run([exporter, 'export', 'examples/pickup', cart], check=True, timeout=45, stdout=sp.PIPE)
     cart = cart.rename(play / cart.name)
@@ -1244,7 +1253,7 @@ def check(bin_dir, root):
     check_races(exe, play, env, late)
     binary, rom = digest(exe.read_bytes()), digest(cart.read_bytes())
     print('Console', binary, 'ROM', rom, 'DevKit', digest(exporter.read_bytes()))
-    check_devkit(bin_dir, root, env)
+    check_devkit(install, root, env, debug_console)
 
     def invoke(args, code, stdout=sp.PIPE, stderr=sp.PIPE):
         p = sp.run(args, cwd=play, env=env, timeout=45, stdin=sp.DEVNULL,
@@ -1355,8 +1364,26 @@ def check(bin_dir, root):
 if __name__ == '__main__':
     if not __debug__:
         raise RuntimeError('enable assertions')
-    if WINDOWS and sys.argv[1] == '--attachment':
+    if WINDOWS and sys.argv[1:2] == ['--attachment']:
         check_attachment(Path(sys.argv[2]))
         sys.exit(0)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('release', type=Path)
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument('--archives', type=Path, help='retain the tested archives in a new directory')
+    output.add_argument('--verify-archives', type=Path, help='recheck the handoff before artifact upload')
+    args = parser.parse_args()
+    if args.archives or args.verify_archives:
+        if sys.platform not in ('win32', 'linux') or platform.machine().lower() not in ('amd64', 'x86_64'):
+            parser.error('Dev archives require native Windows or Linux x86_64')
+    revision = sp.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+    if os.environ.get('GITHUB_SHA', revision) != revision:
+        raise ValueError('checkout does not match the requested revision')
+    if args.verify_archives:
+        kit_support.verify(args.verify_archives, revision, applications(args.release))
+        sys.exit(0)
     with tempfile.TemporaryDirectory(prefix='AX Console ') as directory:
-        check(Path(sys.argv[1]).resolve(), Path(directory))
+        root = Path(directory)
+        check(args.release.resolve(), root, revision)
+        if args.archives:
+            shutil.copytree(root / 'dev', args.archives)
