@@ -84,6 +84,11 @@ fn caster_change(meshes: &[MeshDraw], joints: &[[f32; 16]], view: &View) -> Opti
     let mut prior = meshes.iter().filter(|d| d.casts_shadow());
     let mut last_pose = None;
     for draw in view.meshes.iter().filter(|d| d.casts_shadow()) {
+        // A snapshot index is local to its recording. Even equal edits can
+        // change coverage with the camera or tick, or fall back this frame.
+        if draw.shader().is_some() {
+            return Some(Depth::DrawsChanged);
+        }
         let Some(previous) = prior.next() else {
             return Some(Depth::DrawsChanged);
         };
@@ -148,7 +153,12 @@ impl<'a> Frame<'_, 'a> {
         } else if let Some(i) = writer {
             let lights = self.views[i].take().unwrap();
             // A partial final writer leaves unrelated layers in the array.
-            targets.last = if lights.projections().len() == targets.layers {
+            targets.last = if lights.projections().len() == targets.layers
+                && !views[i]
+                    .meshes
+                    .iter()
+                    .any(|d| d.casts_shadow() && d.shader().is_some())
+            {
                 Content::snapshot(targets.last.take(), &views[i], lights, budgets)
             } else {
                 None
@@ -302,12 +312,13 @@ impl<'a> Scene<'a> {
                     let bit = 1 << layer;
                     for cmd in batch.iter_mut().filter(|c| c.draw.casts_shadow()) {
                         let (footprint, offset, basis, pose) = caster(cmd);
-                        let Ok((visible, _)) = footprint.project(
+                        let hook = cmd.draw.shader().is_some();
+                        let Ok((visible, coverage)) = footprint.project(
                             projection.clip,
                             offset - projection.origin,
                             basis,
                             pose,
-                            None,
+                            hook.then_some([PREFERRED_SIDE; 2]),
                         ) else {
                             // A valid camera transform can still overflow for one light.
                             for cmd in batch.iter_mut() {
@@ -317,6 +328,9 @@ impl<'a> Scene<'a> {
                         };
                         if visible {
                             cmd.casters |= bit;
+                            if hook {
+                                cmd.caster_area += surfaces::fraction(coverage);
+                            }
                         }
                     }
                     layer += 1;

@@ -557,6 +557,7 @@ return function() return ax.nodes("bay\x33\057") end"#,
             expected.factors = Some(ax_core::game::MaterialFactors {
                 tint: 0xff8800,
                 emission_scale: 0.,
+                shader: None,
             });
             dimmed += 1;
         }

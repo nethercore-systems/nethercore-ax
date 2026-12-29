@@ -430,6 +430,91 @@ fn screen_effects_are_checked_and_frozen_per_view() {
     }
 }
 
+#[test]
+fn surface_materials_snapshot_once_per_imported_slot() {
+    let root = project();
+    let dir = root.path();
+    fs::create_dir(dir.join("crane")).unwrap();
+    fs::copy("examples/winch/crane/mesh.glb", dir.join("crane/mesh.glb")).unwrap();
+    fs::write(
+        dir.join("ax.toml"),
+        format!("{CONFIG}\n[models]\ncrane='crane/mesh.glb'\n"),
+    )
+    .unwrap();
+    let set = |source: &str| {
+        fs::write(
+            dir.join("pulse.toml"),
+            definition(source).replace("domain=\"canvas\"", "domain=\"surface\""),
+        )
+        .unwrap();
+    };
+    for (source, why) in [
+        (
+            "fn surface() -> vec4f { return vec4f(1); }",
+            "fn surface(v: Surface)",
+        ),
+        (
+            "fn surface(v: Surface) -> Surface { let raw = ax_data.eye; return v; }",
+            "accessors",
+        ),
+        (
+            "fn surface(v: Surface) -> Surface { let raw = frame.eye; return v; }",
+            "frame",
+        ),
+    ] {
+        set(source);
+        let issue = export::build(dir).err().unwrap();
+        assert!(issue.to_string().contains(why), "{issue}");
+    }
+    // Short aliases are legal in author code and cannot redirect the
+    // engine's unsigned indexing or the fragment input declarations.
+    set("alias vec2u = vec2i;
+         fn surface(v: Surface) -> Surface {
+        var s = v;
+        s.albedo = ax_param_sheet(v.uv).rgb;
+        s.emission = abs(refract(-v.view, v.normal, 0.67)) * ax_time();
+        s.roughness = ax_param_gain() + fwidth(v.uv.x);
+        return s;
+    }");
+    script(
+        dir,
+        "
+        local m = ax.shader('pulse')
+        local a, g = m.instance(), m.parameter('gain')
+        local w = {1,0,0,0,1,0,0,0,1,0,0,0}
+        local options = {materials = {Ivory = {shader = a, tint = 0xff8800}}}
+        m.set(g, 0.5)
+        ax.mesh('crane', w, nil, options)
+        a.set(g, 0.75)
+        ax.model('crane', w, options)
+        a.set(g, 1)
+        ax.mesh('crane', w)",
+    );
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    let cart = export::build(dir).unwrap();
+    slot.read_rom(cart.bytes(), None).unwrap();
+    let mut game = Game::from_rom(slot.installed().unwrap(), &context(7), Delivery::Live).unwrap();
+    let views = game.draw(&[Some(1)]).unwrap();
+    let v = &views[0];
+    assert_eq!(v.effects.surfaces.len(), 2);
+    assert_ne!(v.effects.edits[0], v.effects.edits[1]);
+    for i in 0..2 {
+        let e = &v.effects.surfaces[i];
+        assert_eq!(e.edits, i..i + 1);
+        let mut found = 0;
+        for d in &v.meshes[i * 16..(i + 1) * 16] {
+            if let Some(f) = d.factors {
+                assert_eq!(f.tint, 0xff8800);
+                assert_eq!(d.shader(), Some(i));
+                found += 1;
+            }
+        }
+        assert_eq!(found, 3);
+    }
+    assert!(v.meshes[32..].iter().all(|d| d.shader().is_none()));
+}
+
 fn definition(source: &str) -> String {
     DEFINITION.replace("fn pulse(x: f32) -> f32 { return x; }", source)
 }

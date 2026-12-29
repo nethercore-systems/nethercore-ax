@@ -174,7 +174,7 @@ pub(super) const GAME: &[Call] = &[
         path: "ax.shader",
         phase: DRAW,
         forms: &["(id: string) -> AXShader"],
-        help: "Resolve a draw-local material and its typed parameters. Pass a Canvas material to ax.sprite or ax.text. Choose a Screen effect once per stage and view with m.screen(\"hdr\") or m.screen(\"display\"). `local m = ax.shader(\"grade\"); m.screen(\"hdr\")`",
+        help: "Resolve a draw-local material and its typed parameters. Pass a Canvas material to ax.sprite or ax.text, or a Surface shader to a mesh or model finish. Choose a Screen effect once per stage and view with m.screen(\"hdr\") or m.screen(\"display\"). `local m = ax.shader(\"grade\"); m.screen(\"hdr\")`",
     },
     Call {
         path: "ax.sprite",
@@ -233,7 +233,7 @@ pub(super) const GAME: &[Call] = &[
             "(x: number, y: number, z: number, material: AXMaterial?, options: AXMeshOptions?) -> ()",
             "(x: number, y: number, z: number, material: AXMaterial?, clip: string, seconds: number, options: AXMeshOptions?) -> ()",
         ],
-        help: "Use a declared ID and affine transform. XYZ shorthand needs at most one mesh. Adjust imported finishes without a pose. `ax.mesh(\"rack\", world, nil, {materials={Panel={emission_scale=0}}} :: AXMeshOptions)`",
+        help: "Use a declared ID and affine transform. XYZ shorthand needs at most one mesh. Adjust imported finishes without a pose. `ax.mesh(\"rack\", world, nil, {materials={Panel={shader=ax.shader(\"coat\")}}} :: AXMeshOptions)`",
     },
     Call {
         path: "ax.model",

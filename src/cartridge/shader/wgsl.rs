@@ -13,7 +13,10 @@ mod cost;
 mod gpu;
 mod policy;
 pub use cost::ShaderLimit;
-pub use gpu::{CacheStatus, CanvasRun, ScreenRun, ShaderCache, ShaderFrame, ShaderMaterial};
+pub use gpu::{
+    CacheStatus, CanvasRun, ScreenRun, ShaderCache, ShaderFrame, ShaderMaterial, SurfaceCache,
+    SurfaceRun,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShaderIssue {
@@ -196,15 +199,30 @@ impl<'a> Source<'a> {
                 0,
             )?,
             Domain::Screen => source.extend(ax_graphics::screen::INPUT, 0)?,
-            Domain::Surface => {}
+            Domain::Surface => source.extend(ax_graphics::surface::INPUT, 0)?,
         }
-        source.extend(
-            "@group(1) @binding(0) var<storage,read> ax_data: array<u32>;
+        if shader.domain == Domain::Surface {
+            // Clustered lights already occupy the fragment storage binding.
+            // Keep this small block uniform, with a shared camera for depth.
+            let mut words = 1usize;
+            for p in shader.parameters() {
+                if !matches!(p.default, Value::Texture2d(_)) {
+                    pack(p.default, |bits| words += bits.len());
+                }
+            }
+            source.extend(&format!("struct AxValues {{ clip: mat4x4<f32>, eye: vec3<f32>, blended: u32, values: array<vec4<u32>, {}> }}
+@group(1) @binding(0) var<uniform> ax_data: AxValues;
+fn ax_time() -> f32 {{ return bitcast<f32>(ax_data.values[0][0]); }}
+", words.div_ceil(4)), size_of::<u32>())?;
+        } else {
+            source.extend(
+                "@group(1) @binding(0) var<storage,read> ax_data: array<u32>;
 var<private> ax_base: u32;
 fn ax_time() -> f32 { return bitcast<f32>(ax_data[ax_base]); }
 ",
-            size_of::<u32>(),
-        )?;
+                size_of::<u32>(),
+            )?;
+        }
         let mut getter = String::new();
         for p in shader.parameters() {
             getter.clear();
@@ -274,14 +292,21 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         self.offsets.push(word as u32);
         let ty = pack(p.default, |bits| self.words.extend_from_slice(bits));
         write!(text, "fn ax_param_{name}() -> {ty} {{ return ").unwrap();
+        let at = |i: usize| {
+            if self.shader.domain == Domain::Surface {
+                format!("ax_data.values[{}][{}]", i / 4, i % 4)
+            } else {
+                format!("ax_data[ax_base + {i}u]")
+            }
+        };
         match p.default {
-            Value::Bool(_) => write!(text, "ax_data[ax_base + {word}u] != 0u").unwrap(),
-            Value::Integer(_) => write!(text, "bitcast<i32>(ax_data[ax_base + {word}u])").unwrap(),
-            Value::Scalar(_) => write!(text, "bitcast<f32>(ax_data[ax_base + {word}u])").unwrap(),
+            Value::Bool(_) => write!(text, "{} != 0u", at(word)).unwrap(),
+            Value::Integer(_) => write!(text, "bitcast<i32>({})", at(word)).unwrap(),
+            Value::Scalar(_) => write!(text, "bitcast<f32>({})", at(word)).unwrap(),
             _ => {
-                write!(text, "{ty}(bitcast<f32>(ax_data[ax_base + {word}u])").unwrap();
+                write!(text, "{ty}(bitcast<f32>({})", at(word)).unwrap();
                 for word in word + 1..self.words.len() {
-                    write!(text, ",bitcast<f32>(ax_data[ax_base + {word}u])").unwrap();
+                    write!(text, ",bitcast<f32>({})", at(word)).unwrap();
                 }
                 text.push(')');
             }
@@ -304,7 +329,7 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
     ) -> Box<ShaderIssue> {
         let stage = match entry {
             "canvas_vertex" => "vertex",
-            "canvas_fragment" | "screen" => "fragment",
+            "canvas_fragment" | "screen" | "surface" => "fragment",
             _ => "module",
         };
         let mut issue = Box::new(ShaderIssue {
@@ -492,7 +517,11 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         // Do not put host entry points or internal sampling helpers in
         // scope until all guest expressions and calls have been checked.
         drop((module, info));
-        if self.shader.domain == Domain::Screen {
+        if self.shader.domain == Domain::Surface {
+            self.extend("\n", 0)?;
+            self.extend(ax_graphics::surface::MESH, self.bindings.len())?;
+            self.extend(ax_graphics::surface::STAGES, 0)?;
+        } else if self.shader.domain == Domain::Screen {
             self.extend(ax_graphics::screen::STAGES, self.bindings.len())?;
         } else {
             let mut stages = String::new();

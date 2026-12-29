@@ -6,6 +6,7 @@ mod effects;
 mod monitor;
 mod screen;
 mod shadows;
+mod surfaces;
 #[cfg(any(windows, test))]
 mod timer;
 use super::surface::{self, Native};
@@ -318,6 +319,8 @@ struct Command<'a> {
     camera: bool,
     // One bit per retained shadow projection in this view.
     casters: u8,
+    // Sum of projected caster rectangles, in 1/1024 map units.
+    caster_area: u16,
     coverage: [Vec2; 2],
     order: MeshOrder,
 }
@@ -549,6 +552,7 @@ struct ViewTargets<'f, 'a> {
     scene: &'f mut Targets,
     shadows: &'f shadows::Frame<'f, 'a>,
     screens: &'f screen::Frame<'a>,
+    surfaces: &'f mut surfaces::Frame<'a>,
     hdr_output: Option<&'f w::TextureView>,
 }
 
@@ -834,6 +838,7 @@ struct Submitted<'a> {
     _bitmap: Option<Reservation<'a>>,
     _shadows: Option<(Reservation<'a>, Reservation<'a>)>,
     _screens: screen::Frame<'a>,
+    _surfaces: surfaces::Frame<'a>,
     _overlay: Option<OverlayFrame<'a>>,
 }
 
@@ -1284,6 +1289,7 @@ impl<'a> Scene<'a> {
     fn compatible(&self, a: &Command<'_>, b: &Command<'_>) -> bool {
         let first = &self.assets[a.draw.asset];
         a.order == b.order
+            && a.draw.shader() == b.draw.shader()
             // Clipping can leave a gap even between aliases. Never merge a
             // shared pose into its neighbor: other parts use its exact slice.
             && (!first.part.weighted
@@ -1353,8 +1359,9 @@ impl<'a> Scene<'a> {
                         origin,
                         basis,
                         pose,
-                        (view.meshes.len() > 2 && retained.skin.is_none())
-                            .then_some([width, height]),
+                        (draw.shader().is_some()
+                            || (view.meshes.len() > 2 && retained.skin.is_none()))
+                        .then_some([width, height]),
                     )
                     .map_err(unsupported)?;
 
@@ -1365,6 +1372,7 @@ impl<'a> Scene<'a> {
                     draw,
                     camera,
                     casters: 0,
+                    caster_area: 0,
                     palette_start: palette_start as u32,
                     coverage,
                     order: retained
@@ -1509,7 +1517,7 @@ impl<'a> Scene<'a> {
     fn record_views(
         &self,
         encoder: &mut w::CommandEncoder,
-        targets: ViewTargets<'_, '_>,
+        targets: ViewTargets<'_, 'a>,
         plan: &mut PreparedViews<'_>,
         size: [u32; 2],
         mesh_queries: Option<&w::QuerySet>,
@@ -1521,6 +1529,7 @@ impl<'a> Scene<'a> {
             scene: target,
             shadows,
             screens,
+            surfaces: effects,
             hdr_output,
         } = targets;
         let views = plan.views;
@@ -1560,19 +1569,37 @@ impl<'a> Scene<'a> {
                 }
             }
             streams.upload(device, &draws, &surfaces);
-            let mut batches = visible_commands
-                .chunk_by(|a, b| a.camera == b.camera && self.compatible(a, b))
-                .map(|batch| {
-                    let first = &self.assets[batch[0].draw.asset];
-                    let poses = batch[0].pose(&plan.palettes, first.joints() * batch.len());
-                    streams.batch(
+            let groups =
+                || visible_commands.chunk_by(|a, b| a.camera == b.camera && self.compatible(a, b));
+            let start = effects.len();
+            if !view.effects.surfaces.is_empty() {
+                effects.prepare(
+                    self,
+                    i,
+                    mesh_view,
+                    (target.samples(), depth),
+                    groups(),
+                    view,
+                );
+            }
+            let mut hooks = effects.bindings(start).peekable();
+            let mut batches = groups().enumerate().map(|(index, batch)| {
+                let first = &self.assets[batch[0].draw.asset];
+                let poses = batch[0].pose(&plan.palettes, first.joints() * batch.len());
+                streams
+                    .batch(
                         device,
                         &first.part.renderer,
                         &first.part.mesh,
                         (batch.len(), poses),
                         batch[0].order,
                     )
-                });
+                    .with_effect(
+                        hooks
+                            .next_if(|(key, _)| *key == index)
+                            .map(|(_, draw)| draw),
+                    )
+            });
             // Stream ordinary draws directly. Only retain GPU buffer handles
             // when we need to replay the same batches from the lights.
             let mut retained = Vec::new();
@@ -2096,6 +2123,7 @@ impl<'a> Scene<'a> {
             .unwrap_or_else(|| &surface.as_ref().unwrap().1.texture);
         let output_view = image.create_view(&Default::default());
         let game_view = attachments.screen.display().unwrap_or(&output_view);
+        let mut surfaces = surfaces::Frame::new(self.budgets, views, size, frame.tick);
         let mut encoder = device.create_command_encoder(&Default::default());
         #[cfg(windows)]
         if let Some(monitor) = &mut self.monitor {
@@ -2123,6 +2151,7 @@ impl<'a> Scene<'a> {
                 scene: &mut attachments.scene,
                 shadows: &shadows,
                 screens: &screens,
+                surfaces: &mut surfaces,
                 hdr_output: attachments.screen.hdr(),
             },
             &mut plan,
@@ -2317,6 +2346,7 @@ impl<'a> Scene<'a> {
                     _bitmap: upload.map(surface::Staging::into_charge),
                     _shadows: shadows.charges,
                     _screens: screens,
+                    _surfaces: surfaces,
                     _overlay: _prompt,
                 });
             }
@@ -2350,9 +2380,10 @@ impl<'a> Scene<'a> {
             "mesh_upload":mesh_upload,"palette_bytes":stats.palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
             "uploaded_instances":stats.uploaded_instances,"shadow_draws":stats.shadow_draws,
             "mesh_batches":stats.batches, "instance_buffers":stats.instance_buffers, "palette_buffers":stats.palette_buffers,
-            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes+glass_views,"blended_instances":&plan.layers.map(|l|l.blended)[..count],"pipeline_binds":stats.pipeline_binds,"view_uploads":stats.view_uploads,"indexed_draws":stats.draws,"bind_groups":stats.bind_groups+count+hud.bind_groups()+screens.bind_groups+usize::from(divisor!=1),
-            "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":stats.upload_bytes+hud.bytes()+hud.texel_bytes()+screens.uploaded,"charges":usage(self.budgets)});
+            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes+glass_views,"blended_instances":&plan.layers.map(|l|l.blended)[..count],"pipeline_binds":stats.pipeline_binds,"view_uploads":stats.view_uploads,"indexed_draws":stats.draws,"bind_groups":stats.bind_groups+count+hud.bind_groups()+screens.bind_groups+surfaces.bind_groups+usize::from(divisor!=1),
+            "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":stats.upload_bytes+hud.bytes()+hud.texel_bytes()+screens.uploaded+surfaces.uploaded,"charges":usage(self.budgets)});
         screens.report(&mut metrics);
+        surfaces.report(&mut metrics, &self.effects);
         if glass {
             metrics["transmission"] = json!({"instances":&plan.layers.map(|l|l.transmitting)[..count],"passes":glass_views,"backdrop_bytes":pixels*8});
         }

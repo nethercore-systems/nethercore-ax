@@ -1,14 +1,14 @@
-//! Install immutable shader state. Canvas and Screen share one workload
-//! ledger across all views. Draw-local values never enter the cache.
+//! Install immutable shader state. Draw-local values never enter the cache.
 use super::*;
 use ax_core::cartridge::shader::{
-    CanvasRun, Domain, Edit, ShaderCache, ShaderFrame, ShaderIssue, ShaderMaterial,
+    CanvasRun, Domain, Edit, ShaderCache, ShaderFrame, ShaderIssue, ShaderMaterial, SurfaceCache,
 };
 
 #[derive(Default)]
 pub(super) struct Installed<'a> {
     pub materials: Vec<Option<ShaderMaterial>>,
     pub display_copy: Option<Blit>,
+    pub surfaces: std::cell::RefCell<SurfaceCache>,
     _directory: Option<Reservation<'a>>,
 }
 
@@ -38,12 +38,17 @@ impl<'a> Installed<'a> {
         }
         let has_screen = art.shaders().any(|s| s.domain == Domain::Screen);
         let has_canvas = art.shaders().any(|s| s.domain == Domain::Canvas);
+        let has_surface = art.shaders().any(|s| s.domain == Domain::Surface);
         let mut materials = Vec::new();
-        let bytes =
-            count * size_of::<Option<ShaderMaterial>>() + Bitmap::view_bytes(art.atlases().len());
+        let bytes = count * size_of::<Option<ShaderMaterial>>()
+            + Bitmap::view_bytes(art.atlases().len())
+            + usize::from(has_surface) * SurfaceCache::bytes();
         let directory = budgets.reserve(Pool::Resident, bytes);
         if directory.is_err() || materials.try_reserve_exact(count).is_err() {
             let refusal = json!({"prepared":0, "first_refusal":"reduce shader or atlas declarations to fit resident memory"});
+            if has_surface {
+                report["surface_shaders"] = refusal.clone();
+            }
             if has_screen {
                 report["screen_shaders"] = refusal.clone();
             }
@@ -52,15 +57,19 @@ impl<'a> Installed<'a> {
             }
             return Self::default();
         }
-        let mut cache = ShaderCache::new(art, budgets);
+        // A Surface install creates a module, not the specialized mesh
+        // pipelines. It cannot displace a working Canvas or Screen pipeline.
+        let mut images = ShaderCache::new(art, budgets);
+        let mut meshes = ShaderCache::new(art, budgets);
         let mut canvas = Preparation::default();
         let mut screen = Preparation::default();
+        let mut surface = Preparation::default();
         for shader in art.shaders() {
             let start = Instant::now();
-            let stats = if shader.domain == Domain::Screen {
-                &mut screen
-            } else {
-                &mut canvas
+            let (cache, stats) = match shader.domain {
+                Domain::Screen => (&mut images, &mut screen),
+                Domain::Canvas => (&mut images, &mut canvas),
+                Domain::Surface => (&mut meshes, &mut surface),
             };
             let before = (cache.variants(), cache.attempts());
             let material = match cache.prepare(shader.id, device, info, format) {
@@ -83,11 +92,15 @@ impl<'a> Installed<'a> {
         if has_canvas {
             report["canvas_shaders"] = json!(canvas);
         }
-        if canvas.prepared + screen.prepared == 0 {
+        if has_surface {
+            report["surface_shaders"] = json!(surface);
+        }
+        if canvas.prepared + screen.prepared + surface.prepared == 0 {
             return Self::default();
         }
         Self {
             materials,
+            surfaces: Default::default(),
             display_copy: (screen.prepared != 0 && sample_display)
                 .then(|| surface::allocate(device, || Blit::new(device, format, false)).ok())
                 .flatten(),

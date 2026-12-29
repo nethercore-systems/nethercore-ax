@@ -176,6 +176,7 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
             b"shader" => return shader::record(l, list, meter, None),
             b"effect" => return shader::record(l, list, meter, Some(shader::Domain::Canvas)),
             b"screen" => return shader::record(l, list, meter, Some(shader::Domain::Screen)),
+            b"surface" => return shader::record(l, list, meter, Some(shader::Domain::Surface)),
             b"binding" => return hud::record(l, &list.hud, meter, "binding"),
             b"mouse" => return hud::record(l, &list.hud, meter, "mouse"),
             b"project" => return hud::record(l, &list.hud, meter, "project"),
@@ -1044,9 +1045,11 @@ impl Vm {
                             continue;
                         }
                         if ffi::lua_rawgeti(l, -1, slot as _) == ffi::LUA_TTABLE {
+                            const { assert!(super::Game::DRAW_WORK <= u16::MAX as u32) };
                             part.factors = Some(super::MaterialFactors {
                                 tint: number(0) as u32,
                                 emission_scale: number(1),
+                                shader: (number(2) as u16).checked_sub(1),
                             });
                         }
                         ffi::lua_pop(l, 1);

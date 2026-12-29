@@ -4,7 +4,7 @@ use super::{DrawCall, Meter, Paint, State, View, charge_draw, ffi, models};
 pub(super) use crate::cartridge::shader::Domain;
 use crate::{
     cartridge::shader::{self, ScreenStage, Value},
-    game::{ScreenEffect, ShaderRun},
+    game::{ScreenEffect, ShaderRun, SurfaceEffect},
 };
 
 unsafe fn components<const N: usize>(l: State) -> [f32; N] {
@@ -84,6 +84,18 @@ pub(super) unsafe fn record(l: State, list: &Paint, meter: &Meter, submit: Optio
             && argc == 3
         {
             let shader = shader::draw_index(bytes, name(2), domain).unwrap_or_else(|e| fail(e));
+            if domain == Domain::Surface {
+                let mut out = list.effects.borrow_mut();
+                let at = out.edits.len();
+                out.surfaces.push(SurfaceEffect {
+                    shader,
+                    edits: at..at,
+                });
+                let index = out.surfaces.len();
+                drop(out);
+                ffi::lua_pushnumber(l, index as f64);
+                return 1;
+            }
             if domain == Domain::Screen {
                 let stage = match name(3) {
                     "hdr" => ScreenStage::Hdr,
@@ -137,11 +149,12 @@ pub(super) unsafe fn record(l: State, list: &Paint, meter: &Meter, submit: Optio
             // Finish every fallible VM operation before borrowing the list.
             let mut out = list.effects.borrow_mut();
             out.edits.push(shader::Edit { slot, value });
-            if domain == Domain::Screen {
-                out.screen.last_mut().expect("submitted screen").edits.end += 1;
-            } else {
-                out.runs.last_mut().expect("submitted shader").edits.end += 1;
-            }
+            let edits = match domain {
+                Domain::Surface => &mut out.surfaces.last_mut().expect("submitted surface").edits,
+                Domain::Screen => &mut out.screen.last_mut().expect("submitted screen").edits,
+                Domain::Canvas => &mut out.runs.last_mut().expect("submitted shader").edits,
+            };
+            edits.end += 1;
             return 0;
         }
         let kind = match value {

@@ -53,7 +53,7 @@ export type AXLocal = {
     translation: {number}?, rotation: {number}?, scale: {number}?,
     visible: boolean?, cast_shadow: boolean?,
 }
-export type AXFinish = {tint: number?, emission_scale: number?}
+export type AXFinish = {tint: number?, emission_scale: number?, shader: AXShaderInstance?}
 export type AXFinishes = {[string | number]: AXFinish}
 export type AXModel = {
     clips: {[string]: number}?, nodes: {[string]: AXLocal}?, pose: {AXJoint}?,
@@ -141,7 +141,7 @@ declare ax: {
     canvas: (width: number, height: number, sizing: "uniform"?) -> AXCanvas,
     --- Draw only. Record a positive-size opaque RGB24 rectangle. `ax.rect(4, 8, 24, 3, 0xff6600)`
     rect: (x: number, y: number, width: number, height: number, rgb: number) -> (),
-    --- Draw only. Resolve a draw-local material and its typed parameters. Pass a Canvas material to ax.sprite or ax.text. Choose a Screen effect once per stage and view with m.screen("hdr") or m.screen("display"). `local m = ax.shader("grade"); m.screen("hdr")`
+    --- Draw only. Resolve a draw-local material and its typed parameters. Pass a Canvas material to ax.sprite or ax.text, or a Surface shader to a mesh or model finish. Choose a Screen effect once per stage and view with m.screen("hdr") or m.screen("display"). `local m = ax.shader("grade"); m.screen("hdr")`
     shader: (id: string) -> AXShader,
     --- Draw only. Draw an atlas region with linear RGBA tint. Clip edges are left, top, right, bottom. Put an optional Canvas material after the clip. `ax.sprite(1, 1, 1, 1, 1, 4, 4, 16, 16, 0xffffffff)`
     sprite: (id: number, sx: number, sy: number, sw: number, sh: number, x: number, y: number, width: number, height: number, rgba: number, clip: {number}?, material: AXShaderInstance?) -> (),
@@ -159,7 +159,7 @@ declare ax: {
         & ((kind: "point", options: AXPoint) -> ())
         & ((kind: "spot", options: AXSpot) -> ())
         & ((kind: "sky", options: AXSky) -> ()),
-    --- Draw only. Use a declared ID and affine transform. XYZ shorthand needs at most one mesh. Adjust imported finishes without a pose. `ax.mesh("rack", world, nil, {materials={Panel={emission_scale=0}}} :: AXMeshOptions)`
+    --- Draw only. Use a declared ID and affine transform. XYZ shorthand needs at most one mesh. Adjust imported finishes without a pose. `ax.mesh("rack", world, nil, {materials={Panel={shader=ax.shader("coat")}}} :: AXMeshOptions)`
     mesh: ((id: string, world: AXAffine, material: AXMaterial?, options: AXMeshOptions?) -> ())
         & ((id: string, world: AXAffine, material: AXMaterial?, clip: string, seconds: number, options: AXMeshOptions?) -> ())
         & ((x: number, y: number, z: number, material: AXMaterial?, options: AXMeshOptions?) -> ())

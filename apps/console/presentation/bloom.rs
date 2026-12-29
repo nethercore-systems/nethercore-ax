@@ -479,3 +479,162 @@ swap={default={bool=false}}
         assert_eq!(b.usage(pool).live, 0, "{pool:?}");
     }
 }
+
+// These are the same five imported material placements at every setting.
+// Picking Fit here selects the optional finishes, not different geometry.
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn surface_finishes_survive_pressure_and_sample_changes() {
+    crate::ax_compile_worker();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    panels(root);
+    let file = root.join("ax.toml");
+    // Named and numbered finish controls use the imported model's slots.
+    let mut manifest = fs::read_to_string(&file)
+        .unwrap()
+        .replace("pane=", "[models]\npane=");
+    for i in 1..=5 {
+        manifest.push_str(&format!("\n[shaders.paint{i}]\nfile='paint{i}.toml'\n"));
+        fs::write(
+            root.join(format!("paint{i}.toml")),
+            format!(
+                r#"version=1
+domain="surface"
+source="""
+fn surface(v:Surface)->Surface {{
+    var s=v;
+    s.emission=vec3f({i},0,0);
+    return s;
+}}
+"""
+"#
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(file, manifest).unwrap();
+    fs::write(
+        root.join("main.luau"),
+        r#"
+local function noop() end
+local function draw()
+    local v=ax.view("shared")
+    ax.camera("orthographic",{0,0,0},{0,0,-1},96,.1,10)
+    ax.light("directional",{toward={0,0,1},intensity=1,shadows=true})
+    for i,name in ipairs({"paint1","paint2","paint3","paint4","paint5"}) do
+        local world={28,0,0, 0,32,0, 0,0,1, 32*(i-3),0,-2}
+        local options=if v.fit then {materials={[1]={shader=ax.shader(name)}}} else nil
+        ax.mesh("pane",world,nil,options)
+    end
+end
+return {init=noop, update=noop, draw=draw}
+"#,
+    )
+    .unwrap();
+    let path = root.join("test.axrom");
+    ax_core::cartridge::export::build(root)
+        .unwrap()
+        .publish(&path)
+        .unwrap();
+    let b = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&b).unwrap();
+    menu.open_library(root);
+    menu.select(path).unwrap();
+    menu.click("graphics", None);
+    for _ in 0..2 {
+        menu.click("msaa", None);
+    }
+    let mut target = Some(Target::Live(menu.local_player().live));
+    menu.click("return", None);
+    menu.play(|menu, mut game, _, _| {
+        let size = [160, 96];
+        let seats = [Some(1), Some(2)];
+        let generation = Generation::default();
+        let plain = generation.draw(&mut game, &seats, Screen::new(size), &b)?;
+        let active = generation.draw(
+            &mut game,
+            &seats,
+            Screen {
+                size,
+                scale: Scale::Fit,
+            },
+            &b,
+        )?;
+        let (_, mut art) = menu.media();
+        let mut scene = Scene::offscreen_target(&mut art, &b, generation, target.take().unwrap())?;
+        let mut artifacts = Vec::new();
+        let mut proof = Proof {
+            check: true,
+            dir: root,
+            artifacts: &mut artifacts,
+        };
+        scene.frame(&plain, size, None, &mut proof)?;
+        let base = &proof.artifacts[0]["frame"];
+        assert!(base.get("surface").is_none());
+        let samples = scene.sampling.actual();
+        let used = base["charges"]["planned_graphics"]["live"]
+            .as_u64()
+            .unwrap() as usize;
+        let room = used - b.usage(Pool::PlannedGraphics).live;
+        let pressure = b
+            .reserve(
+                Pool::PlannedGraphics,
+                b.remaining(Pool::PlannedGraphics) - room,
+            )
+            .unwrap();
+        scene.scale = Scale::Fit;
+        scene.frame(&active, size, None, &mut proof)?;
+        drop(pressure);
+        let declined = &proof.artifacts[1]["frame"]["surface"];
+        assert_eq!(declined["fallbacks"], 5, "{declined}");
+        assert_eq!(
+            declined["first_refusal"]["reason"],
+            "surface graphics memory"
+        );
+        assert_eq!(declined["attempts"], 0);
+        assert_eq!(proof.artifacts[0]["sha256"], proof.artifacts[1]["sha256"]);
+        for frame in 0..4 {
+            if frame == 2 && samples > 1 {
+                assert!(scene.sampling.try_single(size, "target_memory"));
+            }
+            scene.frame(&active, size, None, &mut proof)?;
+            let m = &proof.artifacts.last().unwrap()["frame"];
+            let stats = &m["surface"];
+            assert_eq!(stats["fallbacks"], 0, "{stats}");
+            assert_eq!(stats["batches"], 5);
+            assert_eq!(m["transmission"]["instances"], json!([5]));
+            let expected = if frame >= 2 && samples > 1 { 15 } else { 10 };
+            assert_eq!(stats["attempts"], expected, "{m}");
+            assert_eq!(stats["variants"], expected);
+            let hdr = &m["hdr"];
+            let pitch = hdr["stride"].as_u64().unwrap() as usize;
+            let bytes = fs::read(root.join(hdr["path"].as_str().unwrap())).unwrap();
+            for (i, min) in [0x3c00, 0x4000, 0x4200, 0x4400, 0x4500]
+                .into_iter()
+                .enumerate()
+            {
+                let offset = 48 * pitch + (16 + 32 * i) * 8;
+                let red = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+                assert!((min..0x7c00).contains(&red), "{i} red={red:#x}");
+            }
+            eprintln!(
+                "{} {}x encode {} ns {stats}",
+                scene.report["adapter"],
+                scene.sampling.actual(),
+                m["mesh_encode_ns"]
+            );
+        }
+        Ok(false)
+    })
+    .unwrap();
+    drop(menu);
+    for pool in [
+        Pool::Resident,
+        Pool::PlannedGraphics,
+        Pool::Temporary,
+        Pool::Display,
+    ] {
+        assert_eq!(b.usage(pool).live, 0, "{pool:?}");
+    }
+}
