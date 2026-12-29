@@ -151,21 +151,50 @@ Run the four commands again. The blue band crosses row 40 of the 128×128 tile. 
 
 ## Pour concrete
 
-For a pitted, warm gray finish, start a fresh Winch copy and follow [steps 1–4 above](#lay-a-running-bond) with `concrete` in place of `brick`. Use [concrete.toml](../authoring/textures/concrete.toml), [concrete.luau](../authoring/textures/concrete.luau) and the same six helpers **plus** [noise.luau](../authoring/textures/noise.luau). Each crane needs `materials = { 2 = "concrete" }`.
+Give the two Winch cranes different pitted finishes. Console generates the six 256×256 maps at launch from one Luau program and two seeds.
 
-```text
-ax-devkit script game choose.luau winch.axrom --bake concrete
-ax-devkit test game --scenario crates
+1. In an empty folder run `ax-devkit copy winch game`. Copy [concrete.luau](../authoring/textures/concrete.luau), `noise.luau`, `white.luau`, `blend.luau`, `solid.luau`, `rgba.luau` and `paint.luau` from `authoring/textures` into `game`.
+2. In `game/ax.toml` add `materials = { 2 = "m0" }` under `[scene.records.left]` and `materials = { 2 = "m1" }` under `[scene.records.right]`. In `game/main.luau` add `material = stand.material,` before `materials` in the existing `ax.model` options. Keep the tint and animation.
+3. Append the `[generators.concrete]` and `[generators.concrete.params]` sections of [concrete.toml](../authoring/textures/concrete.toml) to `game/ax.toml`. Use the following finishes in place of the example's 128×128 bake. Omitting `mode` selects generation at load.
+
+```toml
+[materials.m0]
+generator = "concrete"
+version = 1
+seed = 7
+width = 256
+height = 256
+layers = { base = "rgba8", orm = "rgba8", normal = "rgba8" }
+
+[materials.m1]
+generator = "concrete"
+version = 1
+seed = 8
+width = 256
+height = 256
+layers = { base = "rgba8", orm = "rgba8", normal = "rgba8" }
 ```
 
-The default tile is 128×128. Three octaves of grain vary the color. Small pits darken the surface and increase its roughness. Both the grain and the normal map wrap across the edges. To see the finish repeat, use a plane with UVs from −1 to 2 along both axes and a repeating sampler.
+Run these commands from the parent folder, then open just `winch.axrom` in Console.
 
-- Set `seed` to a whole number from 0 through 4,294,967,295. The example uses 7. A different seed moves the pits.
+```text
+ax-devkit qualify game
+ax-devkit export game winch.axrom
+ax-devkit inspect rom winch.axrom
+```
+
+Expect two jobs in `material_block.generation`. Three octaves of grain vary the color. Small pits darken the surface and increase its roughness. The pattern and normals wrap across the edges. To see it repeat, use a plane with UVs from −1 to 2 along both axes and a repeating sampler.
+
+The generator reuses interpolated rows of grain and pores, reads adjacent heights directly for the normals and packs the dry surface once. On Windows x64 with the `a42ae3dd` tools, one shared finish went from 24,803,374 to 11,632,195 work units. The two seeds previously exceeded the [shared limit](machine.md#asset-generator-budget). Together they now use 23,037,792 units, leaving 1,962,208.
+
+The 19,066-byte ROM produced the same six maps as the original seeds run separately, totaling 1,572,864 bytes in memory. Peak temporary reservation was 16,794,768 bytes. The slower of two qualification passes took 751 ms for generation alone, so DevKit warned about startup time.
+
+- Set `seed` to a whole number from 0 through 4,294,967,295. A different seed moves the pits.
 - `scale` sets the number of broad cells per edge, from 1 to 32. Use square tiles. Allow at least 8 texels per broad cell for the grain and 16 when pits are enabled. For example, scale 4 with pits needs at least 64×64.
-- `contrast` runs from 0 to 0.5 and `pits` from 0 to 0.25. The defaults are 0.15 and 0.08. Try `params = { contrast = 0, pits = 0 }` under `[materials.concrete]` for flat gray.
+- `contrast` runs from 0 to 0.5 and `pits` from 0 to 0.25. The defaults are 0.15 and 0.08. Try `params = { contrast = 0, pits = 0 }` under `[materials.m0]` for flat gray.
 - `shadow` and `cement` each take three linear RGB components from 0 to 1. Keep the base layer. Omit `orm` or `normal` from `layers` if the material won't use it.
 
-For cooler stone with coarser grain, change the seed to 19 and set this single `params` line under `[materials.concrete]`. Repeat the two commands after each edit.
+For cooler stone with coarser grain, change the seed to 19 and set this single `params` line under `[materials.m0]`. Qualify and export again after each edit.
 
 ```toml
 params = { scale = 3, contrast = 0.3, pits = 0.14, shadow = [0.05, 0.11, 0.13], cement = [0.62, 0.68, 0.70] }
@@ -213,7 +242,7 @@ return function(u)
 end
 ```
 
-- [Blend](../authoring/textures/blend.luau) mixes two numbers or two solid colors. Construct the two colors outside your pixel loop and pass them directly to the mixer. `mix(a,b,t)` clamps the weight to [0,1]. `step(edge,x)` includes the edge. `smooth(lo,hi,x)` eases from zero to one with the cubic `t*t*(3-2*t)`. A ramp captures 2–8 strictly increasing position/color pairs and holds the endpoint colors outside their range. Construct it once, then sample in straight linear RGBA.
+- [Blend](../authoring/textures/blend.luau) mixes two numbers or two solid colors. Construct the two colors outside your pixel loop and pass them directly to the mixer. `mix(a,b,t)` clamps the weight to [0,1]. `step(edge,x)` includes the edge. `smooth(lo,hi,x)` eases from zero to one with the cubic `t*t*(3-2*t)`. For fixed edges, call `local ease = blend.smoothRange(lo,hi)` once and sample `ease(x)` inside the loop. A ramp captures 2–8 strictly increasing position/color pairs and holds the endpoint colors outside their range. Construct it once, then sample in straight linear RGBA.
 - [Paint](../authoring/textures/paint.luau) returns words for `buffer.writeu32`. `color(r,g,b,a)` applies the sRGB transfer to RGB only. Half gray gives byte 188. Half alpha gives 128. `orm(o,r,m)` stores linear occlusion, roughness and metallic in that order. `normal(x,y,z)` normalizes and remaps a tangent vector to [0,1]. Each channel rounds to the nearest byte with ties up.
 - [Relief](../authoring/textures/relief.luau) takes width, height, a single height sample function of (u,v) in [0,1], strength in [0,8] and `"wrap"` or `"clamp"`. Call the result with zero-based texel indices. Pass its three components to `paint.normal` for pixels or `paint.direction` for a unit vector. Subtract the left neighbour from the right and multiply by half the width. Use down minus up and half the height for V. The vector is `(-strength*du, -strength*dv, 1)`. A singleton axis has zero slope. Leave handedness to the mesh tangent frame.
 
@@ -422,6 +451,8 @@ Windows x64 release on an i9-12900K, 512×512 RGBA8 with the shared scanline and
 The two checker implementations produce identical pixels. Copying two reusable rows saves about 96 ms here. On this simple image the sampler source alone costs 59 bytes more than the compressed pixels. The deck saves about 70 KiB before metadata. Each call uses a 1 MiB output and one 1 MiB copy into the candidate. The scratch column includes the reserved 8 MiB VM or compiler staging, whichever peaks higher. Including the isolated compiler’s process ceiling gives an upper bound of 142,606,353 bytes, separate from measured process memory and GPU use. The heap, watchdog and work allowances are test inputs.
 
 ### Whole-load calibration
+
+The following historical measurements and trade-offs use the earlier concrete preset. See [Pour concrete](#pour-concrete) for current costs with row reuse. The shared launch allowance and warning threshold still apply.
 
 **Bake slow surfaces when startup matters.** In [the load experiment](../src/cartridge/export/textures/calibration.rs) the two checkers produced identical bytes. The scanline version took 9 ms, the per-pixel version 36 ms. Generating three 128² concrete maps took 241 ms. Allocating and decoding the same pixels from one baked section took 0.22 ms. The generation tests below supply already linked recipes directly to AX Core. To ship a cartridge that generates textures at launch, [qualify its load-time recipes](#qualify-load-time-recipes).
 

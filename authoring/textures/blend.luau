@@ -30,13 +30,30 @@ local function step(edge, x)
     return if finite(x) >= finite(edge) then 1 else 0
 end
 
-local function smooth(lo, hi, x)
-    assert(finite(lo) < finite(hi), "expected increasing edges")
-    local span = finite(hi - lo)
+local function checkedSpan(lo: number, hi: number)
+    assert(type(lo) == "number" and type(hi) == "number" and math.isfinite(lo) and math.isfinite(hi),
+        "non-finite ramp input")
+    assert(lo < hi, "expected increasing edges")
+    local span = hi - lo
+    assert(math.isfinite(span), "non-finite ramp input")
+    return span
+end
+
+local function curve(lo, hi, span, x)
     if finite(x) <= lo then return 0 end
     if x >= hi then return 1 end
     local t = (x - lo) / span
     return t*t * (3 - 2*t)
+end
+
+local function smooth(lo, hi, x)
+    return curve(lo, hi, checkedSpan(lo, hi), x)
+end
+
+-- Check fixed edges once when sampling the same curve across a texture.
+local function smoothRange(lo, hi)
+    local span = checkedSpan(lo, hi)
+    return function(x) return curve(lo, hi, span, x) end
 end
 
 -- Each pair is a scalar position followed by a constant color from solid.
@@ -65,4 +82,4 @@ local function ramp(...)
     end
 end
 
-return {mix = mix, step = step, smooth = smooth, ramp = ramp}
+return {mix = mix, step = step, smooth = smooth, smoothRange = smoothRange, ramp = ramp}
