@@ -85,8 +85,10 @@ F6 pauses and resumes the test. Use Ctrl+F6 if the game binds F6.",
         ),
         (
             "test",
-            &[" PROJECT_DIR [--scenario NAME] [--capture] [--paced]"],
-            "Run the saved suite or choose one scenario. Add --capture to check all declared frames.
+            &[" PROJECT_DIR [--suite FILE.json] [--scenario NAME] [--capture] [--paced]"],
+            "Run tests.json or choose a suite in the project folder with --suite.
+The suite can name a session file. Otherwise use session.json or the preview layout.
+Choose one case with --scenario. Add --capture to check all declared frames.
 Add --paced to follow the 120 Hz clock. The watchdog stays the same.
 Try ax-devkit test study --capture after ax-devkit copy room study.
 For runs of the same project in the current directory,
@@ -279,12 +281,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         [cmd, options @ ..] if cmd == "script" => return devkit::script::run(options, &mut out),
         [cmd, project, options @ ..] if cmd == "test" => {
+            let mut suite = None;
             let mut selected = None;
             let mut capture = false;
             let mut paced = false;
             let mut args = options.iter();
             while let Some(arg) = args.next() {
                 match arg.to_str() {
+                    Some("--suite") if suite.is_none() => {
+                        suite = Some(args.next().and_then(|s| s.to_str()).ok_or(USAGE)?)
+                    }
                     Some("--scenario") if selected.is_none() => {
                         selected = Some(args.next().and_then(|s| s.to_str()).ok_or(USAGE)?)
                     }
@@ -295,6 +301,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(devkit::suite::run(
                 Path::new(project),
+                suite.unwrap_or(devkit::suite::DEFAULT),
                 selected,
                 capture,
                 paced,

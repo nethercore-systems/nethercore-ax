@@ -254,16 +254,21 @@ impl App {
             let stop = cancel.clone();
             let (verify, active) = sync_channel(0);
             let thread = std::thread::Builder::new().spawn(move || {
-                let result = suite::open(&root, None, false, Some((limit, stop.clone()))).and_then(
-                    |tests| {
-                        // Like Save, wait for a fresh poll before checking the saved inputs.
-                        active
-                            .recv()
-                            .map_err(|_| Error::Stage("Cancelled".into()))?;
-                        tests.verify_reload(&stop)?;
-                        Ok(Arc::new(tests))
-                    },
-                );
+                let result = suite::open(
+                    &root,
+                    suite::DEFAULT,
+                    None,
+                    false,
+                    Some((limit, stop.clone())),
+                )
+                .and_then(|tests| {
+                    // Like Save, wait for a fresh poll before checking the saved inputs.
+                    active
+                        .recv()
+                        .map_err(|_| Error::Stage("Cancelled".into()))?;
+                    tests.verify_reload(&stop)?;
+                    Ok(Arc::new(tests))
+                });
                 Completed::Reload(result)
             })?;
             return self.start_worker(op, cancel, thread, Some(verify));

@@ -17,6 +17,23 @@ pub struct DeclarationsCheck {
     pub session: Context,
     pub issues: Vec<Diagnostic>,
     pub warnings: Vec<String>,
+    manifest: Vec<u8>,
+    schema: u16,
+    input_bytes: usize,
+}
+
+impl DeclarationsCheck {
+    /// Check another saved roster against the same declarations, even if an asset failed.
+    pub fn check_session(&self, session: &Context) -> Result<(), Diagnostic> {
+        super::super::reader::check_manifest(
+            &self.manifest,
+            self.schema,
+            Some(session),
+            &Budgets::new(self.input_bytes),
+        )
+        .map(|_| ())
+        .map_err(|error| Diagnostic::new("session", error.to_string()))
+    }
 }
 
 pub fn validate(project: &Path, session: Option<Context>, analyze: bool) -> ProjectCheck {
@@ -41,16 +58,19 @@ fn declarations(
         issues.push(issue);
     }
     let mut targets = data.materials.targets;
-    let mut warnings = Vec::new();
-    let session = session.unwrap_or(data.preview);
-    if let Err(e) = super::super::reader::check_manifest(
-        &data.manifest,
-        data.schema,
-        Some(&session),
-        &Budgets::new(limits.input_bytes),
-    ) {
-        issues.push(Diagnostic::new("session", e.to_string()));
+    let mut check = DeclarationsCheck {
+        actions: data.actions,
+        session: session.unwrap_or(data.preview),
+        issues,
+        warnings: Vec::new(),
+        manifest: data.manifest,
+        schema: data.schema,
+        input_bytes: limits.input_bytes,
+    };
+    if let Err(issue) = check.check_session(&check.session) {
+        check.issues.push(issue);
     }
+    let issues = &mut check.issues;
 
     // Group ranges that share a file, as export does. Diagnose a missing
     // recording once, even if the game declares a whole bank of clips.
@@ -83,7 +103,7 @@ fn declarations(
     }
     if let Err(issue) = super::pack_shaders(
         root,
-        &data.manifest,
+        &check.manifest,
         &data.shaders,
         &data.atlases,
         limits.input_bytes,
@@ -118,17 +138,12 @@ fn declarations(
             Default::default()
         };
         match mesh.prepare(root, limit, &slots) {
-            Ok(prepared) => warnings.extend(prepared.warning),
+            Ok(prepared) => check.warnings.extend(prepared.warning),
             Err(mut issue) => {
                 issue.record.get_or_insert(mesh.id);
                 issues.push(issue);
             }
         }
     }
-    Ok(DeclarationsCheck {
-        actions: data.actions,
-        session,
-        issues,
-        warnings,
-    })
+    Ok(check)
 }
