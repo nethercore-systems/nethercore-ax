@@ -35,8 +35,14 @@ const USAGE: launch::Usage = launch::Usage {
     commands: &[
         (
             "builds",
-            &[" check [--exact DEV_TAG] [--json]", " install [--exact DEV_TAG] [--json]", " list [--json]"],
-            "Check signed Dev metadata, stage a complete kit without activation, or list staged kits offline.\nUse --exact with a full Dev tag. An installed copy is rechecked before reuse.",
+            &[" check [--exact DEV_TAG] [--json]", " install [--exact DEV_TAG] [--json]", " list [--json]",
+              " select DEV_TAG [--json]", " revert [--json]", " pin PROJECT_DIR DEV_TAG [--json]",
+              " unpin PROJECT_DIR [--json]", " remove DEV_TAG [--json]", " run [--project PROJECT_DIR | --exact DEV_TAG] -- [DEVKIT_ARGS...]"],
+            "Check reads signed Dev metadata. Install only stages a verified creator kit.
+Use a full Dev tag. Select and revert change the default for builds run.
+Use --project for a pinned directory or --exact for one staged tag. Neither falls back to the default.
+The arguments after -- go to that DevKit unchanged. Use builds run -- to open Workshop.
+List shows the offline inventory and choices. Remove only accepts an unused verified build.",
         ),
         ("examples", &[""], "List built-in projects and controls."),
         (
@@ -240,35 +246,71 @@ enum BuildRequest<'a> {
     Check(Option<&'a str>),
     Install(Option<&'a str>),
     List,
+    Manage(builds::Action<'a>),
+    Run(builds::Choice<'a>, &'a [std::ffi::OsString]),
 }
 
 fn build_request(args: &[std::ffi::OsString]) -> Result<BuildRequest<'_>, builds::Error> {
-    let mut args = args.iter();
-    let action = args
-        .next()
-        .and_then(|s| s.to_str())
-        .ok_or(builds::Error::Usage)?;
-    let mut exact = None;
-    let mut json = false;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--json") if !json => json = true,
-            Some("--exact") if exact.is_none() => {
-                exact = Some(
-                    args.next()
-                        .and_then(|v| v.to_str())
-                        .ok_or(builds::Error::Usage)?,
-                );
+    use BuildRequest::*;
+    use builds::{Action::*, Choice, Error::Usage};
+    let (action, rest) = args.split_first().ok_or(Usage)?;
+    fn text(s: &std::ffi::OsStr) -> Result<&str, builds::Error> {
+        s.to_str().ok_or(Usage)
+    }
+    fn dev_tag(s: &std::ffi::OsStr) -> Result<&str, builds::Error> {
+        let tag = text(s)?;
+        builds::valid_tag(tag)
+            .then_some(tag)
+            .ok_or(builds::Error::InvalidTag)
+    }
+    if action == "run" {
+        let split = rest.iter().position(|a| a == "--").ok_or(Usage)?;
+        let child = &rest[split + 1..];
+        let choice = match &rest[..split] {
+            [] => Choice::Default,
+            [flag, dir] if flag == "--project" => Choice::Project(Path::new(dir)),
+            [flag, tag] if flag == "--exact" => Choice::Exact(dev_tag(tag)?),
+            _ => return Err(Usage),
+        };
+        if let Some(command) = child.first() {
+            let public = matches!(command.to_str(), Some("--version" | "-h" | "--help"))
+                || USAGE
+                    .commands
+                    .iter()
+                    .any(|(name, _, _)| *name != "builds" && command == *name);
+            if !public
+                || child.iter().any(|arg| {
+                    matches!(
+                        arg.to_str(),
+                        Some("--ax-compile-worker" | "--workshop" | "--devkit-out")
+                    ) || arg.as_encoded_bytes().starts_with(b"--devkit-out=")
+                })
+            {
+                return Err(Usage);
             }
-            _ => return Err(builds::Error::Usage),
         }
+        return Ok(Run(choice, child));
     }
-    match action {
-        "check" => Ok(BuildRequest::Check(exact)),
-        "install" => Ok(BuildRequest::Install(exact)),
-        "list" if exact.is_none() => Ok(BuildRequest::List),
-        _ => Err(builds::Error::Usage),
+    let params = match rest {
+        [flag, args @ ..] | [args @ .., flag] if flag == "--json" => args,
+        _ => rest,
+    };
+    if params.iter().any(|s| s == "--json") {
+        return Err(Usage);
     }
+    Ok(match (text(action)?, params) {
+        ("check", []) => Check(None),
+        ("check", [flag, tag]) if flag == "--exact" => Check(Some(text(tag)?)),
+        ("install", []) => Install(None),
+        ("install", [flag, tag]) if flag == "--exact" => Install(Some(text(tag)?)),
+        ("list", []) => List,
+        ("select", [tag]) => Manage(Select(dev_tag(tag)?)),
+        ("revert", []) => Manage(Revert),
+        ("pin", [dir, tag]) => Manage(Pin(Path::new(dir), dev_tag(tag)?)),
+        ("unpin", [dir]) => Manage(Unpin(Path::new(dir))),
+        ("remove", [tag]) => Manage(Remove(dev_tag(tag)?)),
+        _ => return Err(Usage),
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -281,6 +323,11 @@ enum BuildReport {
         reused: bool,
     },
     Listed(builds::Listing),
+    Selected(builds::Update),
+    Reverted(builds::Update),
+    Pinned(builds::Update),
+    Unpinned(builds::Update),
+    Removed(builds::Update),
     Error {
         reason: builds::Error,
         message: String,
@@ -296,6 +343,26 @@ impl BuildRequest<'_> {
                 BuildReport::Staged { kit, reused }
             }
             Self::List => BuildReport::Listed(builds::list()?),
+            Self::Manage(action) => {
+                use builds::Action::*;
+                let update = builds::manage(action)?;
+                match action {
+                    Select(_) => BuildReport::Selected(update),
+                    Revert => BuildReport::Reverted(update),
+                    Pin(..) => BuildReport::Pinned(update),
+                    Unpin(_) => BuildReport::Unpinned(update),
+                    Remove(_) => BuildReport::Removed(update),
+                }
+            }
+            Self::Run(choice, args) => {
+                let status = builds::run(choice, args)?;
+                // The managed child owns both streams and has already been reaped.
+                #[cfg(unix)]
+                if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+                    std::process::exit(128 + signal);
+                }
+                std::process::exit(status.code().unwrap_or(1));
+            }
         })
     }
 }
@@ -348,6 +415,15 @@ fn report_builds(
             }
             Listed(list) => {
                 writeln!(out, "AX Dev kits in {}", list.store.display())?;
+                if let Some(tag) = &list.selection.default {
+                    writeln!(out, "Default {tag}")?;
+                }
+                if let Some(tag) = &list.selection.previous {
+                    writeln!(out, "Previous {tag}")?;
+                }
+                for (dir, tag) in &list.selection.pins {
+                    writeln!(out, "Pinned {tag}  {}", dir.display())?;
+                }
                 if list.builds.is_empty() {
                     writeln!(out, "No staged builds.")?;
                 }
@@ -367,6 +443,23 @@ fn report_builds(
                             ..
                         } => writeln!(out, "Invalid {build}  {}  {message}", path.display())?,
                     }
+                }
+            }
+            Selected(update) | Reverted(update) | Pinned(update) | Unpinned(update)
+            | Removed(update) => {
+                let verb = match &report {
+                    Selected(_) => "Selected",
+                    Reverted(_) => "Restored",
+                    Pinned(_) => "Pinned",
+                    Unpinned(_) => "Unpinned",
+                    _ => "Removed",
+                };
+                writeln!(out, "{verb} {}  {}", update.build, update.path.display())?;
+                if let Some(project) = &update.project {
+                    writeln!(out, "Project {}", project.display())?;
+                }
+                if !update.changed {
+                    writeln!(out, "Already selected. Nothing changed.")?;
                 }
             }
             Error { .. } => {}
@@ -396,7 +489,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let [cmd, action, flag] = args.as_slice()
         && cmd == "builds"
-        && matches!(action.to_str(), Some("check" | "install" | "list"))
+        && matches!(
+            action.to_str(),
+            Some(
+                "check"
+                    | "install"
+                    | "list"
+                    | "select"
+                    | "revert"
+                    | "pin"
+                    | "unpin"
+                    | "remove"
+                    | "run"
+            )
+        )
         && (flag == "-h" || flag == "--help")
     {
         args.remove(1);
@@ -411,7 +517,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [] => return workshop::run(),
         [cmd, options @ ..] if cmd == "builds" => {
             let result = build_request(options).and_then(BuildRequest::run);
-            return report_builds(result, options.iter().any(|v| v == "--json"), &mut out);
+            let json = options
+                .iter()
+                .take_while(|v| *v != "--")
+                .any(|v| v == "--json");
+            return report_builds(result, json, &mut out);
         }
         [cmd, project] if cmd == "qualify" => {
             let report = devkit::authoring(|memory| {

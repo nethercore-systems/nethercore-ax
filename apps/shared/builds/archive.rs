@@ -15,7 +15,7 @@ pub(super) const MAX_DOWNLOAD: u64 = 256 << 20;
 const MAX_EXPANDED: u64 = 512 << 20;
 const MAX_FILES: usize = 1024;
 const SUMS: &str = "SHA256SUMS";
-const DIRS: [&str; 6] = [
+pub(super) const DIRS: [&str; 6] = [
     "apps",
     "docs",
     "authoring",
@@ -141,7 +141,8 @@ impl<'a> Members<'a> {
         Ok(())
     }
 
-    fn compare(mut self, root: &Path) -> Result<()> {
+    fn compare(mut self, root: &Path) -> Result<Vec<String>> {
+        let mut verified = Vec::with_capacity(self.files.len());
         for dir in std::iter::once("").chain(DIRS) {
             let path = if dir.is_empty() {
                 root.to_owned()
@@ -177,12 +178,13 @@ impl<'a> Members<'a> {
                 if !matches_file(&file, expected.size, &expected.sha256)? {
                     return Err(Error::Changed);
                 }
+                verified.push(name);
             }
         }
         if !self.files.is_empty() {
             return Err(Error::Changed);
         }
-        Ok(())
+        Ok(verified)
     }
 }
 
@@ -204,7 +206,7 @@ pub(super) fn inspect(
     build: &Checked,
     kit: &Path,
     install: bool,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     archive.rewind()?;
     if build.kit.size > MAX_DOWNLOAD || !matches_file(&archive, build.kit.size, &build.kit.sha256)?
     {
@@ -220,10 +222,11 @@ pub(super) fn inspect(
     let mut members = Members::new(build, install.then_some(kit));
     decode(archive, &mut members)?;
     members.finish()?;
-    if !install {
-        members.compare(kit)?;
+    if install {
+        Ok(Vec::new())
+    } else {
+        members.compare(kit)
     }
-    Ok(())
 }
 
 #[test]

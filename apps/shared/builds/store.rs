@@ -13,6 +13,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+mod selection;
+use selection::Selection;
+pub use selection::{Action, Choice, Update, manage, run};
 #[cfg(test)]
 mod tests;
 
@@ -58,6 +61,8 @@ pub enum Entry {
 pub struct Listing {
     pub store: PathBuf,
     pub builds: Vec<Entry>,
+    #[serde(flatten)]
+    pub selection: Selection,
 }
 
 fn root() -> Result<PathBuf> {
@@ -147,13 +152,26 @@ fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
 }
 
 fn lock(root: &Path) -> Result<File> {
+    transition(root, false)
+}
+
+fn transition(root: &Path, shared: bool) -> Result<File> {
     let path = root.join(".install.lock");
     let lease = match File::create_new(&path) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => open(&path, 0)?,
         result => result?,
     };
-    lease.try_lock().map_err(|e| match e {
-        fs::TryLockError::WouldBlock => Error::Busy,
+    acquire(lease, shared, Error::Busy)
+}
+
+fn acquire(lease: File, shared: bool, busy: Error) -> Result<File> {
+    let result = if shared {
+        lease.try_lock_shared()
+    } else {
+        lease.try_lock()
+    };
+    result.map_err(|e| match e {
+        fs::TryLockError::WouldBlock => busy,
         fs::TryLockError::Error(e) => e.into(),
     })?;
     Ok(lease)
@@ -164,7 +182,7 @@ fn cached(
     tag: &str,
     host: &str,
     expected: Option<&[u8]>,
-) -> Result<Option<Installed>> {
+) -> Result<Option<(Installed, Vec<String>)>> {
     let dir = root.join(tag);
     if !directory(&dir)? {
         return Ok(None);
@@ -188,8 +206,8 @@ fn cached(
         return Err(Error::Changed);
     }
     let file = open(&dir.join("archive"), saved.checked.kit.size)?;
-    archive::inspect(file, &saved.checked, &dir.join("kit"), false)?;
-    Ok(Some(Installed::new(&dir, saved.checked)))
+    let files = archive::inspect(file, &saved.checked, &dir.join("kit"), false)?;
+    Ok(Some((Installed::new(&dir, saved.checked), files)))
 }
 
 pub fn list() -> Result<Listing> {
@@ -198,19 +216,20 @@ pub fn list() -> Result<Listing> {
 
 fn list_at(store: PathBuf, host: &str) -> Result<Listing> {
     let mut builds = Vec::new();
+    let mut selection = Selection::default();
     if prepare(&store, false)? {
-        let mut tags = Vec::new();
+        selection = Selection::load(&store)?;
+        let mut tags: std::collections::BTreeSet<_> = selection.tags().cloned().collect();
         for item in fs::read_dir(&store)? {
             let name = item?.file_name();
             if let Some(tag) = name.to_str().filter(|s| valid_tag(s)) {
-                tags.push(tag.to_owned());
+                tags.insert(tag.to_owned());
             }
         }
-        tags.sort();
         for tag in tags {
             builds.push(
-                match cached(&store, &tag, host, None).and_then(|r| r.ok_or(Error::Changed)) {
-                    Ok(info) => Entry::Staged(info),
+                match cached(&store, &tag, host, None).and_then(|r| r.ok_or(Error::NotStaged)) {
+                    Ok((info, _)) => Entry::Staged(info),
                     Err(reason) => Entry::Invalid {
                         path: store.join(&tag),
                         build: tag,
@@ -221,7 +240,11 @@ fn list_at(store: PathBuf, host: &str) -> Result<Listing> {
             );
         }
     }
-    Ok(Listing { store, builds })
+    Ok(Listing {
+        store,
+        builds,
+        selection,
+    })
 }
 
 pub fn install(exact: Option<&str>) -> Result<(Installed, bool)> {
@@ -241,7 +264,7 @@ fn install_at<R: Read>(
     prepare(root, true)?;
     let _lease = lock(root)?;
     if let Some(tag) = exact
-        && let Some(hit) = cached(root, tag, host, None)?
+        && let Some((hit, _)) = cached(root, tag, host, None)?
     {
         return Ok((hit, true));
     }
@@ -250,7 +273,7 @@ fn install_at<R: Read>(
     let dir = root.join(&build.build);
     // Latest always queries the public directory. Reuse only this exact result.
     if exact.is_none()
-        && let Some(hit) = cached(root, &build.build, host, Some(&release.manifest))?
+        && let Some((hit, _)) = cached(root, &build.build, host, Some(&release.manifest))?
     {
         return Ok((hit, true));
     }

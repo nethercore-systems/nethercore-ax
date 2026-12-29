@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 type Files = BTreeMap<String, Vec<u8>>;
 
-fn files(current: bool) -> Files {
+pub(super) fn files(current: bool) -> Files {
     let mut files = Files::new();
     for name in [
         "LICENSE-APACHE",
@@ -45,7 +45,7 @@ fn files(current: bool) -> Files {
 }
 
 #[cfg(windows)]
-fn pack(files: &Files) -> Vec<u8> {
+pub(super) fn pack(files: &Files) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
     for (name, bytes) in files {
         let mode = if name.starts_with("apps/") {
@@ -64,7 +64,7 @@ fn pack(files: &Files) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn pack(files: &Files) -> Vec<u8> {
+pub(super) fn pack(files: &Files) -> Vec<u8> {
     let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     let mut tar = tar::Builder::new(gzip);
     for (name, bytes) in files {
@@ -84,7 +84,7 @@ fn pack(files: &Files) -> Vec<u8> {
 
 // Enter at the typed publication boundary with inert bytes. No signing keys or
 // test verifier. The real offline reader must refuse this synthetic bundle.
-fn publication(bytes: &[u8]) -> Publication {
+pub(super) fn publication(bytes: &[u8]) -> Publication {
     let mut m = sample();
     let host = platform().unwrap();
     let name = if cfg!(windows) {
@@ -115,7 +115,7 @@ fn publication(bytes: &[u8]) -> Publication {
     }
 }
 
-fn stage(root: &Path, original: &[u8], received: &[u8]) -> Result<(Installed, bool)> {
+pub(super) fn stage(root: &Path, original: &[u8], received: &[u8]) -> Result<(Installed, bool)> {
     let release = publication(original);
     let tag = release.checked.build.clone();
     install_at(root, Some(&tag), |_, _| Ok(release), |_| Ok(received))
