@@ -119,22 +119,25 @@ pub fn run(root: &Path, analyzer: Option<&Path>, json: bool, out: &mut impl Writ
     } else {
         None
     };
-    let roster = session_file(root, tests.as_ref().and_then(suite::Specification::session));
-    let session_name = roster.unwrap_or("preview");
-    let mut session_ok = true;
-    let session = if let Some(file) = roster {
-        match session(root, file) {
-            Ok(value) => Some(value),
-            Err(error) => {
-                session_ok = false;
-                report.error("session", file, error);
-                None
-            }
+    // Play and Check always use the project's own session or preview. A suite
+    // can additionally require a different roster, even when both files exist.
+    let primary = session_file(root, None);
+    let session_name = primary.unwrap_or("preview");
+    let separate = tests
+        .as_ref()
+        .and_then(suite::Specification::session)
+        .filter(|file| Some(*file) != primary);
+    let mut read = |file: &str| match session(root, file) {
+        Ok(context) => Some(context),
+        Err(error) => {
+            report.error("session", file, error);
+            None
         }
-    } else {
-        None
     };
-    let checks = export::validate(root, session, analyzer.is_some());
+    let default = primary.and_then(&mut read);
+    let default_ok = primary.is_none() || default.is_some();
+    let roster = separate.and_then(read);
+    let checks = export::validate(root, default, analyzer.is_some());
     match checks.game {
         Err(problem) => {
             report.error("compile", "main.luau", problem);
@@ -157,9 +160,19 @@ pub fn run(root: &Path, analyzer: Option<&Path>, json: bool, out: &mut impl Writ
     }
     if let Some(spec) = &tests {
         let declarations = checks.project.as_ref().ok();
-        let session = declarations
-            .filter(|d| session_ok && !d.issues.iter().any(|issue| issue.code == "session"))
-            .map(|d| (session_name, &d.session));
+        let session = declarations.and_then(|data| {
+            if let Some(file) = separate {
+                let context = roster.as_ref()?;
+                if let Err(issue) = data.check_session(context) {
+                    report.project(issue, file);
+                    return None;
+                }
+                Some((file, context))
+            } else {
+                (default_ok && !data.issues.iter().any(|issue| issue.code == "session"))
+                    .then_some((session_name, &data.session))
+            }
+        });
         if session.is_none() {
             report.skipped.push(
                 "scenario seats and expectations because the session could not be resolved.".into(),

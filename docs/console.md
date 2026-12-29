@@ -459,7 +459,9 @@ From a writable folder with the paired applications on PATH, run `ax-devkit copy
 
 **Choose a suite and roster.** Keep a quick `tests.json` and a longer suite in the same project. For a suite saved as `full match.json`, run `ax-devkit test race --suite "full match.json" --scenario opening`. Omit `--scenario` to run all its cases. Scenario names are local to each suite. DevKit exports once per run.
 
-Set `"session": "crew.json"` beside `"version": 1` in the suite to give all its cases the same roster. Put both JSON files directly in the project folder. Use a single portable filename ending in `.json` for each. Explicit files must exist. Omitting `session` uses `session.json` when present and the project's preview layout otherwise. Workshop **Test**, `ax-devkit validate` and `ax-devkit test` without `--suite` follow the roster specified by `tests.json`.
+Set `"session": "crew.json"` beside `"version": 1` in the suite to give all its cases the same roster. Put both JSON files directly in the project folder. Use a single portable filename ending in `.json` for each. Explicit files must exist. Omitting `session` uses `session.json` when present and the project's preview layout otherwise. Workshop **Test** and `ax-devkit test` without `--suite` follow the roster specified by `tests.json`.
+
+`ax-devkit validate` checks the default session used by Play and Check as well as any roster named in `tests.json`. Only the suite's roster determines its scenario seats and expected results. Running a named suite checks its own selected session independently.
 
 Read the suite, session, scenario, tick count and ROM digest alongside the printed Console command. Run it in that attempt's folder. It uses the staged `session.json` even when the source file had a different name. A refused request can leave an earlier completed folder in place. Check this command's exit status and pass lines before using any result.
 

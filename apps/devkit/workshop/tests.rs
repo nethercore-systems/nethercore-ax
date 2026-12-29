@@ -1377,14 +1377,56 @@ fn named_suite_inputs() -> Result<()> {
     assert!(open().err().unwrap().to_string().contains("session.json"));
     // Validation of the default suite must require its explicit roster too.
     fs::write(dir.join("tests.json"), data.to_string())?;
-    let mut report = Vec::new();
-    assert!(crate::devkit::validate::run(&dir, None, true, &mut report).is_err());
-    let report: serde_json::Value = serde_json::from_slice(&report)?;
-    assert_eq!(report["errors"][0]["location"], "session.json");
+    let invalid = |file: &str| -> Result<String> {
+        let mut bytes = Vec::new();
+        assert!(crate::devkit::validate::run(&dir, None, true, &mut bytes).is_err());
+        let report: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let errors = report["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{report}");
+        assert_eq!(errors[0]["location"], file);
+        Ok(errors[0]["detail"].as_str().unwrap().to_owned())
+    };
+    invalid("session.json")?;
+    let primary = dir.join("session.json");
+    fs::write(&primary, b"[]")?;
+    invalid("session.json")?;
+    fs::remove_file(&primary)?;
     data["session"] = "crew night.json".into();
     fs::write(&spec, data.to_string())?;
     fs::write(dir.join("tests.json"), data.to_string())?;
     crate::devkit::validate::run(&dir, None, true, &mut Vec::new())?;
+
+    // The selected test session must not mask a bad Play/Check session.
+    let crew = dir.join("crew night.json");
+    let original = fs::read(&crew)?;
+    let mut other: serde_json::Value = serde_json::from_slice(&original)?;
+    other["mode"] = "other".into();
+    for broken in ["[]", &other.to_string()] {
+        fs::write(&primary, broken)?;
+        invalid("session.json")?;
+    }
+    open()?;
+    fs::write(&primary, &original)?;
+    fs::write(&crew, other.to_string())?;
+    invalid("crew night.json")?;
+
+    // Only the test session owns the scenario's seed and player count.
+    other = serde_json::from_slice(&original)?;
+    other["seed"] = 3.into();
+    fs::write(&crew, other.to_string())?;
+    assert!(invalid("tests.json")?.contains("expect.seed"));
+    fs::write(&crew, original)?;
+    fs::write(&primary, other.to_string())?;
+    crate::devkit::validate::run(&dir, None, true, &mut Vec::new())?;
+    data["scenarios"][0]["held"] = serde_json::json!([1]);
+    data["scenarios"][0]["expect"]["scores"] = serde_json::json!([1]);
+    fs::write(dir.join("tests.json"), data.to_string())?;
+    let problem = invalid("tests.json")?;
+    assert!(
+        problem.contains("crew night.json player_count"),
+        "{problem}"
+    );
+
     let inputs = ["full match.json", "crew night.json"];
     for file in inputs {
         let path = dir.join(file);
