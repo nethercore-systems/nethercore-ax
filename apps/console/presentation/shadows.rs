@@ -324,27 +324,44 @@ impl<'a> Scene<'a> {
                 let mut layer = 0;
                 v.retain(|projection| {
                     let bit = 1 << layer;
-                    for cmd in batch.iter_mut().filter(|c| c.draw.casts_shadow()) {
+                    let project = |cmd: &Command<'_>| {
                         let (footprint, offset, basis, pose) = caster(cmd);
                         let hook = frame.custom[i] && custom(cmd);
-                        let Ok((visible, coverage)) = footprint.project(
-                            projection.clip,
-                            offset - projection.origin,
-                            basis,
-                            pose,
-                            hook.then_some([PREFERRED_SIDE; 2]),
-                        ) else {
-                            // A valid camera transform can still overflow for one light.
-                            for cmd in batch.iter_mut() {
+                        footprint
+                            .project(
+                                projection.clip,
+                                offset - projection.origin,
+                                basis,
+                                pose,
+                                hook.then_some([PREFERRED_SIDE; 2]),
+                            )
+                            .map(|(visible, coverage)| {
+                                visible.then(|| {
+                                    if hook {
+                                        surfaces::fraction(coverage)
+                                    } else {
+                                        0
+                                    }
+                                })
+                            })
+                    };
+                    for cmd in batch.iter_mut().filter(|c| c.draw.casts_shadow()) {
+                        let Ok(area) = project(cmd) else {
+                            // Only on overflow, undo this layer's visible prefix.
+                            // Recompute its exact charge instead of growing every command.
+                            for cmd in batch.iter_mut().filter(|c| c.casters & bit != 0) {
                                 cmd.casters &= !bit;
+                                if cmd.caster_area != 0
+                                    && let Ok(Some(area)) = project(cmd)
+                                {
+                                    cmd.caster_area -= area;
+                                }
                             }
                             return false;
                         };
-                        if visible {
+                        if let Some(area) = area {
                             cmd.casters |= bit;
-                            if hook {
-                                cmd.caster_area += surfaces::fraction(coverage);
-                            }
+                            cmd.caster_area += area;
                         }
                     }
                     layer += 1;

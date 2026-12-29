@@ -105,15 +105,19 @@ fn declarations(
             issues.push(issue);
         }
     }
-    if let Err(issue) = super::pack_shaders(
+    let surface = match super::pack_shaders(
         root,
         &check.manifest,
         &data.shaders,
         &data.atlases,
         limits.input_bytes,
     ) {
-        issues.push(issue);
-    }
+        Ok((_, surface)) => surface,
+        Err(issue) => {
+            issues.push(issue);
+            false
+        }
+    };
     let limit = limits.artwork_bytes;
     for sky in data.skies {
         if let Err(issue) = skies::pack(root, &BTreeMap::from([sky]), limit, None) {
@@ -128,14 +132,29 @@ fn declarations(
     for mesh in data.mesh {
         let slots = if let Some(usage) = targets.remove(&mesh.id) {
             if let Some(issue) = usage.unavailable {
-                issues.push(mesh.unavailable(root, limit, &usage.slots, issue));
+                issues.push(mesh.unavailable(
+                    root,
+                    limit,
+                    super::MeshTargets {
+                        slots: &usage.slots,
+                        surface,
+                    },
+                    issue,
+                ));
                 continue;
             }
             usage.slots
         } else {
             Default::default()
         };
-        match mesh.prepare(root, limit, &slots) {
+        match mesh.prepare(
+            root,
+            limit,
+            super::MeshTargets {
+                slots: &slots,
+                surface,
+            },
+        ) {
             Ok(prepared) => check.warnings.extend(prepared.warning),
             Err(mut issue) => {
                 issue.record.get_or_insert(mesh.id);

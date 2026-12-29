@@ -123,11 +123,19 @@ impl fmt::Display for ShaderIssue {
 
 type Result<T> = std::result::Result<T, Box<ShaderIssue>>;
 
-pub(in crate::cartridge) fn admit(bytes: &[u8], manifest: &[u8], budgets: &Budgets) -> Result<()> {
+/// Report whether draw can select a Surface function that consumes mesh attributes.
+pub(in crate::cartridge) fn admit(
+    bytes: &[u8],
+    manifest: &[u8],
+    budgets: &Budgets,
+) -> Result<bool> {
+    let mut surface = false;
     for shader in super::iter(bytes) {
-        Source::new(shader, manifest, budgets)?.check()?;
+        if let Some((source, work)) = Source::new(shader, manifest, budgets)?.check()? {
+            surface |= source.shader.domain == Domain::Surface && work.fragment.ops != 0;
+        }
     }
-    Ok(())
+    Ok(surface)
 }
 
 // Defaults and per-instance replacements must use the exact same layout.

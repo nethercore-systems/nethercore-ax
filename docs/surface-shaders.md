@@ -90,6 +90,8 @@ ax.mesh(r.mesh, r.world, r.material, {materials = edits})
 
 AX applies the saved maps and per-slot factors before the hook. Each placement snapshots the [effective values](luau-reference.md#inspect-shader-parameters-in-draw) once per edited slot, even if several primitives use it. Later edits affect later draws. A plain RGB replacement or a mesh without an imported slot has no finish to edit. The shader and its instances exist only during draw.
 
+When a project declares a `surface` function, export retains the selected UVs and authored tangents with normals even on parts without image maps. On those parts AX uses `TEXCOORD_0`. Either attribute can be supplied independently. These extra vertex fields can increase mesh storage. A `light` function alone needs neither field.
+
 ## Surface version 1
 
 Use either function or both in a single `domain = "surface"` asset. Start with `var s = v;`, change one field and return `s`. For example, `s.roughness = 0.3;` sharpens highlights on a rough surface without changing its color or lights.

@@ -1,5 +1,5 @@
 //! One bounded authoring path. Never give a document URI to the filesystem.
-use super::{Diagnostic, Imported, artwork_file, materials::Targets, mesh, mesh_json, read_sized};
+use super::{Diagnostic, Imported, MeshTargets, artwork_file, mesh, mesh_json, read_sized};
 use crate::cartridge::{model, skin};
 use glam::{DAffine3, DQuat, DVec3};
 use gltf::{
@@ -259,7 +259,7 @@ impl Document {
         root: &Path,
         limit: usize,
         retain: bool,
-        targets: &Targets,
+        targets: MeshTargets<'_>,
     ) -> Result<(Imported, usize), Diagnostic> {
         self.validate_buffers(data)?;
         let skin = !self.skins.is_empty()
@@ -394,7 +394,7 @@ impl Document {
                 }
                 // Keep only the extra vertex lanes that a selected finish needs.
                 // A later placement may need a UV or tangent the original did not.
-                let maps = targets.get(&slot).copied().unwrap_or_default();
+                let maps = targets.slots.get(&slot).copied().unwrap_or_default();
                 let shaded = maps.0 != 0
                     || p.material.is_some()
                     || p.attributes
@@ -489,7 +489,7 @@ impl Document {
                         basis.matrix3,
                         data,
                         &mut source,
-                        (paint, &material, uv_set, maps),
+                        (paint, &material, uv_set, maps, targets.surface),
                         &mut remaining,
                     )
                     .map_err(locate)?;
@@ -634,7 +634,7 @@ pub(super) fn load(
     name: &str,
     limit: usize,
     retain: bool,
-    targets: &Targets,
+    targets: MeshTargets<'_>,
 ) -> Result<(Imported, usize), Diagnostic> {
     let invalid = |why: &str| Diagnostic::new("invalid", format!("{name}: {why}"));
     let packed;

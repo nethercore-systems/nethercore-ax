@@ -479,6 +479,13 @@ fn surface_materials_snapshot_once_per_imported_slot() {
         let issue = export::build(dir).err().unwrap();
         assert!(issue.to_string().contains(why), "{issue}");
     }
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    // Light alone cannot read UVs. Preserve the smaller smooth rows.
+    set("fn light(v: Light) -> vec3f {return v.standard;}");
+    let plain = export::build(dir).unwrap();
+    slot.read_rom(plain.bytes(), None).unwrap();
+    assert!(slot.installed().unwrap().meshes().all(|m| !m.has_surface()));
     // Short aliases are legal in author code and cannot redirect the
     // engine's unsigned indexing or the fragment input declarations.
     set("alias vec2u = vec2i;
@@ -506,10 +513,10 @@ fn surface_materials_snapshot_once_per_imported_slot() {
         a.set(g, 1)
         ax.mesh('crane', w)",
     );
-    let b = Budgets::new(32 << 20);
-    let mut slot = CartridgeSlot::new(&b);
     let cart = export::build(dir).unwrap();
     slot.read_rom(cart.bytes(), None).unwrap();
+    // Winch supplies TEXCOORD_0 on rigid primitives with no image maps.
+    assert!(slot.installed().unwrap().meshes().all(|m| m.has_surface()));
     let mut game = Game::from_rom(slot.installed().unwrap(), &context(7), Delivery::Live).unwrap();
     let views = game.draw(&[Some(1)]).unwrap();
     let v = &views[0];

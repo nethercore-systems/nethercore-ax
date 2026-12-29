@@ -480,6 +480,99 @@ swap={default={bool=false}}
     }
 }
 
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn rejected_shadow_projection_does_not_charge_surface_work() {
+    crate::ax_compile_worker();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    panels(root);
+    let file = root.join("pane/mesh.gltf");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    doc.as_object_mut().unwrap().remove("extensionsUsed");
+    doc["materials"] = json!([{"alphaMode":"MASK","doubleSided":true}]);
+    fs::write(file, doc.to_string()).unwrap();
+    fs::write(
+        root.join("ax.toml"),
+        r#"contract=1
+entry="main.luau"
+actions=[["move","button"]]
+[modes]
+pair=[[2]]
+[models]
+pane="pane/mesh.gltf"
+[shaders.finish]
+file="finish.toml""#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("finish.toml"),
+        r#"version=1
+domain="surface"
+source="fn surface(v:Surface)->Surface { return v; }""#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.luau"),
+        r#"
+local function noop() end
+local function draw()
+    ax.view("shared")
+    ax.camera("orthographic",{0,0,0},{0,0,-1},8,.1,10)
+    for _,angle in ipairs({1e-19,1}) do
+        ax.light("spot",{position={0,0,0},direction={0,0,-1},range=8,outer=angle,shadows=true})
+    end
+    ax.mesh("pane",{1,0,0,0,1,0,0,0,1,0,0,-3},nil,{materials={[1]={shader=ax.shader("finish")}}})
+    ax.mesh("pane",{1,0,0,0,1,0,0,0,1,1e21,0,-3})
+end
+return {init=noop, update=noop, draw=draw}
+"#,
+    )
+    .unwrap();
+    let path = root.join("test.axrom");
+    ax_core::cartridge::export::build(root)
+        .unwrap()
+        .publish(&path)
+        .unwrap();
+    let b = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&b).unwrap();
+    menu.open_library(root);
+    menu.select(path).unwrap();
+    menu.play(|menu, mut game, _, _| {
+        let size = [160, 96];
+        let generation = Generation::default();
+        let mut frame = generation.draw(&mut game, &[Some(1), Some(2)], Screen::new(size), &b)?;
+        let (_, mut art) = menu.media();
+        let mut scene = Scene::offscreen(&mut art, &b, generation)?;
+        let mut artifacts = Vec::new();
+        let mut proof = Proof {
+            check: true,
+            dir: root,
+            artifacts: &mut artifacts,
+        };
+        let far = frame.views[0].meshes.pop().unwrap();
+        scene.frame(&frame, size, None, &mut proof)?;
+        assert_eq!(proof.artifacts[0]["frame"]["surface"]["draws"], 3);
+        // Only the distant caster overflows the narrow spot. Its rejection
+        // must undo the near panel's work before assigning the next layer.
+        frame.views[0].meshes.push(far);
+        scene.frame(&frame, size, None, &mut proof)?;
+        frame.views[0].shadows[0] = frame.views[0].shadows[1].take();
+        scene.frame(&frame, size, None, &mut proof)?;
+        let [_, bad, good] = &proof.artifacts[..] else {
+            unreachable!()
+        };
+        assert_eq!(bad["frame"]["shadows"]["fallback"], "projection");
+        assert_eq!(good["frame"]["shadows"]["passes"], 1);
+        assert_eq!(good["frame"]["surface"]["draws"], 2);
+        assert_eq!(good["frame"]["surface"]["fallbacks"], 0);
+        assert_eq!(bad["frame"]["surface"], good["frame"]["surface"]);
+        assert_eq!(bad["sha256"], good["sha256"]);
+        Ok(false)
+    })
+    .unwrap();
+}
+
 // These are the same five imported material placements at every setting.
 // Picking Fit here selects the optional finishes, not different geometry.
 #[test]
