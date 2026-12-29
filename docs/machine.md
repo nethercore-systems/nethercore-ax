@@ -10,6 +10,8 @@ The complete, optimized, packaged and losslessly compressed ROM is limited to **
 
 For development, use a short AX header and a separately versioned, length-delimited bitcode manifest. [ADR 0004](adr/0004-cartridge-budget-and-export.md#development-cartridge-framing) gives the proposed script-only bytes and admission order. Check actual file length first. Exactly 16 MiB passes size only: reject malformed input even within budget, bound counts and lengths before decoding records, and reserve resources before allocation or expansion. Framing grants neither code trust nor host services.
 
+For [structural checks without Luau](adr/0004-cartridge-budget-and-export.md#structural-checks-without-luau), call `ax_core::cartridge::check_structure` and read `ax_core::cartridge::LIMITS` from the same AX revision. The report includes planned output costs and counts deferred Texture jobs. Play still requires full admission.
+
 [ADR 0015](adr/0015-generated-assets.md) treats checked-in generated assets as ordinary export inputs. Release builds verify freshness without running project scripts.
 
 ## Asset Generator Budget

@@ -128,6 +128,8 @@ pub(in crate::cartridge) struct MaterialPlan {
     outputs: Vec<u32>,
     recipes_at: usize,
     pub(in crate::cartridge) generated_upload: usize,
+    pub(in crate::cartridge) generated_resident: usize,
+    pub(super) recipe_jobs: usize,
     rows_at: usize,
     selections: Vec<Selection>,
     views: Vec<View>,
@@ -230,8 +232,7 @@ impl MaterialPlan {
             previous = id;
         }
         let mut recipes_at = bytes.len() - tail.len();
-        let mut generated_upload = 0;
-        if generated {
+        let (generated_upload, generated_resident, recipe_jobs) = if generated {
             let payload = model::block(&mut tail).map_err(bad)?;
             recipes_at += size_of::<u32>();
             let table = Directory::read(payload).map_err(bad)?;
@@ -255,11 +256,18 @@ impl MaterialPlan {
             if seen.contains(&false) {
                 return Err(bad("unreferenced material recipe"));
             }
-            generated_upload = table.upload().map_err(bad)?;
-            if generated_upload > budgets.remaining(Pool::PlannedGraphics) {
+            let upload = table.upload().map_err(bad)?;
+            if upload > budgets.remaining(Pool::PlannedGraphics) {
                 return Err(bad("recipe outputs exceed planned graphics"));
             }
-        }
+            (
+                upload,
+                table.resident_bytes(upload).map_err(bad)?,
+                table.rows.len(),
+            )
+        } else {
+            (0, 0, 0)
+        };
         let rows_at = bytes.len() - tail.len();
         let (rows, rest) = tail.as_chunks::<9>();
         if !rest.is_empty()
@@ -400,6 +408,8 @@ impl MaterialPlan {
             outputs,
             recipes_at,
             generated_upload,
+            generated_resident,
+            recipe_jobs,
             rows_at,
             selections,
             views,

@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(super) const RESIDENT_BYTES: usize = 256 << 20;
+pub(super) const PLANNED_GRAPHICS_BYTES: usize = 256 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pool {
@@ -143,7 +144,7 @@ impl Budgets {
         match pool {
             Pool::Resident => (&self.resident, RESIDENT_BYTES),
             Pool::Temporary => (&self.temporary, self.temporary_limit),
-            Pool::PlannedGraphics => (&self.planned_graphics, 256 << 20),
+            Pool::PlannedGraphics => (&self.planned_graphics, PLANNED_GRAPHICS_BYTES),
             Pool::Display => (&self.display, usize::MAX),
         }
     }

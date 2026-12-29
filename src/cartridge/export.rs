@@ -1152,9 +1152,9 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
         meshes.push(report);
     }
 
-    let generated = generated?;
-    let finishes = materials.pack(products, &generated, primitives.len(), &mut images)?;
+    let finishes = materials.pack(products, &generated?, primitives.len(), &mut images)?;
     let mut material_index = 0;
+    let mut generated_bytes = 0;
     let mut material_upload = images.costs.bytes;
     if !finishes.is_empty() {
         let ids: Vec<_> = meshes
@@ -1171,6 +1171,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
             super::reader::MaterialPlan::read(&finishes, &scene, &directory, &ids, &budgets, 0)
                 .map_err(|e| format!("ax.toml [materials]: {e}"))?;
         material_index = plan.index_bytes();
+        generated_bytes = plan.generated_resident;
         material_upload +=
             plan.uniform_bytes(&finishes, |part| uniforms[part]) + plan.generated_upload;
     }
@@ -1280,7 +1281,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
         material_stored,
         material_bytes: finishes.len(),
         material_index,
-        generated_bytes: generated.prepared,
+        generated_bytes,
         material_upload,
         font_stored,
         font_bytes: fonts.len(),

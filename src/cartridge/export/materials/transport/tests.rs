@@ -1,7 +1,8 @@
 use super::*;
 use crate::cartridge::{
-    Preview,
+    LIMITS, Preview,
     budget::{Budgets, CartridgeSlot, Packages, Pool},
+    check_structure,
     export::{Build, bake, build, build_document, encode_manifest, validate},
     generation, inspect_mesh,
 };
@@ -251,6 +252,19 @@ layers = { base = "rgba8" }
     // the batch an actual installation must keep alongside those bytes.
     let prepared = generation::resident_bytes(3 * 4 * 4 * 4, 3, 2).unwrap();
     assert_eq!(cart.report().generated_bytes, prepared);
+    for (build, jobs) in [(&baked, 0), (&both, 1), (&cart, 2)] {
+        let structure = check_structure(build.bytes())?;
+        assert!(structure.has_actions);
+        assert_eq!(structure.deferred_texture_jobs, jobs);
+        assert_eq!(
+            structure.planned_resident_bytes,
+            build.report().resident_bytes()
+        );
+        assert_eq!(
+            structure.planned_graphics_bytes,
+            build.report().planned_graphics()
+        );
+    }
     assert_eq!(
         report["resident"],
         cart.report().resident_bytes() - prepared
@@ -390,14 +404,30 @@ layers = {{ base = "rgba8" }}
     let mut data = vec![0; game.report().material_bytes];
     crate::cartridge::codec::decode(&raw[at + 4..after], &mut data).unwrap();
     let start = data.windows(WHITE.len()).position(|w| w == WHITE).unwrap();
+    let repack = |block: &[u8]| -> Result<_, &'static str> {
+        let mut changed = raw[..at].to_vec();
+        crate::cartridge::codec::section(&mut changed, block)?;
+        changed.extend_from_slice(&raw[after..]);
+        Ok(changed)
+    };
     let live =
         || [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics].map(|p| pools.usage(p).live);
     let baseline = live();
-    for (offset, why) in [(208, "differs from qualification"), (1, "Texture version")] {
-        data[start + offset] ^= 1;
-        let mut changed = raw[..at].to_vec();
-        crate::cartridge::codec::section(&mut changed, &data)?;
-        changed.extend_from_slice(&raw[after..]);
+    for (offset, mask, why) in [
+        (208, 1, "differs from qualification"),
+        (49, 128, "invalid recipe archive"),
+        (1, 1, "Texture version"),
+    ] {
+        data[start + offset] ^= mask;
+        let changed = repack(&data)?;
+        let checked = check_structure(changed.as_slice());
+        if offset == 1 {
+            assert!(checked.unwrap_err().to_string().contains(why));
+        } else {
+            // Invalid archived text and incorrect pixel digests both need
+            // work outside the native structural check.
+            assert_eq!(checked?.deferred_texture_jobs, 1);
+        }
         // Workshop stages the editable source meshes after Refresh and
         // Export. Neither path may execute a recipe to build that preview.
         let package = Packages::default()
@@ -414,7 +444,58 @@ layers = {{ base = "rgba8" }}
         assert!(err.to_string().contains(why), "{err}");
         assert_eq!(live(), baseline);
         assert_eq!(player.installed().unwrap().source().as_ptr(), old_ptr);
-        data[start + offset] ^= 1;
+        data[start + offset] ^= mask;
+    }
+    let structure = check_structure(raw)?;
+    assert_eq!(structure.deferred_texture_jobs, 1);
+    assert_eq!(
+        structure.planned_resident_bytes,
+        game.report().resident_bytes()
+    );
+    assert_eq!(
+        structure.planned_graphics_bytes,
+        game.report().planned_graphics()
+    );
+    // One job for two aliases. A byte in its first job index, or in the
+    // last placement after the opaque archive, still reaches native checks.
+    for (offset, why) in [
+        (11, "unknown recipe"),
+        (data.len() - 4, "material assignments"),
+    ] {
+        let mut bad = data.clone();
+        bad[offset] = 2;
+        let error = check_structure(repack(&bad)?.as_slice()).unwrap_err();
+        assert!(
+            !error.is_host_error() && error.to_string().contains(why),
+            "{error}"
+        );
+    }
+    // Keep both aliases and their one-row job in agreement. Grow by
+    // exactly the remaining whole pixels, then one more. Omitting even
+    // the layer descriptor or range would allow the extra pixel.
+    let with_width = |width: usize| {
+        let mut large = data.clone();
+        for at in [15, 34, start + 6] {
+            large[at..at + 4].copy_from_slice(&u32::try_from(width).unwrap().to_le_bytes());
+        }
+        check_structure(repack(&large).unwrap().as_slice())
+    };
+    let fit = 1 + (LIMITS.resident_bytes - structure.planned_resident_bytes) / 4;
+    let full = with_width(fit)?;
+    assert_eq!(
+        full.planned_resident_bytes,
+        structure.planned_resident_bytes + (fit - 1) * 4
+    );
+    assert!(full.planned_graphics_bytes + 4 <= LIMITS.planned_graphics_bytes);
+    for (width, why) in [
+        (fit + 1, "resident budget exceeded"),
+        (LIMITS.planned_graphics_bytes / 4 + 1, "planned graphics"),
+    ] {
+        let error = with_width(width).unwrap_err();
+        assert!(
+            !error.is_host_error() && error.to_string().contains(why),
+            "{error}"
+        );
     }
     // The two aliases share a single digest. A damaged receipt authorizes neither.
     let path = project.join("ax.textureproof");
