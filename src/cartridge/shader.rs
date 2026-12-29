@@ -3,7 +3,8 @@
 mod wgsl;
 pub(super) use wgsl::admit;
 pub use wgsl::{
-    CacheStatus, CanvasCache, CanvasFrame, CanvasMaterial, CanvasRun, ShaderIssue, ShaderLimit,
+    CacheStatus, CanvasRun, ScreenRun, ShaderCache, ShaderFrame, ShaderIssue, ShaderLimit,
+    ShaderMaterial,
 };
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,14 @@ pub enum Domain {
     Surface,
     Canvas,
     Screen,
+}
+
+/// Fixed composition points. The cartridge chooses a hook, never a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenStage {
+    Hdr,
+    Display,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -472,12 +481,16 @@ pub(super) fn check_ids<'a>(
 
 // The immutable directory order is shared with the renderer at install.
 // Draws retain only ordinals and copied values, never a guest reference.
-pub(crate) fn canvas_index(bytes: &[u8], id: &str) -> ResultStr<usize> {
+pub(crate) fn draw_index(bytes: &[u8], id: &str, expected: Domain) -> ResultStr<usize> {
     let (_, dir) = section(bytes)?;
     let (index, _, mut row) = dir.find(id).ok_or("unknown shader")?;
     word(&mut row)?;
-    if domain(&mut row)? != Domain::Canvas {
-        return Err("sprites and text require a Canvas shader");
+    if domain(&mut row)? != expected {
+        return Err(if expected == Domain::Screen {
+            "screen requires a Screen shader"
+        } else {
+            "sprites and text require a Canvas shader"
+        });
     }
     Ok(index)
 }

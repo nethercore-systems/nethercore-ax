@@ -4,6 +4,7 @@ mod capture;
 mod effects;
 #[cfg(windows)]
 mod monitor;
+mod screen;
 mod shadows;
 #[cfg(any(windows, test))]
 mod timer;
@@ -538,8 +539,17 @@ struct Attachments<'a> {
     regions: Option<w::Buffer>,
     scene: Targets,
     shadows: Option<shadows::Targets<'a>>,
+    screen: screen::Scratch<'a>,
     image: Option<w::Texture>,
     _memory: Reservation<'a>,
+}
+
+struct ViewTargets<'f, 'a> {
+    output: &'f w::TextureView,
+    scene: &'f mut Targets,
+    shadows: &'f shadows::Frame<'f, 'a>,
+    screens: &'f screen::Frame<'a>,
+    hdr_output: Option<&'f w::TextureView>,
 }
 
 fn region_buffer(
@@ -823,6 +833,7 @@ struct Submitted<'a> {
     _hud: [Reservation<'a>; 2],
     _bitmap: Option<Reservation<'a>>,
     _shadows: Option<(Reservation<'a>, Reservation<'a>)>,
+    _screens: screen::Frame<'a>,
     _overlay: Option<OverlayFrame<'a>>,
 }
 
@@ -1175,7 +1186,15 @@ impl<'a> Scene<'a> {
                 .map_err(|_| unsupported("frame_memory"))?;
             Some((resident, graphics))
         };
-        let effects = effects::Installed::open(rom, budgets, &device, &info, format, &mut report);
+        let effects = effects::Installed::open(
+            rom,
+            budgets,
+            &device,
+            &info,
+            format,
+            uses(format).contains(U::TEXTURE_BINDING),
+            &mut report,
+        );
         let bitmap = if let Some((resident, graphics)) = bitmap {
             let bitmap = surface::Staging::for_bitmap(&device, &queue, budgets, rom.atlases())
                 .map_err(unsupported)?
@@ -1490,18 +1509,26 @@ impl<'a> Scene<'a> {
     fn record_views(
         &self,
         encoder: &mut w::CommandEncoder,
-        (output, target, shadows): (&w::TextureView, &mut Targets, &shadows::Frame<'_, '_>),
+        targets: ViewTargets<'_, '_>,
         plan: &mut PreparedViews<'_>,
         size: [u32; 2],
         mesh_queries: Option<&w::QuerySet>,
         hdr: Option<(&w::Buffer, u32)>,
     ) -> Result<MeshStats> {
         let device = &self.device;
+        let ViewTargets {
+            output,
+            scene: target,
+            shadows,
+            screens,
+            hdr_output,
+        } = targets;
         let views = plan.views;
         let mut commands = plan.commands.as_mut_slice();
         let layout = Viewports::for_views(views);
         let [span, rows] = layout.extent(size);
         let source = self.blit.source(device, &target.color);
+        let processed = hdr_output.map(|image| self.blit.source(device, image));
         let mut stats = MeshStats::default();
         for (i, view) in views.iter().enumerate() {
             let [left, top, visible, height] = layout.rect(size, i);
@@ -1589,9 +1616,23 @@ impl<'a> Scene<'a> {
             if let Some(set) = mesh_queries {
                 encoder.write_timestamp(set, 2 + 2 * i as u32);
             }
+            // Forward (including glass) has completed its final resolve. The
+            // effect reads only that finished image and writes fresh pixels.
+            let (image, tone_input) = if let Some(draw) = screens.hdr(i) {
+                let dest = hdr_output.expect("admitted HDR stage");
+                let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                    label: Some("AX HDR effect"),
+                    color_attachments: &[Some(attachment(dest, w::Color::BLACK))],
+                    ..Default::default()
+                });
+                draw.draw(device, &mut pass, &target.color);
+                (dest, processed.as_ref().unwrap())
+            } else {
+                (&target.color, &source)
+            };
             // Copy before the next view clears this same scene attachment.
             if let Some((buffer, stride)) = hdr {
-                let color = target.color.texture();
+                let color = image.texture();
                 encoder.copy_texture_to_buffer(
                     color.as_image_copy(),
                     w::TexelCopyBufferInfo {
@@ -1617,7 +1658,7 @@ impl<'a> Scene<'a> {
             pass.set_scissor_rect(left, top, visible, height);
             self.blit.draw(
                 &mut pass,
-                &source,
+                tone_input,
                 [left as f32, top as f32, span as f32, rows as f32],
             );
         }
@@ -1814,6 +1855,7 @@ impl<'a> Scene<'a> {
         let effects::Hud {
             frame: hud,
             effects,
+            ledger,
             _plan,
             _bindings,
         } = self.hud(frame, display, size, layout, quads)?;
@@ -1835,7 +1877,15 @@ impl<'a> Scene<'a> {
         };
         let (hdr_stride, hdr_bytes) = if proof.check
             && self.capture.as_ref().map_or(
-                (standard != 0 || sky_views != 0) && !self.display_only,
+                !self.display_only
+                    && (standard != 0
+                        || sky_views != 0
+                        || views.iter().any(|v| {
+                            v.effects
+                                .screen
+                                .iter()
+                                .any(|e| e.stage == ax_core::cartridge::shader::ScreenStage::Hdr)
+                        })),
                 |r| r.texture.is_some(),
             ) {
             if !self.hdr_copy {
@@ -1970,7 +2020,7 @@ impl<'a> Scene<'a> {
             .map_err(unsupported)?;
             let image = intermediate
                 .then(|| {
-                    let usage = if divisor == 1 {
+                    let usage = if native.is_none() {
                         U::COPY_SRC
                     } else {
                         U::TEXTURE_BINDING
@@ -1988,10 +2038,12 @@ impl<'a> Scene<'a> {
                 regions: None,
                 scene,
                 shadows: None,
+                screen: screen::Scratch::default(),
                 image,
                 _memory: memory,
             }
         };
+        attachments.screen.retain_requested(views);
         let readback = proof
             .check
             .then(|| {
@@ -2030,11 +2082,20 @@ impl<'a> Scene<'a> {
         if divisor != 1 && attachments.regions.is_none() {
             attachments.regions = Some(region_buffer(device, display, size, layout)?);
         }
+        let screens = self.screens(
+            &mut attachments.screen,
+            size,
+            layout,
+            views,
+            ledger,
+            hdr_bytes != 0,
+        );
         let image = attachments
             .image
             .as_ref()
             .unwrap_or_else(|| &surface.as_ref().unwrap().1.texture);
         let output_view = image.create_view(&Default::default());
+        let game_view = attachments.screen.display().unwrap_or(&output_view);
         let mut encoder = device.create_command_encoder(&Default::default());
         #[cfg(windows)]
         if let Some(monitor) = &mut self.monitor {
@@ -2057,7 +2118,13 @@ impl<'a> Scene<'a> {
         let begin = Instant::now();
         let stats = self.record_views(
             &mut encoder,
-            (&output_view, &mut attachments.scene, &shadows),
+            ViewTargets {
+                output: game_view,
+                scene: &mut attachments.scene,
+                shadows: &shadows,
+                screens: &screens,
+                hdr_output: attachments.screen.hdr(),
+            },
             &mut plan,
             size,
             queries.as_ref().filter(|_| mesh_queries != 0),
@@ -2089,8 +2156,11 @@ impl<'a> Scene<'a> {
         }
         let begin = Instant::now();
         let batches = self.bitmap.as_ref().map_or(0, |(bitmap, _, _)| {
-            bitmap.draw(device, &mut encoder, &output_view, &hud_data)
+            bitmap.draw(device, &mut encoder, game_view, &hud_data)
         });
+        if let Some(input) = attachments.screen.display() {
+            self.display_effects(&mut encoder, &screens, layout, size, input, &output_view);
+        }
         if let (Some(edges), Some((_, frame))) = (&attachments.regions, &surface) {
             let blit = self
                 .upscale
@@ -2246,6 +2316,7 @@ impl<'a> Scene<'a> {
                     _hud: _plan,
                     _bitmap: upload.map(surface::Staging::into_charge),
                     _shadows: shadows.charges,
+                    _screens: screens,
                     _overlay: _prompt,
                 });
             }
@@ -2279,8 +2350,9 @@ impl<'a> Scene<'a> {
             "mesh_upload":mesh_upload,"palette_bytes":stats.palette_bytes,"mesh_plan_ns":mesh_plan_ns, "mesh_encode_ns":mesh_encode_ns,
             "uploaded_instances":stats.uploaded_instances,"shadow_draws":stats.shadow_draws,
             "mesh_batches":stats.batches, "instance_buffers":stats.instance_buffers, "palette_buffers":stats.palette_buffers,
-            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes+glass_views,"blended_instances":&plan.layers.map(|l|l.blended)[..count],"pipeline_binds":stats.pipeline_binds,"view_uploads":stats.view_uploads,"indexed_draws":stats.draws,"bind_groups":stats.bind_groups+count+hud.bind_groups()+usize::from(divisor!=1),
-            "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":stats.upload_bytes+hud.bytes()+hud.texel_bytes(),"charges":usage(self.budgets)});
+            "size":display,"render_size":size,"views":count,"instances":instances,"mesh_passes":count+shadows.passes+glass_views,"blended_instances":&plan.layers.map(|l|l.blended)[..count],"pipeline_binds":stats.pipeline_binds,"view_uploads":stats.view_uploads,"indexed_draws":stats.draws,"bind_groups":stats.bind_groups+count+hud.bind_groups()+screens.bind_groups+usize::from(divisor!=1),
+            "submit_ns":submit_ns,"gpu_ns":null,"submission":self.submissions,"presented":presented,"frame_upload_bytes":stats.upload_bytes+hud.bytes()+hud.texel_bytes()+screens.uploaded,"charges":usage(self.budgets)});
+        screens.report(&mut metrics);
         if glass {
             metrics["transmission"] = json!({"instances":&plan.layers.map(|l|l.transmitting)[..count],"passes":glass_views,"backdrop_bytes":pixels*8});
         }

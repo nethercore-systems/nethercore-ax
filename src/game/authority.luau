@@ -322,11 +322,11 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
     local hud, canvasWidth, canvasHeight, screenWidth, screenHeight, gridWidth, gridHeight
     -- Only handles minted in this paint can supply effective values. Keep
     -- the private tables in the arena and snapshot each changed value once.
-    local materials
+    local materials, screenSet
     local function shade(material, first)
         local send = materials and materials[material]
         assert(send, "expected a draw-local shader material or instance")
-        if first ~= hud then send(first) end
+        if first ~= hud then send("effect", first) end
     end
     local function random_u16() return math.random(0, 65535) end
     local function check_slot(slot)
@@ -580,7 +580,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             if layout then return view end
             layout = mode
             if view.slot and mode ~= "split" then
-                assert(not camera and not lights and not canvasWidth and #rects == 0 and hud == 0 and #meshes == 0,
+                assert(not camera and not lights and not canvasWidth and not screenSet and #rects == 0 and hud == 0 and #meshes == 0,
                     "choose the screen layout before drawing")
                 local screen = table.clone(view)
                 if mode == "shared" then
@@ -641,14 +641,20 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                     end,
                 }
                 if not materials then materials = {} end
-                materials[result] = function(first)
-                    record("effect", id, first)
+                local function submit(op, first)
+                    record(op, id, first)
                     if overrides ~= shared then
                         for key, value in shared do
-                            if overrides[key] == nil then record("effect", id, key, value) end
+                            if overrides[key] == nil then record(op, id, key, value) end
                         end
                     end
-                    for key, value in overrides do record("effect", id, key, value) end
+                    for key, value in overrides do record(op, id, key, value) end
+                end
+                materials[result] = submit
+                result.screen = function(stage)
+                    assert(stage == "hdr" or stage == "display", "screen expects hdr or display")
+                    submit("screen", stage)
+                    screenSet = true
                 end
                 return result
             end
@@ -1082,7 +1088,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
         }
         freeze_tree(view)
         -- Each model occupies one list entry but may emit many primitives.
-        materials = nil
+        materials, screenSet = nil, false
         rects, meshes, hud, rectLimit, record = {}, {[0]=0, [-1]=0}, 0, capacity, charge
         draw()
         local mode = if view.shared then 1 elseif slot and layout == "grid" then 2 else 0

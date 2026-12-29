@@ -43,7 +43,7 @@ pub(super) fn check_linkage(source: &Source<'_>, m: &n::Module) -> Result<()> {
             if let E::CallResult(callee) = *expr
                 && source.owned(m.functions.get_span(callee))
                 && let Some(name) = m.functions[callee].name.as_deref()
-                && !matches!(name, "canvas_vertex" | "canvas_fragment")
+                && !matches!(name, "canvas_vertex" | "canvas_fragment" | "screen")
             {
                 return Err(source.shadow(name, m.functions.get_span(callee)));
             }
@@ -151,18 +151,22 @@ pub(super) fn check(
             name,
             "canvas_vertex" | "canvas_fragment" | "surface" | "screen"
         ) {
-            if source.shader.domain != Domain::Canvas || !name.starts_with("canvas_") {
-                return Err(reject(
-                    span,
-                    "only canvas_vertex and canvas_fragment hooks in domain canvas are available",
-                ));
-            }
+            let input = match (source.shader.domain, name) {
+                (Domain::Canvas, "canvas_vertex" | "canvas_fragment") => "Canvas",
+                (Domain::Screen, "screen") => "Screen",
+                _ => {
+                    return Err(reject(
+                        span,
+                        "use canvas_vertex or canvas_fragment in domain canvas, or screen in domain screen",
+                    ));
+                }
+            };
             let vertex = name == "canvas_vertex";
-            let canvas = |ty| m.types[ty].name.as_deref() == Some("Canvas");
-            if !matches!(&function.arguments[..], [arg] if canvas(arg.ty))
+            let interface = |ty| m.types[ty].name.as_deref() == Some(input);
+            if !matches!(&function.arguments[..], [arg] if interface(arg.ty))
                 || !function.result.as_ref().is_some_and(|ret| {
                     if vertex {
-                        canvas(ret.ty)
+                        interface(ret.ty)
                     } else {
                         m.types[ret.ty].inner
                             == (T::Vector {
@@ -176,6 +180,8 @@ pub(super) fn check(
                     span,
                     if vertex {
                         "use fn canvas_vertex(v: Canvas) -> Canvas"
+                    } else if name == "screen" {
+                        "use fn screen(v: Screen) -> vec4f"
                     } else {
                         "use fn canvas_fragment(v: Canvas) -> vec4f"
                     },
