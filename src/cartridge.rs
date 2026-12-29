@@ -23,13 +23,38 @@ pub use mesh::{
     TextureTransforms, Transmission,
 };
 pub use model::{MeshAsset, Placement};
-pub use reader::{Artwork, Preview, Rom, RomError, SoundBank, Track, inspect_mesh, library_digest};
+pub use reader::{
+    Artwork, Preview, Rom, RomError, SoundBank, Structure, Track, check_structure, inspect_mesh,
+    library_digest,
+};
 pub use skin::Skin;
 #[cfg(test)]
 mod reader_tests;
 
 /// ADR 0004's shared limit for the reader and exporter, including overhead.
 pub const MAX_PACKAGED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Cartridge and load-time generation ceilings for this AX revision.
+/// Host scratch for reading a package is independent of Texture generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CartridgeLimits {
+    pub packaged_bytes: usize,
+    pub resident_bytes: usize,
+    pub planned_graphics_bytes: usize,
+    pub generation_temporary_bytes: usize,
+    /// Included in generation_temporary_bytes.
+    pub generation_vm_bytes: usize,
+    pub generation_work: u32,
+}
+
+pub const LIMITS: CartridgeLimits = CartridgeLimits {
+    packaged_bytes: MAX_PACKAGED_BYTES,
+    resident_bytes: budget::RESIDENT_BYTES,
+    planned_graphics_bytes: budget::PLANNED_GRAPHICS_BYTES,
+    generation_temporary_bytes: generation::LAUNCH_TEMPORARY,
+    generation_vm_bytes: generation::LAUNCH.heap,
+    generation_work: generation::LAUNCH.work,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OversizeCartridge {

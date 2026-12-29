@@ -31,7 +31,6 @@ const VERSION: [u8; 2] = [1, 1]; // record schema and Texture API/behavior
 pub(in crate::cartridge::export) struct Packed {
     pub indices: BTreeMap<String, usize>,
     pub bytes: Vec<u8>,
-    pub prepared: usize,
 }
 
 // Once per distinct selected module, root schema and effective call.
@@ -113,6 +112,14 @@ impl<'a> Directory<'a> {
                 .and_then(|n| total.checked_add(n))
                 .ok_or("recipe byte count overflow")
         })
+    }
+
+    // Directory rows already represent unique jobs. Material aliases and
+    // repeated placements never add another batch range or layer.
+    pub fn resident_bytes(&self, upload: usize) -> Result<usize, &'static str> {
+        let planes = self.rows.iter().map(|r| r[8].count_ones() as usize).sum();
+        generation::resident_bytes(upload, planes, self.rows.len())
+            .ok_or("generated material storage overflow")
     }
 }
 
@@ -438,18 +445,8 @@ impl Selected {
         // Validate exactly what a moved cartridge will supply, in one
         // bounded compiler. No authored code executes in either direction.
         game::inspect_recipes(&bytes).map_err(String::from)?;
-        let directory = Directory::read(&bytes)?;
-        let planes = directory
-            .rows
-            .iter()
-            .map(|r| r[8].count_ones() as usize)
-            .sum();
-        let prepared =
-            generation::resident_bytes(directory.upload()?, planes, directory.rows.len())
-                .ok_or("generated material storage overflow")?;
         Ok(Packed {
             bytes,
-            prepared,
             indices: self
                 .names
                 .into_iter()

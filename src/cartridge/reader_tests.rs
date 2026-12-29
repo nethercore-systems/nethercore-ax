@@ -26,6 +26,30 @@ fn session(mode: &str, teams: Vec<Option<u8>>) -> Context {
 }
 
 #[test]
+fn structure_checks_native_data_without_compiling_the_entry() {
+    let structure = check_structure(GOLDEN).unwrap();
+    assert_eq!(structure.envelope_version, 1);
+    assert_eq!(structure.manifest_version, 1);
+    assert!(!structure.has_actions);
+    assert_eq!(structure.packaged_bytes, GOLDEN.len());
+    assert_eq!(structure.planned_resident_bytes, GOLDEN.len() - 16);
+    assert_eq!(structure.planned_graphics_bytes, 0);
+    assert_eq!(structure.deferred_texture_jobs, 0);
+
+    let mut changed = GOLDEN.to_vec();
+    changed[33..].fill(b'('); // Text, but not a program.
+    assert_eq!(check_structure(changed.as_slice()).unwrap(), structure);
+    changed[33] = 0;
+    let invalid = check_structure(changed.as_slice()).unwrap_err();
+    assert!(!invalid.is_host_error() && invalid.to_string().contains("expected text source"));
+
+    let mut input = std::io::repeat(0).take(LIMITS.packaged_bytes as u64 + 2);
+    let oversized = check_structure(&mut input).unwrap_err();
+    assert!(!oversized.is_host_error() && oversized.to_string().contains("exceeds"));
+    assert_eq!(input.limit(), 1);
+}
+
+#[test]
 fn independent_golden_and_changed_entry() {
     let b = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&b);
@@ -393,6 +417,11 @@ fn failed_replacement_unwinds_and_retries_at_exact_fit() {
     let err = slot
         .read_rom(next.as_slice().chain(FailedRead), None)
         .unwrap_err();
+    assert!(err.is_host_error());
+    assert_eq!(
+        check_structure(next.as_slice().chain(FailedRead)).unwrap_err(),
+        err
+    );
     assert_eq!(
         err.to_string(),
         "ROM @100: read failed; retry with a complete file"

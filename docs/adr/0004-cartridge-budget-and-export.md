@@ -253,6 +253,14 @@ Sort team sizes before export. Write modes in strictly increasing ID byte order 
 
 Why individual records? On this pin, bitcode populates decoder state **before** checking end of input. A collection decoder can propagate untrusted lengths and allocate before AX sees the result. Here each tuple field has count one: `u8` and `u16` stay unpacked (hence two seconds words), and K cannot reach the 255 length escape. The ID borrows at most 32 bytes. Each call needs fixed decoder state and at most 34 input bytes. Recheck these properties on type or pin changes. [#166](https://github.com/nethercore-systems/nethercore-ax/pull/166) tested a fixed-size tuple, not variable-length safety.
 
+### Structural checks without Luau
+
+Call [`ax_core::cartridge::check_structure(reader)`](../../src/cartridge/reader/inspect.rs) with a stream implementing `std::io::Read`. AX bounds acquisition, validates the manifest and source text framing, decodes native assets and checks their references, including placement assignments after the recipe archive. The operation needs no compiler setup, child process, VM, session or graphics device. It returns a `Structure` with envelope and manifest versions, action schema presence, package size, planned resident and graphics bytes and the number of deferred Texture jobs. A missing action schema still prevents Console play.
+
+Use [`cartridge::LIMITS`](../../src/cartridge.rs) from the same revision for package, resident, planned graphics and load-time generation ceilings. AX supplies its own inspection scratch. When `RomError::is_host_error()` is true, check input access and host resources before retrying. The host could not complete validation.
+
+The native reader checks the [recipe directory](#envelope-14-for-placement-materials), dimensions, masks and job references. Each distinct job contributes its RGBA8 planes once to planned graphics and its pixels, layer descriptors and batch range once to planned resident storage. The archive stays opaque. DevKit inspection and Workshop preview still use the isolated compiler to decode, link and check recipe declarations. Player admission must run the jobs within the generation budget and verify every output digest. Game compilation, execution and session compatibility remain unchecked even with zero deferred jobs.
+
 ### From declarations to Game
 
 1. **Reserve before allocating.** After preflight, check capacity × element size and aggregate costs. Use the [resource ledger](../../src/cartridge/budget.rs) for resident data and simultaneous temporary storage separately. Include validation scratch, notably `validate_manifest`’s sets, or share its checks on ordered views. Refuse unbounded costs. No implicit inflation: the release exporter’s lossless compression needs a versioned envelope change. Check stored and expanded lengths, reserve output and decoder scratch before expansion, cap writes and require exact input consumption and output length.

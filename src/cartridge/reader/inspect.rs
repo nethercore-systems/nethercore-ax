@@ -1,7 +1,56 @@
-//! DevKit diagnostics. Only copy declarations and costs, never guest text or media.
-use super::{Budgets, CartridgeSlot, Pool, Read, Rom, RomError, opus, tracker};
+//! Structural checks and DevKit diagnostics.
+use super::{
+    Budgets, CartridgeSlot, Pool, Read, Recipes, Rom, RomError, opus, resident_error, tracker,
+};
 use crate::game::{Game, View};
 use serde_json::{Value, json};
+
+const READER_TEMPORARY: usize = 32 << 20;
+
+/// Native evidence only. Planned costs include the declared generated outputs,
+/// even though this check never runs a generator or creates a graphics device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Structure {
+    pub envelope_version: u16,
+    pub manifest_version: u16,
+    pub has_actions: bool,
+    pub packaged_bytes: usize,
+    pub planned_resident_bytes: usize,
+    pub planned_graphics_bytes: usize,
+    /// Distinct jobs whose archive and code still need isolated checks.
+    /// Only full admission generates the layers and checks their digests.
+    pub deferred_texture_jobs: usize,
+}
+
+/// Check one bounded package with this revision's native reader and limits.
+/// No compiler setup, Luau, worker process, session or GPU is required.
+/// AX checks the recipe directory and references while leaving its archive opaque.
+/// Success grants no permission to play. Use [`RomError::is_host_error`] to
+/// distinguish unavailable host resources or input from an invalid cartridge.
+pub fn check_structure(input: impl Read) -> Result<Structure, RomError> {
+    let budgets = Budgets::new(READER_TEMPORARY);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_input(input, None, Recipes::Defer)?;
+    let rom = slot.installed().unwrap();
+    let (deferred_texture_jobs, generated) = rom
+        .materials
+        .as_ref()
+        .map_or((0, 0), |m| (m.plan.recipe_jobs, m.plan.generated_resident));
+    // Keep the complete native installation charged while applying the
+    // exporter's planned batch cost. Do not allocate the pixel buffers.
+    let _outputs = budgets
+        .reserve(Pool::Resident, generated)
+        .map_err(resident_error)?;
+    Ok(Structure {
+        envelope_version: rom.envelope_version(),
+        manifest_version: rom.manifest_version(),
+        has_actions: rom.has_actions(),
+        packaged_bytes: rom.packaged,
+        planned_resident_bytes: budgets.usage(Pool::Resident).live,
+        planned_graphics_bytes: budgets.usage(Pool::PlannedGraphics).live,
+        deferred_texture_jobs,
+    })
+}
 
 fn recipes_error(at: usize) -> RomError {
     RomError(
@@ -29,10 +78,10 @@ pub fn inspect_mesh(
     input: impl Read,
     visit: impl FnOnce(&crate::cartridge::MeshAsset<'_>),
 ) -> Result<Value, RomError> {
-    let budgets = Budgets::new(32 << 20);
+    let budgets = Budgets::new(READER_TEMPORARY);
     let mut slot = CartridgeSlot::new(&budgets);
     let mut recipes = Value::Null;
-    slot.read_input(input, None, Some(&mut recipes))?;
+    slot.read_input(input, None, Recipes::Inspect(&mut recipes))?;
     let rom = slot.installed().unwrap();
     let actions = rom.actions()?;
     let mut modes = json!({});

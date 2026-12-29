@@ -1,4 +1,4 @@
-//! ADR 0004 development envelopes and manifests. No compiler or guest here.
+//! ADR 0004 development envelopes and manifests. The caller selects recipe handling.
 use super::codec;
 use super::{
     Layout, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES, Mode,
@@ -19,7 +19,7 @@ pub(crate) use animation::{Animations, Channel as MotionChannel, Tracks};
 pub(crate) use bindings::Remap;
 pub(super) use bindings::{MaterialPlan, MaterialRef};
 mod inspect;
-pub use inspect::inspect_mesh;
+pub use inspect::{Structure, check_structure, inspect_mesh};
 
 const HEADER: usize = 16;
 const ACQUISITION: usize = MAX_PACKAGED_BYTES + 1;
@@ -745,7 +745,7 @@ impl Preview {
         slot.admit(
             |_| Ok((&input[..], None)),
             None,
-            Some(&mut serde_json::Value::Null),
+            Recipes::Inspect(&mut serde_json::Value::Null),
         )?;
         let art = slot.take().expect("just installed").art;
         // With tight scratch a rig is still inline. Release that alias
@@ -945,6 +945,14 @@ impl Rom<'_> {
     }
 }
 
+// Only the Player can install the result outside this module. Both inspection
+// paths use a private slot and leave generated material views unresolved.
+enum Recipes<'a> {
+    Generate,
+    Inspect(&'a mut serde_json::Value),
+    Defer,
+}
+
 impl<'a> CartridgeSlot<'a, Rom<'a>> {
     /// Transfer the media after Game setup. The editor and headless reader
     /// can continue to inspect their own complete installations.
@@ -960,15 +968,14 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
         input: impl Read,
         session: Option<&Context>,
     ) -> Result<(), RomError> {
-        self.read_input(input, session, None)
+        self.read_input(input, session, Recipes::Generate)
     }
 
-    // Inspection and Workshop previews use private slots that cannot reach Game.
     fn read_input(
         &mut self,
         input: impl Read,
         session: Option<&Context>,
-        inspection: Option<&mut serde_json::Value>,
+        recipes: Recipes<'_>,
     ) -> Result<(), RomError> {
         self.admit(
             |budgets| {
@@ -978,7 +985,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 Ok((acquire(input)?, Some(staging)))
             },
             session,
-            inspection,
+            recipes,
         )
     }
 
@@ -989,14 +996,14 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
         package: impl FnOnce(&'a Budgets) -> Result<(B, Option<Reservation<'a>>), RomError>,
         session: Option<&Context>,
     ) -> Result<(), RomError> {
-        self.admit(package, session, None)
+        self.admit(package, session, Recipes::Generate)
     }
 
     fn admit<B: AsRef<[u8]>>(
         &mut self,
         package: impl FnOnce(&'a Budgets) -> Result<(B, Option<Reservation<'a>>), RomError>,
         session: Option<&Context>,
-        inspection: Option<&mut serde_json::Value>,
+        recipes: Recipes<'_>,
     ) -> Result<(), RomError> {
         self.replace(|budgets| {
             let (package, staging) = package(budgets)?;
@@ -1477,7 +1484,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     }
                 }
             }
-            let inspecting = inspection.is_some();
+            let generate = matches!(recipes, Recipes::Generate);
             let materials = if materials.is_empty() {
                 None
             } else {
@@ -1496,12 +1503,14 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     })
                     .map_err(|why| invalid(material_at, why))?;
                 if let Some(payload) = plan.recipes(&bytes) {
-                    if let Some(report) = inspection {
-                        *report = inspect::recipes(payload, material_at)?;
-                    } else {
+                    match recipes {
+                        Recipes::Inspect(report) => {
+                            *report = inspect::recipes(payload, material_at)?
+                        }
                         // The generator reserves its own output and passes
                         // that charge on to the uploaded artwork.
-                        material_upload -= plan.generated_upload;
+                        Recipes::Generate => material_upload -= plan.generated_upload,
+                        Recipes::Defer => {}
                     }
                 }
                 Some(bindings::Materials {
@@ -1641,7 +1650,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             drop(_decoder);
             drop(package);
             drop(staging);
-            if !inspecting && let Some(m) = &mut rom.art.materials {
+            if generate && let Some(m) = &mut rom.art.materials {
                 m.prepare(budgets, &mut rom.art.graphics, material_at)?;
             }
             rom.art.detach_rigs(budgets)?;
