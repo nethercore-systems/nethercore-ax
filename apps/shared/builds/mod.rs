@@ -12,7 +12,7 @@ use sigstore_verify::{
     types::Bundle,
 };
 use std::{collections::BTreeMap, fmt};
-pub use store::{Entry, Installed, Listing, install, list};
+pub use store::{Action, Choice, Entry, Installed, Listing, Update, install, list, manage, run};
 
 const REPO: &str = "nethercore-systems/nethercore-ax";
 const WEB: &str = "https://github.com/nethercore-systems/nethercore-ax";
@@ -41,12 +41,22 @@ pub enum Error {
     Storage,
     StorageFull,
     Busy,
+    InvalidSelection,
+    NoDefault,
+    NoPrevious,
+    NoPin,
+    Project,
+    NotStaged,
+    Protected,
+    InUse,
+    Start,
+    Cleanup,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Usage => "Use ax-devkit builds check or install [--exact DEV_TAG] [--json], or builds list [--json].",
+            Self::Usage => "Use ax-devkit builds --help. Separate a run from its DevKit arguments with --.",
             Self::InvalidTag => "Copy the full dev-<commit>-<publisher run>-<attempt> tag from AX Releases.",
             Self::UnsupportedHost => "AX Dev kits require x86-64 Windows or Linux.",
             Self::Network => "Could not read public AX Releases. Check your connection and try again.",
@@ -63,7 +73,17 @@ impl fmt::Display for Error {
             Self::Changed => "The stored kit is incomplete, changed or occupied. Check its path with ax-devkit builds list. Nothing was replaced.",
             Self::Storage => "Cannot access the local AX build store. Check its location, permissions and available space.",
             Self::StorageFull => "Not enough space to stage this kit. Free space and retry.",
-            Self::Busy => "Another install is in progress. Wait for it to finish and retry.",
+            Self::Busy => "The AX build store is busy. Wait for the other operation to finish and retry.",
+            Self::InvalidSelection => "The local selection.json is invalid or too large. Preserve it and restore a valid copy before changing builds.",
+            Self::NoDefault => "No default build. Select a staged tag or use builds run --exact DEV_TAG --.",
+            Self::NoPrevious => "There is no previous default to restore.",
+            Self::NoPin => "No build is pinned to that project. Use builds pin PROJECT_DIR DEV_TAG.",
+            Self::Project => "Choose an existing local project directory.",
+            Self::NotStaged => "This build is not staged. Use builds install --exact DEV_TAG.",
+            Self::Protected => "This build is the default, previous default or pinned to a project. Check builds list.",
+            Self::InUse => "This kit is in use. Close its programs and retry from a different DevKit.",
+            Self::Start => "Could not start or wait for the selected DevKit.",
+            Self::Cleanup => "The unused kit was detached but could not be fully removed. Check its .removing- folder in the AX build store.",
         })
     }
 }
@@ -88,7 +108,7 @@ fn hex(text: &str, length: usize) -> bool {
     text.len() == length && text.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn valid_tag(tag: &str) -> bool {
+pub(crate) fn valid_tag(tag: &str) -> bool {
     let mut parts = tag.split('-');
     let number = |s: &str| !s.starts_with(['0', '+']) && s.parse::<u64>().is_ok();
     parts.next() == Some("dev")

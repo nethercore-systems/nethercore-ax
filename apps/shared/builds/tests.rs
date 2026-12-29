@@ -27,11 +27,49 @@ fn malformed_or_missing_choice_never_sends_a_request() {
         vec!["check", "--exact"],
         vec!["check", "--json", "--json"],
         vec!["check", "--exact", "x", "--exact", "y"],
+        vec!["install", "--exact", "--json", "misplaced"],
     ] {
         assert_eq!(
             crate::build_request(&args.into_iter().map(Into::into).collect::<Vec<_>>()),
             Err(Error::Usage)
         );
+    }
+}
+
+#[test]
+fn managed_run_forwards_only_public_commands_after_the_separator() {
+    use crate::{BuildRequest::Run, build_request};
+    use std::{ffi::OsString, path::Path};
+    let parse = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+    let build = tag(3);
+    let empty = parse(&["run", "--"]);
+    assert_eq!(build_request(&empty), Ok(Run(Choice::Default, &[])));
+    let exact = parse(&["run", "--exact", &build, "--", "--version"]);
+    assert_eq!(
+        build_request(&exact),
+        Ok(Run(Choice::Exact(&build), &exact[4..]))
+    );
+    let project = parse(&["run", "--project", "A B", "--", "validate", "A B", "--json"]);
+    assert_eq!(
+        build_request(&project),
+        Ok(Run(Choice::Project(Path::new("A B")), &project[4..]))
+    );
+    let ordinary = parse(&["run", "--", "test", ".", "--suite", "night crew.json"]);
+    assert_eq!(
+        build_request(&ordinary),
+        Ok(Run(Choice::Default, &ordinary[2..]))
+    );
+    for args in [
+        &["run"][..],
+        &["run", "--version"],
+        &["run", "--project", ".", "--exact", &build, "--"],
+        &["run", "--", "builds", "list"],
+        &["run", "--", "--ax-compile-worker"],
+        &["run", "--", "export", ".", "a.axrom", "--workshop"],
+        &["run", "--", "test", ".", "--devkit-out=x"],
+        &["run", "--", "unknown"],
+    ] {
+        assert_eq!(build_request(&parse(args)), Err(Error::Usage), "{args:?}");
     }
 }
 

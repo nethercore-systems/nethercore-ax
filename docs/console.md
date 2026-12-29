@@ -44,6 +44,25 @@ An install result with `status` set to `staged` includes `build`, `target`, the 
 
 `builds list` always runs offline. It rechecks the stored attestation, archive and unpacked kit for each tag. The JSON result has `status` set to `listed`, the `store` path and a `builds` array. Each entry has `state` set to `staged` or `invalid`. Invalid entries include a path and reason. DevKit leaves changed or occupied folders alone. Preserve any work there before moving the affected tag folder out of the store and retrying that exact tag.
 
+### Use an installed DevKit
+
+Run these offline commands from your trusted DevKit. Replace `DEV_TAG` with a full staged tag from `builds list`. Selecting a build affects only `builds run`. Opening a portable DevKit or running an ordinary command still uses that copy.
+
+```text
+ax-devkit builds select DEV_TAG
+ax-devkit builds run -- --version
+ax-devkit builds run --
+ax-devkit builds pin "My Project" DEV_TAG
+ax-devkit builds run --project "My Project" -- test "My Project"
+ax-devkit builds run --exact DEV_TAG -- validate "My Project" --json
+```
+
+With no choice, `run` uses the default. With `--project` it requires that directory's pin. With `--exact` it uses just that tag once. Each run rechecks the entire kit before starting it. Missing, damaged or unverified choices stop the run. Use only one choice and always include `--`. An empty command opens Workshop. Otherwise the selected DevKit receives your command, working directory and streams, and its exit code is returned. Put a command's `--json` after the separator. The project option chooses the tools only, so pass the project to the command as usual.
+
+`builds revert` swaps the default with the previous build after checking it. Selecting the same tag again keeps that history. Pins are independent of the default. Use `builds unpin "My Project"` to release one, or use its exact listed absolute path after a move. DevKit records resolved local directories in the per-user store without editing projects. `builds list --json` includes `default`, `previous` and `pins`, even when a referenced kit is missing. Selection changes accept `--json` and report the build, path and whether anything changed. A failed change preserves the prior selection. Keep the private `selection.json` file intact (256 KiB maximum).
+
+Use `builds remove DEV_TAG` to remove one verified, unused kit. Release any pins first. The default, previous build, running manager and kits held by `builds run` are protected. You can change choices during a run. Wait for every managed run to finish before removing its kit. Close directly started programs and children of interrupted managers yourself, since only a live manager holds the kit for its child. Unexpected files stop removal. If a disk error interrupts cleanup after the kit leaves the list, check the reported `.removing-` folder in the store.
+
 ## Play and copy staged examples
 
 For a Dev kit, start with [START.md](../START.md) in the extracted folder. Keep both programs in `apps`. The examples listed by DevKit are embedded. Follow the commands in your writable copy if a source link in this guide points into the repository. The kit also includes [Frames](../examples/frames) and the [texture helpers](../authoring/textures).
