@@ -5,6 +5,7 @@ export type AXShaderParameter = {name: string, kind: string, default: AXShaderVa
 export type AXShaderInstance = {
     set: (AXShaderParameter, AXShaderValue?) -> (),
     get: (AXShaderParameter) -> AXShaderValue,
+    screen: ("hdr" | "display") -> (),
 }
 export type AXShader = AXShaderInstance & {
     parameter: (string) -> AXShaderParameter,
@@ -140,7 +141,7 @@ declare ax: {
     canvas: (width: number, height: number, sizing: "uniform"?) -> AXCanvas,
     --- Draw only. Record a positive-size opaque RGB24 rectangle. `ax.rect(4, 8, 24, 3, 0xff6600)`
     rect: (x: number, y: number, width: number, height: number, rgb: number) -> (),
-    --- Draw only. Resolve a draw-local material and its typed parameters. Pass a Canvas material or instance to ax.sprite or ax.text. `local m = ax.shader("pulse"); local gain = m.parameter("gain")`
+    --- Draw only. Resolve a draw-local material and its typed parameters. Pass a Canvas material to ax.sprite or ax.text. Choose a Screen effect once per stage and view with m.screen("hdr") or m.screen("display"). `local m = ax.shader("grade"); m.screen("hdr")`
     shader: (id: string) -> AXShader,
     --- Draw only. Draw an atlas region with linear RGBA tint. Clip edges are left, top, right, bottom. Put an optional Canvas material after the clip. `ax.sprite(1, 1, 1, 1, 1, 4, 4, 16, 16, 0xffffffff)`
     sprite: (id: number, sx: number, sy: number, sw: number, sh: number, x: number, y: number, width: number, height: number, rgba: number, clip: {number}?, material: AXShaderInstance?) -> (),

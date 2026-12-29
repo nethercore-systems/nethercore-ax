@@ -50,12 +50,7 @@ end
 return {init=noop, update=noop, draw=draw}
 "#;
 
-#[test]
-#[ignore = "requires a Vulkan or DX12 adapter"]
-fn launcher_bloom_is_view_local() {
-    crate::ax_compile_worker();
-    let scratch = tempfile::tempdir().unwrap();
-    let root = scratch.path();
+fn panels(root: &Path) {
     fs::write(
         root.join("ax.toml"),
         r#"
@@ -115,6 +110,15 @@ fn launcher_bloom_is_view_local() {
     let mut writer = image.write_header().unwrap();
     writer.write_image_data(&[180; 8 * 8 * 3]).unwrap();
     writer.finish().unwrap();
+}
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn launcher_bloom_is_view_local() {
+    crate::ax_compile_worker();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    panels(root);
     fs::write(root.join("main.luau"), DRAW).unwrap();
     let path = root.join("test.axrom");
     ax_core::cartridge::export::build(root)
@@ -295,4 +299,183 @@ fn launcher_bloom_is_view_local() {
     })
     .unwrap();
     assert_eq!(budgets.usage(Pool::Display).live, 0);
+}
+
+#[test]
+#[ignore = "requires a Vulkan or DX12 adapter"]
+fn screen_after_resolve_and_game_hud() {
+    crate::ax_compile_worker();
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path();
+    panels(root);
+    let file = root.join("ax.toml");
+    let manifest = fs::read_to_string(&file).unwrap();
+    fs::write(file, manifest + "\n[shaders.lens]\nfile='lens.toml'\n").unwrap();
+    fs::write(
+        root.join("lens.toml"),
+        r#"version=1
+domain="screen"
+source="""
+fn screen(v: Screen) -> vec4f {
+    if ax_param_swap() {
+        return ax_input((v.position + vec2f(1,0)) / v.size).bgra;
+    }
+    return ax_input(v.uv) * vec4f(0.5,1,1,1);
+}
+"""
+[parameters]
+swap={default={bool=false}}
+"#,
+    )
+    .unwrap();
+    // Fit selects effects only. This fixture uses physical pixel HUD draws,
+    // so the ordinary picture is otherwise identical at both settings.
+    let script = DRAW.replace(
+        "    ax.camera",
+        r#"    if v.fit and v.slot==1 then
+        local m=ax.shader("lens")
+        local k=m.parameter("swap")
+        local a=m.instance()
+        a.set(k,true)
+        a.screen("display")
+        a.set(k,false)
+        m.screen("hdr")
+    end
+    ax.camera"#,
+    );
+    fs::write(root.join("main.luau"), script).unwrap();
+    let path = root.join("test.axrom");
+    ax_core::cartridge::export::build(root)
+        .unwrap()
+        .publish(&path)
+        .unwrap();
+    let b = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&b).unwrap();
+    menu.open_library(root);
+    menu.select(path).unwrap();
+    menu.click("graphics", None);
+    for choice in ["bloom", "msaa", "msaa"] {
+        menu.click(choice, None);
+    }
+    let mut target = Some(Target::Live(menu.local_player().live));
+    menu.click("return", None);
+    menu.play(|menu, mut game, _, _| {
+        let size = [1001, 607];
+        let seats = [Some(1), Some(2)];
+        let generation = Generation::default();
+        let ordinary = generation.draw(&mut game, &seats, Screen::new(size), &b)?;
+        let fitted = generation.draw(
+            &mut game,
+            &seats,
+            Screen {
+                size,
+                scale: Scale::Fit,
+            },
+            &b,
+        )?;
+        let (_, mut art) = menu.media();
+        let mut scene = Scene::offscreen_target(&mut art, &b, generation, target.take().unwrap())?;
+        let mut artifacts = Vec::new();
+        let mut proof = Proof {
+            check: true,
+            dir: root,
+            artifacts: &mut artifacts,
+        };
+        assert_eq!(scene.report["screen_shaders"]["variants"], 2);
+        assert_eq!(scene.sampling.requested, 4);
+        scene.frame(&ordinary, size, None, &mut proof)?;
+        let base = &proof.artifacts[0]["frame"];
+        assert!(base.get("screen").is_none());
+        // Leave exactly the ordinary planned bytes free. Both optional
+        // uploads must decline without changing the image or allocating targets.
+        let used = base["charges"]["planned_graphics"]["live"]
+            .as_u64()
+            .unwrap() as usize;
+        let room = used - b.usage(Pool::PlannedGraphics).live;
+        let pressure = b
+            .reserve(
+                Pool::PlannedGraphics,
+                b.remaining(Pool::PlannedGraphics) - room,
+            )
+            .unwrap();
+        scene.scale = Scale::Fit;
+        scene.frame(&fitted, size, None, &mut proof)?;
+        drop(pressure);
+        let declined = &proof.artifacts[1]["frame"]["screen"];
+        assert_eq!(declined["fallbacks"], 2);
+        assert_eq!(declined["passes"], 0);
+        assert_eq!(declined["scratch_bytes"], 0);
+        assert_eq!(
+            declined["first_refusal"]["reason"],
+            "screen graphics memory"
+        );
+        assert_eq!(proof.artifacts[0]["sha256"], proof.artifacts[1]["sha256"]);
+        scene.frame(&fitted, size, None, &mut proof)?;
+        let active = &proof.artifacts[2];
+        let m = &active["frame"];
+        assert_eq!(m["screen"]["passes"], 2);
+        assert_eq!(m["screen"]["scratch_bytes"], (501 * 8 + 1001 * 4) * 607);
+        assert_eq!(m["transmission"]["instances"], json!([1, 0]));
+        let pixels = fs::read(root.join(active["path"].as_str().unwrap())).unwrap();
+        let pixel = |x: usize, y: usize| {
+            let i = (y * 1001 + x) * 4;
+            [pixels[i + 2], pixels[i + 1], pixels[i]]
+        };
+        let check = |x, y, want: [u8; 3]| {
+            let got = pixel(x, y);
+            assert!(
+                got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1),
+                "{x},{y} {got:?} vs {want:?}"
+            );
+        };
+        // At x=101, bloom adds (8-1)*4/256 to 1/32 AFTER the HDR hook.
+        // The display shader reads that neighbor even when it is HUD ink.
+        check(100, 300, [124, 107, 99]);
+        check(100, 400, [117, 240, 46]);
+        check(98, 400, [255, 0, 255]);
+        check(499, 100, [124, 231, 242]);
+        check(499, 150, [124, 94, 49]);
+        check(500, 100, [69, 94, 124]);
+        check(500, 150, [248, 231, 124]);
+        let [r, g, blue] = pixel(349, 500);
+        assert!(r > 150 && g > 190 && blue < 100);
+        // Read the graded scene, including the sweep through partial coverage.
+        let hdr = &m["hdr"];
+        let pitch = hdr["stride"].as_u64().unwrap() as usize;
+        let data = fs::read(root.join(hdr["path"].as_str().unwrap())).unwrap();
+        let mut partial = false;
+        for y in 500..=516 {
+            let i = pitch * y + 201 * 8;
+            let red = u16::from_le_bytes([data[i], data[i + 1]]);
+            assert!(matches!(red, 0 | 0x3c00 | 0x4000 | 0x4200 | 0x4400)); // 0, 1, 2, 3, 4
+            partial |= red != 0 && red != 0x4400;
+        }
+        assert_eq!(partial, scene.sampling.actual() > 1);
+        // Exercise the reduced target used in interactive play, before the
+        // host upscales. A requested offscreen capture never selects this path.
+        scene.render(&fitted, size, 2, None, &mut proof, Duration::ZERO)?;
+        let small = &proof.artifacts[3]["frame"];
+        assert_eq!(small["render_size"], json!([501, 304]));
+        assert_eq!(small["screen"]["scratch_bytes"], (251 * 8 + 501 * 4) * 304);
+        assert_eq!(small["screen"]["fallbacks"], 0);
+        assert_eq!(b.usage(Pool::Display).live, 0);
+        eprintln!(
+            "{} {}x full {}, reduced {}",
+            scene.report["adapter"],
+            scene.sampling.actual(),
+            proof.artifacts[2]["frame"]["screen"],
+            small["screen"]
+        );
+        Ok(false)
+    })
+    .unwrap();
+    drop(menu);
+    for pool in [
+        Pool::Resident,
+        Pool::PlannedGraphics,
+        Pool::Temporary,
+        Pool::Display,
+    ] {
+        assert_eq!(b.usage(pool).live, 0, "{pool:?}");
+    }
 }

@@ -329,7 +329,7 @@ struct Effects {
     textures: Vec<(u32, u32)>,
 }
 
-/// A specialized Bitmap pipeline and its used texture bindings. Numeric
+/// A specialized pipeline and its used texture bindings. Numeric
 /// values travel with the instances and are deliberately absent from the key.
 pub struct Hook<'a> {
     pub pipeline: &'a w::RenderPipeline,
@@ -781,6 +781,32 @@ impl Bitmap {
         )
     }
 
+    // Canvas and Screen resolve texture references against the same installed
+    // atlas views. The inferred layout can have holes for unused parameters.
+    pub(crate) fn parameters<'a>(
+        &'a self,
+        device: &w::Device,
+        pipeline: &w::RenderPipeline,
+        textures: &[(u32, u32)],
+        entries: &mut Vec<w::BindGroupEntry<'a>>,
+    ) -> w::BindGroup {
+        entries.clear();
+        for &(binding, id) in textures {
+            let i = self.views[3..]
+                .binary_search_by_key(&id, |&(id, _)| id)
+                .expect("validated shader atlas");
+            entries.push(w::BindGroupEntry {
+                binding,
+                resource: w::BindingResource::TextureView(&self.views[i + 3].1),
+            });
+        }
+        device.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("AX shader texture parameters"),
+            layout: &pipeline.get_bind_group_layout(2),
+            entries,
+        })
+    }
+
     /// One pass after all scene blits. Returns actual instanced draws, not commands received.
     pub fn draw(
         &self,
@@ -829,21 +855,12 @@ impl Bitmap {
                 if let Some(state) = state
                     && !state.textures.is_empty()
                 {
-                    entries.clear();
-                    for &(binding, id) in &upload.effects.textures[state.textures.clone()] {
-                        let i = self.views[3..]
-                            .binary_search_by_key(&id, |&(id, _)| id)
-                            .expect("validated shader atlas");
-                        entries.push(w::BindGroupEntry {
-                            binding,
-                            resource: w::BindingResource::TextureView(&self.views[i + 3].1),
-                        });
-                    }
-                    let parameters = device.create_bind_group(&w::BindGroupDescriptor {
-                        label: Some("AX Canvas texture parameters"),
-                        layout: &pipeline.get_bind_group_layout(2),
-                        entries: &entries,
-                    });
+                    let parameters = self.parameters(
+                        device,
+                        pipeline,
+                        &upload.effects.textures[state.textures.clone()],
+                        &mut entries,
+                    );
                     pass.set_bind_group(2, &parameters, &[]);
                 }
             }

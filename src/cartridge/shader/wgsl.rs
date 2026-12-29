@@ -13,7 +13,7 @@ mod cost;
 mod gpu;
 mod policy;
 pub use cost::ShaderLimit;
-pub use gpu::{CacheStatus, CanvasCache, CanvasFrame, CanvasMaterial, CanvasRun};
+pub use gpu::{CacheStatus, CanvasRun, ScreenRun, ShaderCache, ShaderFrame, ShaderMaterial};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShaderIssue {
@@ -190,11 +190,13 @@ impl<'a> Source<'a> {
         };
         // Use canonical types throughout the host code. WGSL shorthand
         // aliases like vec2f aren't in Naga's built-in identifier set.
-        if shader.domain == Domain::Canvas {
-            source.extend(
+        match shader.domain {
+            Domain::Canvas => source.extend(
                 "struct Canvas { position: vec2<f32>, uv: vec2<f32>, color: vec4<f32> }\n",
                 0,
-            )?;
+            )?,
+            Domain::Screen => source.extend(ax_graphics::screen::INPUT, 0)?,
+            Domain::Surface => {}
         }
         source.extend(
             "@group(1) @binding(0) var<storage,read> ax_data: array<u32>;
@@ -302,7 +304,7 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
     ) -> Box<ShaderIssue> {
         let stage = match entry {
             "canvas_vertex" => "vertex",
-            "canvas_fragment" => "fragment",
+            "canvas_fragment" | "screen" => "fragment",
             _ => "module",
         };
         let mut issue = Box::new(ShaderIssue {
@@ -457,7 +459,7 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
             "admission",
             span,
             "unknown",
-            &format!("rename `{name}` to avoid shadowing a WGSL built-in in a Canvas hook"),
+            &format!("rename `{name}` to avoid shadowing a WGSL built-in in an AX hook"),
         )
     }
 
@@ -490,9 +492,13 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         // Do not put host entry points or internal sampling helpers in
         // scope until all guest expressions and calls have been checked.
         drop((module, info));
-        let mut stages = String::new();
-        ax_graphics::canvas::append_stages(&mut stages, vertex, fragment);
-        self.extend(&stages, self.bindings.len())?;
+        if self.shader.domain == Domain::Screen {
+            self.extend(ax_graphics::screen::STAGES, self.bindings.len())?;
+        } else {
+            let mut stages = String::new();
+            ax_graphics::canvas::append_stages(&mut stages, vertex, fragment);
+            self.extend(&stages, self.bindings.len())?;
+        }
         let (linked, info) = self.parse().map_err(|issue| self.explain(issue))?;
         policy::check_linkage(&self, &linked)?;
         cost::varyings(&self, &linked)?;

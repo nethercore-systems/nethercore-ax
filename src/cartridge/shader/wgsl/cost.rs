@@ -1,4 +1,4 @@
-//! Host policy for active Canvas hooks. These weights are work proxies,
+//! Host policy for active hooks. These weights are work proxies,
 //! independent of the cartridge version and of any particular driver.
 use super::{Result, Source, n};
 use serde::Serialize;
@@ -6,7 +6,7 @@ use std::fmt;
 
 // Experimental limits for the Canvas workload protocol in render-measurements.md.
 pub(super) const VALUE_BYTES: u64 = 1024;
-pub(super) const TEXTURES: u64 = 15; // The ordinary atlas also occupies a sampled texture.
+pub(super) const TEXTURES: u64 = 15; // One more texture for the sprite or completed viewport.
 const VARYINGS: u64 = 5;
 const OPERATIONS: u64 = 512;
 const SAMPLES: u64 = 8;
@@ -88,7 +88,7 @@ impl Stages {
     ) -> Result<()> {
         let stage = match name {
             "canvas_vertex" => &mut self.vertex,
-            "canvas_fragment" => &mut self.fragment,
+            "canvas_fragment" | "screen" => &mut self.fragment,
             _ => return Ok(()),
         };
         // Include unused declarations and repeated atlas references. Time
@@ -124,7 +124,7 @@ pub(super) fn varyings(source: &Source<'_>, linked: &n::Module) -> Result<()> {
             "admission",
             n::Span::UNDEFINED,
             "vertex",
-            "missing Canvas vertex output",
+            "missing host vertex output",
         ));
     };
     let n::TypeInner::Struct { members, .. } = &linked.types[ty].inner else {
@@ -132,7 +132,7 @@ pub(super) fn varyings(source: &Source<'_>, linked: &n::Module) -> Result<()> {
             "admission",
             linked.types.get_span(ty),
             "vertex",
-            "unknown Canvas vertex output",
+            "unknown host vertex output",
         ));
     };
     let count = members

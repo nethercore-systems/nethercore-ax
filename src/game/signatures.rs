@@ -174,7 +174,7 @@ pub(super) const GAME: &[Call] = &[
         path: "ax.shader",
         phase: DRAW,
         forms: &["(id: string) -> AXShader"],
-        help: "Resolve a draw-local material and its typed parameters. Pass a Canvas material or instance to ax.sprite or ax.text. `local m = ax.shader(\"pulse\"); local gain = m.parameter(\"gain\")`",
+        help: "Resolve a draw-local material and its typed parameters. Pass a Canvas material to ax.sprite or ax.text. Choose a Screen effect once per stage and view with m.screen(\"hdr\") or m.screen(\"display\"). `local m = ax.shader(\"grade\"); m.screen(\"hdr\")`",
     },
     Call {
         path: "ax.sprite",

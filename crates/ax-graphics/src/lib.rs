@@ -1,6 +1,7 @@
 //! Host-owned forward rendering and display composition. No cartridge GPU API.
 pub mod canvas;
 mod clusters;
+pub mod screen;
 mod shadows;
 pub mod sky;
 pub use clusters::{Clusters, LOCAL_LIGHT_LIMIT, LocalLight};

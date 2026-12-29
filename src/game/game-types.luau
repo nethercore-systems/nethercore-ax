@@ -3,6 +3,7 @@ export type AXShaderParameter = {name: string, kind: string, default: AXShaderVa
 export type AXShaderInstance = {
     set: (AXShaderParameter, AXShaderValue?) -> (),
     get: (AXShaderParameter) -> AXShaderValue,
+    screen: ("hdr" | "display") -> (),
 }
 export type AXShader = AXShaderInstance & {
     parameter: (string) -> AXShaderParameter,

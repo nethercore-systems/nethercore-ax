@@ -1,12 +1,25 @@
-//! Install only immutable Canvas state. Each frame selects runs from the
-//! original ordered HUD, with one workload ledger across all views.
+//! Install immutable shader state. Canvas and Screen share one workload
+//! ledger across all views. Draw-local values never enter the cache.
 use super::*;
-use ax_core::cartridge::shader::{CanvasCache, CanvasFrame, CanvasMaterial, CanvasRun, Edit};
+use ax_core::cartridge::shader::{
+    CanvasRun, Domain, Edit, ShaderCache, ShaderFrame, ShaderIssue, ShaderMaterial,
+};
 
 #[derive(Default)]
 pub(super) struct Installed<'a> {
-    materials: Vec<Option<CanvasMaterial>>,
+    pub materials: Vec<Option<ShaderMaterial>>,
+    pub display_copy: Option<Blit>,
     _directory: Option<Reservation<'a>>,
+}
+
+#[derive(Default, serde::Serialize)]
+struct Preparation {
+    prepared: usize,
+    refused: usize,
+    first_refusal: Option<Box<ShaderIssue>>,
+    variants: usize,
+    attempts: u64,
+    prepare_us: u128,
 }
 
 impl<'a> Installed<'a> {
@@ -16,46 +29,68 @@ impl<'a> Installed<'a> {
         device: &w::Device,
         info: &w::AdapterInfo,
         format: w::TextureFormat,
+        sample_display: bool,
         report: &mut Value,
     ) -> Self {
         let count = art.shaders().count();
         if count == 0 {
             return Self::default();
         }
-        let start = Instant::now();
+        let has_screen = art.shaders().any(|s| s.domain == Domain::Screen);
+        let has_canvas = art.shaders().any(|s| s.domain == Domain::Canvas);
         let mut materials = Vec::new();
         let bytes =
-            count * size_of::<Option<CanvasMaterial>>() + Bitmap::view_bytes(art.atlases().len());
+            count * size_of::<Option<ShaderMaterial>>() + Bitmap::view_bytes(art.atlases().len());
         let directory = budgets.reserve(Pool::Resident, bytes);
         if directory.is_err() || materials.try_reserve_exact(count).is_err() {
-            report["canvas_shaders"] = json!({"prepared":0, "first_refusal":"reduce shader or atlas declarations to fit resident memory"});
+            let refusal = json!({"prepared":0, "first_refusal":"reduce shader or atlas declarations to fit resident memory"});
+            if has_screen {
+                report["screen_shaders"] = refusal.clone();
+            }
+            if has_canvas {
+                report["canvas_shaders"] = refusal;
+            }
             return Self::default();
         }
-        let mut cache = CanvasCache::new(art, budgets);
-        let mut prepared = 0;
-        let mut refused = 0;
-        let mut first = None;
+        let mut cache = ShaderCache::new(art, budgets);
+        let mut canvas = Preparation::default();
+        let mut screen = Preparation::default();
         for shader in art.shaders() {
+            let start = Instant::now();
+            let stats = if shader.domain == Domain::Screen {
+                &mut screen
+            } else {
+                &mut canvas
+            };
+            let before = (cache.variants(), cache.attempts());
             let material = match cache.prepare(shader.id, device, info, format) {
                 Ok(result) => result,
                 Err(issue) => {
-                    first.get_or_insert(issue);
-                    refused += 1;
+                    stats.first_refusal.get_or_insert(issue);
+                    stats.refused += 1;
                     None
                 }
             };
-            prepared += usize::from(material.is_some());
+            stats.prepared += usize::from(material.is_some());
+            stats.variants += cache.variants() - before.0;
+            stats.attempts += cache.attempts() - before.1;
+            stats.prepare_us += start.elapsed().as_micros();
             materials.push(material);
         }
-        report["canvas_shaders"] = json!({
-            "prepared":prepared,"refused":refused,"first_refusal":first,
-            "variants":cache.variants(),"attempts":cache.attempts(),"prepare_us":start.elapsed().as_micros()
-        });
-        if prepared == 0 {
+        if has_screen {
+            report["screen_shaders"] = json!(screen);
+        }
+        if has_canvas {
+            report["canvas_shaders"] = json!(canvas);
+        }
+        if canvas.prepared + screen.prepared == 0 {
             return Self::default();
         }
         Self {
             materials,
+            display_copy: (screen.prepared != 0 && sample_display)
+                .then(|| surface::allocate(device, || Blit::new(device, format, false)).ok())
+                .flatten(),
             _directory: directory.ok(),
         }
     }
@@ -93,6 +128,7 @@ pub(super) struct Metrics {
 pub(super) struct Hud<'a> {
     pub frame: canvas::Frame,
     pub effects: Option<Metrics>,
+    pub ledger: ShaderFrame,
     pub _plan: [Reservation<'a>; 2],
     pub _bindings: Option<Reservation<'a>>,
 }
@@ -144,7 +180,7 @@ impl<'a> Scene<'a> {
         }
         let layers = || layers.iter().flatten().enumerate();
         let submitted: usize = views.iter().map(|v| v.effects.runs.len()).sum();
-        let capacity = CanvasFrame::capacity(submitted);
+        let capacity = ShaderFrame::capacity(submitted);
         let scratch = self
             .budgets
             .reserve(Pool::Temporary, capacity * size_of::<Active>())
@@ -153,7 +189,7 @@ impl<'a> Scene<'a> {
         active
             .try_reserve_exact(capacity)
             .map_err(|_| unsupported("frame_staging"))?;
-        let mut ledger = CanvasFrame::new(size, recording.tick);
+        let mut ledger = ShaderFrame::new(size, recording.tick);
         let mut texels = 0;
         let mut textures = 0;
         let mut fallback = 0;
@@ -229,6 +265,7 @@ impl<'a> Scene<'a> {
         Ok(Hud {
             frame,
             effects,
+            ledger,
             _plan: plan,
             _bindings: charge,
         })

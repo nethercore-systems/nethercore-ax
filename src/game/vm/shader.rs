@@ -1,9 +1,10 @@
 //! The draw wrapper keeps per-instance values in the rollback arena.
-//! A submitted HUD run retains only copied, validated effective changes.
+//! Each submission retains only copied, validated effective changes.
 use super::{DrawCall, Meter, Paint, State, View, charge_draw, ffi, models};
+pub(super) use crate::cartridge::shader::Domain;
 use crate::{
-    cartridge::shader::{self, Value},
-    game::ShaderRun,
+    cartridge::shader::{self, ScreenStage, Value},
+    game::{ScreenEffect, ShaderRun},
 };
 
 unsafe fn components<const N: usize>(l: State) -> [f32; N] {
@@ -53,11 +54,15 @@ unsafe fn replacement(l: State, default: Value) -> Value {
 
 // The caller holds Paint and the string arguments on the protected VM stack
 // throughout this call. Never borrow a guest table or keep a pointer in it.
-pub(super) unsafe fn record(l: State, list: &Paint, meter: &Meter, submit: bool) -> i32 {
+pub(super) unsafe fn record(l: State, list: &Paint, meter: &Meter, submit: Option<Domain>) -> i32 {
     use Value::*;
     unsafe {
         let argc = ffi::lua_gettop(l);
-        let cost = if submit { View::HUD_QUAD as u32 } else { 1 };
+        let cost = if submit.is_some() {
+            View::HUD_QUAD as u32
+        } else {
+            1
+        };
         charge_draw(l, meter, DrawCall::Shader, 1, cost);
         let name = |at| {
             let mut len = 0;
@@ -75,8 +80,34 @@ pub(super) unsafe fn record(l: State, list: &Paint, meter: &Meter, submit: bool)
             ffi::lua_pushlstring(l, why.as_ptr().cast(), why.len());
             ffi::lua_error(l)
         };
-        if submit && argc == 3 {
-            let shader = shader::canvas_index(bytes, name(2)).unwrap_or_else(|e| fail(e));
+        if let Some(domain) = submit
+            && argc == 3
+        {
+            let shader = shader::draw_index(bytes, name(2), domain).unwrap_or_else(|e| fail(e));
+            if domain == Domain::Screen {
+                let stage = match name(3) {
+                    "hdr" => ScreenStage::Hdr,
+                    "display" => ScreenStage::Display,
+                    _ => fail("screen expects hdr or display"),
+                };
+                if list
+                    .effects
+                    .borrow()
+                    .screen
+                    .iter()
+                    .any(|r| r.stage == stage)
+                {
+                    fail("only one Screen shader per stage and view")
+                }
+                let mut out = list.effects.borrow_mut();
+                let at = out.edits.len();
+                out.screen.push(ScreenEffect {
+                    stage,
+                    shader,
+                    edits: at..at,
+                });
+                return 0;
+            }
             let first = ffi::lua_tointeger(l, 3) as usize;
             let end = list.hud.usage().0;
             let mut out = list.effects.borrow_mut();
@@ -101,12 +132,16 @@ pub(super) unsafe fn record(l: State, list: &Paint, meter: &Meter, submit: bool)
         } else {
             p.default
         };
-        if submit {
+        if let Some(domain) = submit {
             // Only the private wrapper submits edits after their own run.
             // Finish every fallible VM operation before borrowing the list.
             let mut out = list.effects.borrow_mut();
             out.edits.push(shader::Edit { slot, value });
-            out.runs.last_mut().expect("submitted shader").edits.end += 1;
+            if domain == Domain::Screen {
+                out.screen.last_mut().expect("submitted screen").edits.end += 1;
+            } else {
+                out.runs.last_mut().expect("submitted shader").edits.end += 1;
+            }
             return 0;
         }
         let kind = match value {

@@ -244,15 +244,24 @@ pub struct ShaderRun {
     pub edits: std::ops::Range<usize>,
 }
 
+#[derive(Debug, PartialEq)]
+pub struct ScreenEffect {
+    pub stage: crate::cartridge::shader::ScreenStage,
+    pub shader: usize,
+    pub edits: std::ops::Range<usize>,
+}
+
 #[derive(Default, Debug, PartialEq)]
 pub struct ShaderRuns {
     pub runs: Vec<ShaderRun>,
+    pub screen: Vec<ScreenEffect>,
     pub edits: Vec<crate::cartridge::shader::Edit>,
 }
 
 impl ShaderRuns {
     fn bytes(&self) -> usize {
         self.runs.capacity() * size_of::<ShaderRun>()
+            + self.screen.capacity() * size_of::<ScreenEffect>()
             + self.edits.capacity() * size_of::<crate::cartridge::shader::Edit>()
     }
 }
@@ -392,6 +401,7 @@ impl View {
             (size_of::<[f32; 16]>(), 6),
             (size_of::<ax_graphics::canvas::Quad>(), Self::HUD_QUAD),
             (size_of::<ShaderRun>(), Self::HUD_QUAD),
+            (size_of::<ScreenEffect>(), Self::HUD_QUAD),
             (size_of::<crate::cartridge::shader::Edit>(), Self::HUD_QUAD),
         ];
         let mut maximum = 0;

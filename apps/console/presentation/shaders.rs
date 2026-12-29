@@ -5,7 +5,7 @@ use super::*;
 use crate::CartridgeSlot;
 use ax_core::cartridge::{
     export,
-    shader::{CacheStatus, CanvasCache, CanvasFrame, CanvasMaterial},
+    shader::{CacheStatus, ShaderCache, ShaderFrame, ShaderMaterial},
 };
 use std::fs;
 
@@ -107,7 +107,7 @@ fn sample(
     queue: &w::Queue,
     budgets: &Budgets,
     bitmap: &Bitmap,
-    material: Option<&CanvasMaterial>,
+    material: Option<&ShaderMaterial>,
     reduced: bool,
     quad: canvas::Quad,
 ) -> Vec<[u8; 4]> {
@@ -122,7 +122,7 @@ fn sample(
     let (mut frame, _charges) =
         surface::hud_frame(device, budgets, 1, grid.texels(&draws) + extra).unwrap();
     if let Some(material) = material {
-        CanvasFrame::new(size, i32::from(crate::TICK_HZ / 2) - 1)
+        ShaderFrame::new(size, i32::from(crate::TICK_HZ / 2) - 1)
             .admit(material, &grid, &draws)
             .unwrap()
             .record(&mut frame, &[], &[]);
@@ -218,13 +218,13 @@ fn software_vulkan() -> std::result::Result<(), String> {
     );
     slot.read_rom(&bytes[..], None).unwrap();
     let rom = slot.installed().unwrap();
-    let mut cache = CanvasCache::new(rom, &b);
+    let mut cache = ShaderCache::new(rom, &b);
     let bitmap = surface::Staging::for_bitmap(&device, &queue, &b, rom.atlases())
         .unwrap()
         .install_canvas(FORMAT, rom.atlases(), true)
         .unwrap();
     let mut draws = 0;
-    let mut draw = |material: Option<CanvasMaterial>, reduced, quad| {
+    let mut draw = |material: Option<ShaderMaterial>, reduced, quad| {
         draws += 1;
         sample(
             &device,

@@ -8,9 +8,12 @@ use super::{
 use crate::cartridge::{
     Artwork,
     budget::{Budgets, OwnedReservation},
-    shader::{self, Edit},
+    shader::{self, Domain, Edit, ScreenStage},
 };
-use ax_graphics::canvas::{AtlasInfo, Bitmap, Canvas, Frame, Hook, Quad};
+use ax_graphics::{
+    canvas::{AtlasInfo, Bitmap, Canvas, Frame, Hook, Quad},
+    screen,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use wgpu as w;
@@ -37,7 +40,7 @@ const ATTEMPTS: u64 = 16;
 
 /// Install once per cartridge. A borrow of the installed artwork keeps both
 /// material lookup and cache reuse within this installation.
-pub struct CanvasCache<'a> {
+pub struct ShaderCache<'a> {
     art: &'a Artwork,
     budgets: &'a Budgets,
     entries: [Option<Pipeline>; VARIANTS],
@@ -48,28 +51,37 @@ struct Pipeline {
     device: w::Device,
     key: [u8; 32],
     format: w::TextureFormat,
-    pipeline: w::RenderPipeline,
+    pipeline: Prepared,
 }
 
-pub struct CanvasMaterial {
+// Either screen stage may be selected at draw time. Prepare both formats
+// together at install, counting both against the same physical pipeline cap.
+#[derive(Clone)]
+struct Prepared {
+    display: w::RenderPipeline,
+    hdr: Option<w::RenderPipeline>,
+}
+
+pub struct ShaderMaterial {
     pub id: Box<str>,
     pub status: CacheStatus,
     stages: Stages,
-    pipeline: w::RenderPipeline,
+    pipeline: Prepared,
     _charge: OwnedReservation,
     words: Box<[u32]>,
     offsets: Box<[u32]>,
     bindings: Box<[(u32, u32)]>,
 }
 
-impl CanvasMaterial {
+impl ShaderMaterial {
     pub fn word_count(&self) -> usize {
         self.words.len()
     }
 }
 
 /// Share one ledger across all views, pipelines and runs of a frame.
-pub struct CanvasFrame {
+#[derive(Clone, Copy)]
+pub struct ShaderFrame {
     size: [u32; 2],
     seconds: u32,
     cost: FrameCost,
@@ -77,14 +89,19 @@ pub struct CanvasFrame {
 
 /// Only admitted work gets scratch storage or selects a custom pipeline.
 pub struct CanvasRun<'a> {
-    material: &'a CanvasMaterial,
+    material: &'a ShaderMaterial,
     size: [u32; 2],
     seconds: u32,
     canvas: &'a Canvas,
     draws: &'a [Quad],
 }
 
-impl CanvasFrame {
+pub struct ScreenRun<'a> {
+    material: &'a ShaderMaterial,
+    seconds: u32,
+}
+
+impl ShaderFrame {
     pub fn new(size: [u32; 2], tick: i32) -> Self {
         let seconds = tick.saturating_add(1).max(0) as f32 / f32::from(crate::scheduler::TICK_HZ);
         Self {
@@ -101,7 +118,7 @@ impl CanvasFrame {
     /// On refusal the caller records these quads with the ordinary Bitmap.
     pub fn admit<'a>(
         &mut self,
-        material: &'a CanvasMaterial,
+        material: &'a ShaderMaterial,
         canvas: &'a Canvas,
         draws: &'a [Quad],
     ) -> std::result::Result<CanvasRun<'a>, ShaderLimit> {
@@ -116,6 +133,21 @@ impl CanvasFrame {
             draws,
         })
     }
+
+    pub fn admit_screen<'a>(
+        &mut self,
+        material: &'a ShaderMaterial,
+        views: usize,
+    ) -> std::result::Result<ScreenRun<'a>, ShaderLimit> {
+        // One full reference screen divided across the local seats. Ignore
+        // physical pixel rounding and charge partial grid rows conservatively.
+        let area = cost::CANVAS.div_ceil(views as u64);
+        self.cost.charge(material.stages, 1, area)?;
+        Ok(ScreenRun {
+            material,
+            seconds: self.seconds,
+        })
+    }
 }
 
 impl CanvasRun<'_> {
@@ -128,19 +160,60 @@ impl CanvasRun<'_> {
     }
 
     pub fn record(self, frame: &mut Frame, atlases: &[AtlasInfo], edits: &[Edit]) -> u64 {
-        let material = self.material;
+        self.material.with_parameters(
+            &self.material.pipeline.display,
+            self.seconds,
+            edits,
+            |hook| frame.view_with_hooks(self.size, *self.canvas, self.draws, atlases, hook),
+        )
+    }
+}
+
+impl ScreenRun<'_> {
+    pub fn bytes(&self) -> usize {
+        screen::Draw::bytes(self.material.word_count())
+    }
+
+    pub fn upload(
+        self,
+        device: &w::Device,
+        buffer: w::Buffer,
+        bitmap: Option<&Bitmap>,
+        stage: ScreenStage,
+        rect: [u32; 4],
+        edits: &[Edit],
+    ) -> Option<screen::Draw> {
+        let pipeline = match stage {
+            ScreenStage::Hdr => self.material.pipeline.hdr.as_ref()?,
+            ScreenStage::Display => &self.material.pipeline.display,
+        };
+        self.material
+            .with_parameters(pipeline, self.seconds, edits, |hook| {
+                screen::Draw::upload(device, buffer, bitmap, rect, hook)
+            })
+    }
+}
+
+impl ShaderMaterial {
+    fn with_parameters<T>(
+        &self,
+        pipeline: &w::RenderPipeline,
+        seconds: u32,
+        edits: &[Edit],
+        draw: impl FnOnce(Hook<'_>) -> T,
+    ) -> T {
         // These bounds have already been checked at export, load and install.
         // Work on one stack copy so neither a previous draw nor the mutable
         // state of a Game can leak into the next instance.
         let mut words = [0; 1 + cost::VALUE_BYTES as usize / 4];
-        let words = &mut words[..material.words.len()];
-        words.copy_from_slice(&material.words);
-        words[0] = self.seconds;
+        let words = &mut words[..self.words.len()];
+        words.copy_from_slice(&self.words);
+        words[0] = seconds;
         let mut textures = [(0, 0); cost::TEXTURES as usize];
-        let textures = &mut textures[..material.bindings.len()];
-        textures.copy_from_slice(&material.bindings);
+        let textures = &mut textures[..self.bindings.len()];
+        textures.copy_from_slice(&self.bindings);
         for edit in edits {
-            let offset = material.offsets[edit.slot];
+            let offset = self.offsets[edit.slot];
             if let Value::Texture2d(id) = edit.value {
                 // Naga omits unused textures, including holes in the layout.
                 if let Some((_, target)) = textures.iter_mut().find(|(slot, _)| *slot == offset) {
@@ -153,21 +226,15 @@ impl CanvasRun<'_> {
                 });
             }
         }
-        frame.view_with_hooks(
-            self.size,
-            *self.canvas,
-            self.draws,
-            atlases,
-            Hook {
-                pipeline: &material.pipeline,
-                textures,
-                words,
-            },
-        )
+        draw(Hook {
+            pipeline,
+            textures,
+            words,
+        })
     }
 }
 
-impl<'a> CanvasCache<'a> {
+impl<'a> ShaderCache<'a> {
     pub fn new(art: &'a Artwork, budgets: &'a Budgets) -> Self {
         Self {
             art,
@@ -181,7 +248,11 @@ impl<'a> CanvasCache<'a> {
         self.attempts
     }
     pub fn variants(&self) -> usize {
-        self.entries.iter().flatten().count()
+        self.entries
+            .iter()
+            .flatten()
+            .map(|entry| 1 + usize::from(entry.pipeline.hdr.is_some()))
+            .sum()
     }
 
     pub fn prepare(
@@ -190,7 +261,7 @@ impl<'a> CanvasCache<'a> {
         device: &w::Device,
         adapter: &w::AdapterInfo,
         format: w::TextureFormat,
-    ) -> Result<Option<CanvasMaterial>> {
+    ) -> Result<Option<ShaderMaterial>> {
         let Some(shader) = self
             .art
             .shaders
@@ -225,7 +296,7 @@ impl<'a> CanvasCache<'a> {
             .finalize()
             .into();
         // Device identity scopes both backend and compiler to this process.
-        // Bitmap fixes the layout, stage names, options and blend state.
+        // The linked module fixes the domain, layout, entry points and blend state.
         let replacing = self.entries[0]
             .as_ref()
             .is_some_and(|p| p.device != *device);
@@ -240,22 +311,27 @@ impl<'a> CanvasCache<'a> {
         {
             (p.pipeline.clone(), CacheStatus::Hit)
         } else {
-            let index = if replacing { 0 } else { self.variants() };
+            let added = 1 + usize::from(shader.domain == Domain::Screen);
+            let installed = if replacing { 0 } else { self.variants() };
             cost::limit(
                 "installed pipeline variants",
-                (index + 1) as u64,
+                (installed + added) as u64,
                 VARIANTS as u64,
             )
             .map_err(refuse)?;
-            cost::limit("pipeline compile attempts", self.attempts + 1, ATTEMPTS)
-                .map_err(refuse)?;
+            cost::limit(
+                "pipeline compile attempts",
+                self.attempts + added as u64,
+                ATTEMPTS,
+            )
+            .map_err(refuse)?;
             // Synchronous and exclusive: no queue, one candidate at a time.
             // Failed compiles count, but cannot evict an installed pipeline.
-            self.attempts += 1;
-            let pipeline = source.compile(device, adapter, format)?;
+            let pipeline = source.compile(device, adapter, format, &mut self.attempts)?;
             if replacing {
                 self.entries.fill_with(|| None);
             }
+            let index = self.entries.iter().flatten().count();
             self.entries[index] = Some(Pipeline {
                 device: device.clone(),
                 key,
@@ -271,7 +347,7 @@ impl<'a> CanvasCache<'a> {
                 },
             )
         };
-        Ok(Some(CanvasMaterial {
+        Ok(Some(ShaderMaterial {
             id: shader.id.into(),
             status,
             stages,
@@ -303,8 +379,10 @@ impl Source<'_> {
         device: &w::Device,
         adapter: &w::AdapterInfo,
         format: w::TextureFormat,
-    ) -> Result<w::RenderPipeline> {
-        let fail = |phase, error: w::Error, at: Option<u32>| {
+        attempts: &mut u64,
+    ) -> Result<Prepared> {
+        let screen = self.shader.domain == Domain::Screen;
+        let fail = |phase, error: w::Error, at: Option<u32>, format| {
             let phase = if matches!(error, w::Error::Validation { .. }) {
                 phase
             } else {
@@ -327,7 +405,11 @@ impl Source<'_> {
                 "vertex + fragment"
             };
             issue.graphics = Some(Graphics {
-                layout: "Bitmap instance + atlas + lookup + declared textures",
+                layout: if screen {
+                    "Viewport input + values + declared textures"
+                } else {
+                    "Bitmap instance + atlas + lookup + declared textures"
+                },
                 format: format!("{format:?}"),
                 backend: format!("{:?}", adapter.backend),
                 adapter: bounded(&adapter.name, 96),
@@ -335,9 +417,10 @@ impl Source<'_> {
             });
             issue
         };
+        *attempts += 1;
         let (module, error) = scoped(device, || {
             device.create_shader_module(w::ShaderModuleDescriptor {
-                label: Some("AX Canvas hooks"),
+                label: Some("AX shader hooks"),
                 source: w::ShaderSource::Wgsl(self.text.as_str().into()),
             })
         });
@@ -347,12 +430,28 @@ impl Source<'_> {
                 .messages
                 .iter()
                 .find_map(|m| m.location.as_ref().map(|p| p.offset));
-            return Err(fail("module", error, at));
+            return Err(fail("module", error, at, format));
         }
-        let (pipeline, error) = scoped(device, || Bitmap::pipeline(device, format, &module));
-        match error {
-            Some(error) => Err(fail("pipeline", error, None)),
-            None => Ok(pipeline),
-        }
+        let build = |target| {
+            let (pipeline, error) = scoped(device, || {
+                if screen {
+                    screen::pipeline(device, target, &module)
+                } else {
+                    Bitmap::pipeline(device, target, &module)
+                }
+            });
+            match error {
+                Some(error) => Err(fail("pipeline", error, None, target)),
+                None => Ok(pipeline),
+            }
+        };
+        let display = build(format)?;
+        let hdr = if screen {
+            *attempts += 1;
+            Some(build(ax_graphics::HDR)?)
+        } else {
+            None
+        };
+        Ok(Prepared { display, hdr })
     }
 }

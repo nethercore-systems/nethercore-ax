@@ -173,8 +173,9 @@ unsafe extern "C-unwind" fn record_draw(l: State) -> i32 {
                 }
                 (DrawCall::Light, fields + usize::from(shadows != 0))
             }
-            b"shader" => return shader::record(l, list, meter, false),
-            b"effect" => return shader::record(l, list, meter, true),
+            b"shader" => return shader::record(l, list, meter, None),
+            b"effect" => return shader::record(l, list, meter, Some(shader::Domain::Canvas)),
+            b"screen" => return shader::record(l, list, meter, Some(shader::Domain::Screen)),
             b"binding" => return hud::record(l, &list.hud, meter, "binding"),
             b"mouse" => return hud::record(l, &list.hud, meter, "mouse"),
             b"project" => return hud::record(l, &list.hud, meter, "project"),

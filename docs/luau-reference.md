@@ -159,7 +159,7 @@ Round projected positions after converting to canvas coordinates. Sprite and tex
 
 ### Inspect shader parameters in draw
 
-[Change a sprite and text palette](canvas-shaders.md) with a Canvas material. You can also inspect and change typed parameters without attaching an effect. The following example uses those values in ordinary draw calls.
+[Change a sprite and text palette](canvas-shaders.md) with a Canvas material. For a [Screen effect](screen-shaders.md), call `m.screen("hdr")` or `m.screen("display")` on the material or instance during draw, at most once per stage in each view. You can also inspect and change typed parameters without attaching an effect. The following example uses those values in ordinary draw calls.
 
 Add a project-relative file to `ax.toml`.
 

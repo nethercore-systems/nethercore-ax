@@ -240,11 +240,11 @@ impl Probe<'_> {
         );
     }
 
-    fn scene(&mut self, scale: u32, right: i32, effects: [&CanvasMaterial; 2], bitmap: &Bitmap) {
+    fn scene(&mut self, scale: u32, right: i32, effects: [&ShaderMaterial; 2], bitmap: &Bitmap) {
         let size = [320 * scale, 180 * scale];
         let grid = || Canvas::scaled([0, 0, size[0], size[1]], Some([320, 180]), Scale::Fit);
         let layers = layers(right);
-        let mut ledger = CanvasFrame::new(size, 59);
+        let mut ledger = ShaderFrame::new(size, 59);
         let expected = match right {
             290 => [103000, 126720],
             291 => [103500, 127104],
@@ -266,7 +266,7 @@ impl Probe<'_> {
         for (i, (draws, material)) in layers.iter().zip(effects).enumerate() {
             let (mut alone, _charges) = make();
             assert_eq!(
-                CanvasFrame::new(size, 59)
+                ShaderFrame::new(size, 59)
                     .admit(material, &grid(), draws)
                     .unwrap()
                     .record(&mut alone, &[], &[]),
@@ -306,7 +306,7 @@ impl Probe<'_> {
         }
     }
 
-    fn tiles(&mut self, material: &CanvasMaterial, bitmap: &Bitmap) {
+    fn tiles(&mut self, material: &ShaderMaterial, bitmap: &Bitmap) {
         let size = [320, 180];
         let grid = || Canvas::new([0, 0, 320, 180], Some(size));
         let mut tiles: Vec<_> = (0..4096)
@@ -321,7 +321,7 @@ impl Probe<'_> {
         for (label, batches) in [("tiles", 1), ("split", 4096)] {
             let (mut frame, _charges) =
                 surface::hud_frame(self.device, self.budgets, tiles.len(), words).unwrap();
-            let mut ledger = CanvasFrame::new(size, 59);
+            let mut ledger = ShaderFrame::new(size, 59);
             assert_eq!(
                 ledger
                     .admit(material, &grid(), &tiles)
@@ -360,7 +360,7 @@ impl Probe<'_> {
         }
     }
 
-    fn pressure(&mut self, bitmap: &Bitmap, id: &str, m: &CanvasMaterial) {
+    fn pressure(&mut self, bitmap: &Bitmap, id: &str, m: &ShaderMaterial) {
         let size = [320, 180];
         let grid = || Canvas::scaled([0, 0, 320, 180], Some(size), Scale::Fit);
         let mut quad = canvas::Quad {
@@ -376,7 +376,7 @@ impl Probe<'_> {
             m.word_count() + canvas::Frame::HOOK_WORDS,
         )
         .unwrap();
-        let mut ledger = CanvasFrame::new(size, 59);
+        let mut ledger = ShaderFrame::new(size, 59);
         if id == "full" {
             // Eight fragment samples over two possible triangles exhaust
             // the allowance. The six vertices also read seven times each.
@@ -424,12 +424,12 @@ fn canvas_work_v1() -> std::result::Result<(), String> {
     let mut slot = CartridgeSlot::new(&budgets);
     println!(
         "{}",
-        json!({"adapter":info.name,"driver":info.driver_info,"before":usage(&budgets),"cache_bytes":size_of::<CanvasCache<'_>>(),"timestamps":probe.timer.is_some()})
+        json!({"adapter":info.name,"driver":info.driver_info,"before":usage(&budgets),"cache_bytes":size_of::<ShaderCache<'_>>(),"timestamps":probe.timer.is_some()})
     );
     slot.read_rom(&bytes[..], None).unwrap();
     {
         let rom = slot.installed().unwrap();
-        let mut cache = CanvasCache::new(rom, &budgets);
+        let mut cache = ShaderCache::new(rom, &budgets);
         let mut prepare = |id: &str, expected| {
             let start = Instant::now();
             let m = cache.prepare(id, &device, &info, FORMAT).unwrap().unwrap();
@@ -505,7 +505,7 @@ fn canvas_work_v1() -> std::result::Result<(), String> {
     slot.read_rom(&bytes[..], None).unwrap();
     {
         let rom = slot.installed().unwrap();
-        let mut cache = CanvasCache::new(rom, &budgets);
+        let mut cache = ShaderCache::new(rom, &budgets);
         assert_eq!(
             cache
                 .prepare("fog", &device, &info, FORMAT)
@@ -553,7 +553,7 @@ fn canvas_work_v1() -> std::result::Result<(), String> {
     let next = cartridge(&[hook("fog", IDENTITY)], 1.0);
     slot.read_rom(&next[..], None).unwrap();
     {
-        let mut fresh = CanvasCache::new(slot.installed().unwrap(), &budgets);
+        let mut fresh = ShaderCache::new(slot.installed().unwrap(), &budgets);
         assert_eq!(
             fresh
                 .prepare("fog", &device, &info, FORMAT)

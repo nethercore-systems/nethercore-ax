@@ -327,6 +327,7 @@ fn invalid_draw_inputs() {
         "a.set(tint,{1,2,3})",
         "m.parameter('missing')",
         "ax.shader('pulse').set(gain,1)",
+        "m.screen('display')",
         "a.set(m.parameter('steps'),1.5)",
     ] {
         script(root.path(), &format!("{DRAW}\n{line}"));
@@ -354,6 +355,78 @@ fn invalid_draw_inputs() {
             domain == "canvas",
             "{domain}"
         );
+    }
+}
+
+#[test]
+fn screen_effects_are_checked_and_frozen_per_view() {
+    use ax_core::cartridge::shader::ScreenStage;
+    let root = project();
+    let ctx = context(7);
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    let set = |source: &str| {
+        fs::write(
+            root.path().join("pulse.toml"),
+            definition(source).replace("domain=\"canvas\"", "domain=\"screen\""),
+        )
+        .unwrap()
+    };
+    for (source, why) in [
+        (
+            "fn screen() -> vec4f { return vec4f(1); }",
+            "fn screen(v: Screen)",
+        ),
+        (
+            "fn screen(v: Screen) -> vec4f { return textureLoad(ax_previous, vec2u(0), 0); }",
+            "accessors",
+        ),
+        (
+            "fn screen(v: Screen) -> vec4f { var c=vec4f(0); for(var i=0u;i<9u;i++){ c+=ax_input(v.uv); } return c; }",
+            "stage samples",
+        ),
+    ] {
+        set(source);
+        let issue = export::build(root.path()).err().unwrap();
+        assert!(issue.to_string().contains(why), "{issue}");
+    }
+    set(
+        "fn screen(v: Screen) -> vec4f { return mix(ax_input(v.uv), ax_param_sheet(v.uv), ax_param_gain()); }",
+    );
+    for (body, valid) in [
+        ("m.screen('scene')", false),
+        ("m.screen('hdr'); ax.view('grid')", false),
+        ("m.screen('hdr'); a.screen('hdr')", false),
+        ("a.screen('display'); m.screen('display')", false),
+        (
+            "a.set(g,0.25); a.screen('display'); m.set(g,0.75); m.screen('hdr'); a.set(g,1)",
+            true,
+        ),
+    ] {
+        script(
+            root.path(),
+            &format!(
+                "local m=ax.shader('pulse'); local a=m.instance(); local g=m.parameter('gain'); {body}"
+            ),
+        );
+        let cart = export::build(root.path()).unwrap();
+        slot.read_rom(cart.bytes(), None).unwrap();
+        let mut game = Game::from_rom(slot.installed().unwrap(), &ctx, Delivery::Live).unwrap();
+        let result = game.draw(&[Some(1), Some(2)]);
+        assert_eq!(result.is_ok(), valid, "{body} {result:?}");
+        if let Ok(views) = result {
+            assert_eq!(views.len(), 2);
+            for v in views {
+                let e = &v.effects;
+                assert!(e.runs.is_empty());
+                assert_eq!(e.screen.len(), 2);
+                assert_eq!(e.screen[0].stage, ScreenStage::Display);
+                assert_eq!(e.screen[1].stage, ScreenStage::Hdr);
+                assert_eq!(e.screen[0].edits, 0..1);
+                assert_eq!(e.screen[1].edits, 1..2);
+                assert_ne!(e.edits[0], e.edits[1]);
+            }
+        }
     }
 }
 
