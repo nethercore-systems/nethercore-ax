@@ -14,7 +14,7 @@ from pickup_support import digest
 
 ROOT = Path(__file__).resolve().parents[1]
 NOTICES = 'assetc-ibl cpal dev-builds lazy_static libopus libxmp-lite ogg opus-rs regex-lite rubato symphonia wav_io zstd'
-GUIDES = 'console first-duel luau-reference luau-profiles canvas-shaders collision-queries texture-generation'
+GUIDES = 'console first-duel luau-reference luau-profiles canvas-shaders screen-shaders collision-queries texture-generation'
 TEXTURES = ('blend brick checker concrete deck devgrid grid noise paint pattern plate relief rgba rgba8 rows '
             'sample solid speckle tiles white')
 FRAMES = 'ax.toml frames.json main.luau mesh.json session.json tests.json'
