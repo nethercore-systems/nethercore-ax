@@ -462,6 +462,14 @@ fn graphics_follow_the_device_across_restarts_without_the_game() {
     {
         let mut menu = open(true);
         assert!(menu.shows("> Automatic"));
+        assert!(menu.shows("Bloom    Off"));
+        assert!(menu.shows("MSAA    1x"));
+        let previous = menu.local_player().live;
+        menu.click("msaa", None);
+        assert!(menu.shows("MSAA    2x"));
+        menu.click("bloom", None);
+        assert!(menu.shows("Bloom    On"));
+        assert!(!previous.settings.bloom && menu.local_player().live.settings.bloom);
         menu.click("2", None);
         menu.click("meter", None);
         assert!(menu.shows("> Dx12 Discrete") && menu.shows("Compact"));
@@ -470,22 +478,35 @@ fn graphics_follow_the_device_across_restarts_without_the_game() {
     {
         let menu = open(false);
         assert!(menu.shows("unavailable"));
+        assert!(menu.shows("Bloom    On"));
+        assert!(menu.shows("MSAA    2x"));
+        assert!(menu.local_player().live.settings.bloom);
         assert_eq!(menu.video.settings.monitor, Level::Compact);
     }
     let mut menu = open(true);
     assert!(menu.shows("> Dx12 Discrete"));
+    menu.click("msaa", None);
+    assert!(menu.shows("MSAA    4x"));
+    menu.click("msaa", None);
+    assert!(menu.shows("MSAA    1x"));
+    menu.click("bloom", None);
+    assert!(menu.shows("Bloom    Off"));
+    assert!(!menu.local_player().live.settings.bloom);
     menu.click("0", None);
     menu.click("meter", None);
     assert!(menu.shows("Detailed"));
     menu.click("meter", None);
     assert_eq!(menu.video.settings, Default::default());
-    assert!(
-        !dir.path()
-            .join("Nethercore/AX/Library/console.display")
-            .exists()
-    );
+    let display = dir.path().join("Nethercore/AX/Library/console.display");
+    assert!(!display.exists());
     menu.click("return", None);
     assert!(menu.shows("Open cartridge"));
+    // Preferences written before bloom preserve the adapter and monitor.
+    fs::write(display, br#"{"preferred":"dgpu","monitor":"Compact"}"#).unwrap();
+    let menu = open(true);
+    assert!(menu.shows("> Dx12 Discrete") && menu.shows("Compact"));
+    assert!(menu.shows("MSAA    1x"));
+    assert!(!menu.local_player().live.settings.bloom);
 }
 
 #[test]

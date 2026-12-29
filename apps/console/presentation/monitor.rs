@@ -33,6 +33,7 @@ struct Sample {
 pub(super) struct Monitor {
     pub counters: Counters,
     pub resolution_fallback: Option<&'static str>,
+    pub(super) sampling: Option<super::Sampling>,
     level: Level,
     adapter: String,
     fallback: bool,
@@ -313,6 +314,18 @@ impl Monitor {
         ));
         lines.push(self.adapter.clone());
         lines.push(format!("Out {w}x{h}   Render {x}x{y}   Sim 120 Hz"));
+        if let Some(mode) = self.sampling {
+            let mut line = format!(
+                "MSAA {}x requested   {}x active",
+                mode.requested,
+                mode.actual()
+            );
+            if let Some(reason) = mode.fallback() {
+                line.push_str("   ");
+                line.push_str(reason);
+            }
+            lines.push(line);
+        }
         if let Some(reason) = self.resolution_fallback {
             lines.push(match reason {
                 "bitmap_staging" => "Reduced to fit HUD buffers".into(),
@@ -447,6 +460,11 @@ fn monitor_distinguishes_frame_pacing_from_game_work() {
         level: Level::Details,
         adapter: "Vulkan   Test GPU".into(),
         resolution_fallback: Some("target_memory"),
+        sampling: Some(super::Sampling {
+            requested: 2,
+            supported: 1,
+            pressure: None,
+        }),
         identity: "AX Console 0123456789ab".into(),
         ..Default::default()
     };
@@ -477,6 +495,7 @@ fn monitor_distinguishes_frame_pacing_from_game_work() {
         "GPU n/a   GPU wait 2.00 ms",
         "Out 1920x1080   Render 960x540   Sim 120 Hz",
         "Reduced to fit display memory",
+        "MSAA 2x requested   1x active   unsupported on GPU",
     ] {
         assert!(summary.contains(value), "{summary}");
     }
@@ -492,6 +511,11 @@ fn monitor_distinguishes_frame_pacing_from_game_work() {
         },
     );
     stats.gpu_ms = Some(1.25);
+    stats.sampling = Some(super::Sampling {
+        requested: 4,
+        supported: 4,
+        pressure: Some(frame.size),
+    });
     stats.resolution_fallback = Some("bitmap_staging");
     stats.finish(now + Duration::from_millis(10), frame);
     assert!(
@@ -501,6 +525,7 @@ fn monitor_distinguishes_frame_pacing_from_game_work() {
             .any(|line| line == "Reduced to fit HUD buffers")
     );
     let details = stats.summary().unwrap();
+    assert!(details.contains("MSAA 4x requested   1x active   display memory"));
     assert!(details.contains("GPU 1.25 ms"));
     assert!(details.contains("120 frames   3 ticks   2 catch-up   2 stalls"));
     assert!(details.contains("1 rollbacks   12 ticks repeated"));

@@ -1,24 +1,84 @@
 use super::*;
+use ax_graphics::{Lights, ShadowLight};
+
+fn light(direction: Vec3) -> ShadowViews {
+    ShadowViews::new(
+        &[Some(ShadowLight::Directional(0)), None, None, None],
+        &Lights::direct(direction),
+        &[],
+        Some([-Vec3::ONE, Vec3::ONE]),
+    )
+}
+
+#[test]
+fn caster_rows_follow_placements() {
+    use std::fs;
+
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::copy("examples/pickup/ax.toml", root.join("ax.toml")).unwrap();
+    fs::copy("examples/pickup/pose.json", root.join("mesh.json")).unwrap();
+    fs::write(
+        root.join("main.luau"),
+        r#"return {init=function() end, update=function() end, draw=function()
+            local world = {1,0,0, 0,1,0, 0,0,1, 0,0,0}
+            if ax.view().slot == 1 then
+                ax.model("pickup", world, {cast_shadow=false})
+            end
+            ax.model("pickup", world)
+            ax.model("pickup", world)
+        end}"#,
+    )
+    .unwrap();
+    let build = ax_core::cartridge::export::build(root).unwrap();
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = crate::CartridgeSlot::new(&budgets);
+    slot.read_rom(build.bytes(), Some(build.preview())).unwrap();
+    let mut game = crate::Game::from_rom(
+        slot.installed().unwrap(),
+        build.preview(),
+        crate::Delivery::Live,
+    )
+    .unwrap();
+    let views = game.draw(&[Some(1), Some(2)]).unwrap();
+    let [mut a, mut b]: [_; 2] = views.try_into().unwrap();
+    assert_eq!((a.meshes.len(), b.meshes.len()), (3, 2));
+    assert!(!a.meshes[0].casts_shadow());
+    assert_ne!(a.meshes[1].motion, b.meshes[0].motion);
+    // Removing the receiver shifts both identical casting poses.
+    let stored = Content::snapshot(None, &a, light(Vec3::Z), &budgets).unwrap();
+    a.joints[0][12] += 1.;
+    assert!(stored.matches(&a, &mut light(Vec3::Z)));
+    assert!(stored.matches(&b, &mut light(Vec3::Z)));
+
+    // Two parts may share a palette on only one side of the comparison.
+    a.meshes[2].motion = a.meshes[1].motion;
+    let shared = Content::snapshot(Some(stored), &a, light(Vec3::Z), &budgets).unwrap();
+    assert!(shared.matches(&b, &mut light(Vec3::Z)));
+    b.joints.last_mut().unwrap()[12] += 0.25;
+    assert!(!shared.matches(&b, &mut light(Vec3::Z)));
+    let split = Content::snapshot(None, &b, light(Vec3::Z), &budgets).unwrap();
+    assert!(!split.matches(&a, &mut light(Vec3::Z)));
+
+    // Move the receiver between casters, then check both length mismatches.
+    a.meshes.swap(0, 1);
+    assert!(shared.matches(&a, &mut light(Vec3::Z)));
+    a.meshes[1] = a.meshes[0];
+    assert!(!shared.matches(&a, &mut light(Vec3::Z)));
+    b.meshes.pop();
+    assert!(!shared.matches(&b, &mut light(Vec3::Z)));
+}
 
 // A matching address into a view's pose table need not hold the same rows.
 #[test]
 fn depth_inputs() {
-    use ax_graphics::{Lights, ShadowLight};
     let budgets = Budgets::new(32 << 20);
     let mut slot = crate::CartridgeSlot::new(&budgets);
     let mut game = crate::pickup(&mut slot);
     let mut view = game.draw(&[Some(1)]).unwrap().remove(0);
     view.meshes[0].motion = Motion::Joints { start: 0, count: 1 };
     view.joints.push(Mat4::IDENTITY.to_cols_array());
-    let shadows = [Some(ShadowLight::Directional(0)), None, None, None];
-    let light = |dir| {
-        ShadowViews::new(
-            &shadows,
-            &Lights::direct(dir),
-            &[],
-            Some([-Vec3::ONE, Vec3::ONE]),
-        )
-    };
     let charge = size_of::<Content>() + view.meshes.len() * size_of::<MeshDraw>() + 64;
     let content = Content::snapshot(None, &view, light(Vec3::Z), &budgets).unwrap();
     assert_eq!(budgets.usage(Pool::Display).live, charge);
@@ -68,7 +128,6 @@ fn depth_inputs() {
 #[test]
 #[ignore = "requires a Windows desktop and GPU"]
 fn live_depth() {
-    use ax_graphics::{Lights, ShadowLight};
     use winit::platform::windows::EventLoopBuilderExtWindows;
 
     struct Probe<'a>(Host<'a>, bool);

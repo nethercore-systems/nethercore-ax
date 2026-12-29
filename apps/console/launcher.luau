@@ -83,12 +83,14 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         else
             line(nil, 'Selection applies to the next game window.', 139)
         end
-        line('meter', 'Performance monitor    '..room.monitor, 162)
-        line(nil, 'In game    F3 Cycle monitor    F4 Copy stats', 183)
-        line('return', 'Back', 204)
+        widgets.row(rows, 'bloom', if room.bloom then 'Bloom    On' else 'Bloom    Off', 12, 162, 224, 20, 468, 270)
+        widgets.row(rows, 'msaa', 'MSAA    '..room.msaa..'x', 240, 162, 228, 20, 468, 270)
+        line('meter', 'Performance monitor    '..room.monitor, 183)
+        line(nil, 'In game    F3 Cycle monitor    F4 Copy stats', 204)
+        line('return', 'Back', 225)
         if event == 'paint' then
             rows.focus = widgets.resolve(rows, state)
-            if message ~= '' then line(nil, message, 225) end
+            if message ~= '' then line(nil, message, 246) end
             return paint(rows)
         end
         local action = if event == 'Escape' then 'return' else widgets.update(rows, state, event, x, y)
@@ -99,7 +101,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         elseif action == 'more' then
             state.firstAdapter = if first+4 > #room.adapters then 1 else first+4
         else
-            return {display=if action == 'meter' then -1 else action}
+            return {display=if action == 'msaa' then -3 elseif action == 'bloom' then -2 elseif action == 'meter' then -1 else action}
         end
         return nil
     end

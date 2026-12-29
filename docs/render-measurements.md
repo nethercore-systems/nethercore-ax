@@ -164,11 +164,29 @@ For side N the destination costs `6 × 4 × (4N² − 16) / 3` bytes. Compare th
 
 A directional fits its orthographic map to the submitted casters in their current poses. A lit backdrop with `cast_shadow=false` can still receive a shadow beyond the last caster without widening the map. Widely separated casters reduce detail, and changing bounds can move the sampling grid. A spot projects offsets from the bulb into its outer cone from `range / 4096` to `range`. Objects closer to the bulb do not block it. Both use a depth comparison with linear filtering and slope bias. Very thin surfaces, grazing angles and extreme ranges can lose contact detail.
 
-Depth passes use the same indexed batches, instance buffers, joints, winding, base samples and [alpha rules](luau-reference.md#light-a-view) as color. Disabled casters stay in the color batch. Depth draws skip their instance ranges. With all casters disabled the request costs zero depth passes. Adjacent views reuse a complete set of identical light projections when their mesh draws (including material and casting choices) and joint overrides match in order. Match each projection once and bind its layer to the current camera’s light index. Light order, brightness, camera, HUD and sky may differ. Shading still follows submission order. Projectors add 16 bytes per receiving view plus 64 per shadowed light to the light buffer. Each depth pass adds the same 272 bytes per view-uniform upload as color. `mesh_pipelines`, `blend_pipelines` and `shadow_pipelines` count solid, blended and shadow variants respectively.
+Depth passes use the same indexed batches, instance buffers, joints, winding, base samples and [alpha rules](luau-reference.md#light-a-view) as color. Disabled casters stay in the color batch. Depth draws skip their instance ranges. With all casters disabled the request costs zero depth passes. Projectors add 16 bytes per receiving view plus 64 per shadowed light to the light buffer. Each depth pass adds the same 272 bytes per view-uniform upload as color. `mesh_pipelines`, `blend_pipelines` and `shadow_pipelines` count solid, blended and shadow variants respectively.
 
-The first camera of a live frame can also use the last depth set written to the same array. The Console compares the recorded mesh draws and joint overrides in order, including asset, material, cast flags and animation. It then matches all light projections by matrix and origin, keeping the current camera’s light indices. The first camera must cover the full array and no later camera may need more layers. The retained comparison data belongs to host display memory. If it cannot be retained, the next frame draws depth normally. A new array, resize, missing acquisition or fallback discards the match. Offscreen and check captures start fresh.
+Adjacent cameras can share depth when the same casters appear in the same recorded order, including off-camera casters. The Console compares assets, transforms, materials and animation. For an explicit pose it checks the joint matrices each caster references. Adding, moving or editing a mesh with `cast_shadow=false` can shift those rows without changing their values. Every light projection must match a distinct previous layer by matrix and origin. Light order, brightness, camera, HUD and sky may differ. Shading keeps the current camera’s light indices and submission order.
+
+The first camera of a live frame can also use the last depth set written to the same array under the same comparison. The first camera must cover the full array and no later camera may need more layers. The retained comparison data belongs to host display memory. If it cannot be retained, the next frame draws depth normally. A new array, resize, missing acquisition or fallback discards the match. Offscreen and check captures start fresh.
 
 The `views` list in `graphics.last_frame.shadows` records the depth plan in camera order. `first` starts a set. `previous_frame` reuses the last live frame’s layers in the first camera. `reused` shares the preceding camera’s set. `draws_changed`, `joints_changed` and `projections_changed` identify the first mismatch between adjacent cameras. Even with zero passes, every receiving camera still uploads its light keys and projections. `none` means the view has no shadow request, no caster or no camera candidates. Check the same report for requested projections across all views, actual depth passes after reuse, side length, depth storage, uploads and any fallback. `mesh_passes`, `indexed_draws` and `mesh_pass_ns` include depth passes. Each provisional 1024² layer costs an estimated 4 MiB of host depth storage. The views take turns using one array. If the device allocation fails, try 512, 256 and 128. If none fits or the extra uploads are unavailable, keep all lights without shadows. A light with an unrepresentable projection loses only its own shadow. The requested color dimensions and simulation are unchanged. Compare captures at the same shadow setting and actual side length. Revisit the four-layer profile with hardware evidence in #35 and #38.
+
+#### Receiver changes across cameras (#763)
+
+Use the [two-seat Pickup inputs](../tools/pickup_support.py) and this draw body for both ticks.
+
+```luau
+local second = ax.view().slot == 2
+ax.camera("orthographic", {if second then 0.1 else 0, 0, 4}, {0,0,0}, 2, 0.1, 8)
+ax.light("directional", {toward={-1,0,3}, intensity=3.5, shadows=true})
+ax.mesh(-0.25, 0, 1, {base=0xdd8844})
+ax.mesh(0.25, 0, 0, {base=if second then 0x00ff00 else 0x00ffff}, {cast_shadow=false})
+```
+
+At 640 × 256 and 768 × 320, `check-texture` changed from `first, draws_changed` to `first, reused`. Depth draws fell from two to one, pipeline binds from four to three, bind groups created from six to five, and shadow uploads from 704 to 432 bytes. Both color draws remained. Moving the caster 0.125 m right or reversing the light’s X direction in seat two still required both passes with a common cyan receiver. Display and HDR bytes matched the original in all three cases.
+
+On a shared Windows host (RTX 3080, Vulkan, 66% CPU load), six alternating release pairs against `b2e51669` yielded 18 samples per build after excluding the first capture of each process. Median GPU mesh time summed across both cameras fell from 35.84 to 26.11 µs. CPU planning went from 215.05 to 201.35 µs and encoding from 142.8 to 149.2 µs. Whole-capture GPU time rose from 185.86 to 222.72 µs with overlapping ranges. This measures a saved depth pass and establishes no overall frame-time gain.
 
 #### Live shadow reuse (#980)
 
@@ -220,6 +238,41 @@ Use `check-texture` with the [two-camera Pickup check](../tests/console.rs), its
 To check the last local light independently of the fog color, light a white mesh with a green sky and 127 out-of-range point lights. Add a red point light in range as the 128th light and swap partial blue fog between the two cameras. Removing the last light should remove only red. Removing the sky should remove only green from the mesh. Only the fogged seat should add blue. The sky background stays clear.
 
 In [the glass check](../tools/test_gltf_material.py), a cyan pane 2 m away transmits green and blue from a white wall at 4 m. The second view fades from 1 m to 5 m toward `0xff8000`. Its red comes from 25% fog at the pane. Green and blue come from the wall with 75% fog. Compare both views before tone mapping and check the magenta HUD after it.
+
+### Player bloom (#46)
+
+Select [Bloom in Console](console.md#graphics-on-windows) before opening a game. Each window chooses one tone-map pipeline. With bloom on, that pass reads the completed linear HDR view, including glass, before drawing the HUD. Each neighbor contributes only the part of each channel above 1. The four edge neighbors have weight 4/256 each, the four diagonal neighbors 2/256 each and the four axis neighbors two pixels away 1/256 each. Add these contributions before mapping `x/(1+x)`. Bloom needs no extra pass or image. With bloom off, the pass reads only the center.
+
+The [two-seat check](../apps/console/presentation/bloom.rs) uses the launcher’s Off → On → Off choices with the same recorded picture at 1001×607. Check the two sides of the seam and the spare column of the shared HDR target. At a red input of 1/16 next to an isolated 16, the addition is 15×4/256. That changes the display code from 69 to 132. At a distance of three pixels it stays 69.
+
+For the [outdoor panels](https://github.com/nethercore-systems/nethercore-ax/issues/890), `ax-devkit test outdoor-light --capture` gives the off control. Add `"texture":"scene"` to the frame request to see linear HDR. At 1920×1080, x=312 and y=567, the first pixel below the insert stayed RGB (69,94,111) with bloom off. With the same ROM and the launcher’s on setting it read (106,94,111) at confirmed tick 1 and (164,120,111) at tick 3. The other three panels agreed. The HDR images were unchanged.
+
+On Windows with a GeForce RTX 3080 and Vulkan, a release check alternated the settings on the same offscreen device at tick 3. Median GPU time includes the diagnostic HDR copy. Display bytes include readback.
+
+| Size | Pairs | Off | On | Display bytes in either mode |
+| --- | ---: | ---: | ---: | ---: |
+| 1920×1080 | 5 | 0.684 ms | 0.716 ms | 58,060,864 |
+| 3840×2160 | 4 | 2.683 ms | 2.810 ms | 232,243,264 |
+
+The first pair after resizing to 4K added 0.126 ms with bloom. The return to 1080p added 0.031 ms. Resident assets stayed at 72 bytes and game graphics at 1,304 bytes. All pools returned to zero after teardown.
+
+### Scene MSAA (#46)
+
+The same [launcher check](../apps/console/presentation/bloom.rs) opens a fresh installation for each sample count. It sweeps a red edge from 0 to 8 in linear HDR across one pixel. A half-covered pixel resolves to 4 and displays red 231. Averaging the two display codes would give 121. The sweep accepts the supported coverage fractions without prescribing the GPU's sample locations.
+
+A cyan glass pane forces the first resolve and a copy of the visible background. The resumed pass keeps the individual color and depth samples. A translucent panel behind the edge fills only the uncovered samples, bringing the whole pixel to the same final radiance. Bloom reads the final resolve. Text and sprites stay in the single-sample display pass.
+
+At 1× the shared scene target costs 12 bytes per pixel of the largest view. At 2× and 4× the multisampled color and depth plus the resolved color cost 32 and 56 bytes respectively. Glass adds one 8-byte copy per pixel at every setting. All of these are display charges. The check compares a simulated allocation refusal against the 1× image, resizes to 981×607 with the Room studio sky in one seat and only a clear in the other, then restores the original view and sample count.
+
+The Windows release check on a GeForce RTX 3080 obtained all three counts on both backends at 1001×607. These are single observations in 1×, 2×, 4× order on a shared host after earlier runs of the panels. Setup includes the sky pipeline and the 1× fallback. GPU times are for the final bloom-off frame before resize, including diagnostic copies.
+
+| Samples | Display bytes with readback | Vulkan setup | Vulkan GPU | DX12 setup | DX12 GPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1× | 15,971,496 | 21 ms | 0.259 ms | 414 ms | 0.263 ms |
+| 2× | 22,053,636 | 23 ms | 0.285 ms | 457 ms | 0.301 ms |
+| 4× | 29,352,204 | 23 ms | 0.291 ms | 434 ms | 0.303 ms |
+
+The game graphics charge stayed constant. Display charges returned to zero after teardown. This exercises a simulated downgrade and offscreen recovery. Actual hardware exhaustion and physical mixed-DPI transitions remain unverified.
 
 ## pickup-direct-v1: one directional light (#19)
 

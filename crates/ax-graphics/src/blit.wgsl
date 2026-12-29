@@ -12,12 +12,33 @@ struct Quad { @builtin(position) p:vec4f, @location(0) uv:vec2f }
     return Quad(vec4f(p*vec2f(2,-2)+vec2f(-1,1), 0, 1), select(src.xy, src.zw, upper));
 }
 @group(0) @binding(0) var image:texture_2d<f32>;
-fn pixel(uv:vec2f) -> vec4f {
+fn texel(uv:vec2f) -> vec2i {
     let size = textureDimensions(image);
-    return textureLoad(image, vec2i(min(vec2u(uv*vec2f(size)),size-1u)), 0);
+    return vec2i(min(vec2u(uv*vec2f(size)),size-1u));
 }
-@fragment fn display(q:Quad) -> @location(0) vec4f { return pixel(q.uv); }
-@fragment fn tonemap(q:Quad) -> @location(0) vec4f {
-    let rgb = pixel(q.uv).rgb;
+@fragment fn display(q:Quad) -> @location(0) vec4f { return textureLoad(image,texel(q.uv),0); }
+fn mapped(rgb:vec3f) -> vec4f {
     return vec4f(rgb/(1+rgb),1);
+}
+@fragment fn tonemap(q:Quad) -> @location(0) vec4f {
+    return mapped(textureLoad(image,texel(q.uv),0).rgb);
+}
+
+// Inputs belong to one view. Forward clears even the spare row or column
+// of a rounded split below white. Nothing outside the view contributes.
+fn bright(p:vec2i) -> vec3f {
+    if any(p < vec2i(0)) || any(p >= vec2i(textureDimensions(image))) {
+        return vec3f(0);
+    }
+    return max(textureLoad(image,p,0).rgb-1,vec3f(0));
+}
+fn spread(p:vec2i, offset:vec2i) -> vec3f {
+    let side = vec2i(-offset.y,offset.x);
+    return bright(p+offset)+bright(p-offset)+bright(p+side)+bright(p-side);
+}
+@fragment fn bloom(q:Quad) -> @location(0) vec4f {
+    let p = texel(q.uv);
+    let rgb = textureLoad(image,p,0).rgb;
+    let glow = 4*spread(p,vec2i(1,0))+2*spread(p,vec2i(1,1))+spread(p,vec2i(2,0));
+    return mapped(rgb+glow/256);
 }

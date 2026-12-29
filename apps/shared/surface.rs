@@ -94,9 +94,21 @@ pub fn targets(
     readback: bool,
     glass: bool,
 ) -> Result<ax_graphics::Targets> {
+    scene_targets(device, size, readback, glass, 1)
+}
+
+pub fn scene_targets(
+    device: &w::Device,
+    size: [u32; 2],
+    readback: bool,
+    glass: bool,
+    samples: u32,
+) -> Result<ax_graphics::Targets> {
     use ax_graphics::Targets;
-    allocate(device, || Targets::textures(device, size, readback, glass))
-        .map(Targets::from_textures)
+    allocate(device, || {
+        Targets::textures(device, size, readback, glass, samples)
+    })
+    .map(Targets::from_textures)
 }
 
 // The game supplies the quads. Scaling them to a physical display also
@@ -809,6 +821,17 @@ pub fn select_device(
     software: bool,
     failed: impl Fn(&'static str) + Clone + Send + Sync + 'static,
 ) -> Result<(w::Adapter, w::Device, w::Queue)> {
+    select_scene_device(instance, surface, check, software, 1, failed)
+}
+
+pub fn select_scene_device(
+    instance: &w::Instance,
+    surface: Option<&w::Surface<'_>>,
+    check: bool,
+    software: bool,
+    samples: u32,
+    failed: impl Fn(&'static str) + Clone + Send + Sync + 'static,
+) -> Result<(w::Adapter, w::Device, w::Queue)> {
     let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
         force_fallback_adapter: software,
         compatible_surface: surface,
@@ -818,7 +841,7 @@ pub fn select_device(
     if software && adapter.get_info().device_type != w::DeviceType::Cpu {
         return Err("software_adapter");
     }
-    open_adapter(adapter, check, failed)
+    open_adapter(adapter, check, samples, failed)
 }
 
 pub fn limits() -> w::Limits {
@@ -840,9 +863,59 @@ pub fn limits() -> w::Limits {
     }
 }
 
+// Check the chosen device, never reorder adapters to obtain an optional mode.
+// WebGPU's standard counts are 1 and 4. A native 2x needs the format feature
+// both on the adapter and on the device we request.
+pub fn scene_samples(adapter: &w::Adapter, requested: u32) -> u32 {
+    use ax_graphics::{DEPTH, HDR};
+    if requested == 1 {
+        return 1;
+    }
+    let hdr = adapter.get_texture_format_features(HDR).flags;
+    let depth = adapter.get_texture_format_features(DEPTH).flags;
+    let native = adapter
+        .features()
+        .contains(w::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    supported_samples(requested, native, hdr, depth)
+}
+
+fn supported_samples(
+    requested: u32,
+    native: bool,
+    hdr: w::TextureFormatFeatureFlags,
+    depth: w::TextureFormatFeatureFlags,
+) -> u32 {
+    if (requested == 4 || (requested == 2 && native))
+        && hdr.contains(w::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
+        && hdr.sample_count_supported(requested)
+        && depth.sample_count_supported(requested)
+    {
+        requested
+    } else {
+        1
+    }
+}
+
+#[test]
+fn scene_sampling_needs_color_depth_and_resolve() {
+    use w::TextureFormatFeatureFlags as Flags;
+    let depth = Flags::MULTISAMPLE_X2 | Flags::MULTISAMPLE_X4;
+    let color = depth | Flags::MULTISAMPLE_RESOLVE;
+    assert_eq!(supported_samples(4, false, color, depth), 4);
+    assert_eq!(supported_samples(2, true, color, depth), 2);
+    assert_eq!(supported_samples(2, false, color, depth), 1);
+    assert_eq!(supported_samples(4, true, depth, depth), 1);
+    assert_eq!(supported_samples(4, true, color, Flags::MULTISAMPLE_X2), 1);
+    assert_eq!(
+        supported_samples(2, true, color - Flags::MULTISAMPLE_X2, depth),
+        1
+    );
+}
+
 pub fn open_adapter(
     adapter: w::Adapter,
     timing: bool,
+    samples: u32,
     failed: impl Fn(&'static str) + Clone + Send + Sync + 'static,
 ) -> Result<(w::Adapter, w::Device, w::Queue)> {
     let timestamps = w::Features::TIMESTAMP_QUERY | w::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
@@ -852,6 +925,9 @@ pub fn open_adapter(
     };
     if timing && adapter.features().contains(timestamps) {
         request.required_features = timestamps;
+    }
+    if scene_samples(&adapter, samples) == 2 {
+        request.required_features |= w::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
     }
     let (device, queue) =
         pollster::block_on(adapter.request_device(&request)).map_err(|_| "device")?;

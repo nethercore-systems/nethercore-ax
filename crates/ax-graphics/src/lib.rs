@@ -20,6 +20,16 @@ pub fn texture(
     format: w::TextureFormat,
     usage: w::TextureUsages,
 ) -> w::Texture {
+    sampled_texture(device, size, format, usage, 1)
+}
+
+fn sampled_texture(
+    device: &w::Device,
+    size: [u32; 2],
+    format: w::TextureFormat,
+    usage: w::TextureUsages,
+    sample_count: u32,
+) -> w::Texture {
     device.create_texture(&w::TextureDescriptor {
         label: None,
         size: w::Extent3d {
@@ -28,7 +38,7 @@ pub fn texture(
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count,
         dimension: w::TextureDimension::D2,
         format,
         usage,
@@ -349,7 +359,15 @@ fn pipeline(
     buffers: &[Option<w::VertexBufferLayout>],
     depth_stencil: Option<w::DepthStencilState>,
 ) -> w::RenderPipeline {
-    specialized_pipeline(device, shader, entries, target, buffers, depth_stencil, &[])
+    specialized_pipeline(
+        device,
+        shader,
+        entries,
+        target,
+        buffers,
+        depth_stencil,
+        (&[], 1),
+    )
 }
 
 fn specialized_pipeline(
@@ -359,7 +377,7 @@ fn specialized_pipeline(
     target: impl Into<Option<w::ColorTargetState>>,
     buffers: &[Option<w::VertexBufferLayout>],
     depth_stencil: Option<w::DepthStencilState>,
-    constants: &[(&str, f64)],
+    (constants, count): (&[(&str, f64)], u32),
 ) -> w::RenderPipeline {
     let (vertex, fragment) = entries;
     let targets = [target.into()];
@@ -382,7 +400,10 @@ fn specialized_pipeline(
         },
         primitive: w::PrimitiveState::default(),
         depth_stencil,
-        multisample: Default::default(),
+        multisample: w::MultisampleState {
+            count,
+            ..Default::default()
+        },
         fragment: Some(w::FragmentState {
             module: shader,
             entry_point: Some(fragment),
@@ -415,9 +436,18 @@ pub struct Targets {
     /// Active extent at the top left of the shared color and depth attachments.
     pub viewport: [u32; 2],
     pub color: w::TextureView,
+    multisample: Option<w::TextureView>,
     depth: w::TextureView,
     backdrop: Option<w::TextureView>,
 }
+
+pub struct SceneTextures {
+    color: w::Texture,
+    multisample: Option<w::Texture>,
+    depth: w::Texture,
+    backdrop: Option<w::Texture>,
+}
+
 impl Targets {
     const BACKGROUND: w::Color = w::Color {
         r: 0.024,
@@ -427,14 +457,22 @@ impl Targets {
     };
 
     pub fn new(device: &w::Device, size: [u32; 2]) -> Self {
-        Self::from_textures(Self::textures(device, size, false, false))
+        Self::from_textures(Self::textures(device, size, false, false, 1))
     }
     pub fn has_backdrop(&self) -> bool {
         self.backdrop.is_some()
     }
-    /// RGBA16F and depth32, plus one reusable scene copy for thin glass.
+    pub fn samples(&self) -> u32 {
+        self.depth.texture().sample_count()
+    }
+
     pub fn bytes_per_pixel(glass: bool) -> usize {
-        8 + 4 + usize::from(glass) * 8
+        Self::scene_bytes_per_pixel(glass, 1)
+    }
+
+    /// HDR and depth per sample, plus one resolve and an optional glass copy.
+    pub fn scene_bytes_per_pixel(glass: bool, samples: u32) -> usize {
+        12 * samples as usize + 8 * usize::from(samples > 1) + 8 * usize::from(glass)
     }
     /// Let the host check allocation before creating views on these images.
     pub fn textures(
@@ -442,26 +480,34 @@ impl Targets {
         size: [u32; 2],
         copy: bool,
         glass: bool,
-    ) -> ([w::Texture; 2], Option<w::Texture>) {
+        samples: u32,
+    ) -> SceneTextures {
         use w::TextureUsages as U;
         let mut usage = U::RENDER_ATTACHMENT | U::TEXTURE_BINDING;
         if copy || glass {
             usage |= U::COPY_SRC;
         }
-        (
-            [
-                texture(device, size, HDR, usage),
-                texture(device, size, DEPTH, U::RENDER_ATTACHMENT),
-            ],
-            glass.then(|| texture(device, size, HDR, U::COPY_DST | U::TEXTURE_BINDING)),
-        )
+        let attachment =
+            |format| sampled_texture(device, size, format, U::RENDER_ATTACHMENT, samples);
+        SceneTextures {
+            color: texture(device, size, HDR, usage),
+            multisample: (samples > 1).then(|| attachment(HDR)),
+            depth: attachment(DEPTH),
+            backdrop: glass.then(|| texture(device, size, HDR, U::COPY_DST | U::TEXTURE_BINDING)),
+        }
     }
     pub fn from_textures(
-        ([color, depth], backdrop): ([w::Texture; 2], Option<w::Texture>),
+        SceneTextures {
+            color,
+            multisample,
+            depth,
+            backdrop,
+        }: SceneTextures,
     ) -> Self {
         Self {
             viewport: [color.width(), color.height()],
             color: color.create_view(&Default::default()),
+            multisample: multisample.map(|t| t.create_view(&Default::default())),
             depth: depth.create_view(&Default::default()),
             backdrop: backdrop.map(|t| t.create_view(&Default::default())),
         }
@@ -580,10 +626,34 @@ pub enum Skinning {
     Animated,
 }
 
+// Only a window requesting supported MSAA needs a second pipeline. Keep
+// the native 1x path available across allocation failures and resizes.
+#[derive(PartialEq)]
+struct ScenePipeline {
+    single: w::RenderPipeline,
+    multi: Option<w::RenderPipeline>,
+}
+
+impl ScenePipeline {
+    fn new(samples: u32, make: impl Fn(u32) -> w::RenderPipeline) -> Self {
+        Self {
+            single: make(1),
+            multi: (samples > 1).then(|| make(samples)),
+        }
+    }
+
+    fn get(&self, multisampled: bool) -> &w::RenderPipeline {
+        if multisampled {
+            self.multi.as_ref().expect("installed MSAA pipeline")
+        } else {
+            &self.single
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct MeshRenderer {
-    forward: w::RenderPipeline,
-    blended: w::RenderPipeline,
+    color: Arc<[ScenePipeline; 2]>,
     caster: w::RenderPipeline,
     bindings: ForwardBindings,
 }
@@ -677,6 +747,7 @@ impl MeshLayout {
 /// An installation's variants all use the same shader and target formats.
 pub struct MeshPipelines<'a> {
     device: &'a w::Device,
+    samples: u32,
     shader: Option<(w::ShaderModule, ForwardBindings)>,
     samplers: std::collections::BTreeMap<[bool; 2], w::Sampler>,
     materials: std::collections::BTreeMap<[[u32; 4]; 18], w::Buffer>,
@@ -688,6 +759,7 @@ impl<'a> MeshPipelines<'a> {
     pub fn new(device: &'a w::Device) -> Self {
         Self {
             device,
+            samples: 1,
             shader: None,
             samplers: Default::default(),
             materials: Default::default(),
@@ -710,6 +782,12 @@ impl<'a> MeshPipelines<'a> {
 
     pub fn variant_count(&self) -> usize {
         self.variants.len()
+    }
+
+    pub fn with_samples(mut self, samples: u32) -> Self {
+        assert!(self.variants.is_empty());
+        self.samples = samples;
+        self
     }
 
     pub fn material_bytes(&self) -> usize {
@@ -888,33 +966,37 @@ impl<'a> MeshPipelines<'a> {
                 stencil: Default::default(),
                 bias: Default::default(),
             };
-            let forward = specialized_pipeline(
-                device,
-                shader,
-                entries,
-                target.clone(),
-                &buffers,
-                Some(depth.clone()),
-                constants,
-            );
-            let blended = specialized_pipeline(
-                device,
-                shader,
-                entries,
-                w::ColorTargetState {
-                    blend: Some(w::BlendState {
-                        color: w::BlendState::PREMULTIPLIED_ALPHA_BLENDING.color,
-                        alpha: w::BlendComponent::REPLACE,
+            let forward = ScenePipeline::new(self.samples, |count| {
+                specialized_pipeline(
+                    device,
+                    shader,
+                    entries,
+                    target.clone(),
+                    &buffers,
+                    Some(depth.clone()),
+                    (constants, count),
+                )
+            });
+            let blended = ScenePipeline::new(self.samples, |count| {
+                specialized_pipeline(
+                    device,
+                    shader,
+                    entries,
+                    w::ColorTargetState {
+                        blend: Some(w::BlendState {
+                            color: w::BlendState::PREMULTIPLIED_ALPHA_BLENDING.color,
+                            alpha: w::BlendComponent::REPLACE,
+                        }),
+                        ..target.clone()
+                    },
+                    &buffers,
+                    Some(w::DepthStencilState {
+                        depth_write_enabled: Some(false),
+                        ..depth.clone()
                     }),
-                    ..target
-                },
-                &buffers,
-                Some(w::DepthStencilState {
-                    depth_write_enabled: Some(false),
-                    ..depth.clone()
-                }),
-                constants,
-            );
+                    (constants, count),
+                )
+            });
             depth.bias = w::DepthBiasState {
                 constant: 2,
                 slope_scale: 1.5,
@@ -933,11 +1015,10 @@ impl<'a> MeshPipelines<'a> {
                 None,
                 &buffers,
                 Some(depth),
-                constants,
+                (constants, 1),
             );
             MeshRenderer {
-                forward,
-                blended,
+                color: Arc::new([forward, blended]),
                 caster,
                 bindings: bindings.clone(),
             }
@@ -1024,12 +1105,8 @@ pub struct MeshBatch<'a> {
 }
 
 impl<'a> MeshBatch<'a> {
-    fn color_pipeline(&self) -> &'a w::RenderPipeline {
-        if self.order.blended {
-            &self.renderer.blended
-        } else {
-            &self.renderer.forward
-        }
+    fn color_pipeline(&self, multisampled: bool) -> &'a w::RenderPipeline {
+        self.renderer.color[usize::from(self.order.blended)].get(multisampled)
     }
 
     pub fn instance_count(&self) -> usize {
@@ -1175,6 +1252,7 @@ pub struct MeshPass<'a, 'encoder> {
     uniform: Option<w::Buffer>,
     clusters: Option<w::Buffer>,
     caster: bool,
+    multisampled: bool,
     maps: Option<&'a w::TextureView>,
     sky: Option<(&'a sky::Renderer, &'a w::TextureView)>,
     streams: MeshStreams<'a>,
@@ -1252,7 +1330,18 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         layers: ViewLayers,
         resume: bool,
     ) -> Self {
-        let mut color = attachment(&target.color, Targets::BACKGROUND);
+        let mut color = attachment(
+            target.multisample.as_ref().unwrap_or(&target.color),
+            Targets::BACKGROUND,
+        );
+        if target.multisample.is_some() {
+            color.resolve_target = Some(&target.color);
+            // Glass reads the resolved copy but resumes from the individual
+            // color and depth samples. The final pass only needs its resolve.
+            if layers.transmitting == 0 {
+                color.ops.store = w::StoreOp::Discard;
+            }
+        }
         if resume {
             color.ops.load = w::LoadOp::Load;
         }
@@ -1284,6 +1373,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         let [w, h] = target.viewport;
         pass.set_viewport(0., 0., w as f32, h as f32, 0., 1.);
         let mut pass = Self::begin(device, pass, view, false, layers.queued);
+        pass.multisampled = target.multisample.is_some();
         if layers.transmitting != 0 {
             pass.backdrop = target.backdrop.as_ref();
             pass.frame.viewport = w | (h << 16);
@@ -1354,6 +1444,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
             device,
             frame,
             caster,
+            multisampled: false,
             pipeline: None,
             previous: None,
             uniform: None,
@@ -1471,7 +1562,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
         let pipeline = if self.caster {
             &renderer.caster
         } else {
-            batch.color_pipeline()
+            batch.color_pipeline(self.multisampled)
         };
         let key = MeshBindings {
             pipeline,
@@ -1608,7 +1699,7 @@ impl<'a, 'encoder> MeshPass<'a, 'encoder> {
 
     fn draw_layer(&mut self, layer: Layer<'a>) {
         self.issue(
-            layer.batch.color_pipeline(),
+            layer.batch.color_pipeline(self.multisampled),
             &layer.group,
             &layer.batch,
             std::iter::once(0..layer.batch.count),
@@ -1675,11 +1766,18 @@ pub fn attachment(view: &w::TextureView, clear: w::Color) -> w::RenderPassColorA
 pub struct Blit(w::RenderPipeline);
 impl Blit {
     pub fn new(device: &w::Device, format: w::TextureFormat, tone_map: bool) -> Self {
+        Self::fullscreen(device, format, if tone_map { "tonemap" } else { "display" })
+    }
+    /// Spread bright HDR samples in the same pass that maps a view to SDR.
+    pub fn bloom(device: &w::Device, format: w::TextureFormat) -> Self {
+        Self::fullscreen(device, format, "bloom")
+    }
+    fn fullscreen(device: &w::Device, format: w::TextureFormat, fragment: &str) -> Self {
         let shader = device.create_shader_module(w::include_wgsl!("blit.wgsl"));
         Self(pipeline(
             device,
             &shader,
-            ("vertex", if tone_map { "tonemap" } else { "display" }),
+            ("vertex", fragment),
             w::ColorTargetState::from(format),
             &[],
             None,

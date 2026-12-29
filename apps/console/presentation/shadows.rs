@@ -27,8 +27,7 @@ struct Content<'a> {
 
 impl<'a> Content<'a> {
     fn matches(&self, view: &View, lights: &mut ShadowViews) -> bool {
-        self.meshes == view.meshes
-            && self.joints == view.joints
+        caster_change(&self.meshes, &self.joints, view).is_none()
             && lights.reuse_layers(&self.lights)
     }
 
@@ -77,6 +76,39 @@ enum Depth {
     ProjectionsChanged,
     Reused,
     PreviousFrame,
+}
+
+// Compare in recording order, before camera clipping or color batching. A
+// receiver may move the next pose in the table without changing its contents.
+fn caster_change(meshes: &[MeshDraw], joints: &[[f32; 16]], view: &View) -> Option<Depth> {
+    let mut prior = meshes.iter().filter(|d| d.casts_shadow());
+    let mut last_pose = None;
+    for draw in view.meshes.iter().filter(|d| d.casts_shadow()) {
+        let Some(previous) = prior.next() else {
+            return Some(Depth::DrawsChanged);
+        };
+        if let (Motion::Joints { start: a, count }, Motion::Joints { start: b, count: n }) =
+            (previous.motion, draw.motion)
+        {
+            let mut aligned = *draw;
+            aligned.motion = previous.motion;
+            if count != n || *previous != aligned {
+                return Some(Depth::DrawsChanged);
+            }
+            // prepare_views checked these ranges when sampling each placement.
+            // Shared parts (including rigid attachments) can repeat a pose.
+            let pair = (a, b, count);
+            if last_pose.replace(pair) != Some(pair)
+                && joints[a as usize..][..count as usize]
+                    != view.joints[b as usize..][..count as usize]
+            {
+                return Some(Depth::JointsChanged);
+            }
+        } else if previous != draw {
+            return Some(Depth::DrawsChanged);
+        }
+    }
+    prior.next().map(|_| Depth::DrawsChanged)
 }
 
 #[derive(Default)]
@@ -245,18 +277,21 @@ impl<'a> Scene<'a> {
                 &view.local_lights,
                 bounds,
             );
-            // Only view zero can read the preceding frame. Compare the entire
-            // recording, including private actors, materials and pose edits,
-            // then match actual projections independently of light order.
+            // Only view zero can read the preceding frame. Match actual
+            // projections independently of light order after checking casters.
             frame.depth[i] = match i.checked_sub(1).and_then(|j| frame.views[j].as_ref()) {
                 None if i == 0 && last.is_some_and(|p| p.matches(view, &mut v)) => {
                     Depth::PreviousFrame
                 }
                 None => Depth::First,
-                Some(_) if plan.views[i - 1].meshes != view.meshes => Depth::DrawsChanged,
-                Some(_) if plan.views[i - 1].joints != view.joints => Depth::JointsChanged,
-                Some(prior) if v.reuse_layers(prior) => Depth::Reused,
-                Some(_) => Depth::ProjectionsChanged,
+                Some(prior) => {
+                    let prev = &plan.views[i - 1];
+                    match caster_change(&prev.meshes, &prev.joints, view) {
+                        Some(change) => change,
+                        None if v.reuse_layers(prior) => Depth::Reused,
+                        None => Depth::ProjectionsChanged,
+                    }
+                }
             };
             if frame.needs_depth(i) {
                 // Never intersect with the camera: a hidden caster can shade
