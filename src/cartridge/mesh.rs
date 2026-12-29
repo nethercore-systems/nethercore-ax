@@ -25,7 +25,7 @@ pub(super) const CHECKSUM: usize = 32;
 #[derive(Clone, Copy, Default)]
 pub(super) struct Entry {
     // Cumulative lengths from opposite ends of the decoded allocation.
-    // Both streams together fit the decoded 256 MiB allowance.
+    // Both streams together fit the resident budget, well below u32::MAX.
     pub end: u32,
     pub skin_end: u32,
     // Inline clip layout must survive the GPU upload, unlike the mesh header.

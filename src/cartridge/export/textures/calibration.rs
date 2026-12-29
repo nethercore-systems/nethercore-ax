@@ -43,8 +43,15 @@ fn measure_with(
         // generated job installed too. Neither shares the new load's allowance.
         let held = prior.map(|old| {
             (
-                pools.reserve(Pool::Resident, 255 << 20).unwrap(),
-                pools.reserve(Pool::PlannedGraphics, 255 << 20).unwrap(),
+                pools
+                    .reserve(Pool::Resident, pools.remaining(Pool::Resident) - (1 << 20))
+                    .unwrap(),
+                pools
+                    .reserve(
+                        Pool::PlannedGraphics,
+                        pools.remaining(Pool::PlannedGraphics) - (1 << 20),
+                    )
+                    .unwrap(),
                 load().generate(std::slice::from_ref(old)).unwrap(),
             )
         });

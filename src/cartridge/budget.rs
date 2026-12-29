@@ -11,8 +11,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub(super) const RESIDENT_BYTES: usize = 256 << 20;
-pub(super) const PLANNED_GRAPHICS_BYTES: usize = 256 << 20;
+pub(super) const RESIDENT_BYTES: usize = 512 << 20;
+pub(super) const PLANNED_GRAPHICS_BYTES: usize = 512 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pool {
@@ -125,6 +125,7 @@ pub struct Budgets {
     planned_graphics: Rc<Cell<Usage>>,
     display: Cell<Usage>,
     temporary_limit: usize,
+    launch_limit: usize,
 }
 
 impl Budgets {
@@ -136,6 +137,16 @@ impl Budgets {
             planned_graphics: Rc::default(),
             display: Cell::default(),
             temporary_limit,
+            launch_limit: temporary_limit,
+        }
+    }
+
+    /// Console keeps its usual host scratch bound outside Texture startup.
+    /// Both uses share the same ledger, including any live host reservations.
+    pub fn console() -> Self {
+        Self {
+            launch_limit: super::generation::LAUNCH_TEMPORARY,
+            ..Self::new(32 << 20)
         }
     }
 
@@ -156,15 +167,19 @@ impl Budgets {
 
     pub fn remaining(&self, pool: Pool) -> usize {
         let (ledger, limit) = self.ledger(pool);
-        limit - ledger.get().live
+        limit.saturating_sub(ledger.get().live)
     }
 
     fn charge(&self, pool: Pool, bytes: usize) -> Result<(), Pool> {
-        if bytes > self.remaining(pool) {
-            return Err(pool);
-        }
-        let (ledger, _) = self.ledger(pool);
+        let (ledger, limit) = self.ledger(pool);
+        Self::charge_up_to(ledger, limit, bytes).map_err(|_| pool)
+    }
+
+    fn charge_up_to(ledger: &Cell<Usage>, limit: usize, bytes: usize) -> Result<(), usize> {
         let mut usage = ledger.get();
+        if bytes > limit.saturating_sub(usage.live) {
+            return Err(limit);
+        }
         usage.live += bytes;
         usage.peak = usage.peak.max(usage.live);
         ledger.set(usage);
@@ -181,7 +196,16 @@ impl Budgets {
 
     // Pending output can outlive presentation, including recording finalization.
     pub fn hold_temporary(&self, bytes: usize) -> Result<OwnedReservation, Pool> {
-        self.charge(Pool::Temporary, bytes)?;
+        self.hold_scratch(bytes, self.temporary_limit)
+            .map_err(|_| Pool::Temporary)
+    }
+
+    pub(super) fn hold_launch(&self, bytes: usize) -> Result<OwnedReservation, usize> {
+        self.hold_scratch(bytes, self.launch_limit)
+    }
+
+    fn hold_scratch(&self, bytes: usize, limit: usize) -> Result<OwnedReservation, usize> {
+        Self::charge_up_to(&self.temporary, limit, bytes)?;
         Ok(Charge {
             ledger: self.temporary.clone(),
             bytes,

@@ -1254,7 +1254,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
         return Err(usage("Use each option once and end with --out NEW_DIR."));
     }
     let dir = files::create_output(name)?;
-    let budgets = Budgets::new(32 << 20);
+    let budgets = Budgets::console();
     let mut run = Run {
         #[cfg(windows)]
         paired: *_output == launch::DEVKIT_OUT,

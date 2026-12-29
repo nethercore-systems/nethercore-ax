@@ -412,18 +412,16 @@ fn admission() {
     let live = || [Resident, PlannedGraphics, Temporary].map(|p| b.usage(p).live);
     let before = live();
     let costs = [
-        (Resident, 256 << 20, 25_952, "bitmap_resident"),
-        (PlannedGraphics, 256 << 20, 52 + 25_952, "frame_memory"),
+        (Resident, 25_952, "bitmap_resident"),
+        (PlannedGraphics, 52 + 25_952, "frame_memory"),
         (
             Temporary,
-            32 << 20,
             canvas::Frame::CPU_PER_QUAD + 52 + 107 * 256,
             "bitmap_staging",
         ),
     ];
-    let pressure = costs
-        .map(|(pool, limit, need, _)| b.reserve(pool, limit - b.usage(pool).live - need).unwrap());
-    for (pool, _, need, reason) in costs {
+    let pressure = costs.map(|(pool, need, _)| b.reserve(pool, b.remaining(pool) - need).unwrap());
+    for (pool, need, reason) in costs {
         let one = b.reserve(pool, 1).unwrap();
         let held = live();
         let err = scene.frame(&frame, [64, 64], None, &mut proof).unwrap_err();

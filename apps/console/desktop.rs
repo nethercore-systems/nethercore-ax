@@ -488,7 +488,7 @@ fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
     #[cfg(test)]
     crate::compile_tests::device_boundary();
     let mut events = EventLoop::new().map_err(|_| "event_loop")?;
-    let budgets = Budgets::new(32 << 20);
+    let budgets = Budgets::console();
     let mut desktop = Desktop {
         menu: Launcher::new(&budgets)?,
         play: false,

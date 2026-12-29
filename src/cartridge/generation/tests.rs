@@ -28,9 +28,38 @@ fn live(p: &Budgets) -> [usize; 3] {
 }
 
 #[test]
+fn console_scratch_grows_only_for_the_launch_charge() {
+    crate::ax_compile_worker();
+    let pools = Budgets::console();
+    let ordinary = 32 << 20;
+    let _host = pools.hold_temporary(1).unwrap();
+    let mut load = Load::startup(&pools, Default::default());
+    let charge = |bytes| load.reserve("VM", Pool::Temporary, bytes);
+    let full = charge(LAUNCH_TEMPORARY - 1).unwrap();
+    assert_eq!(pools.remaining(Pool::Temporary), 0);
+    assert!(pools.hold_temporary(1).is_err());
+    assert!(charge(1).is_err());
+    drop(full);
+    assert_eq!(pools.remaining(Pool::Temporary), ordinary - 1);
+    assert!(pools.hold_temporary(ordinary).is_err());
+    assert_eq!(pools.usage(Pool::Temporary).peak, LAUNCH_TEMPORARY);
+
+    // A recording can leave room for the directory but not a multi-map copy.
+    let mut job = row(1, SOLID);
+    job.recipe.layers = &[Slot::Base, Slot::Normal];
+    let (batch, _) = load.launch(&[job]).unwrap();
+    let _recording = pools
+        .hold_temporary(ordinary - 1 - size_of::<Stack>())
+        .unwrap();
+    let (ready, _) = batch.into_stacks(&pools).unwrap();
+    assert_eq!(ready.stacks[0].bytes.len(), 2 * 68);
+    assert_eq!(pools.remaining(Pool::Temporary), size_of::<Stack>());
+}
+
+#[test]
 fn launch_charges_the_whole_set_including_two_distinct_programs() {
     crate::ax_compile_worker();
-    let pools = Budgets::new(64 << 20);
+    let pools = Budgets::new(LAUNCH_TEMPORARY + (32 << 20));
     let _host = pools.hold_temporary(32 << 20).unwrap();
     let same = SOLID.to_owned();
     let other = format!("{SOLID}\n");

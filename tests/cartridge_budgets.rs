@@ -1,5 +1,6 @@
 //! Host reservation fixtures, not ROM parsing or measurements of physical memory.
 use ax_core::cartridge::{
+    LIMITS,
     budget::{Budgets, CartridgeSlot, Pool, Pool::*, Usage},
     check_packaged_size,
 };
@@ -10,6 +11,16 @@ const POOLS: [Pool; 3] = [Resident, Temporary, PlannedGraphics];
 
 fn usage(b: &Budgets) -> [Usage; 3] {
     POOLS.map(|pool| b.usage(pool))
+}
+
+#[test]
+fn cartridge_and_launch_limits() {
+    assert_eq!(LIMITS.packaged_bytes, 16 * MIB);
+    assert_eq!(LIMITS.resident_bytes, 512 * MIB);
+    assert_eq!(LIMITS.planned_graphics_bytes, 512 * MIB);
+    assert_eq!(LIMITS.generation_temporary_bytes, 64 * MIB);
+    assert_eq!(LIMITS.generation_vm_bytes, 32 * MIB);
+    assert_eq!(LIMITS.generation_work, 25_000_000);
 }
 
 #[test]
@@ -24,16 +35,21 @@ fn one_large_or_many_small_with_overlapping_staging() {
                 for _ in 0..count {
                     let _transcode = b.reserve(Temporary, 2 * MIB)?;
                     let _mips = b.reserve(Temporary, MIB)?;
-                    let bytes = black_box(256 * MIB / count);
                     assets.push((
-                        b.reserve(Resident, bytes)?,
-                        b.reserve(PlannedGraphics, bytes)?,
+                        b.reserve(Resident, black_box(LIMITS.resident_bytes / count))?,
+                        b.reserve(
+                            PlannedGraphics,
+                            black_box(LIMITS.planned_graphics_bytes / count),
+                        )?,
                     ));
                 }
                 Ok::<_, Pool>(assets)
             })
             .unwrap();
-            assert_eq!(usage(&b).map(|u| u.live), [256 * MIB, 0, 256 * MIB]);
+            assert_eq!(
+                usage(&b).map(|u| u.live),
+                [LIMITS.resident_bytes, 0, LIMITS.planned_graphics_bytes]
+            );
             black_box(slot.installed().unwrap());
             slot.unload();
         }
@@ -43,7 +59,14 @@ fn one_large_or_many_small_with_overlapping_staging() {
             usage(&b)
         );
         assert_eq!(usage(&b).map(|u| u.live), [0; 3]);
-        assert_eq!(usage(&b).map(|u| u.peak), [256 * MIB, 3 * MIB, 256 * MIB]);
+        assert_eq!(
+            usage(&b).map(|u| u.peak),
+            [
+                LIMITS.resident_bytes,
+                3 * MIB,
+                LIMITS.planned_graphics_bytes
+            ]
+        );
     }
 }
 
@@ -51,9 +74,9 @@ fn one_large_or_many_small_with_overlapping_staging() {
 fn fitting_package_cannot_borrow_for_expansion_or_replace_on_failure() {
     let file = vec![0; MIB];
     for (pool, limit) in [
-        (Resident, 256 * MIB),
+        (Resident, LIMITS.resident_bytes),
         (Temporary, 4 * MIB),
-        (PlannedGraphics, 256 * MIB),
+        (PlannedGraphics, LIMITS.planned_graphics_bytes),
     ] {
         let b = Budgets::new(4 * MIB);
         let mut slot = CartridgeSlot::new(&b);

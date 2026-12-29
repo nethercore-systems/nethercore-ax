@@ -24,7 +24,7 @@ pub(in crate::cartridge) struct MaterialRef {
 }
 
 impl MaterialRef {
-    // Each output takes more than one byte of the 256 MiB resident budget.
+    // Even one byte per output fits below bit 31 under the resident limit.
     // The top bit carries the slot's coverage independently of shared pixels.
     const OPAQUE: u32 = 1 << 31;
 

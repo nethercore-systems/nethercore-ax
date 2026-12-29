@@ -177,7 +177,9 @@ impl Batch {
     ) -> Result<(Stacks, OwnedReservation), Pool> {
         let count = self.index.len();
         let overhead = count * size_of::<Stack>();
-        let _directory = pools.reserve(Pool::Temporary, overhead)?;
+        // The VM is gone, but joining its output planes is still part of launch.
+        let scratch = |bytes| pools.hold_launch(bytes).map_err(|_| Pool::Temporary);
+        let _directory = scratch(overhead)?;
         let mut stored = overhead;
         let mut stacks = Vec::new();
         stacks
@@ -189,7 +191,7 @@ impl Batch {
                 std::mem::take(&mut layers[0].bytes)
             } else {
                 let len = layers.len() * layers[0].bytes.len();
-                let _copy = pools.reserve(Pool::Temporary, len)?;
+                let _copy = scratch(len)?;
                 let mut buffer = Vec::new();
                 buffer.try_reserve_exact(len).map_err(|_| Pool::Temporary)?;
                 for layer in layers {
@@ -237,11 +239,11 @@ pub struct Limits {
 
 // Qualification and Player use exactly one of these per cartridge. Offline
 // bakes keep their own host allowance through Load::new.
-pub(crate) const LAUNCH_TEMPORARY: usize = 32 << 20;
+pub(crate) const LAUNCH_TEMPORARY: usize = 64 << 20;
 pub(super) const LAUNCH: Limits = Limits {
     records: usize::MAX,
     work: 25_000_000,
-    heap: 16 << 20,
+    heap: 32 << 20,
     watchdog: Game::WATCHDOG,
 };
 const COMPILE_START: usize = 250_000;
@@ -250,7 +252,7 @@ const VM_START: usize = 8_192;
 // This stamp covers the qualified compiler, VM, grants and meter. It is
 // checked by the existing inventory, not derived from an executable hash.
 pub(crate) const QUALIFICATION: &str =
-    "653bf2f2295da4f4e56b2e3c2fdb307f3754592f5d515c1dcc4ba658f12b947b";
+    "e9668f08e3fd194520b177375ae84343d39c73dabee446536f49564e60ee0aa8";
 #[cfg(test)]
 pub(crate) const POLICY: [usize; 6] = [
     1, // Advance for changes to Texture behavior or charging semantics.
@@ -471,10 +473,15 @@ impl<'a> Load<'a> {
         if pool == Pool::Temporary
             && let Some(base) = self.launch_base
         {
-            let used = self.pools.usage(pool).live.saturating_sub(base);
+            let live = self.pools.usage(pool).live;
+            let used = live.saturating_sub(base);
             if bytes > LAUNCH_TEMPORARY.saturating_sub(used) {
                 return Err(self.limit(contributor, "temporary", used, bytes, LAUNCH_TEMPORARY));
             }
+            return self
+                .pools
+                .hold_launch(bytes)
+                .map_err(|limit| self.limit(contributor, "temporary", live, bytes, limit));
         }
         let (name, result) = match pool {
             Pool::Temporary => ("temporary", self.pools.hold_temporary(bytes)),

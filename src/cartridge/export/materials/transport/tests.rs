@@ -65,7 +65,7 @@ end"#,
     )?;
 
     let limits = SourceLimits::from(usize::MAX).bounded();
-    let pools = Budgets::new(32 << 20);
+    let pools = Budgets::console();
     // Explicit bakes below keep the offline budget, independent of launch.
     let mut host = generation::Load::new(
         &pools,
@@ -374,13 +374,14 @@ layers = {{ base = "rgba8" }}
         let set: prepare::Prepared = bitcode::decode(body)?;
         assert_eq!(set.encode(peak)?, reply);
         assert!(set.encode(peak - 1).unwrap_err().contains("bake"));
-        let pools = Budgets::new(generation::LAUNCH_TEMPORARY);
+        let pools = Budgets::console();
         let mut slot = CartridgeSlot::new(&pools);
         slot.install(|_| Ok((game.bytes(), None)), None)?;
         let temporary = pools.usage(Pool::Temporary);
         assert_eq!((temporary.peak, temporary.live), (peak, 0));
+        assert_eq!(pools.remaining(Pool::Temporary), 32 << 20);
     }
-    let pools = Budgets::new(generation::LAUNCH_TEMPORARY);
+    let pools = Budgets::console();
     let mut player = CartridgeSlot::new(&pools);
     player.read_rom(game.bytes(), None)?;
     let old = player.installed().unwrap();
@@ -433,7 +434,7 @@ layers = {{ base = "rgba8" }}
         let package = Packages::default()
             .read(changed.as_slice(), changed.len())?
             .unwrap();
-        let preview = Preview::read(&package, generation::LAUNCH_TEMPORARY);
+        let preview = Preview::read(&package, pools.remaining(Pool::Temporary));
         if offset == 208 {
             inspect_mesh(changed.as_slice(), |_| panic!("must remain inert"))?;
             assert!(preview?.next_asset().is_some());
@@ -443,6 +444,7 @@ layers = {{ base = "rgba8" }}
         let err = player.read_rom(changed.as_slice(), None).unwrap_err();
         assert!(err.to_string().contains(why), "{err}");
         assert_eq!(live(), baseline);
+        assert_eq!(pools.remaining(Pool::Temporary), 32 << 20);
         assert_eq!(player.installed().unwrap().source().as_ptr(), old_ptr);
         data[start + offset] ^= mask;
     }
