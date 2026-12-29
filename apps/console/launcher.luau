@@ -11,7 +11,7 @@ local danger = button(0x37121bff,0x61202aff,0x1e080dff,0xff544fff)
 local focus = button(0x062034ff,0x3bd9d5ff,0x3bd9d5ff,0xddffffff)
 local warning = button(0x61121cff,0xff6c61ff,0xff6c61ff,0xffdedaff)
 local important = {play=true, open=true, lan_offer=true, lan_connect=true, lan_accept=true, join=true, add=true}
-local destructive = {remove_game=true, remove=true, defaults=true, reset=true, clear=true}
+local destructive = {remove_game=true, clean_shortcuts=true, remove=true, defaults=true, reset=true, clear=true}
 
 -- Layout and interaction are complete. Only the bundled System app knows
 -- which actions are primary or destructive. Games can supply their own skin.
@@ -458,6 +458,19 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             widgets.row(rows, 'advanced', 'Advanced...', 316, 160, 152, 20, 468, 270)
             line('back', 'Back to games', 201)
         end
+    elseif room.cleaning then
+        line(nil, 'Checking shortcuts...', 12)
+        line(nil, 'Keeping repaired games and all files.', 68)
+        if event ~= 'paint' then return nil end
+        return paint(rows)
+    elseif state.cleanup then
+        local count = state.cleanup
+        line(nil, 'Forget '..count..' stale shortcut'..(if count == 1 then '?' else 's?'), 12)
+        line(nil, 'Across all pages, forget missing games and', 56)
+        line(nil, 'local shortcuts to changed or invalid files.', 78)
+        line(nil, 'Game files, downloads and saves stay.', 106)
+        line('cancel_cleanup', 'Cancel', 152)
+        line('clean_shortcuts', 'Forget shortcuts', 180)
     elseif state.remove then
         local problem = state.remove.problem
         local owned = state.remove.owned
@@ -504,7 +517,9 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             widgets.row(rows, nil, (room.first+1)..'-'..(room.first+#names)..' / '..room.total, 160, 12, 120, 20, 468, 270)
         else
             line(nil, if invited then 'Join as Console '..(owner+1)..' - Local cartridges' else 'My games', 12)
-            if not invited and #names == 0 then
+            if room.managing and #names == 0 then
+                line(nil, 'No games left to manage.', 86)
+            elseif not invited and #names == 0 then
                 if unavail > 0 then
                     line(nil, 'No playable games.', 86)
                     line(nil, 'Open Fix or remove to review unavailable files.', 112)
@@ -532,7 +547,11 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             widgets.row(rows, 'manage', caption, 234, 40, 234, 20, 468, 270)
         end
         if room.managing then
-            line(nil, 'Choose a game to remove or retry if unavailable.', rows.bottom-74)
+            if room.stale and room.stale > 0 then
+                line('cleanup', 'Clean up all stale shortcuts ('..room.stale..')', rows.bottom-74)
+            elseif #names > 0 then
+                line(nil, 'Choose a game to remove or retry if unavailable.', rows.bottom-74)
+            end
         elseif not invited then
             widgets.row(rows, 'lan_find', if room.rejoin then 'Rejoin playtest...' else 'Join playtest...', 12, rows.bottom-74, 224, 20, 468, rows.bottom)
             if room.resume then
@@ -543,7 +562,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         end
     end
     local bottom = rows.bottom or 270
-    if message ~= '' and #report == 0 then line(nil, message, bottom-45) end
+    if message ~= '' and #report == 0 and not state.cleanup and not state.remove then line(nil, message, bottom-45) end
     if room.roomProgress and (room.mode == 'host' or room.mode == 'review') then
         line(nil, "Everyone gets your full saves for this game.", bottom-24)
     elseif room.libraryWarning then
@@ -573,9 +592,10 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     end
     if event == 'Escape' then
         if room.managing then
-            local confirm = state.remove
+            if state.cleanup then state = {focus='cleanup'} return nil end
+            if state.remove then state = {focus=state.remove.row, group='list'} return nil end
             state = {focus='manage'}
-            return if confirm then nil else 'manage'
+            return 'manage'
         end
         if state.build then state.build = false return nil end
         if room.mode then return if waiting then 'lan_stop' else 'lan_leave' end
@@ -592,6 +612,14 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     local action = widgets.update(rows, state, event, x, y)
     if action then state.capture = nil end
     if action == 'manage' then return 'manage' end
+    if action == 'cleanup' then
+        state = {cleanup=room.stale, focus='cancel_cleanup'}
+        return nil
+    end
+    if action == 'cancel_cleanup' or action == 'clean_shortcuts' then
+        state = {focus=if action == 'cancel_cleanup' then 'cleanup' else 'manage'}
+        return if action == 'clean_shortcuts' then action else nil
+    end
     if action == 'next_games' or action == 'prev_games' then
         local start = room.first + (if action == 'next_games' then room.visible else -room.visible)
         return {scroll=if start < 0 or start >= room.total then 0 else start}
@@ -604,9 +632,12 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     end
     if action == 'remove_game' or action == 'cancel_remove' or action == 'retry_game' then
         local item = state.remove.row
-        state.remove, state.focus = nil, 'manage'
+        -- Keep the same slot ready for another selection. The list resolves
+        -- a removed last row to its last remaining sibling.
+        state = if room.total == 1 and action == 'remove_game' then {focus='manage'}
+            else {focus=item, group='list'}
         if action == 'retry_game' then return item end
-        return if action == 'remove_game' then {remove=item} else 'manage'
+        return if action == 'remove_game' then {remove=item} else nil
     end
     if room.mode == 'join' and (event == 'Paste' or action == 'lan_paste') then
         state.focus = 'lan_connect'

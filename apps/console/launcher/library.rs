@@ -5,10 +5,11 @@ use super::{
 };
 use crate::files;
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
 };
 
 // The existing library record safeguard fits a full Windows path and
@@ -170,6 +171,19 @@ impl Library {
         Ok(item)
     }
 
+    // Another Console may have repaired the shortcut at a different path
+    // or replaced it with a download since the player opened this list.
+    fn forget(&self, game: &Cartridge) -> io::Result<()> {
+        if self.existing(game.digest)?.is_some_and(|saved| {
+            saved.downloaded != game.downloaded
+                || saved.path != game.path
+                || saved.label != game.label
+        }) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        remove(&self.path(&game.digest, "game"))
+    }
+
     fn record(&self, game: &Cartridge) -> io::Result<()> {
         let path = if game.downloaded {
             ""
@@ -317,7 +331,16 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(super) type Checks = mpsc::Receiver<std::collections::HashMap<[u8; 32], Problem>>;
+enum Finding {
+    Keep(Option<Problem>),
+    Forgotten,
+    Failed,
+}
+
+pub(super) struct Checks {
+    pub(super) cleaning: bool,
+    results: mpsc::Receiver<HashMap<[u8; 32], Finding>>,
+}
 
 impl Cartridge {
     pub(super) fn matches_file(&self) -> bool {
@@ -365,7 +388,8 @@ impl Launcher<'_> {
 
     // Remembered games are immediately selectable. One background pass returns
     // only problems, never a launchable installation or authority to execute.
-    pub(crate) fn check_library(&mut self, wake: impl FnOnce() + Send + 'static) {
+    pub(crate) fn check_library(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.library_wake = Arc::new(wake);
         let mut games = Vec::new();
         for game in &mut self.recent {
             if game.problem.is_none() && self.selected.as_ref().is_none_or(|s| s.path != game.path)
@@ -374,68 +398,148 @@ impl Launcher<'_> {
                 games.push(game.clone());
             }
         }
+        self.check_games(games, None);
+    }
+
+    pub(super) fn stale_shortcuts(&self) -> impl Iterator<Item = &Cartridge> {
+        self.recent.iter().filter(|game| {
+            !self.is_preview(game)
+                && match game.problem {
+                    Some(Problem::Missing) => true,
+                    Some(Problem::Changed | Problem::Invalid) => !game.downloaded,
+                    _ => false,
+                }
+        })
+    }
+
+    pub(super) fn clean_shortcuts(&mut self) {
+        if let Some(lib) = self.library.clone() {
+            let games = self.stale_shortcuts().cloned().collect();
+            self.check_games(games, Some(lib));
+        }
+    }
+
+    fn check_games(&mut self, games: Vec<Cartridge>, cleanup: Option<Library>) {
         if games.is_empty() {
             return;
         }
+        let cleaning = cleanup.is_some();
+        let wake = self.library_wake.clone();
         let (send, receive) = mpsc::channel();
         let worker = std::thread::Builder::new().spawn(move || {
             let budgets = Budgets::new(32 << 20);
-            let mut problems = std::collections::HashMap::new();
+            let mut findings = HashMap::new();
             for game in games {
                 let result = regular_file(&game.path, "axrom").and_then(|file| {
                     ax_core::cartridge::library_digest(&budgets, file)
                         .map_err(Problem::cartridge)?
                         .ok_or(Problem::Unsupported)
                 });
-                if let Some(problem) = game.check(result) {
-                    problems.insert(game.digest, problem);
+                let now = game.check(result);
+                if let Some(lib) = &cleanup
+                    && now == game.problem
+                {
+                    // Confirmation only covers the same stale shortcut. Never
+                    // call remove_game here: it can delete a downloaded file.
+                    let outcome = if lib.forget(&game).is_ok() {
+                        Finding::Forgotten
+                    } else {
+                        Finding::Failed
+                    };
+                    findings.insert(game.digest, outcome);
+                } else if cleaning || now.is_some() {
+                    findings.insert(game.digest, Finding::Keep(now));
                 }
             }
-            if send.send(problems).is_ok() {
+            if send.send(findings).is_ok() {
                 wake();
             }
         });
         self.first_hidden = None;
-        self.checks = Some(receive);
+        self.checks = Some(Checks {
+            cleaning,
+            results: receive,
+        });
         if worker.is_err() {
             self.poll_library();
         }
     }
 
     pub(crate) fn poll_library(&mut self) -> bool {
-        if self.managing || self.selected.is_some() {
+        if self.selected.is_some() {
             return false;
         }
         let Some(checks) = &self.checks else {
             return false;
         };
-        let problems = match checks.try_recv() {
+        let cleaning = checks.cleaning;
+        let findings = match checks.results.try_recv() {
             Err(mpsc::TryRecvError::Empty) => return false,
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.library_warning = Some("Could not check games. Retry on opening.");
+                self.library_warning = Some("Check interrupted. Reopen Console to refresh.");
+                if cleaning {
+                    self.checks = None;
+                    return true;
+                }
                 Default::default()
             }
-            Ok(problems) => problems,
+            Ok(findings) => findings,
         };
         self.checks = None;
+        if cleaning {
+            let before = self.recent.len();
+            let mut failed = false;
+            self.recent.retain_mut(|game| {
+                match findings.get(&game.digest) {
+                    Some(Finding::Forgotten) => return false,
+                    Some(Finding::Failed) => failed = true,
+                    Some(Finding::Keep(problem)) => {
+                        failed |= matches!(problem, Some(Problem::Unreadable(_)));
+                        game.problem = *problem;
+                    }
+                    None => {}
+                }
+                true
+            });
+            self.clamp_page();
+            self.message = if failed {
+                "Some shortcuts kept. Check access or reopen Console."
+            } else if before - self.recent.len() < findings.len() {
+                "Files changed. Kept their shortcuts."
+            } else {
+                "Cleaned up stale shortcuts."
+            };
+            return true;
+        }
         // The scan can only remove rows from the playable list. Report
         // the first ordinal that will no longer name the same game.
         let first_hidden = self
             .listing()
             .position(|(_, game)| {
-                game.problem == Some(Problem::Checking) && problems.contains_key(&game.digest)
+                !self.managing
+                    && game.problem == Some(Problem::Checking)
+                    && findings.contains_key(&game.digest)
             })
             .map(|index| index + 1);
         self.first_hidden = first_hidden;
         for game in &mut self.recent {
             // Opening or repairing a file wins over any earlier library scan.
             if game.problem == Some(Problem::Checking) {
-                game.problem = problems.get(&game.digest).copied();
+                game.problem = match findings.get(&game.digest) {
+                    Some(Finding::Keep(problem)) => *problem,
+                    _ => None,
+                };
             }
         }
-        let last = self.listing().count().saturating_sub(1) / self.visible() * self.visible();
-        self.first = self.first.min(last);
+        self.clamp_page();
         true
+    }
+
+    pub(super) fn clamp_page(&mut self) {
+        let count = self.listing().count();
+        if self.first >= count || count <= self.visible() {
+            self.first = count.saturating_sub(1) / self.visible() * self.visible();
+        }
     }
 
     pub(super) fn remove_game(&mut self, index: usize) -> Result<()> {
@@ -444,7 +548,7 @@ impl Launcher<'_> {
             && !self.is_preview(item)
         {
             // A locked record must never leave a shortcut to a deleted ROM.
-            remove(&lib.path(&item.digest, "game"))
+            lib.forget(item)
                 .map_err(|_| "Cannot remove this library entry.")?;
             if item.downloaded && remove(&lib.path(&item.digest, "axrom")).is_err() {
                 lib.record(item)
@@ -453,6 +557,7 @@ impl Launcher<'_> {
             }
         }
         self.recent.remove(index);
+        self.clamp_page();
         Ok(())
     }
 }

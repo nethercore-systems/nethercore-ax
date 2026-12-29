@@ -241,6 +241,8 @@ pub struct Launcher<'a> {
     #[cfg(windows)]
     checks: Option<library::Checks>,
     #[cfg(windows)]
+    library_wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    #[cfg(windows)]
     first_hidden: Option<usize>,
     #[cfg(windows)]
     library: Option<library::Library>,
@@ -304,6 +306,8 @@ impl<'a> Launcher<'a> {
             managing: false,
             #[cfg(windows)]
             checks: None,
+            #[cfg(windows)]
+            library_wake: std::sync::Arc::new(|| {}),
             #[cfg(windows)]
             first_hidden: None,
             #[cfg(windows)]
@@ -623,6 +627,13 @@ impl<'a> Launcher<'a> {
                     lobby.set("libraryWarning", self.library_warning)?;
                     lobby.set("managing", self.managing)?;
                     lobby.set("checking", self.checks.is_some())?;
+                    lobby.set(
+                        "cleaning",
+                        self.checks.as_ref().is_some_and(|job| job.cleaning),
+                    )?;
+                    if self.managing && self.library.is_some() && self.checks.is_none() {
+                        lobby.set("stale", self.stale_shortcuts().count())?;
+                    }
                     let failures = self.recent.iter().filter_map(Cartridge::failure);
                     lobby.set("unavailable", failures.count())?;
                     let problems = page.clone().map(|c| c.failure().unwrap_or_default());
@@ -682,6 +693,8 @@ impl<'a> Launcher<'a> {
     ) -> Result<bool, SystemFailure> {
         let (request, _) = self.dispatch(event, point)?;
         #[cfg(windows)]
+        let management_page = self.managing.then_some(self.first);
+        #[cfg(windows)]
         if !request.is_nil() {
             self.library_warning = None;
         }
@@ -725,14 +738,13 @@ impl<'a> Launcher<'a> {
             }
             #[cfg(windows)]
             Value::Table(request)
-                if self.selected.is_none()
+                if self.managing
+                    && self.selected.is_none()
                     && request.contains_key("remove").map_err(|_| SystemFailure)? =>
             {
                 let row: usize = request.get("remove").map_err(|_| SystemFailure)?;
                 let index = self.row_index(row)?;
                 self.message = self.remove_game(index).err().unwrap_or("");
-                self.managing = false;
-                self.first = 0;
                 return Ok(false);
             }
             #[cfg(windows)]
@@ -813,6 +825,14 @@ impl<'a> Launcher<'a> {
                 })
             }
             Value::String(s) => match s.as_bytes().as_ref() {
+                #[cfg(windows)]
+                b"clean_shortcuts"
+                    if self.managing && self.selected.is_none() && self.checks.is_none() =>
+                {
+                    self.message = "";
+                    self.clean_shortcuts();
+                    return Ok(false);
+                }
                 #[cfg(windows)]
                 b"copy_report" if !self.report.is_empty() => {
                     self.message =
@@ -956,6 +976,12 @@ impl<'a> Launcher<'a> {
         };
         if let Err(message) = selection {
             self.back(message);
+            #[cfg(windows)]
+            if let Some(first) = management_page {
+                self.managing = true;
+                self.first = first;
+                self.clamp_page();
+            }
         }
         self.dispatch("reset", [-1.; 2])?;
         Ok(false)

@@ -738,6 +738,12 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     player.select_startup(rom.clone(), true).unwrap();
     player.play_to_frame();
     drop(player);
+    fs::remove_file(&preview).unwrap();
+    inspect_library(&mut app, |_| {});
+    app.click("manage", None);
+    assert!(app.shows("Missing") && app.button("cleanup").is_none());
+    app.click("manage", None);
+    fs::copy(&rom, &preview).unwrap();
     app.remove_game(0).unwrap();
     assert_eq!(open().recent[0].path, rom);
 
@@ -830,8 +836,7 @@ fn local_library_tracks_reexports_and_never_removes_the_original() {
     app.click("manage", None);
     app.click("1", None);
     app.click("cancel_remove", None);
-    assert_eq!(app.recent.len(), 1);
-    app.click("manage", None);
+    assert!(app.managing && app.recent.len() == 1);
     app.click("1", None);
     app.click("remove_game", None);
     assert!(open().recent.is_empty());
@@ -848,6 +853,165 @@ fn inspect_library(menu: &mut Launcher<'_>, pending: impl FnOnce(&mut Launcher<'
             .recv_timeout(std::time::Duration::from_secs(10))
             .unwrap();
         assert!(menu.poll_library() && menu.checks.is_none());
+    }
+}
+
+#[test]
+fn managing_keeps_the_current_page_for_consecutive_removals() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budget).unwrap();
+    menu.open_library(dir.path());
+    let folder = dir.path().join("Nethercore/AX/Library");
+    for id in 1..=8 {
+        let path = dir.path().join(format!("{id}.axrom"));
+        let record = folder.join(format!("{}.game", crate::files::hex(&[id; 32])));
+        fs::write(record, format!("Arcade\n{}", path.display())).unwrap();
+    }
+    menu.open_library(dir.path());
+    inspect_library(&mut menu, |_| {});
+    menu.click("manage", None);
+    menu.click("next_games", None);
+    menu.click("7", None);
+    menu.click("retry_game", None);
+    assert!(menu.managing && menu.first == 6 && menu.shows("File missing"));
+    let record = folder.join(format!(
+        "{}.game",
+        crate::files::hex(&menu.recent[6].digest)
+    ));
+    let locked = File::options()
+        .read(true)
+        .share_mode(1)
+        .open(record)
+        .unwrap();
+    menu.click("7", None);
+    menu.click("remove_game", None);
+    assert!(menu.managing && menu.first == 6 && menu.shows("Cannot remove"));
+    drop(locked);
+    assert!(!key(&mut menu, "Enter"));
+    menu.click("remove_game", None);
+    assert!(menu.managing && menu.first == 6 && menu.button("7").is_some());
+    assert!(!key(&mut menu, "Enter"));
+    menu.click("cancel_remove", None);
+    assert!(menu.managing && menu.first == 6 && menu.recent.len() == 7);
+    assert!(!key(&mut menu, "Enter"));
+    menu.click("remove_game", None);
+    assert!(menu.managing && menu.first == 0 && menu.button("6").is_some());
+    assert!(!key(&mut menu, "Escape") && !menu.managing);
+    menu.open_library(dir.path());
+    assert_eq!(menu.recent.len(), 6);
+}
+
+#[test]
+fn cleanup_rechecks_only_stale_shortcuts_across_pages() {
+    use sha2::Digest;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    crate::ax_compile_worker();
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budget).unwrap();
+    menu.open_library(dir.path());
+    let folder = dir.path().join("Nethercore/AX/Library");
+    let record = |id: u8| folder.join(format!("{}.game", crate::files::hex(&[id; 32])));
+    let local = |id: u8| dir.path().join(format!("{id}.axrom"));
+    let shortcut = |id| format!("Arcade\n{}", local(id).display());
+    let game = build(Path::new("examples/pickup")).unwrap();
+    let repaired = build(Path::new("examples/pulse")).unwrap();
+    let saved = menu
+        .library
+        .as_ref()
+        .unwrap()
+        .save(
+            sha2::Sha256::digest(game.bytes()).into(),
+            "Arcade".into(),
+            game.bytes(),
+        )
+        .unwrap();
+    let restored = folder.join(format!("{:x}.game", sha2::Sha256::digest(repaired.bytes())));
+    fs::write(&restored, shortcut(9)).unwrap();
+    for id in 1..=6 {
+        fs::write(record(id), shortcut(id)).unwrap();
+    }
+    fs::write(local(2), b"invalid").unwrap();
+    fs::write(local(3), game.bytes()).unwrap(); // Good file, different digest.
+    fs::write(local(4), game.bytes()).unwrap();
+    let busy = File::options()
+        .read(true)
+        .share_mode(0)
+        .open(local(4))
+        .unwrap();
+    for id in [7, 8] {
+        fs::write(record(id), "Arcade\n").unwrap();
+    }
+    let changed_download = record(8).with_extension("axrom");
+    fs::write(&changed_download, game.bytes()).unwrap();
+
+    menu.open_library(dir.path());
+    let (wake, events) = std::sync::mpsc::channel();
+    let finish = |menu: &mut Launcher<'_>| {
+        events
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(menu.poll_library() && menu.checks.is_none());
+    };
+    menu.check_library(move || wake.send(()).unwrap());
+    menu.click("manage", None);
+    assert!(menu.shows("Checking") && menu.button("cleanup").is_none());
+    finish(&mut menu);
+    assert!(menu.shows("Clean up all stale shortcuts (7)"));
+    menu.click("next_games", None);
+    menu.click("cleanup", None);
+    assert!(menu.shows("Forget 7 stale shortcuts?"));
+    assert!(!key(&mut menu, "Enter")); // Cancel by default.
+    assert!(menu.managing && menu.first == 6 && menu.recent.len() == 10);
+    menu.click("cleanup", None);
+    assert!(!key(&mut menu, "Escape"));
+    assert!(menu.managing && menu.first == 6 && menu.checks.is_none());
+    assert!(!key(&mut menu, "Enter")); // Return focus to cleanup.
+
+    // A restored game, a locked record and another Console's new path
+    // must all survive, without blocking removals elsewhere in the list.
+    fs::write(local(9), repaired.bytes()).unwrap();
+    let locked = File::options()
+        .read(true)
+        .share_mode(1)
+        .open(record(5))
+        .unwrap();
+    fs::write(record(6), shortcut(10)).unwrap();
+    menu.click("clean_shortcuts", None);
+    assert!(menu.shows("Checking shortcuts") && menu.button("1").is_none());
+    finish(&mut menu);
+    assert!(menu.managing && menu.first == 0 && menu.recent.len() == 6);
+    assert!(menu.shows("Some shortcuts kept") && menu.shows("Clean up all stale shortcuts (2)"));
+    for id in [1, 2, 3, 7] {
+        assert!(!record(id).exists());
+    }
+    assert!(record(4).is_file() && record(5).is_file() && restored.is_file());
+    assert_eq!(fs::read_to_string(record(6)).unwrap(), shortcut(10));
+    assert!(
+        menu.recent
+            .iter()
+            .any(|g| g.path == local(9) && g.problem.is_none())
+    );
+    drop(locked);
+    fs::write(record(6), shortcut(6)).unwrap();
+    menu.click("cleanup", None);
+    for event in ["Down", "Enter"] {
+        assert!(!key(&mut menu, event));
+    }
+    finish(&mut menu);
+    assert!(menu.shows("Cleaned up") && menu.button("cleanup").is_none());
+    menu.click("manage", None);
+    drop(busy);
+    menu.open_library(dir.path());
+    assert_eq!(menu.recent.len(), 4);
+    assert!(record(4).is_file() && record(8).is_file() && restored.is_file());
+    assert_eq!(fs::read(local(2)).unwrap(), b"invalid");
+    for path in [local(3), local(4), saved.path, changed_download] {
+        assert_eq!(fs::read(path).unwrap(), game.bytes());
     }
 }
 
@@ -950,8 +1114,10 @@ fn unavailable_files_are_repairable_outside_the_playable_list() {
     app.click("1", None);
     assert!(app.shows("Unsupported"));
     app.click("retry_game", None);
-    assert!(app.button("1").is_none());
+    assert!(app.managing && app.button("1").is_some());
     assert!(app.shows("Missing control layout"));
+    app.click("manage", None);
+    assert!(app.button("1").is_none());
 }
 
 #[test]
@@ -1152,7 +1318,7 @@ fn same_named_downloads_are_distinct_across_pages() {
     menu.click("7", None);
     assert!(!key(&mut menu, "Enter")); // Cancel gets focus first.
     assert!(last.path.exists());
-    menu.click("manage", None);
+    assert!(menu.managing && menu.first == 6 && menu.button("cleanup").is_none());
     menu.click("7", None);
     assert!(menu.dispatch("Paste", [-1.; 2]).unwrap().0.is_nil());
     assert!(menu.shows(&crate::files::hex(&last.digest[..6])));
