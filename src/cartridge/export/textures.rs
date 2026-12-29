@@ -734,6 +734,8 @@ fn paint_samples() -> Result<()> {
             assert(step(0,0)==1 and step(0,-1)==0 and step(0,1)==1)
             assert(smooth(0,1,0.25)==0.15625 and smooth(0,1,0.5)==0.5)
             assert(smooth(0,1,-1)==0 and smooth(0,1,2)==1)
+            local curve = blend.smoothRange(-1,3)
+            for x=-2,4 do assert(curve(x)==smooth(-1,3,x)) end
             local red, green, blue = solid(1,0,0,0), solid(0,1,0,0.5), solid(0,0,1,1)
             local a,b,c,d = mix(red,green,0.25)
             assert(a==0.75 and b==0.25 and c==0 and d==0.125)
@@ -772,6 +774,8 @@ fn paint_samples() -> Result<()> {
             "blend.mix(solid(1,1,1,1),function() return 1,1,1,1,0 end,0.5)",
             "blend.mix(function() return 2,0,0,0 end,solid(0,0,0,0),0.5)",
             "blend.smooth(1,1,0)", "blend.smooth(1,-1,0)", "blend.smooth(-1e308,1e308,0)",
+            "blend.smooth(0,'1',0)", "blend.smooth(-1/0,1,0)", "blend.smooth(0,1,0/0)",
+            "blend.smoothRange(1,1)", "blend.smoothRange(-1e308,1e308)", "blend.smoothRange(0,1)(0/0)",
             "blend.step(0,1/0)", "blend.ramp(0,solid(0,0,0,1),0,solid(1,1,1,1))",
             "blend.ramp(0,solid(1,1,1,1),1,function() return 1 end)",
             "paint.color(0,0,0)", "paint.orm(0,1,2)", "paint.normal(0,0,0)",
@@ -1076,14 +1080,47 @@ fn running_bond() -> std::result::Result<(), Failure> {
     Ok(())
 }
 
+fn concrete() -> (tempfile::TempDir, String) {
+    preset(
+        "concrete",
+        &["noise", "white", "solid", "rgba", "blend", "paint"],
+    )
+}
+
+#[test]
+fn two_concrete_finishes_share_one_launch() -> std::result::Result<(), String> {
+    let (dir, settings) = concrete();
+    let project = include_str!("../../../examples/winch/ax.toml");
+    let (generator, _) = settings.split_once("[materials.concrete]").unwrap();
+    let mut config = format!("{project}\n{generator}");
+    for (side, seed) in [("left", 7), ("right", 8)] {
+        let header = format!("[scene.records.{side}]");
+        config = config.replace(
+            &header,
+            &format!("{header}\nmaterials = {{ 2 = \"{side}\" }}"),
+        );
+        config.push_str(&format!(
+            r#"
+[materials.{side}]
+generator = "concrete"
+version = 1
+seed = {seed}
+width = 256
+height = 256
+layers = {{ base = "rgba8", orm = "rgba8", normal = "rgba8" }}
+"#
+        ));
+    }
+    std::fs::write(dir.path().join("ax.toml"), config).unwrap();
+    // Qualify runs the entire selection twice, checking both work and every output byte.
+    let report = super::qualify(dir.path(), usize::MAX)?;
+    assert_eq!(report.jobs, 2);
+    Ok(())
+}
+
 #[test]
 fn cast_concrete() -> std::result::Result<(), Failure> {
-    let (dir, settings) = preset(
-        "concrete",
-        &[
-            "noise", "white", "solid", "rgba", "blend", "relief", "paint",
-        ],
-    );
+    let (dir, settings) = concrete();
     let bake = |doc: &str| bake_preset(dir.path(), "concrete", doc);
     let wall = bake(&settings)?;
     let pit = |image: &generation::Batch, x, y| texel(image, Slot::Orm, 128, x, y);
