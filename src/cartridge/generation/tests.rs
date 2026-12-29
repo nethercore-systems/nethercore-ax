@@ -72,7 +72,7 @@ fn launch_charges_the_whole_set_including_two_distinct_programs() {
     assert_eq!(batch.layer(2, Slot::Base).unwrap(), [42; 68]);
     assert_eq!(
         live(&pools),
-        [32 << 20, resident_bytes(204, 3, 3).unwrap(), 204]
+        [32 << 20, resident_bytes(204, 3, 3).unwrap() + 68, 204]
     );
     drop(batch);
     assert!(resident_bytes(usize::MAX, 1, 1).is_none());
@@ -97,6 +97,45 @@ fn launch_charges_the_whole_set_including_two_distinct_programs() {
         }
     ));
     assert_eq!(live(&pools), [32 << 20, 0, 0]);
+}
+
+#[test]
+fn only_declared_launch_pixels_can_exceed_the_scratch_heap() {
+    crate::ax_compile_worker();
+    let pools = Budgets::console();
+    let start = |job: &Record<'_>| {
+        let mut load = Load::startup(&pools, Default::default());
+        // A small heap makes the boundary cheap to exercise.
+        load.limits.heap = LIMITS.heap;
+        load.launch(std::slice::from_ref(job))
+    };
+    let mut job = row(1, SOLID);
+    job.recipe.size = [512, 512];
+    job.recipe.layers = &[Slot::Base, Slot::Orm, Slot::Normal];
+    let mut offline = Load::new(&pools, LIMITS, Default::default());
+    let failure = offline.generate(std::slice::from_ref(&job)).err().unwrap();
+    assert_eq!(failure.contributor, "layers");
+
+    let (batch, _) = start(&job).unwrap();
+    let pixels = 3 << 20;
+    let peak = resident_bytes(pixels, 3, 1).unwrap() + pixels;
+    assert_eq!(live(&pools), [0, peak, pixels]);
+    let (ready, upload) = batch.into_stacks(&pools).unwrap();
+    assert_eq!(ready.stacks[0].bytes.len(), pixels);
+    assert_eq!(pools.usage(Pool::Resident).peak, peak);
+    assert_eq!(live(&pools), [0, pixels + size_of::<Stack>(), pixels]);
+    drop((ready, upload));
+
+    // Dropping the guest's reference cannot free the host's output allowance.
+    job.recipe.source = "return function(j) j=nil buffer.create(2097153) end";
+    let err = start(&job).err().unwrap();
+    assert_eq!(err.contributor, "buffer.create");
+    assert!(matches!(
+        err.problem,
+        Problem::Limit { counter: "VM heap", used, requested, limit }
+        if used > 0 && used < limit && requested == limit + 1 && limit == LIMITS.heap
+    ));
+    assert_eq!(live(&pools), [0; 3]);
 }
 
 #[test]
@@ -227,7 +266,8 @@ fn layered_replacement() {
 fn charge_overlaps_before_copy() {
     crate::ax_compile_worker();
     let source = r#"return function(job)
-    local d, s = job.layers.base, buffer.create(7)
+    local d, other, s = job.layers.base, job.layers.normal, buffer.create(7)
+    assert(type(d) == "buffer" and d == job.layers.base and d ~= other and d ~= s)
     buffer.fill(s, 0, 3, 7)
     buffer.copy(d, 1, s, 0, 7)
     buffer.fill(d, 0, 1, 5)
@@ -235,15 +275,27 @@ fn charge_overlaps_before_copy() {
     buffer.copy(d, 3, d, 0, 65)
     buffer.copy(d, 1, d, 5)
     buffer.copy(d, 68, d, 68, 0)
+    buffer.copy(other, 0, d)
+    buffer.copy(s, 0, other, 0, 7)
+    buffer.fill(other, 0, 0, 7)
+    buffer.copy(other, 0, s)
 end"#;
-    let pools = Budgets::new(32 << 20);
+    let pools = Budgets::console();
     let mut load = Load::new(&pools, LIMITS, Default::default());
-    let rows = [row(1, source)];
+    let mut rows = [row(1, source)];
+    rows[0].recipe.layers = &[Slot::Base, Slot::Normal];
     let batch = load.generate(&rows).unwrap();
     let output = batch.layer(0, Slot::Base).unwrap();
     assert_eq!(&output[..4], &[1; 4]);
     assert_eq!(&output[4..7], &[3; 3]);
     assert_eq!(&output[7..], &[2; 61]);
+    let (launched, work) = launch(&pools, &rows, Default::default()).unwrap();
+    assert_eq!(work, load.work() + (COMPILE_START + VM_START) as u32);
+    for slot in [Slot::Base, Slot::Normal] {
+        assert_eq!(batch.layer(0, slot).unwrap(), output);
+        assert_eq!(launched.layer(0, slot).unwrap(), output);
+    }
+    drop(launched);
     drop(batch);
     let exact = load.work();
     eprintln!("row work {exact}");

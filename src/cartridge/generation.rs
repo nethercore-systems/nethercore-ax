@@ -177,9 +177,7 @@ impl Batch {
     ) -> Result<(Stacks, OwnedReservation), Pool> {
         let count = self.index.len();
         let overhead = count * size_of::<Stack>();
-        // The VM is gone, but joining its output planes is still part of launch.
-        let scratch = |bytes| pools.hold_launch(bytes).map_err(|_| Pool::Temporary);
-        let _directory = scratch(overhead)?;
+        let _directory = pools.hold_launch(overhead).map_err(|_| Pool::Temporary)?;
         let mut stored = overhead;
         let mut stacks = Vec::new();
         stacks
@@ -191,7 +189,8 @@ impl Batch {
                 std::mem::take(&mut layers[0].bytes)
             } else {
                 let len = layers.len() * layers[0].bytes.len();
-                let _copy = scratch(len)?;
+                // Reuse the resident handoff space. The VM has already gone
+                // and each joined stack replaces its separate planes in turn.
                 let mut buffer = Vec::new();
                 buffer.try_reserve_exact(len).map_err(|_| Pool::Temporary)?;
                 for layer in layers {
@@ -252,10 +251,10 @@ const VM_START: usize = 8_192;
 // This stamp covers the qualified compiler, VM, grants and meter. It is
 // checked by the existing inventory, not derived from an executable hash.
 pub(crate) const QUALIFICATION: &str =
-    "e9668f08e3fd194520b177375ae84343d39c73dabee446536f49564e60ee0aa8";
+    "1f3e7331c2373494b84ab4a8396d4d8dc15ccbaa12e8c42860a96dbd10c995a5";
 #[cfg(test)]
 pub(crate) const POLICY: [usize; 6] = [
-    1, // Advance for changes to Texture behavior or charging semantics.
+    2, // Advance for changes to Texture behavior or charging semantics.
     LAUNCH.work as usize,
     LAUNCH_TEMPORARY,
     LAUNCH.heap,
@@ -361,7 +360,30 @@ impl<'a> Load<'a> {
     }
 }
 
-/// The batch owns each generated pixel plane once and one range per job.
+// Jobs run serially. While copying out, only the current job has both
+// rooted Luau buffers and host planes. The same space covers stack assembly.
+#[derive(Default)]
+pub(crate) struct OutputPlan {
+    pub upload: usize,
+    layers: usize,
+    largest: usize,
+}
+
+impl OutputPlan {
+    pub fn add(&mut self, plane: usize, layers: usize) -> Option<()> {
+        let bytes = plane.checked_mul(layers)?;
+        self.upload = self.upload.checked_add(bytes)?;
+        self.layers = self.layers.checked_add(layers)?;
+        self.largest = self.largest.max(bytes);
+        Some(())
+    }
+
+    pub fn launch_resident(&self, records: usize) -> Option<usize> {
+        resident_bytes(self.upload, self.layers, records)?.checked_add(self.largest)
+    }
+}
+
+/// The batch owns each generated pixel plane once and one range per record.
 pub(crate) fn resident_bytes(
     pixel_bytes: usize,
     layer_count: usize,
@@ -546,7 +568,7 @@ impl<'a> Load<'a> {
         let total = bytes
             .checked_mul(r.layers.len())
             .ok_or_else(|| self.invalid("output byte count overflow"))?;
-        if total > self.limits.heap {
+        if self.launch_base.is_none() && total > self.limits.heap {
             return Err(self.limit("layers", "VM heap", 0, total, self.limits.heap));
         }
         if len > Game::COMPILER_INPUT {
@@ -592,8 +614,7 @@ impl<'a> Load<'a> {
         order.sort_unstable_by_key(|&(i, _)| (records[i].identity, i));
         let groups =
             || order.chunk_by(|&(a, _), &(b, _)| records[a].identity == records[b].identity);
-        let mut bytes = 0usize;
-        let mut layers = 0;
+        let mut outputs = OutputPlan::default();
         for group in groups() {
             let (first, layer_bytes) = group[0];
             self.current = first;
@@ -605,20 +626,23 @@ impl<'a> Load<'a> {
                     return Err(self.invalid("different recipes have the same identity"));
                 }
             }
-            let n = layer_bytes * r.layers.len();
-            bytes = bytes
-                .checked_add(n)
+            outputs
+                .add(layer_bytes, r.layers.len())
                 .ok_or_else(|| self.invalid("total byte count overflow"))?;
-            layers += r.layers.len();
         }
-        let storage = resident_bytes(bytes, layers, count)
-            .ok_or_else(|| self.invalid("directory overflow"))?;
+        let storage = if self.launch_base.is_some() {
+            outputs.launch_resident(count)
+        } else {
+            // Offline generation keeps the writable planes in its VM heap.
+            resident_bytes(outputs.upload, outputs.layers, count)
+        }
+        .ok_or_else(|| self.invalid("directory overflow"))?;
         let _resident = self.reserve("layers", Pool::Resident, storage)?;
-        let _graphics = self.reserve("layers", Pool::PlannedGraphics, bytes)?;
+        let _graphics = self.reserve("layers", Pool::PlannedGraphics, outputs.upload)?;
         let mut images = Vec::new();
         let mut index = Vec::new();
         images
-            .try_reserve_exact(layers)
+            .try_reserve_exact(outputs.layers)
             .map_err(|_| self.failure("layers", Problem::Host(Stop::Memory)))?;
         index
             .try_reserve_exact(count)

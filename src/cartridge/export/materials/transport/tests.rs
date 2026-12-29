@@ -248,9 +248,9 @@ layers = { base = "rgba8" }
     assert_eq!(cart.report().final_bytes, cart.bytes().len());
     assert_eq!(block["decoded"], cart.report().material_bytes);
     assert_eq!(block["stored"], cart.report().material_stored);
-    // Inspection reads only the declarations. The export plan includes
-    // the batch an actual installation must keep alongside those bytes.
-    let prepared = generation::resident_bytes(3 * 4 * 4 * 4, 3, 2).unwrap();
+    // Three planes from two jobs. Only the larger two-plane output needs
+    // extra space at handoff, even when both jobs are present.
+    let prepared = generation::resident_bytes(3 * 4 * 4 * 4, 3, 2).unwrap() + 2 * 4 * 4 * 4;
     assert_eq!(cart.report().generated_bytes, prepared);
     for (build, jobs) in [(&baked, 0), (&both, 1), (&cart, 2)] {
         let structure = check_structure(build.bytes())?;
@@ -362,7 +362,7 @@ layers = {{ base = "rgba8" }}
     assert_eq!(packed.indices["x"], 0);
     assert_eq!(packed.indices["y"], 0);
     assert_eq!(packed.bytes, WHITE);
-    assert_eq!(Directory::read(WHITE)?.upload()?, 4);
+    assert_eq!(Directory::read(WHITE)?.outputs()?.upload, 4);
     let game = build(project)?;
     // Both materials share one launch job. Check the compiler's exact fit
     // against a real Player install without the stream acquisition buffer.
@@ -380,6 +380,31 @@ layers = {{ base = "rgba8" }}
         let temporary = pools.usage(Pool::Temporary);
         assert_eq!((temporary.peak, temporary.live), (peak, 0));
         assert_eq!(pools.remaining(Pool::Temporary), 32 << 20);
+        // A replacement needs exactly the reported peak beside the prior ROM,
+        // including Winch's animation index. A failed candidate publishes nothing.
+        let need = game.report().resident_bytes();
+        assert_eq!(pools.usage(Pool::Resident).peak, need);
+        let previous = slot.installed().unwrap().source().as_ptr();
+        let hold = pools
+            .reserve(Pool::Resident, pools.remaining(Pool::Resident) - need)
+            .unwrap();
+        let over = pools.reserve(Pool::Resident, 1).unwrap();
+        let live = || {
+            [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics].map(|p| pools.usage(p).live)
+        };
+        let before = live();
+        let refused = slot.read_rom(game.bytes(), None).unwrap_err();
+        assert!(
+            !refused.is_host_error() && refused.to_string().contains("resident"),
+            "{refused}"
+        );
+        assert_eq!(live(), before);
+        assert_eq!(slot.installed().unwrap().source().as_ptr(), previous);
+        drop(over);
+        slot.read_rom(game.bytes(), None)?;
+        assert_eq!(pools.usage(Pool::Resident).peak, LIMITS.resident_bytes);
+        drop((hold, slot));
+        assert_eq!(live(), [0; 3]);
     }
     let pools = Budgets::console();
     let mut player = CartridgeSlot::new(&pools);
@@ -471,10 +496,17 @@ layers = {{ base = "rgba8" }}
             !error.is_host_error() && error.to_string().contains(why),
             "{error}"
         );
+        // A wrong digest would fail generation. Even the last assignment
+        // must be rejected before the Player gets that far.
+        bad[start + 208] ^= 1;
+        let refused = player.read_rom(repack(&bad)?.as_slice(), None).unwrap_err();
+        assert!(refused.to_string().contains(why), "{refused}");
+        assert_eq!(live(), baseline);
+        assert_eq!(player.installed().unwrap().source().as_ptr(), old_ptr);
     }
     // Keep both aliases and their one-row job in agreement. Grow by
-    // exactly the remaining whole pixels, then one more. Omitting even
-    // the layer descriptor or range would allow the extra pixel.
+    // exactly the remaining whole pixels, then one more. One RGBA8 pixel
+    // uses four resident bytes plus four in transit, with one GPU copy.
     let with_width = |width: usize| {
         let mut large = data.clone();
         for at in [15, 34, start + 6] {
@@ -482,11 +514,15 @@ layers = {{ base = "rgba8" }}
         }
         check_structure(repack(&large).unwrap().as_slice())
     };
-    let fit = 1 + (LIMITS.resident_bytes - structure.planned_resident_bytes) / 4;
+    let fit = 1 + (LIMITS.resident_bytes - structure.planned_resident_bytes) / 8;
     let full = with_width(fit)?;
     assert_eq!(
         full.planned_resident_bytes,
-        structure.planned_resident_bytes + (fit - 1) * 4
+        structure.planned_resident_bytes + (fit - 1) * 8
+    );
+    assert_eq!(
+        full.planned_graphics_bytes,
+        structure.planned_graphics_bytes + (fit - 1) * 4
     );
     assert!(full.planned_graphics_bytes + 4 <= LIMITS.planned_graphics_bytes);
     for (width, why) in [

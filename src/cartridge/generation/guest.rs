@@ -77,6 +77,9 @@ impl Load<'_> {
         self.charge("setup", 1 + recipe.params.len() + recipe.layers.len())?;
 
         let _heap = self.reserve("VM", Pool::Temporary, self.limits.heap)?;
+        // Keep a host root for the frozen layer map through final collection.
+        // No guest allocation can reuse a resident buffer's payload allowance.
+        let mut roots = None;
         let vm = HostVm::guarded(
             self.limits.heap,
             self.meter.clone(),
@@ -93,8 +96,9 @@ impl Load<'_> {
                 .set_mode(ChunkMode::Binary)
                 .into_function()?;
             let (env, call) = environment(lua, &native, driver)?;
-            let job = arguments(lua, recipe, layer_bytes, &native)?;
-            let layers: Table = job.raw_get("layers")?;
+            let launch_heap = self.launch_base.map(|_| self.limits.heap);
+            let job = arguments(lua, recipe, layer_bytes, &native, launch_heap)?;
+            let layers = roots.insert(job.raw_get::<Table>("layers")?);
             stage.set("module");
             let module = lua
                 .load(code)
@@ -170,6 +174,7 @@ impl Load<'_> {
 struct Native {
     failed: Cell<Option<(&'static str, usize)>>,
     allocation: Cell<Option<(&'static str, usize, usize)>>,
+    resident: Cell<usize>,
 }
 
 impl Native {
@@ -183,7 +188,7 @@ impl Native {
         create: impl FnOnce() -> mlua::Result<Buffer>,
     ) -> mlua::Result<Buffer> {
         self.charge(lua, name, bytes)?;
-        let used = lua.used_memory();
+        let used = lua.used_memory().saturating_sub(self.resident.get());
         create().inspect_err(|_| self.allocation.set(Some((name, used, bytes))))
     }
 
@@ -198,6 +203,7 @@ fn arguments<S>(
     r: Definition<'_, S>,
     bytes: usize,
     native: &Native,
+    launch_heap: Option<usize>,
 ) -> mlua::Result<Table> {
     let [width, height] = r.size;
     let job = lua.create_table_from([("width", width), ("height", height)])?;
@@ -220,9 +226,20 @@ fn arguments<S>(
     job.raw_set("seed", r.seed)?;
     let layers = lua.create_table_with_capacity(0, r.layers.len())?;
     for &slot in r.layers {
-        let output = native.allocate(lua, "zero layer", bytes, || {
-            lua.create_buffer_with_capacity(bytes)
-        })?;
+        let output = if let Some(heap) = launch_heap {
+            // Only the pre-reserved pixels are outside the normal heap. Grow
+            // the bound immediately before each allocation, before guest code.
+            native.charge(lua, "zero layer", bytes)?;
+            let resident = native.resident.get() + bytes;
+            lua.set_memory_limit(heap + resident)?;
+            let buffer = lua.create_buffer_with_capacity(bytes)?;
+            native.resident.set(resident);
+            buffer
+        } else {
+            native.allocate(lua, "zero layer", bytes, || {
+                lua.create_buffer_with_capacity(bytes)
+            })?
+        };
         layers.raw_set(slot.name(), output)?;
     }
     layers.set_readonly(true);

@@ -184,7 +184,7 @@ pub struct Report {
     pub material_bytes: usize,
     pub material_stored: usize,
     pub material_index: usize,
-    /// Planned resident storage for generated layers and their indices.
+    /// Peak resident storage for generated layers, indices and one job in transit.
     pub generated_bytes: usize,
     pub material_upload: usize,
     pub font_bytes: usize,
