@@ -37,6 +37,10 @@ The [distribution check](docs/console.md#check-the-distribution) tests the extra
 
 After native checks, Check verifies `target/report/apps.sha256` again and runs `python tools/console_check.py target/release --verify-archives target/dev`. On pushes to this repository's `main`, each successful host uploads its archives and `receipt.json` as `ax-dev-<matrix.os>-<run_id>-<run_attempt>` for two days. Use the matching Windows and Ubuntu artifacts from the same successful attempt and full revision only after `compare-traces` passes. This is a CI handoff. Check has read-only repository permissions and does not publish a release.
 
+The separate [Dev publisher](.github/workflows/dev.yml) runs on GitHub-hosted Linux after a successful main push Check. Only its publishing job can write releases and attestations. It uses the trusted main workflow revision, checks the exact host jobs, comparison, handoffs and independent copy-floor application hashes, and never runs the downloads. A fresh draft holds the three tested archives. The publisher attests [the manifest](README.md#dev-downloads), attaches the bundle and rechecks the draft, current main and Check attempt before publishing a prerelease. Keep the existing playtest releases and previous builds.
+
+If interrupted, check whether that exact publication already completed. Leave partial drafts private. Once the cause is resolved, rerun **Publish Dev** for the same eligible Check while the artifacts are available. Each publisher attempt uses a new tag. An expired or superseded handoff must wait for a new passing main push. Manual Check runs are ineligible. Exercise the offline controls with `python -m unittest discover -s tools -p test_dev.py`.
+
 ### Headless Linux
 
 Use a fresh checkout on an Ubuntu 24.04 x86-64 VM with the build prerequisites above and standard CPython 3.14. Use a host without a display session or access to a physical GPU, audio device or controller. Leave the Vulkan loader variables unset. Run the release distribution once, as in the [Linux job](.github/workflows/check.yml). CPU traces and the Pulse and Cue offline mixes run before graphics setup.
