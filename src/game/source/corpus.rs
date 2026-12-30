@@ -158,6 +158,9 @@ fn grammar() {
                t[a] = nil
                t[4] = 4
                assert(#t == 1 and table.getn(t) == 1)
+               assert(table.concat(t) == "1" and select('#', unpack(t)) == 1)
+               assert(table.find(t,4) == nil and table.find(t,4,3) == 4)
+               table.sort(t, error)
                assert(table.remove(table.clone(t)) == 1)
                table.insert(t, 2)
                assert(#t == 4 and t[2] == 2 and t[4] == 4)"#,

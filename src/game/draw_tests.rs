@@ -463,9 +463,11 @@ fn draw_effects_are_discarded_even_on_error() {
         local bytes = buffer.fromstring("A\0B")
         local sample = {a=nested, b=nested, [key]=keyed, pixels=bytes}
         sample.self = sample
+        table.freeze(sample)
         local hidden, retained, n = {{value=9}}, nil, 0
         local function clean()
             assert(ax.view()==nil and ax.session().viewer==nil and retained==nil)
+            assert(table.isfrozen(sample) and not table.isfrozen(nested))
             assert(hidden[1].value==9 and nested.value==7)
             assert(buffer.tostring(bytes)=="A\0B")
             assert(key[3]==nil and key[1]==key[2] and key[1].value==11 and keyed.value==13)
@@ -486,6 +488,7 @@ fn draw_effects_are_discarded_even_on_error() {
                 assert(select('#',...)==0 and retained==nil and n==1)
                 local v=ax.view()
                 assert(v.sample.self.a==nested and v.sample.b==nested)
+                assert(table.isfrozen(nested) and table.isfrozen(key) and table.isfrozen(keyed))
                 assert(v.sample.pixels==bytes and buffer.tostring(bytes)=="A\0B")
                 buffer.fill(v.sample.pixels, 0, 255)
                 assert(buffer.tostring(bytes)=="\255\255\255")
@@ -520,6 +523,8 @@ fn draw_effects_are_discarded_even_on_error() {
         "key[1].value=8",
         "keyed.value=8",
         "local alias=v.sample.self.b; alias.value=8",
+        "table.move({8},1,1,1,key)",
+        "table.sort(key, function() return false end)",
         "v.sample.a={}",
         "v.sample.pixels=buffer.create(0)",
         "v.slot=1",

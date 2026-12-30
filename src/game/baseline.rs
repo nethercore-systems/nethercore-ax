@@ -229,7 +229,18 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
                                     b"utf8",
                                     b"len" | b"offset" | b"char" | b"codepoint" | b"codes"
                                 )
-                                | (b"table", b"getn" | b"insert" | b"remove")
+                                | (
+                                    b"table",
+                                    b"getn"
+                                        | b"insert"
+                                        | b"remove"
+                                        | b"create"
+                                        | b"move"
+                                        | b"unpack"
+                                        | b"concat"
+                                        | b"find"
+                                        | b"sort"
+                                )
                         )
                 };
                 if guarded {
@@ -1313,6 +1324,103 @@ fn pattern_captures_and_binary_fields_match_the_linked_interpreter() {
         assert(x == 1.25 and 1/y == -math.huge and pos == 14)
     "#,
     );
+}
+
+#[test]
+fn native_table_operations_match_the_linked_interpreter() {
+    check_native(
+        r#"
+        local child = {score=7}
+        local a = table.create("4.9", child)
+        assert(#a == 4 and a[4] == child and #table.create(8) == 0)
+        assert(table.freeze(a) == a and table.isfrozen(a) and not table.isfrozen(child))
+        local copy = table.clone(a)
+        copy[2] = nil
+        copy[4].score += 1
+        assert(not table.isfrozen(copy) and a[2].score == 8)
+        local find = table.find
+        assert(find(copy, child)==1 and find(copy, child, 2)==nil)
+        assert(find(copy, child, "3.75")==3 and find(copy, nil)==nil)
+        assert(find({[90]=false}, false, 90)==90)
+
+        local q = {1,2,3,4}
+        local move = table.move
+        assert(move(q,1,3,2)==q and table.concat(q,",")=="1,1,2,3")
+        assert(move(q,2,4,1,q)==q and table.concat(q)=="1233")
+        assert(move(q,4,1,1,a)==a)
+        assert(move(copy,1,3,-1,q)==q and q[-1]==child and q[0]==nil and q[1]==child)
+        assert(not rawequal(unpack, table.unpack))
+        local b = table.pack(unpack(q,-1,1))
+        assert(b.n==3 and b[1]==child and b[2]==nil and b[3]==child)
+        assert(select('#', table.unpack(q,3,2))==0)
+        assert(table.concat({"a",3,"b"},"\0","2.2")=="3\0b")
+        assert(table.concat({},",",3,2)=="")
+
+        local places = {20,1,8,3,8,2}
+        assert(select('#', table.sort(places))==0 and table.concat(places)=="1238820")
+        local words = {"a\0c", "a\0b", "a"}
+        table.sort(words)
+        assert(table.concat(words,"/")=="a/a\0b/a\0c")
+        local lane, calls = {{time=4},{time=1},{time=3}}, 0
+        table.sort(lane, function(x,y)
+            calls += 1
+            return x.time < y.time, 9
+        end)
+        assert(calls>0 and lane[1].time==1 and lane[2].time==3 and lane[3].time==4)
+    "#,
+    );
+}
+
+#[test]
+fn native_table_ranges_and_comparisons_share_the_draw_budget() {
+    use super::{Fault, Game, Stop};
+
+    // Direct registration would charge the same four edges for either size.
+    let vm = HostVm::new(2 << 20, 4, crate::host::FIXTURE_WATCHDOG).unwrap();
+    for n in [1, 32768] {
+        vm.run(|lua| {
+            lua.load_std_libs(mlua::StdLib::TABLE)?;
+            lua.load(format!(
+                "local t=table.create({n},0); table.move(t,1,{n},1,t); return table.find(t,1)"
+            ))
+            .eval::<()>()
+        })
+        .unwrap();
+    }
+
+    let draw = |n, extra| {
+        let mut game = draw_tests::start(
+            &format!(
+                r#"
+                local n, extra = {n}, {extra}
+                local function idle() end
+                return {{init=idle, update=idle, draw=function()
+                    local t = table.create(n, false)
+                    table.move(t, 1, n, 1, {{}})
+                    assert(select('#',unpack(t, 1, n)) == n)
+                    local pair = {{4, 2}}
+                    table.sort(pair, function(a,b)
+                        for _=1,extra do end
+                        return a < b
+                    end)
+                    assert(pair[1]==2)
+                end}}"#
+            ),
+            Delivery::Live,
+        );
+        if extra == 1000 {
+            game.vm.as_mut().unwrap().spent = Game::DRAW_WORK - 500;
+            assert!(matches!(
+                game.draw(&[None]),
+                Err(Fault::Guest("draw", Some(Stop::Work)))
+            ));
+            game.vm.as_mut().unwrap().spent = 0;
+        }
+        game.draw(&[None]).unwrap()[0].work_units
+    };
+    let base = draw(32, 0);
+    assert_eq!(draw(33, 0), base + 3);
+    assert_eq!(draw(32, 1000), base + 1000);
 }
 
 #[test]

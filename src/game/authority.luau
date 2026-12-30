@@ -290,6 +290,108 @@ local function remove(t, i)
     return value
 end
 
+local function lists(scan)
+    -- Like string slices, accept Luau's numeric strings and truncate toward
+    -- zero, but check the signed conversion before entering the native call.
+    local function index(v)
+        if type(v) == "string" then scan(0, v) end
+        local i = tonumber(v)
+        assert(i and i > INT_LO and i < INT_HI, "expected a signed 32-bit table index")
+        return (math.modf(i))
+    end
+
+    -- Shifts above move 32 entries per loop. Use the same unit here.
+    local function create(size, value)
+        size = index(size)
+        if size > 0 then scan(2 * size) end
+        return table.create(size, value)
+    end
+
+    local function move(t, first, last, to, target)
+        first, last, to = index(first), index(last), index(to)
+        if first <= last then scan(2 * (last - first + 1)) end
+        return table.move(t, first, last, to, target)
+    end
+
+    local function range(t, first, last)
+        return if first == nil then 1 else index(first), if last == nil then count(t) else index(last)
+    end
+
+    -- Luau registers two distinct closures for the two spellings.
+    local function expand(op)
+        return function(t, first, last)
+            first, last = range(t, first, last)
+            if first <= last then scan(2 * (last - first + 1)) end
+            return op(t, first, last)
+        end
+    end
+
+    local function concat(t, sep, first, last)
+        first, last = range(t, first, last)
+        -- Luau 748 subtracts one from the signed index in addfield.
+        assert(first > -listLimit, "table.concat index underflow")
+        local bytes = 0
+        if sep ~= nil and last > first then
+            bytes = (last - first) * (if type(sep) == "string" then #sep else 48)
+        end
+        for i = first, last do
+            local v = t[i]
+            if type(v) == "string" then bytes += #v
+            elseif type(v) == "number" then bytes += 48
+            else break end -- let Luau diagnose the first invalid field
+        end
+        scan(bytes)
+        return table.concat(t, sep, first, last)
+    end
+
+    local function find(t, ...)
+        local value, start = ...
+        assert(select("#", ...) > 0, "expected a value to find")
+        local first = if start == nil then 1 else index(start)
+        assert(first >= 1, "index out of range")
+        -- Native find stops at the first hole or match. Probe an upper
+        -- bound without assuming the search starts at the list's first key.
+        local n = 1
+        while true do
+            local v = t[first + n - 1]
+            if v == nil or v == value then break end
+            if first + n == listLimit then error("list index overflow") end
+            n = math.min(2 * n, listLimit - first)
+        end
+        scan(2 * n)
+        return table.find(t, value, first)
+    end
+
+    local function sort(t, less)
+        assert(not table.isfrozen(t), "cannot sort a frozen table")
+        assert(less == nil or type(less) == "function", "expected a comparison function")
+        -- Native sort uses its own sparse border and keeps swapping even
+        -- if a callback freezes the destination. Sort a dense snapshot.
+        local n = count(t)
+        if n < 2 then return end
+        local items = create(n)
+        for i = 1, n do
+            local v = t[i]
+            if v == nil then error("table.sort expects a dense list") end
+            items[i] = v
+        end
+        table.sort(items, function(a, b)
+            if less then return less(a, b) end
+            if type(a) == "string" then scan(0, a, b) end
+            return a < b
+        end)
+        move(items, 1, n, 1, t)
+    end
+
+    return table.freeze({
+        clone = table.clone, pack = table.pack,
+        freeze = table.freeze, isfrozen = table.isfrozen,
+        getn = count, insert = insert, remove = remove,
+        create = create, move = move, unpack = expand(table.unpack),
+        concat = concat, find = find, sort = sort,
+    }), expand(unpack)
+end
+
 -- Luau 748 rounds each coordinate to float before flooring to a signed cell.
 -- At the two outer midpoints ties round to -2^31 (valid) and +2^31 (invalid).
 local function noise_coordinate(v)
@@ -1142,10 +1244,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
     env.rawget, env.rawset, env.rawequal = rawget, rawset, rawequal
     env.math, env.bit32 = numbers, bits
     env.buffer = buffers(charge_scan)
-    env.table = table.freeze({
-        clone = table.clone, pack = table.pack,
-        getn = count, insert = insert, remove = remove,
-    })
+    env.table, env.unpack = lists(charge_scan)
     env.tostring = scalar_text
 
     local function characters(op, ...)
