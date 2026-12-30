@@ -7,7 +7,7 @@ use super::{
 use crate::cartridge::{
     budget::OwnedReservation,
     export::materials::transport::{self, Directory},
-    generation::{Slot, Stacks},
+    generation::{OpenCache, Slot, Stacks},
 };
 use std::rc::Rc;
 
@@ -526,11 +526,13 @@ impl Materials {
         budgets: &Budgets,
         graphics: &mut OwnedReservation,
         at: usize,
+        cache: OpenCache<'_>,
     ) -> Result<(), RomError> {
         let Some(payload) = self.plan.recipes(&self.data.bytes) else {
             return Ok(());
         };
-        let (batch, work) = transport::generate(payload, budgets).map_err(|error| match error {
+        let generated = transport::generate(payload, budgets, cache);
+        let (batch, work) = generated.map_err(|error| match error {
             transport::PreparationError::Invalid(why) => {
                 RomError(at, why.into(), "re-export", super::Cause::Rom)
             }

@@ -3,8 +3,9 @@ use super::codec;
 use super::{
     Layout, MATCH_CONTRACT_VERSION, MAX_ID_BYTES, MAX_LAYOUTS, MAX_MODES, MAX_PACKAGED_BYTES, Mode,
     budget::{Budgets, CartridgeSlot, Pool, Reservation},
-    check_packaged_size, mesh, model, opus, samples, scene, sky, tracker, valid_counts, valid_id,
-    valid_sizes,
+    check_packaged_size,
+    generation::OpenCache,
+    mesh, model, opus, samples, scene, sky, tracker, valid_counts, valid_id, valid_sizes,
 };
 use crate::{
     game::Context,
@@ -948,7 +949,7 @@ impl Rom<'_> {
 // Only the Player can install the result outside this module. Both inspection
 // paths use a private slot and leave generated material views unresolved.
 enum Recipes<'a> {
-    Generate,
+    Generate(OpenCache<'a>),
     Inspect(&'a mut serde_json::Value),
     Defer,
 }
@@ -968,7 +969,16 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
         input: impl Read,
         session: Option<&Context>,
     ) -> Result<(), RomError> {
-        self.read_input(input, session, Recipes::Generate)
+        self.read_local(input, session, None)
+    }
+
+    pub(crate) fn read_local(
+        &mut self,
+        input: impl Read,
+        session: Option<&Context>,
+        cache: OpenCache<'_>,
+    ) -> Result<(), RomError> {
+        self.read_input(input, session, Recipes::Generate(cache))
     }
 
     fn read_input(
@@ -996,14 +1006,14 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
         package: impl FnOnce(&'a Budgets) -> Result<(B, Option<Reservation<'a>>), RomError>,
         session: Option<&Context>,
     ) -> Result<(), RomError> {
-        self.admit(package, session, Recipes::Generate)
+        self.admit(package, session, Recipes::Generate(None))
     }
 
     fn admit<B: AsRef<[u8]>>(
         &mut self,
         package: impl FnOnce(&'a Budgets) -> Result<(B, Option<Reservation<'a>>), RomError>,
         session: Option<&Context>,
-        recipes: Recipes<'_>,
+        mut recipes: Recipes<'_>,
     ) -> Result<(), RomError> {
         self.replace(|budgets| {
             let (package, staging) = package(budgets)?;
@@ -1484,7 +1494,6 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     }
                 }
             }
-            let generate = matches!(recipes, Recipes::Generate);
             let materials = if materials.is_empty() {
                 None
             } else {
@@ -1503,13 +1512,13 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     })
                     .map_err(|why| invalid(material_at, why))?;
                 if let Some(payload) = plan.recipes(&bytes) {
-                    match recipes {
+                    match &mut recipes {
                         Recipes::Inspect(report) => {
-                            *report = inspect::recipes(payload, material_at)?
+                            **report = inspect::recipes(payload, material_at)?
                         }
                         // The generator reserves its own output and passes
                         // that charge on to the uploaded artwork.
-                        Recipes::Generate => material_upload -= plan.generated_upload,
+                        Recipes::Generate(_) => material_upload -= plan.generated_upload,
                         Recipes::Defer => {}
                     }
                 }
@@ -1654,8 +1663,10 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             // and export before reserving the transient Texture handoff.
             rom.art.detach_rigs(budgets)?;
             rom.art.animations = Animations::prepare(&rom.art, budgets)?;
-            if generate && let Some(m) = &mut rom.art.materials {
-                m.prepare(budgets, &mut rom.art.graphics, material_at)?;
+            if let Recipes::Generate(cache) = recipes
+                && let Some(m) = &mut rom.art.materials
+            {
+                m.prepare(budgets, &mut rom.art.graphics, material_at, cache)?;
             }
             Ok(rom)
         })

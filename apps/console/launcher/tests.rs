@@ -18,6 +18,80 @@ const START_GAME: &str = "return {init=function() end, update=function() end,
             draw=function() ax.text(1,'Start',10,20,0xffffffff) end}";
 
 #[test]
+fn only_local_play_reuses_generated_finishes() -> Result<(), Box<dyn std::error::Error>> {
+    crate::ax_compile_worker();
+    let scene = tempfile::tempdir()?;
+    let root = scene.path();
+    fs::create_dir(root.join("crane"))?;
+    fs::copy("examples/winch/crane/mesh.glb", root.join("crane/mesh.glb"))?;
+    fs::write(root.join("main.luau"), START_GAME)?;
+    fs::write(
+        root.join("ink.luau"),
+        "--@module texture 1\nreturn function(j) buffer.fill(j.layers.base, 0, 255) end",
+    )?;
+    fs::write(
+        root.join("ax.toml"),
+        r#"contract = 1
+entry = "main.luau"
+actions = [["drop", "button"]]
+[models]
+crane = "crane/mesh.glb"
+[scene.records.left]
+kind = "region"
+mesh = "crane"
+materials = { 2 = "ink" }
+[generators.ink]
+version = 1
+[materials.ink]
+generator = "ink"
+version = 1
+width = 1024
+height = 1024
+layers = { base = "rgba8" }
+"#,
+    )?;
+    let measured = ax_core::cartridge::export::qualify(root, usize::MAX)?;
+    let path = root.join("test.axrom");
+    build(root)?.publish(&path)?;
+    let home = tempfile::tempdir()?;
+    let local = home.path().join("Nethercore/AX");
+    let outputs = local.join("Textures");
+    let pools = Budgets::console();
+    let mut guest = Launcher::new(&pools)?;
+    guest.owner = 1;
+    guest.open_profile(Some(home.path().to_owned()), true);
+    assert!(guest.texture_profile.is_none());
+    drop(guest);
+    let select = |standalone| {
+        let mut menu = Launcher::new(&pools).unwrap();
+        menu.open_profile(Some(home.path().to_owned()), standalone);
+        menu.select_startup(path.clone(), standalone).unwrap();
+        assert_eq!(
+            menu.rom().unwrap().generation_usage(),
+            Some((1, measured.work))
+        );
+    };
+    select(false); // Workshop sets preview only after selection.
+    assert!(!outputs.exists());
+    select(true);
+    let entry = fs::read_dir(&outputs)?.next().unwrap()?.path();
+    let valid = fs::read(&entry)?;
+    let lock = fs::File::open(local.join("Library/textures.key"))?;
+    lock.try_lock()?;
+    fs::write(&entry, b"short")?;
+    select(true);
+    assert_eq!(fs::read(&entry)?, b"short");
+    drop(lock);
+    select(true);
+    assert_eq!(fs::read(&entry)?, valid);
+    select(true);
+    for pool in [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics] {
+        assert_eq!(pools.usage(pool).live, 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn local_history_requires_a_presented_frame() {
     crate::ax_compile_worker();
     let dir = tempfile::tempdir().unwrap();
@@ -25,7 +99,7 @@ fn local_history_requires_a_presented_frame() {
     let budget = Budgets::new(32 << 20);
     let open = || {
         let mut menu = Launcher::new(&budget).unwrap();
-        menu.open_library(root);
+        menu.open_profile(Some(root.to_owned()), true);
         menu
     };
     fs::write(
@@ -59,6 +133,8 @@ fn local_history_requires_a_presented_frame() {
         key(&mut menu, "reset");
     }
     assert!(menu.shows("draw"));
+    assert!(!root.join("Nethercore/AX/Textures").exists());
+    assert!(!root.join("Nethercore/AX/Library/textures.key").exists());
     key(&mut menu, "Escape");
     assert_eq!(menu.recent.len(), 2);
     assert_eq!(open().recent.len(), 2);

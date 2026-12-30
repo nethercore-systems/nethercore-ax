@@ -1,11 +1,14 @@
 //! Run linked texture recipes before Game, or for a headless authoring operation.
 //! The caller supplies qualified descriptors and limits. No cartridge grants
 //! execution through this module until the loader admits a complete recipe set.
+mod cache;
 mod guest;
 #[cfg(test)]
 mod tests;
 
+pub use cache::TextureCache;
 pub(crate) use guest::texture_environment;
+pub(crate) type OpenCache<'a> = Option<&'a dyn Fn() -> Option<TextureCache>>;
 pub(crate) const DRIVER: &str = include_str!("generation/call.luau");
 
 use super::budget::{Budgets, OwnedReservation, Pool};
@@ -168,6 +171,15 @@ pub struct Layer {
     pub bytes: Vec<u8>,
 }
 
+// Transport validates the expected count and order against the slot mask.
+pub(super) fn mismatch(layers: &[Layer], expected: &[[u8; 32]]) -> Option<Slot> {
+    use sha2::{Digest, Sha256};
+    layers
+        .iter()
+        .zip(expected)
+        .find_map(|(layer, hash)| (Sha256::digest(&layer.bytes)[..] != *hash).then_some(layer.slot))
+}
+
 impl Batch {
     // The launch directory already has exactly one row per unique job.
     // A mesh texture array requires adjacent planes in declared slot order.
@@ -318,7 +330,7 @@ pub(crate) fn launch(
     cancel: Arc<AtomicBool>,
 ) -> Result<(Batch, u32), Failure> {
     let mut load = Load::startup(pools, cancel);
-    load.launch(records)
+    load.launch(records, None)
 }
 
 impl<'a> Load<'a> {
@@ -331,6 +343,7 @@ impl<'a> Load<'a> {
     pub(super) fn launch<'s, S: Into<Source<'s>> + Copy + PartialEq>(
         &mut self,
         records: &[Entry<'_, S>],
+        cache: Option<&mut cache::Plan<'_>>,
     ) -> Result<(Batch, u32), Failure> {
         self.charge("VM startup", records.len().saturating_mul(VM_START))?;
         if records.windows(2).any(|r| r[0].identity >= r[1].identity) {
@@ -355,7 +368,7 @@ impl<'a> Load<'a> {
                 }
             }
         }
-        let batch = self.execute(records)?;
+        let batch = self.execute(records, cache)?;
         Ok((batch, self.work()))
     }
 }
@@ -580,12 +593,13 @@ impl<'a> Load<'a> {
     /// Preflight every declaration before allocating a single pixel. Renderer
     /// residency is for the unique payload. Validation is per input record.
     pub fn generate(&mut self, records: &[Record<'_>]) -> Result<Batch, Failure> {
-        self.execute(records)
+        self.execute(records, None)
     }
 
     fn execute<'s, S: Into<Source<'s>> + Copy + PartialEq>(
         &mut self,
         records: &[Entry<'_, S>],
+        mut cache: Option<&mut cache::Plan<'_>>,
     ) -> Result<Batch, Failure> {
         self.current = 0;
         self.check()?;
@@ -652,7 +666,12 @@ impl<'a> Load<'a> {
             let (first, layer_bytes) = group[0];
             self.current = first;
             let start = images.len();
-            self.invoke(records[first].recipe, layer_bytes, &mut images)?;
+            self.invoke(
+                records[first].recipe,
+                layer_bytes,
+                &mut images,
+                cache.as_deref_mut(),
+            )?;
             for &(i, _) in group {
                 index[i] = start..images.len();
             }
