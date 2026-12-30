@@ -24,7 +24,7 @@ pub(in crate::cartridge) struct MaterialRef {
 }
 
 impl MaterialRef {
-    // Each output takes more than one byte of the 256 MiB resident budget.
+    // Even one byte per output fits below bit 31 under the resident limit.
     // The top bit carries the slot's coverage independently of shared pixels.
     const OPAQUE: u32 = 1 << 31;
 
@@ -256,13 +256,15 @@ impl MaterialPlan {
             if seen.contains(&false) {
                 return Err(bad("unreferenced material recipe"));
             }
-            let upload = table.upload().map_err(bad)?;
-            if upload > budgets.remaining(Pool::PlannedGraphics) {
+            let costs = table.outputs().map_err(bad)?;
+            if costs.upload > budgets.remaining(Pool::PlannedGraphics) {
                 return Err(bad("recipe outputs exceed planned graphics"));
             }
             (
-                upload,
-                table.resident_bytes(upload).map_err(bad)?,
+                costs.upload,
+                costs
+                    .launch_resident(table.rows.len())
+                    .ok_or_else(|| bad("generated material storage overflow"))?,
                 table.rows.len(),
             )
         } else {

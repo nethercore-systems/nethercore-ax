@@ -18,6 +18,8 @@ ax-devkit try queries sensor | Out-Host
 
 **Linux x86-64** · Bash
 
+We tested the published `c84bd723` kit on Ubuntu 24.04. Both Linux programs require glibc 2.39 or newer. Builds from source on other hosts may have different requirements.
+
 ```sh
 export PATH="$PWD/apps:$PATH"
 mkdir ../ax-work && cd ../ax-work

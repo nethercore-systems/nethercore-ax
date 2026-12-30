@@ -1,4 +1,5 @@
 use ax_core::cartridge::{
+    LIMITS,
     budget::{Budgets, CartridgeSlot, Pool::*},
     export::build,
 };
@@ -30,7 +31,7 @@ fn compressed_admission_is_exact_and_recoverable() {
     println!("compressed admission temporary peak {peak}");
     assert!(peak >= 16_777_217 + zstd::zstd_safe::DCtx::create().sizeof());
     let scratch = b.reserve(Temporary, (32 << 20) - peak).unwrap();
-    let assets = b.reserve(Resident, (256 << 20) - 44).unwrap();
+    let assets = b.reserve(Resident, b.remaining(Resident) - 22).unwrap();
     for pool in [Temporary, Resident] {
         let over = b.reserve(pool, 1).unwrap();
         let before = [Temporary, Resident].map(|p| b.usage(p).live);
@@ -100,7 +101,7 @@ fn compressed_admission_is_exact_and_recoverable() {
         assert!(slot.read_rom(&bad[..], None).is_err());
     }
     let mut bomb = V2.to_vec();
-    bomb[33..37].copy_from_slice(&(256u32 << 20).to_le_bytes());
+    bomb[33..37].copy_from_slice(&u32::try_from(LIMITS.resident_bytes).unwrap().to_le_bytes());
     assert!(
         slot.read_rom(&bomb[..], None)
             .unwrap_err()
@@ -185,7 +186,7 @@ fn sky_only_cartridge_releases_pixels_after_upload_and_can_be_reloaded() {
     assert_eq!(used(), [build.report().resident_bytes(), pixels, 0]);
     for pool in [PlannedGraphics, Resident] {
         let pressure = b
-            .reserve(pool, (256 << 20) - 2 * b.usage(pool).live + 1)
+            .reserve(pool, b.remaining(pool) - b.usage(pool).live + 1)
             .unwrap();
         let before = used();
         assert!(
@@ -842,7 +843,7 @@ fn records_validate_before_publish_and_resident_allocation() {
         reject(&bad, cause);
     }
     for (pool, free) in [
-        (Resident, (256 << 20) - resident * 2),
+        (Resident, budgets.remaining(Resident) - resident),
         (Temporary, (32 << 20) - peak),
     ] {
         let pressure = budgets.reserve(pool, free).unwrap();
@@ -1579,8 +1580,8 @@ fn static_mesh_clean_exports_and_recovery() {
     let old = view.geometry().to_vec();
     for (pool, available) in [
         (Temporary, (32 << 20) - peak),
-        (Resident, (256 << 20) - 2 * resident),
-        (PlannedGraphics, (256 << 20) - 216),
+        (Resident, budgets.remaining(Resident) - resident),
+        (PlannedGraphics, budgets.remaining(PlannedGraphics) - 108),
     ] {
         let pressure = budgets.reserve(pool, available).unwrap();
         let over = budgets.reserve(pool, 1).unwrap();
@@ -1679,7 +1680,7 @@ fn surface_mesh_charges_and_recovers() {
         mesh.images.unwrap().pixels[0]
     };
     for (pool, cost) in [(Resident, resident), (PlannedGraphics, upload)] {
-        let pressure = b.reserve(pool, (256 << 20) - 2 * cost).unwrap();
+        let pressure = b.reserve(pool, b.remaining(pool) - cost).unwrap();
         let over = b.reserve(pool, 1).unwrap();
         let before = live();
         assert!(

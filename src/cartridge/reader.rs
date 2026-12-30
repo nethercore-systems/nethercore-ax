@@ -1650,11 +1650,13 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             drop(_decoder);
             drop(package);
             drop(staging);
+            // Include all native assets in the same peak as check_structure
+            // and export before reserving the transient Texture handoff.
+            rom.art.detach_rigs(budgets)?;
+            rom.art.animations = Animations::prepare(&rom.art, budgets)?;
             if generate && let Some(m) = &mut rom.art.materials {
                 m.prepare(budgets, &mut rom.art.graphics, material_at)?;
             }
-            rom.art.detach_rigs(budgets)?;
-            rom.art.animations = Animations::prepare(&rom.art, budgets)?;
             Ok(rom)
         })
     }

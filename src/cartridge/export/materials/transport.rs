@@ -103,23 +103,18 @@ impl<'a> Directory<'a> {
         Ok((size, maps))
     }
 
-    pub fn upload(&self) -> Result<usize, &'static str> {
-        (0..self.rows.len()).try_fold(0usize, |total, index| {
-            let ([w, h], maps) = self.output(index)?;
+    // Each directory row is already a distinct job, regardless of aliases.
+    pub fn outputs(&self) -> Result<generation::OutputPlan, &'static str> {
+        let mut outputs = generation::OutputPlan::default();
+        for row in self.rows {
+            let ([w, h], maps) = Self::decode(row)?;
             (w as usize)
                 .checked_mul(h as usize)
-                .and_then(|n| n.checked_mul(4 * maps.0.count_ones() as usize))
-                .and_then(|n| total.checked_add(n))
-                .ok_or("recipe byte count overflow")
-        })
-    }
-
-    // Directory rows already represent unique jobs. Material aliases and
-    // repeated placements never add another batch range or layer.
-    pub fn resident_bytes(&self, upload: usize) -> Result<usize, &'static str> {
-        let planes = self.rows.iter().map(|r| r[8].count_ones() as usize).sum();
-        generation::resident_bytes(upload, planes, self.rows.len())
-            .ok_or("generated material storage overflow")
+                .and_then(|n| n.checked_mul(4))
+                .and_then(|plane| outputs.add(plane, maps.0.count_ones() as usize))
+                .ok_or("recipe byte count overflow")?;
+        }
+        Ok(outputs)
     }
 }
 
@@ -494,7 +489,7 @@ pub(crate) fn check_recipes(
     mut validate: impl FnMut(&str) -> Result<(Vec<u8>, Vec<u8>), String>,
 ) -> Result<Vec<u8>, String> {
     let table = Directory::read(bytes)?;
-    let output_bytes = table.upload()?;
+    let output_bytes = table.outputs()?.upload;
     let archive: Archive = bitcode::decode(table.archive).map_err(|_| "invalid recipe archive")?;
     if archive.calls.len() != table.rows.len() || bitcode::encode(&archive) != table.archive {
         return Err("invalid or noncanonical recipe archive".into());

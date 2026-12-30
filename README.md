@@ -41,7 +41,7 @@ Open [official AX releases](https://github.com/nethercore-systems/nethercore-ax/
 | --- | --- |
 | Play on Windows x86-64 | `ax-console-windows-x86_64.zip` |
 | Create on Windows x86-64 | `ax-dev-windows-x86_64.zip` |
-| Create on Linux x86-64 | `ax-dev-linux-x86_64.tar.gz` |
+| Create on Linux x86-64 | `ax-dev-linux-x86_64.tar.gz` · Tested on Ubuntu 24.04. Both published `c84bd723` apps require glibc 2.39 or newer. |
 
 Download **dev.json**, **dev.jsonl** and your archive from the same release. Before extracting, verify the signed manifest with a current GitHub CLI. Verification can require network access, GitHub authentication and current trust roots. Replace `FULL_COMMIT` with the 40-character commit from the official release tag.
 

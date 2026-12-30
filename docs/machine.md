@@ -16,7 +16,7 @@ For [structural checks without Luau](adr/0004-cartridge-budget-and-export.md#str
 
 ## Asset Generator Budget
 
-One cartridge load shares **25,000,000 work units** and **32 MiB peak temporary memory**, including up to **16 MiB for the generator VM**. Count planning, compiler setup, VM startup, execution and output transfer. Jobs, aliases and different authors all draw from the same allowance. The isolated compiler keeps its own process safeguard. Finished resources use ordinary format, resident and graphics limits. These are the [chosen limits](texture-generation.md#whole-load-calibration) for [Player admission](https://github.com/nethercore-systems/nethercore-ax/issues/416). They do not limit offline baking.
+One cartridge load shares **25,000,000 work units** and **64 MiB peak temporary memory**, including up to **32 MiB for the generator VM**. Count planning, compiler setup, VM startup, execution and output transfer. Jobs, aliases and different authors all draw from the same allowance. The isolated compiler keeps its own process safeguard. AX charges declared output pixels to resident memory. Buffer headers and guest scratch count against the VM limit. Reserve space in resident memory for one extra copy of the largest distinct job during transfer. Planned graphics counts each distinct output once. The [launch allowance](https://github.com/nethercore-systems/nethercore-ax/issues/354#issuecomment-8179517337) includes any host scratch still live during generation. Ordinary Console scratch stays at 32 MiB. Offline baking uses its own host safeguards.
 
 ## Provisional machine targets
 
@@ -30,8 +30,8 @@ The [development profile](https://github.com/nethercore-systems/nethercore-ax/is
 | Update | 25,000 work units per tick, including each resimulated tick |
 | Draw | 40,000 work units per view |
 | Collision scratch | 1 MiB of reusable native storage. Result tables use the Game heap. |
-| Decoded immutable assets | 256 MiB |
-| Game graphics | 256 MiB |
+| Decoded immutable assets | 512 MiB |
+| Game graphics | 512 MiB |
 | Simulation | Fixed 120 Hz. Repeat only updates during correction. |
 | Presentation target | Prefer 120 FPS and cap at 120. Sustain at least 60 FPS. Allow brief drops toward 30 FPS under exceptional pressure or recovery. |
 | Prediction | 100–150 ms |

@@ -3,7 +3,7 @@
 //! 32-frame square wave.
 use super::*;
 use ax_core::cartridge::{
-    MAX_PACKAGED_BYTES,
+    LIMITS, MAX_PACKAGED_BYTES,
     budget::{Budgets, CartridgeSlot, Pool},
     export::{
         build,
@@ -628,8 +628,9 @@ fn malformed_and_retry() {
         refuse(&replace_block(bytes, &short, |_| {}));
     }
     let mut short = original.clone();
-    short[220] |= 14; // 16-bit stereo expands beyond the resident pool.
-    short[250..254].copy_from_slice(&(1u32 << 27).to_le_bytes());
+    short[220] |= 14; // 16-bit stereo expands one frame past the resident pool.
+    let frames = u32::try_from(LIMITS.resident_bytes / 4 + 1).unwrap();
+    short[250..254].copy_from_slice(&frames.to_le_bytes());
     fs::write(&path, &short).unwrap();
     assert!(build(dir).err().unwrap().contains("resident"));
     refuse(&replace_block(bytes, &short, |_| {}));
@@ -648,7 +649,7 @@ fn malformed_and_retry() {
     drop(scratch);
     let exact = b.reserve(Pool::Temporary, (32 << 20) - peak).unwrap();
     let pressure = b
-        .reserve(Pool::Resident, (256 << 20) - 2 * resident)
+        .reserve(Pool::Resident, b.remaining(Pool::Resident) - resident)
         .unwrap();
     let one = b.reserve(Pool::Resident, 1).unwrap();
     assert!(
