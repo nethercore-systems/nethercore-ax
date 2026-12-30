@@ -1213,7 +1213,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
     bytes.extend_from_slice(&compressed);
 
     let material_stored = if envelope >= 14 {
-        codec::section(&mut bytes, &finishes)?
+        codec::write_section(&mut bytes, &finishes, images.costs.bytes != 0)?
     } else {
         0
     };
@@ -1249,7 +1249,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
         0
     };
     let atlas_stored = if envelope >= 8 {
-        codec::section(&mut bytes, &sheets)?
+        codec::write_section(&mut bytes, &sheets, true)?
     } else {
         0
     };

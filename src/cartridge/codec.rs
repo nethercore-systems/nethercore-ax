@@ -13,10 +13,10 @@ pub(super) const ENCODE: &str = "Zstd compression failed";
 // context separately from the streaming window used for audio.
 pub(super) const SCRATCH: usize = 128 << 10;
 
-pub(super) fn encoder(
-    out: &mut Vec<u8>,
+pub(super) fn encoder<W: Write>(
+    out: &mut W,
     len: usize,
-) -> Result<Encoder<'static, &mut Vec<u8>>, &'static str> {
+) -> Result<Encoder<'static, &mut W>, &'static str> {
     let mut encoder = Encoder::new(out, LEVEL).map_err(|_| ENCODE)?;
     encoder.window_log(WINDOW_LOG).map_err(|_| ENCODE)?;
     encoder.include_checksum(true).map_err(|_| ENCODE)?;
@@ -26,22 +26,65 @@ pub(super) fn encoder(
     Ok(encoder)
 }
 
-pub(super) fn encode(out: &mut Vec<u8>, pieces: &[&[u8]]) -> Result<(), &'static str> {
-    let mut encoder = encoder(out, pieces.iter().map(|p| p.len()).sum())?;
+fn write_frame(mut encoder: Encoder<'_, impl Write>, pieces: &[&[u8]]) -> io::Result<()> {
     for piece in pieces {
-        encoder.write_all(piece).map_err(|_| ENCODE)?;
+        encoder.write_all(piece)?;
     }
-    encoder.finish().map_err(|_| ENCODE)?;
+    encoder.finish().map(drop)
+}
+
+pub(super) fn encode(out: &mut Vec<u8>, pieces: &[&[u8]]) -> Result<(), &'static str> {
+    frame(out, pieces, false)
+}
+
+pub(super) fn frame(
+    out: &mut Vec<u8>,
+    pieces: &[&[u8]],
+    has_pixels: bool,
+) -> Result<(), &'static str> {
+    let len = pieces.iter().map(|p| p.len()).sum();
+    let start = out.len();
+    write_frame(encoder(out, len)?, pieces).map_err(|_| ENCODE)?;
+    if !has_pixels || len < super::MAX_PACKAGED_BYTES {
+        return Ok(());
+    }
+
+    // Reuse the same borrowed pieces and 2 MiB window. A fixed slice stops
+    // the second pass as soon as a strictly smaller, usable frame is impossible.
+    let limit = (out.len() - start - 1).min(super::MAX_PACKAGED_BYTES);
+    let mut candidate = Vec::new();
+    candidate.try_reserve_exact(limit).map_err(|_| ENCODE)?;
+    candidate.resize(limit, 0);
+    let mut remaining = candidate.as_mut_slice();
+    let mut other = encoder(&mut remaining, len)?;
+    other.long_distance_matching(true).map_err(|_| ENCODE)?;
+    match write_frame(other, pieces) {
+        Ok(()) => {
+            let stored = limit - remaining.len();
+            out.truncate(start);
+            out.extend_from_slice(&candidate[..stored]);
+        }
+        Err(e) if remaining.is_empty() && e.kind() == io::ErrorKind::WriteZero => {}
+        Err(_) => return Err(ENCODE),
+    }
     Ok(())
+}
+
+pub(super) fn section(out: &mut Vec<u8>, data: &[u8]) -> Result<usize, &'static str> {
+    write_section(out, data, false)
 }
 
 // A missing optional section is represented by a zero length, never by
 // an empty frame. Patch its stored length only after the encoder finishes.
-pub(super) fn section(out: &mut Vec<u8>, data: &[u8]) -> Result<usize, &'static str> {
+pub(super) fn write_section(
+    out: &mut Vec<u8>,
+    data: &[u8],
+    has_pixels: bool,
+) -> Result<usize, &'static str> {
     let start = out.len();
     out.extend([0; 4]);
     if !data.is_empty() {
-        encode(out, &[data])?;
+        frame(out, &[data], has_pixels)?;
     }
     let stored = out.len() - start - 4;
     let word = u32::try_from(stored).map_err(|_| "section length overflow")?;
@@ -122,4 +165,28 @@ pub(super) fn decode(input: &[u8], output: &mut [u8]) -> Decoded<()> {
         }
         _ => Err(DecodeError::Invalid(INVALID)),
     }
+}
+
+#[test]
+fn keep_the_ordinary_section_on_ties_and_overflow() {
+    let mut pixels = vec![0; super::MAX_PACKAGED_BYTES];
+    let check = |bytes: &[u8]| {
+        let mut ordinary = vec![42];
+        let size = section(&mut ordinary, bytes).unwrap();
+        let mut selected = vec![42];
+        assert_eq!(write_section(&mut selected, bytes, true).unwrap(), size);
+        assert!(selected == ordinary);
+        size
+    };
+    // Constant pixels are already cheap. Noise exhausts the candidate
+    // buffer before its checksum, leaving the complete first frame intact.
+    assert!(check(&pixels) < 1024);
+    let mut seed = 1u32;
+    for pixel in pixels.chunks_exact_mut(4) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        pixel.copy_from_slice(&seed.to_le_bytes());
+    }
+    assert!(check(&pixels) > super::MAX_PACKAGED_BYTES);
 }
