@@ -105,22 +105,24 @@ struct Policy : AstVisitor {
     // Luau's inext increments a signed int. Keep the generator and its
     // initial index inside the loop. Only the exact callee may read ipairs.
     // A loop variable's typeof annotation can itself contain another loop.
-    static constexpr auto ordered = "Game supports ordered arrays with for i, value in ipairs(items) do and text with for i, code in utf8.codes(text) do. Use a numeric loop for explicit bounds";
+    static constexpr auto ordered = "Game supports ordered arrays with for i, value in ipairs(items) do and text with utf8.codes(text) or string.gmatch(text, pattern). Use a numeric loop for explicit bounds";
     std::vector<AstExprGlobal*> iterators;
 
     bool visit(AstStatForIn* node) override {
         auto call = node->values.size == 1 ? node->values.data[0]->as<AstExprCall>() : nullptr;
-        if (!call || call->self || call->args.size != 1)
+        if (!call || call->self)
             return reject(node->location, ordered);
-        // Only the frozen global can supply this iterator. A local named
-        // utf8 could return a table and enable unordered iteration instead.
+        // A local or a method could return a table and enable unordered
+        // iteration. Only the frozen globals supply these iterators.
         if (auto field = call->func->as<AstExprIndexName>()) {
             auto base = field->expr->as<AstExprGlobal>();
-            if (!texture && base && base->name == "utf8" && field->index == "codes")
+            if (!texture && base &&
+                ((base->name == "utf8" && field->index == "codes" && call->args.size == 1) ||
+                 (base->name == "string" && field->index == "gmatch" && call->args.size == 2)))
                 return true;
         }
         auto callee = call->func->as<AstExprGlobal>();
-        if (!callee || callee->name != "ipairs")
+        if (!callee || callee->name != "ipairs" || call->args.size != 1)
             return reject(node->location, ordered);
         iterators.push_back(callee);
         return true;

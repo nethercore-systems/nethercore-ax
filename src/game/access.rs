@@ -75,6 +75,9 @@ fn expected(profile: &str, rules: &Value) -> Result<Surface, Value> {
                     .map_or_else(|| json!("unknown"), |call| call.signature());
                 json!({"kind":"function","signature":signature})
             }
+            Some("string") if path == "utf8.charpattern" => {
+                json!({"kind":"string","bytes":b"[\0-\x7f\xc2-\xf4][\x80-\xbf]*"})
+            }
             Some("number") => {
                 let value = match path.as_str() {
                     "math.pi" => std::f64::consts::PI,

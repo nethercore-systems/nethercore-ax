@@ -333,7 +333,7 @@ fn decision(profile: &str, path: &str) -> Value {
         "string" | "@meta.string" | "@meta.string.__index" if game => (
             "modified",
             "string",
-            "global and method lookup share one read-only subset",
+            "global and method lookup share one read-only string library",
             "docs/core-vm.md #344",
         ),
         "string.len" | "@meta.string.__index.len" if game => (
@@ -379,22 +379,60 @@ fn decision(profile: &str, path: &str) -> Value {
             "checked count and prepaid output before native repetition",
             "docs/core-vm.md #344",
         ),
-        "string.find" | "@meta.string.__index.find" if game => (
+        "string.find"
+        | "string.match"
+        | "string.gmatch"
+        | "string.gsub"
+        | "@meta.string.__index.find"
+        | "@meta.string.__index.match"
+        | "@meta.string.__index.gmatch"
+        | "@meta.string.__index.gsub"
+            if game =>
+        {
+            (
+                "modified",
+                "string",
+                "native search, captures and substitutions with metered attempts and output",
+                "docs/core-vm.md #344",
+            )
+        }
+        "string.split" | "@meta.string.__index.split" if game => (
             "modified",
             "string",
-            "literal search with a checked start and prepaid comparisons",
+            "native delimiter split with prepaid scan and field storage",
             "docs/core-vm.md #344",
         ),
+        "string.pack"
+        | "string.unpack"
+        | "string.packsize"
+        | "@meta.string.__index.pack"
+        | "@meta.string.__index.unpack"
+        | "@meta.string.__index.packsize"
+            if game =>
+        {
+            (
+                "modified",
+                "string",
+                "native binary layouts with checked conversions and prepaid work",
+                "docs/core-vm.md #344",
+            )
+        }
         "utf8" if game => (
             "modified",
             "utf8",
-            "read-only subset for text and byte positions",
+            "read-only text library with guarded byte positions",
             "docs/core-vm.md #344",
         ),
         "utf8.len" | "utf8.offset" | "utf8.codepoint" if game => (
             "modified",
             "utf8",
             "native scans with checked signed indices and prepaid work",
+            "docs/core-vm.md #344",
+        ),
+        "utf8.charpattern" if game => (
+            "supported",
+            "utf8",
+            "native byte pattern for iterating valid text",
             "docs/core-vm.md #344",
         ),
         "utf8.codes" if game => (

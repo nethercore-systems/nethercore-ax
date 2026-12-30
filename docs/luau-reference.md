@@ -27,7 +27,25 @@ Positions start at 1 and the end is inclusive. Negative positions count back fro
 
 Use `string.char(72, 80)` to build `"HP"` from bytes in 0–255. Repeat a run with `("."):rep(3)`. A count of zero or less gives an empty string. Repetition charges one unit per started 64 output bytes before allocating space.
 
-For a delimiter, `local first, last = text:find("[hp]", 1, true)` finds the literal four bytes or returns nil. Use the fourth argument `true` for punctuation that could start a pattern. Simple calls such as `text:find("HP")` also work. Game excludes patterns. The cost accounts for comparing the full delimiter at each possible start, so keep delimiters short.
+For a delimiter, `local first, last = text:find("[hp]", 1, true)` finds the literal four bytes or returns nil. Use the fourth argument `true` for punctuation that could start a pattern. Use `text:split("|")` for literal fields. Empty fields are preserved. The default separator is a comma and an empty separator splits bytes.
+
+Use Luau patterns to read item data and replace inline icons. `find` returns inclusive byte positions followed by captures. `match` returns just the captures, or the matched text if there are none. Both return nil on a miss.
+
+```luau
+local icons = {hp = utf8.char(0x2665)}
+local row = "potion|:hp: Café|restore"
+local id = row:match("^(%a+)|")
+local label, count = row:split("|")[2]:gsub(":(%a+):", icons)
+-- id is "potion", label is "♥ Café" and count is 1
+local glyphs = 0
+for glyph in string.gmatch(label, utf8.charpattern) do
+    glyphs += 1
+end
+```
+
+`gsub` accepts replacement text, a lookup table or a function of the captures. Returning nil or false keeps the original match. Pass a fourth argument to limit replacements. Use `utf8.len` to check unfamiliar input before iterating with `utf8.charpattern`. The pattern can skip malformed bytes. You can also keep the cursor from `local advance = label:gmatch(utf8.charpattern)` and call `advance()` once per update.
+
+Short, anchored patterns are cheapest. Each new starting position and retry spends [work](core-vm.md) based on the length of both strings. Parse fixed labels in `init` and reuse the result when drawing.
 
 Use one item name for a heading and a pickup message.
 
@@ -379,7 +397,7 @@ for i, name in ipairs(upper) do
 end
 ```
 
-The loop starts at index 1, reads each entry as it goes and stops at the first `nil`. It visits `false` and skips named fields. If gaps are intentional, use a numeric loop with explicit bounds. After `in`, write `ipairs(items)` for an array or [`utf8.codes(text)`](#game-strings-numbers-and-tables) for text directly, with one argument. Game excludes aliases in this position, manual calls to `ipairs`, `pairs`, `next` and bare `in items`.
+The loop starts at index 1, reads each entry as it goes and stops at the first `nil`. It visits `false` and skips named fields. If gaps are intentional, use a numeric loop with explicit bounds. After `in`, call `ipairs(items)` for an array, [`utf8.codes(text)`](#game-strings-numbers-and-tables) for code points or `string.gmatch(text, pattern)` for captures. Use these globals directly. Game excludes aliases in this position, manual calls to `ipairs`, `pairs`, `next` and bare `in items`.
 
 For a working multi-file Game, run `ax-devkit copy pulse duel`. The first line of [main.luau](../examples/pulse/main.luau), `--@import hit beam`, binds `hit` to the first value returned by [beam.luau](../examples/pulse/beam.luau). Put the module beside the entry and start it with `--@module game 1`. The first word after `--@import` names a local variable. Use an ASCII letter or underscore followed by letters, digits or underscores. Mixed case works, for example `--@import checkHit beam`. The second word names the module. Use a lowercase file stem without a path or extension. The development linker resolves [fixed imports](adr/0014-offline-modules.md) at export and each Game evaluates the module once at load. Give each directive its own comment line. Runtime `require` is unavailable. Run `ax-devkit test duel --scenario dodge` to exercise the imported hit test.
 
@@ -408,7 +426,20 @@ Read `ax.session().starting_saves[slot]` in `init()`. Each one-based slot has a 
 
 [Pickup](../examples/pickup/round.luau) stores a format digit and the winner’s streak, capped at five. It validates both on load. At the finish it calls `ax.save(slot, "1" .. tostring(duel.streak[slot]))` and uses `ax.clear_save(loser)` when a streak ends. Run `ax-devkit copy pickup race` and `ax-devkit test race --scenario late` to see how the winning slot changes after correction.
 
-- Call either function only in `update()` for a valid player. The last request for that slot on that tick wins. AX discards wrong predictions and publishes only confirmed changes. Leaving a game never creates a request.
+For a fixed layout, use `string.pack` and `string.unpack` with an explicit byte order. For example, save a version byte and a little-endian 16-bit coin count in `update` with `ax.save(1, string.pack("<BI2", 1, coins))`. In `init`, read it like this.
+
+```luau
+local bytes = ax.session().starting_saves[1]
+local coins = 0
+if bytes and bytes:len() == string.packsize("<BI2") then
+    local version, value = string.unpack("<BI2", bytes)
+    if version == 1 then coins = value end
+end
+```
+
+`unpack` returns the next byte position after the fields. The optional starting position is one-based. `packsize` needs a fixed layout, so check length-prefixed or zero-terminated strings separately. Pack integers within signed 64-bit range even for unsigned formats and use exact values within 53 bits of precision. Floats must be finite and fit their field. Keep format strings free of NUL, which ends the format. All three functions also work as methods of the format string.
+
+- Call `ax.save` or `ax.clear_save` only in `update()` for a valid player. The last request for that slot on that tick wins. AX discards wrong predictions and publishes only confirmed changes. Leaving a game never creates a request.
 - Version and validate your own bytes. Allow up to 65,536 bytes per slot, including your version. Binary zero is fine. Encode at milestones instead of on every tick. Use `string.char(version, item, count)` for three byte-sized fields.
 - Every player’s starting bytes are visible to the game. Keep personal data out. The [Windows launcher](console.md#local-progress-on-windows) loads and stores progress. In a private room, all peers get every participating player’s full save for this cartridge. Only the owning Console writes that slot after confirmation. Load [test saves](console.md#testing-with-saves) in a project or replay without writing any profiles.
 

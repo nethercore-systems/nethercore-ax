@@ -116,6 +116,17 @@ fn grammar() {
         ("for i in utf8:codes('x') do end", gated),
         ("for i in utf8.codes('x'),{} do end", gated),
         ("for i in utf8.codes(ipairs) do end", gated),
+        (
+            "local s=''; for a,b in string.gmatch('A1B2','(%a)(%d)') do s..=b..a end; assert(s=='1A2B')",
+            run,
+        ),
+        (
+            "local string={gmatch=function() return {} end}; for i in string.gmatch('x','.') do end",
+            gated,
+        ),
+        ("for i in s:gmatch('.') do end", gated),
+        ("for i in string.gmatch('x','.'),{} do end", gated),
+        ("for i in string.gmatch('x') do end", gated),
         ("local function hidden() return #{} end", run),
         (
             "assert(select('#',...) == 0 and #{} == 0) -- keep the module boundary",

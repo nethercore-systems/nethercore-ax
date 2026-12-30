@@ -40,6 +40,7 @@ pub(crate) const FIXTURE_WATCHDOG: Duration = Duration::from_secs(5);
 #[derive(Default)]
 pub(crate) struct Meter {
     remaining: Cell<u32>,
+    pub(crate) interrupt_cost: Cell<u32>,
     query_bytes: Cell<usize>,
     pub(crate) queries: crate::collision::game::Buffers,
     deadline: Cell<Option<Instant>>,
@@ -58,6 +59,8 @@ impl Meter {
     pub(crate) fn begin(&self, work: u32, watchdog: Duration) -> Instant {
         let deadline = Instant::now() + watchdog;
         self.remaining.set(work);
+        // A failed native call may have unwound through a pattern match.
+        self.interrupt_cost.set(1);
         self.query_bytes.set(0);
         self.deadline.set(Some(deadline));
         self.poll_countdown.set(0);
@@ -86,7 +89,7 @@ impl Meter {
             if Instant::now() >= deadline {
                 return Err(self.record(Stop::HostTimeout));
             }
-            self.charge(1)?;
+            self.charge(self.interrupt_cost.get())?;
         }
         Ok(())
     }
@@ -102,7 +105,7 @@ impl Meter {
             self.interrupt()?;
             self.poll_countdown.set(63);
         } else {
-            self.charge(1)?;
+            self.charge(self.interrupt_cost.get())?;
             self.poll_countdown.set(countdown - 1);
         }
         Ok(())

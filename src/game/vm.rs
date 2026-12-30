@@ -117,6 +117,25 @@ unsafe extern "C-unwind" fn interrupt(l: State, gc: i32) {
     }
 }
 
+fn scan_units(bytes: u64) -> u32 {
+    u32::try_from(bytes.div_ceil(64)).unwrap_or(u32::MAX)
+}
+
+// Luau's matcher interrupts at every start and recursive retry. Only the
+// trusted wrapper can price that interval, or enter a replacement callback
+// at the ordinary rate. Call synchronously and preserve all captures. Errors
+// leave the entire protected dispatch, so Meter::begin resets the rate too.
+unsafe extern "C-unwind" fn pattern_call(l: State) -> i32 {
+    unsafe {
+        let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
+        let units = scan_units(ffi::lua_tonumber(l, 1) as u64).max(1);
+        let previous = meter.interrupt_cost.replace(units);
+        ffi::lua_call(l, ffi::lua_gettop(l) - 2, ffi::LUA_MULTRET);
+        meter.interrupt_cost.set(previous);
+        ffi::lua_gettop(l) - 1
+    }
+}
+
 // Trusted authority supplies an expansion or comparison bound, then the
 // operands scanned by Luau (including strings used as numeric arguments).
 unsafe extern "C-unwind" fn charge_scan(l: State) -> i32 {
@@ -132,7 +151,7 @@ unsafe extern "C-unwind" fn charge_scan(l: State) -> i32 {
             }
         }
         // A repeated string can exceed both the VM and a u32 work count.
-        let units = u32::try_from(bytes.div_ceil(64)).unwrap_or(u32::MAX);
+        let units = scan_units(bytes);
         let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
         if meter.charge(units).is_err() {
             ffi::lua_pushnil(l);
@@ -646,10 +665,11 @@ impl Vm {
             ffi::lua_pushcfunction(l, read_input);
             ffi::lua_pushcfunction(l, freeze_tree);
             ffi::lua_pushcfunction(l, charge_scan);
+            ffi::lua_pushcfunction(l, pattern_call);
             // The loader and authority share only the guest table, never trusted globals.
             Bindings::Game.push(l);
             load(l, c"game", &guest, ffi::lua_gettop(l));
-            guest_call(l, 13, 4);
+            guest_call(l, 14, 4);
             ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.cart".as_ptr());
             for (key, name) in [
                 (c"ax.draw", "draw"),
