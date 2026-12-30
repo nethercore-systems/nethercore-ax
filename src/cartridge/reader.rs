@@ -1071,7 +1071,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             } else {
                 usize::from(mesh.is_some())
             };
-            type Part<'a> = (mesh::compact::Record<'a>, usize, usize);
+            use mesh::compact::group::{Group, Part};
             let _directory = budgets
                 .reserve(
                     Pool::Temporary,
@@ -1090,6 +1090,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let scene_at = atlas_at - 4 * usize::from(envelope >= 8) - scene_stored;
             let atlas_len = section_size(atlases, atlas_at)?;
             let scene_len = section_size(scene, scene_at)?;
+            let mut prior = &[][..];
             for _ in 0..count {
                 let at = bytes.len() - tail.len();
                 let section = if envelope >= 7 {
@@ -1107,14 +1108,9 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 let _work = budgets
                     .reserve(Pool::Temporary, mesh::SCRATCH + mesh::compact::SCRATCH)
                     .map_err(temporary)?;
-                let (payload, digest) = section
-                    .split_last_chunk::<{ mesh::CHECKSUM }>()
-                    .ok_or(invalid(at, "truncated mesh"))?;
-                let record = mesh::compact::Record::parse(payload).map_err(|e| invalid(at, e))?;
+                let part = Part::read(section, &mut prior, at).map_err(|e| invalid(at, e))?;
+                let record = &part.record;
                 let id = record.id;
-                if Sha256::digest(payload)[..] != *digest {
-                    return Err(invalid(at, "mesh checksum mismatch"));
-                }
                 if ids
                     .last()
                     .is_some_and(|&prev| prev > id || prev == id && envelope < 9)
@@ -1128,7 +1124,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 mesh_len = mesh_len
                     .checked_add(record.resident)
                     .ok_or(invalid(at, "mesh length overflow"))?;
-                parts.push((record, section.len(), at));
+                parts.push(part);
             }
             let model_at = bytes.len() - tail.len();
             let (model_stream, model_len) = if envelope == 9 || (envelope >= 10 && !tail.is_empty())
@@ -1422,40 +1418,58 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             mesh.resize(mesh_len, 0);
             let mut mesh_end = 0;
             let mut rig_end = 0;
-            for (record, stored, at) in parts {
+            let mut pending = parts.as_slice();
+            while let Some(lead) = pending.first() {
+                let group = Group::read(pending).map_err(|e| invalid(lead.at, e))?;
                 let _work = budgets
-                    .reserve(Pool::Temporary, mesh::SCRATCH + mesh::compact::SCRATCH)
+                    .reserve(
+                        Pool::Temporary,
+                        mesh::SCRATCH + mesh::compact::SCRATCH + group.scratch,
+                    )
                     .map_err(temporary)?;
-                let start = mesh_end;
-                let end = start + record.resident;
-                let bytes = &mut mesh[start..end];
-                record.decode(bytes).map_err(|e| e.in_rom(at))?;
-                let (cost, inline) = mesh::validate_geometry(bytes, record.quantized())
-                    .map_err(|e| invalid(at, e))?;
-                // Move only the rig. The next decode begins directly after
-                // this mesh, so later geometry never needs to slide down.
-                mesh_end = end - inline;
-                rig_end += inline;
-                if inline != 0 {
-                    mesh.copy_within(mesh_end..end, mesh_len - rig_end);
+                let data = group.inflate().map_err(|e| e.in_rom(lead.at))?;
+                for (i, part) in group.parts.iter().enumerate() {
+                    let record = &part.record;
+                    let at = part.at;
+                    let start = mesh_end;
+                    let end = start + record.resident;
+                    let bytes = &mut mesh[start..end];
+                    record
+                        .install(bytes, |dst| group.expand(i, &data, dst))
+                        .map_err(|e| e.in_rom(at))?;
+                    let (cost, inline) = mesh::validate_geometry(bytes, record.quantized())
+                        .map_err(|e| invalid(at, e))?;
+                    // Move only the rig. The next decode begins directly after
+                    // this mesh, so later geometry never needs to slide down.
+                    mesh_end = end - inline;
+                    rig_end += inline;
+                    if inline != 0 {
+                        mesh.copy_within(mesh_end..end, mesh_len - rig_end);
+                    }
+                    material_upload = material_upload
+                        .checked_add(cost - record.geometry_bytes())
+                        .ok_or(invalid(at, "graphics overflow"))?;
+                    let entry = mesh::Entry {
+                        end: mesh_end as u32,
+                        skin_end: rig_end as u32,
+                        skin_version: mesh[start],
+                        stored: part.stored as u32,
+                        storage: record.storage(),
+                        body_source: record
+                            .alias()
+                            .map_or(0, |owner| (count - pending.len() + owner + 1) as u32),
+                        paint: 0,
+                        packing: record.encoding(),
+                    };
+                    if first.end == 0 {
+                        first = entry;
+                    } else {
+                        rest.push(entry);
+                    }
                 }
-                material_upload = material_upload
-                    .checked_add(cost - record.geometry_bytes())
-                    .ok_or(invalid(at, "graphics overflow"))?;
-                let entry = mesh::Entry {
-                    end: mesh_end as u32,
-                    skin_end: rig_end as u32,
-                    skin_version: mesh[start],
-                    stored: stored as u32,
-                    paint: 0,
-                    packing: record.encoding(),
-                };
-                if first.end == 0 {
-                    first = entry;
-                } else {
-                    rest.push(entry);
-                }
+                pending = &pending[group.parts.len()..];
             }
+            drop(parts);
             debug_assert_eq!(mesh_end + rig_end, mesh_len);
             let table = models.as_ref().map_or(&[][..], |m| m.bytes.as_slice());
             for (start, group) in groups(count, model_directory(table)) {

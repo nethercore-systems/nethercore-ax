@@ -1,4 +1,6 @@
-//! Mesh-v12: one bounded Zstd frame. Installed meshes use the ordinary float layouts.
+//! Canonical mesh-v12 bodies. Mesh-v13 can share a frame across parts.
+//! Installed meshes use the ordinary float layouts.
+pub(in crate::cartridge) mod group;
 use super::super::codec;
 use super::{HEADER, SKIN_SURFACE, SKINNED, SMOOTH, STATIC, SURFACE, StaticMesh, point, valid_id};
 use glam::DVec3;
@@ -660,7 +662,7 @@ fn unpack_vertex(
 }
 
 pub(crate) struct Record<'a> {
-    header: &'a [u8],
+    prefix: &'a [u8],
     pub id: &'a str,
     ranges: [Range; 5],
     vertices: usize,
@@ -709,7 +711,7 @@ impl<'a> Record<'a> {
 
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
         let h = bytes.get(..HEADER).ok_or("short packed header")?;
-        if !h.starts_with(&[VERSION, 0]) {
+        if !matches!(h[..2], [VERSION | group::VERSION, 0]) {
             return Err("unsupported mesh version. Re-export with this DevKit");
         }
         let stride = usize::from(h[3]);
@@ -745,6 +747,9 @@ impl<'a> Record<'a> {
         let (uv, stream) = rest
             .split_at_checked(if has_uv { 16 } else { 0 })
             .ok_or("short UV bounds")?;
+        if h[0] == group::VERSION {
+            group::check_control(stream)?;
+        }
         let mut ranges = [Range::default(); 5];
         for (i, r) in ranges[..3].iter_mut().enumerate() {
             *r = Range(scalar(&h[12 + 4 * i..]), scalar(&h[24 + 4 * i..]));
@@ -779,7 +784,7 @@ impl<'a> Record<'a> {
             + vertices as u64 * (target - stride) as u64
             + indices as u64 * (4 - width) as u64;
         Ok(Self {
-            header,
+            prefix: &bytes[..bytes.len() - stream.len()],
             id,
             ranges,
             vertices,
@@ -793,13 +798,22 @@ impl<'a> Record<'a> {
         })
     }
 
-    // Inflate at the front of the final allocation and widen backwards: no
-    // second mesh or uncharged scratch proportional to an untrusted count.
-    pub fn decode(&self, bytes: &mut [u8]) -> codec::Decoded<()> {
-        let (header, body) = bytes.split_at_mut(self.header.len());
-        header.copy_from_slice(self.header);
-        header[..4].copy_from_slice(&[self.header[2] & !COLOR, 0, self.target as u8, 0]);
-        codec::decode(self.stream, &mut body[..self.expanded])?;
+    #[cfg(test)]
+    fn decode(&self, bytes: &mut [u8]) -> codec::Decoded<()> {
+        self.install(bytes, |out| codec::decode(self.stream, out))
+    }
+
+    // Both transports recover the canonical bytes at the front of the
+    // final allocation and widen them backwards in exactly the same way.
+    pub fn install(
+        &self,
+        bytes: &mut [u8],
+        read: impl FnOnce(&mut [u8]) -> codec::Decoded<()>,
+    ) -> codec::Decoded<()> {
+        let (header, body) = bytes.split_at_mut(HEADER + self.id.len());
+        header.copy_from_slice(&self.prefix[..header.len()]);
+        header[..4].copy_from_slice(&[self.prefix[2] & !COLOR, 0, self.target as u8, 0]);
+        read(&mut body[..self.expanded])?;
         if self.target == self.stride {
             return Ok(());
         }
@@ -838,7 +852,7 @@ impl<'a> Record<'a> {
             unpack_vertex(
                 row,
                 &self.ranges,
-                self.header[2] & COLOR != 0,
+                self.prefix[2] & COLOR != 0,
                 &mut output[..self.target],
                 &mut last,
             )?;

@@ -131,6 +131,12 @@ pub fn inspect_mesh(
                     "bindings": s.bindings().collect::<Vec<_>>()
                 }))
             });
+            if entry.storage != super::mesh::compact::group::Storage::Independent {
+                item["storage"] = json!(entry.storage);
+            }
+            if entry.body_source != 0 {
+                item["body_source"] = json!(entry.body_source);
+            }
             if let Some(part) = m.skin_part {
                 item["skin_part"] = json!(part + 1);
             }

@@ -112,6 +112,15 @@ fn lines(v: &Value) -> Vec<String> {
             block["stored"],
             block[size]
         ));
+        match block["storage"].as_str() {
+            Some("group" | "predicted") => rows.push("  Includes the shared mesh frame".into()),
+            Some("member") => rows.push("  Body stored in the shared mesh frame".into()),
+            Some("alias") => rows.push(format!(
+                "  Reuses the body of part {}",
+                block["body_source"]
+            )),
+            _ => (),
+        }
         for key in ["packing", "images"] {
             if !block[key].is_null() {
                 rows.push(format!("  {key}: {}", block[key]));
