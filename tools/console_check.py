@@ -350,6 +350,10 @@ def check_faults(run, root, console, env):
     entry = project / 'main.luau'
     update = ('local function update()\n    BODY\nend\n'
               'return {init=function()end,update=update,draw=function()end}')
+    draw = ('local function noop() end\nlocal function draw()\n'
+            '    local world = {1,0,0, 0,1,0, 0,0,1, 0,0,0}\n'
+            '    ax.mesh("pickup", world)\n    BODY\nend\n'
+            'return {init=noop,update=noop,draw=draw,sample={tick=0}}')
     entry.write_text(update.replace('BODY', 'assert(math.sqrt(25)==5)'))
     run('check faults healthy')
     (project / 'drive.luau').write_bytes(
@@ -368,6 +372,11 @@ def check_faults(run, root, console, env):
         ('loading', 'error("bad data", 0)\nreturn {}', 'main.luau:1: load: bad data'),
         ('boot', 'return {init=function()\n error("bad seed")\nend,update=function()end,draw=function()end}',
          'main.luau:2: init: bad seed'),
+        ('mesh-id', draw.replace('BODY', 'ax.mesh("frag_" .. tostring(ax.view().sample.tick), world)'),
+         'main.luau:5: draw tick 0, view 1: Unknown mesh ID. Declare it under [meshes] in ax.toml. '
+         'Game cannot create or fracture geometry at runtime.'),
+        ('mesh-world', draw.replace('BODY', 'ax.mesh("pickup", {1,0,0, 0,1,0, 0,0,1, 0,0})'),
+         'main.luau:5: draw tick 0, view 1: expected a 12-number affine world transform'),
         ('limitwork', update.replace('BODY', 'while true do end'), 'work_budget'),
         ('limitheap', update.replace('BODY', 'local s="x"; for i=1,24 do s=s..s end'), 'memory_budget'),
     ]:
@@ -382,7 +391,9 @@ def check_faults(run, root, console, env):
             report['detail'] = None
         else:
             assert report['reason'] == message and report['detail'] is None
-        direct = cli(console, stage, env, 'run game.axrom --session session.json --ticks 14 --neutral --out direct', 4)
+        draw_check = ' --check-draw' if report['phase'] == 'draw' else ''
+        direct = cli(console, stage, env,
+                     f'run game.axrom --session session.json --ticks 14 --neutral{draw_check} --out direct', 4)
         assert b'.luau' not in direct.stderr and b'drive vector' not in direct.stderr
         assert json.loads((stage / 'direct/report.json').read_bytes()) == report
 
