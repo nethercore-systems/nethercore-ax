@@ -1,5 +1,6 @@
 //! Raw access inside the protected Game call, not mlua handles
 //! that would outlive a restored arena. No callbacks or retained collision state.
+pub(crate) mod baked;
 mod balls;
 mod hull;
 mod solids;
@@ -27,10 +28,11 @@ const HIT: usize = 48;
 const SMALL: usize = 16;
 const ARENA: usize = 64;
 
-// Keep only empty capacity on the VM's meter, outside checkpoints. A failed
-// scan can discard any buffer. Its next reservation and work are unchanged.
+// Only the immutable, charged scene and empty scan buffers live outside
+// checkpoints. A failed scan can discard any buffer without changing costs.
 #[derive(Default)]
 pub(crate) struct Buffers {
+    pub(crate) scene: Option<std::rc::Rc<crate::cartridge::AssetBytes>>,
     points: Cell<Vec<Vector>>,
     parts: Cell<Vec<u32>>,
     excluded: Cell<Vec<u32>>,
@@ -111,8 +113,10 @@ enum Target<'a> {
     Hull(Hull<'a>),
 }
 
-enum Kind {
-    Box,
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub(crate) enum Kind {
+    Box = 1,
     Ball,
     Capsule,
     Hull,
@@ -121,16 +125,28 @@ enum Kind {
 }
 
 impl Kind {
-    fn read(name: &[u8]) -> Option<Self> {
-        match name {
-            b"box" => Some(Self::Box),
-            b"ball" => Some(Self::Ball),
-            b"capsule" => Some(Self::Capsule),
-            b"hull" => Some(Self::Hull),
-            b"compound" => Some(Self::Compound),
-            b"mesh" => Some(Self::Mesh),
-            _ => None,
+    const ALL: [Self; 6] = [
+        Self::Box,
+        Self::Ball,
+        Self::Capsule,
+        Self::Hull,
+        Self::Compound,
+        Self::Mesh,
+    ];
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Box => "box",
+            Self::Ball => "ball",
+            Self::Capsule => "capsule",
+            Self::Hull => "hull",
+            Self::Compound => "compound",
+            Self::Mesh => "mesh",
         }
+    }
+
+    pub(crate) fn read(name: &[u8]) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name().as_bytes() == name)
     }
 }
 
@@ -377,7 +393,7 @@ fn unsigned(n: f64) -> Result<u32> {
         .ok_or(INVALID)
 }
 
-fn component(n: f64) -> Result<f32> {
+pub(crate) fn component(n: f64) -> Result<f32> {
     let x = flush_tiny(n as f32);
     (x.abs() <= 1_048_576.0).then_some(x).ok_or(INVALID)
 }

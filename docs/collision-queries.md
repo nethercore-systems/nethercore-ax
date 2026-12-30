@@ -218,39 +218,81 @@ Expect ID 6 after about 7.923 m, with normal (−0.371, 0.929, 0). Starting at x
 
 Use the same convex solid for shots and moving bodies. A hull target takes `{"hull", id, category, centre, points}`. Supply dense local points in metres. In 2D use XY pairs and optionally append the rotation angle in radians to the target. In 3D use XYZ triples and optionally append an XYZW quaternion. AX takes their convex hull, so an indentation will be filled. Use separate targets for separate solids. After conversion to binary32, a polygon needs at least three noncollinear points and a polyhedron at least four noncoplanar points. Repeated and interior points count toward the budget. Input order does not break ties.
 
-For example, put this region in a copy of Queries. The wide foot and narrow crown are independent of the visible mesh.
+## Bake a static target
+
+Run `ax-devkit copy queries bridge`. Append this to `bridge/ax.toml` to give a named region a wide foot and a narrow crown. The ramp works without a render mesh.
 
 ```toml
 [scene.fields]
-query_id = "number"
 height = "number"
+
+[scene.records.bridge]
+kind = "marker"
+translation = [0,0,-12.5]
 
 [scene.records.rise]
 kind = "region"
-translation = [0, 0, -12.5]
-properties = {query_id=6, height=1.5}
+parent = "bridge"
+properties = { height = 1.5 }
+
+[scene.records.rise.shape]
+kind = "hull"
+id = 6
+category = 1
+points = [
+  [-5,0.003,-2.2],[5,0.003,-2.2],[5,0.003,2.2],[-5,0.003,2.2],
+  [-1.25,1.5,-1.364],[1.25,1.5,-1.364],[1.25,1.5,1.364],[-1.25,1.5,1.364],
+]
 ```
+
+Replace `bridge/main.luau` with this test. Reuse the same target for the gun and the vehicle.
 
 ```luau
-local r = ax.record("rise")
-local w, p = r.world, r.properties
-local function ring(x, y, z)
-    return {-x,y,-z}, {x,y,-z}, {x,y,z}, {-x,y,z}
-end
-local a,b,c,d = ring(5, 0.003, 2.2)
-local e,f,g,h = ring(1.25, p.height, 1.364)
-local dock = {"hull", p.query_id, 1, {w[10],w[11],w[12]}, {a,b,c,d,e,f,g,h}}
+local rise = ax.record("rise")
+local targets = {rise.shape}
+local tick = 0
 
--- In update()
-local targets = {dock}
-local shots, why = ax.query({"ray",3,{-10,1.17,w[12]},{1,0,0},20,targets,1,{},1,"normal"})
-assert(shots, why)
-local body = {"box",{1.07,0.825,1.42},{0,0,0,1}}
-local drops, err = ax.query({"sweep",3,{0,3,w[12]},body,{0,-3,0},targets,1,{},1})
-assert(drops, err)
+local function range(x,y)
+    local hits,why = ax.query({"ray",3,{x,y,-12.5},{1,0,0},20,targets,1,{},1,"normal"})
+    assert(hits,why)
+    local hit = hits[1]
+    if not hit then return -1 end
+    assert(hit[2] == 6 and hit[3][1] < -0.36 and hit[3][2] > 0.92)
+    return math.floor(hit[1]*1000+0.5)
+end
+
+local function update()
+    assert(rise.shape.id == 6 and rise.shape.min[1] == -5 and rise.shape.max[2] == rise.properties.height)
+    local far, near = range(-10,1.17), range(-3,1.17)
+    assert(far == 7923 and near == 923 and range(-10,1.521) == -1)
+    local body = {"box",{1.07,0.825,1.42},{0,0,0,1}}
+    local drops,why = ax.query({"sweep",3,{0,3,-12.5},body,{0,-3,0},targets,1,{},1})
+    assert(drops,why)
+    assert(drops[1][2] == 6 and math.abs(drops[1][1]-0.225) < 0.001)
+    tick+=1
+    if tick==12 then ax.finish_match({scores={far,near}}) end
+end
+return {init=function() end,update=update,draw=function() end}
 ```
 
-In this placement the shot reaches ID 6 after about 7.923 m. Starting at −3 gives 0.923 m. At Y = 1.521 or 1.9 m to the side in Z it clears. The box lands on the crown after 0.225 of the move. To move the dock, change its centre or orientation before the next query. Each call reads the current values again.
+Run `ax-devkit check bridge result` with a fresh output name. The shots hit ID 6 at about 7.923 m and 0.923 m. The higher shot clears. The box lands on the crown after 0.225 of its move.
+
+Use the original `record.shape` in a 3D `targets` list, including in `ax.query_group`. You can mix shapes and ordinary target rows. Each target ID must be unique in the list. Use ordinary rows for moving shapes and 2D queries. To open a gate, leave its shape out of the next list. Game controls which targets are active.
+
+A marker or region accepts one optional `shape` table. Set `id` to a positive 32-bit unsigned integer unique among scene shapes, and `category` to a 32-bit unsigned mask. Set `kind` and the matching fields below.
+
+| Kind | Fields in the shape's local frame |
+| --- | --- |
+| `ball` | Positive `radius` |
+| `box` | Positive half extents `half = [x,y,z]` |
+| `capsule` | Half-axis `axis = [x,y,z]` from centre to one cap centre, plus positive `radius` |
+| `hull` | `points` as above, at least four noncoplanar XYZ triples |
+| `compound` | `children` array of balls, boxes, capsules or hulls, each with its own positive `id` unique within the compound. A child's optional `category` is intersected with the parent mask. |
+| `mesh` | XYZ `vertices` and `faces` of the form `[id,a,b,c]`. Give each triangle a distinct positive ID and three one-based vertex indices. |
+
+Specify sizes and offsets in metres. The shape starts at the record's world position and inherits the rotations of the record and its parents. Each shape or child can add a local `translation` and XYZW `rotation`. Parent scale affects the record's position. Visual scale never stretches a shape or its local offsets. A mesh alone has no shape. You can attach a ball to a crate or give a bridge a much simpler collision surface than its artwork.
+
+`ax.record("rise").shape` and `ax-devkit inspect rom` expose the same `id`, `kind`, `category`, part count `parts` and world bounds `min` and `max`. The descriptor and its bounds are frozen. An ordinary copy of its fields cannot stand in for the original. Use the [part result](#identify-a-part) to read a child or triangle ID.
 
 ## When a hit starts at zero
 
@@ -301,7 +343,7 @@ Use [world metres](adr/0017-spatial-conventions.md). AX converts Luau geometry o
 
 Ray distances must be nonnegative. A ray needs a nonzero direction after conversion. AX computes the Euclidean length and divides the converted components in binary64, rounds each unit component to binary32 and again makes subnormal components positive zero. For example, both `{1e-40,0,1}` and `{2e-38,0,4}` point exactly along +Z. A zero displacement is valid for a sweep and checks for overlap at the start.
 
-A box or hull quaternion must also retain a nonzero component after conversion. AX makes subnormal components positive zero again after normalization. AX divides by the signed largest-magnitude component (first on ties), then normalizes in binary32. A small residual rotation can decay to zero without invalidating a ground sweep.
+A box, hull or compound quaternion must also retain a nonzero component after conversion. AX makes subnormal components positive zero again after normalization. AX divides by the signed largest-magnitude component (first on ties), then normalizes in binary32. A small residual rotation can decay to zero without invalidating a ground sweep.
 
 For a circle or sphere use `{"ball", id, category, centre, radius}`. For example, `ax.query({"ray",2,{0,0},{2,0},4,{{"ball",7,1,{5,0},1}},1,{},1,"normal"})` reaches ID 7 at exactly four metres with normal `{-1,0}`. The first entry counts, including a tangent and a hit at the distance cap. Starting on or inside the ball returns positive zero with no entry normal, even at zero range. For a positive hit the normal points away from the centre. If binary32 rounding leaves no direction, the normal is absent.
 
@@ -311,7 +353,7 @@ For a hull, Parry uses the extreme point along each search direction. AX sorts l
 
 For a ray against a hull, AX checks the finite ray against the hull’s world bounds first. For a ball, box or capsule overlap, it compares the bounds of the two shapes. Disjoint bounds mean a miss. A ray ending on a face or a body just touching the bounds still reaches the detailed test. Ball sweeps keep the direct test.
 
-For box and capsule sweeps against boxes, capsules or convex hulls, Parry compares axis-aligned bounds for the entire path and the stationary target. For a hull this includes the pose of every point. Disjoint bounds mean a miss. Touching or overlapping bounds still need the detailed test. This keeps a [downward sweep beside a wall](https://github.com/nethercore-systems/nethercore-ax/issues/17#issuecomment-7864136039) from hitting a wall outside its path.
+For box and capsule sweeps against boxes, capsules, convex hulls or mesh faces, Parry compares axis-aligned bounds for the entire path and the stationary target. For a hull this includes the pose of every point. Disjoint bounds mean a miss. Touching or overlapping bounds still need the detailed test. This keeps a [downward sweep beside a wall](https://github.com/nethercore-systems/nethercore-ax/issues/17#issuecomment-7864136039) from hitting a wall outside its path.
 
 Parry starts the detailed test with inclusive intersection. A zero-motion sweep tests only the start. Initial intersection returns fraction +0 even moving away. Contact depth is nonnegative, zero at touch. Two boxes or two capsules use the deepest point of Parry's fresh contact manifold. For boxes, if face clipping gives no points, AX asks Parry for a single box contact. An initial intersection always counts. When neither method returns a point, report zero depth or fraction and omit the vectors. For ball contacts against a ball, box or capsule, AX requests predicted contact only after intersection because zero prediction can omit a touching pair. A capsule and a box that start intersecting return zero sweep fraction without vectors. For separated sweeps, two balls use Parry's ball cast. All other pairs use its linear support-map cast. Fractions lie in `[0,1]`.
 
@@ -333,7 +375,7 @@ A single request with hit limit 0 or 1 reserves 704 native bytes. Other single r
 
 Single and grouped calls use the same scan. A group pays the 128-unit entry once and adds 20 per request header. The named helper `ax.query_group` also spends ordinary Luau work checking fields. The scan reads those rows directly. Only the result array, hits and their vectors need new tables. A miss is `false`. For either API add 16 per volume request and 2 per excluded ID, including duplicates.
 
-Each target costs 10 units to decode a five-field record or 16 for six fields. Add one unit for every two requests, rounding up, for filters, bounds checks and simple min/max ray tests. Only pairs that pass the filters and applicable bounds checks pay for the detailed operation. These charges are development estimates.
+An immediate target costs 10 units to decode a five-field record or 16 for six fields. Add one unit for every two requests, rounding up, for filters, bounds checks and simple min/max ray tests. Only pairs that pass the filters and applicable bounds checks pay for the detailed operation. These charges are development estimates.
 
 | Work | Units |
 |---|---|
@@ -354,9 +396,11 @@ Check `limits.peak_update_work` and `limits.query_scratch.peak` against `limits.
 
 A `work_budget` report names the request and target counts when known. “Needs at least” includes the first charge that failed. If a later instruction exhausted the update it instead reports the last query's debit and remaining work. DevKit can also locate that fault in the project. These measurements stay in the host.
 
+A [baked target](#bake-a-static-target) costs 6 units plus one per four encoded bytes, rounded up, and `2 + ceil(requests / 2)` per part. A single primitive or hull counts as one part. This pays for visiting the whole shape even if the filters reject it. The same detailed tests and result charges apply.
+
 ### Convex target costs
 
-Each hull costs 8 work units per point at decode, including points on excluded targets. Each scan reuses one point buffer and stops checking the list when another point would exceed the remaining decode work. The first ray, overlap, box sweep or capsule sweep that selects a hull pays 1 unit per point to compute its world bounds. All such requests in the scan share that result. Disjoint pairs skip the detailed operation and its per-point charge.
+An immediate hull costs 8 work units per point at decode, including points on excluded targets. Each scan reuses one point buffer and stops checking the list when another point would exceed the remaining decode work. The first ray, overlap, box sweep or capsule sweep that selects a hull pays 1 unit per point to compute its world bounds. All such requests in the scan share that result. Disjoint pairs skip the detailed operation and its per-point charge.
 
 Each ray or overlap reaching the detailed test adds 2 work units per point. A sweep or gap query adds 4 for the initial intersection and possible cast or closest points. Gap queries skip the bounds check and always reach the detailed test. Count all submitted points, including duplicates. AX validates the hull dimension before filtering and sorts the vertices for the first detailed test. It removes exact duplicates in that temporary copy. For larger hulls it can skip a block of sorted points when the block’s best possible projection cannot win. Ties still select the first sorted point. No persistent shape or triangulation is built. Time and iteration count do not determine admission.
 

@@ -180,6 +180,7 @@ fn records_survive_failed_alias_writes_and_input_correction() -> Result<(), Stri
         kind = "region"
         translation = [4, 0, 0]
         properties = {laps = 3}
+        shape = {kind="box", id=7, category=1, half=[1,1,1]}
     "#,
     )
     .unwrap();
@@ -188,13 +189,19 @@ fn records_survive_failed_alias_writes_and_input_correction() -> Result<(), Stri
         r#"
         local goal = ax.record("finish")
         local laps = goal.properties
+        local finish = goal.shape
         local x = 0
         return {
             init = function() assert(goal.world[10] == 4 and laps.laps == 3) end,
-            draw = function() laps.laps = 99 end,
+            draw = function()
+                if x < 0 then finish.min[1] = 99 else laps.laps = 99 end
+            end,
             update = function()
                 assert(goal == ax.record("finish") and laps.laps == 3)
                 x += ax.input(1).axis
+                assert(finish == goal.shape and finish.min[1] == 3)
+                local hits = assert(ax.query({"ray",3,{x,0,0},{1,0,0},10,{finish},1,{},1}))
+                assert(hits[1][2] == 7 and hits[1][1] == math.max(0,3-x))
                 ax.finish_match({scores={x * laps.laps, goal.world[10]}})
             end,
         }
@@ -210,6 +217,13 @@ fn records_survive_failed_alias_writes_and_input_correction() -> Result<(), Stri
     let mut straight = start();
     let mut corrected = start();
     slot.unload();
+    // Both Games retain the same charged geometry after the ROM is gone.
+    let resident = || {
+        budgets
+            .usage(ax_core::cartridge::budget::Pool::Resident)
+            .live
+    };
+    assert!(resident() > 0);
     run(&mut straight, (vec![advance(2)], 0), &mut vec![])?;
     let mut emitted = vec![];
     let cell = GameStateCell::default();
@@ -236,6 +250,8 @@ fn records_survive_failed_alias_writes_and_input_correction() -> Result<(), Stri
         corrected.confirmed_result().unwrap().outcome.values,
         [(1, 6), (2, 4)].into()
     );
+    drop((straight, corrected));
+    assert_eq!(resident(), 0);
     Ok(())
 }
 

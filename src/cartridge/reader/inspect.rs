@@ -211,6 +211,12 @@ pub fn inspect_mesh(
     if let Some(scene) = rom.scene()? {
         scene.visit(|r| {
             records[r.id] = json!({"kind":r.kind,"mesh":r.mesh});
+            if let Some(c) = r.shape {
+                records[r.id]["shape"] = json!({
+                    "id": c.shape.id, "kind":c.shape.kind.name(), "category":c.shape.category,
+                    "parts": c.shape.count, "min":c.bounds.mins.to_array(), "max":c.bounds.maxs.to_array()
+                });
+            }
             if let Some(binding) = rom.binding(r.ordinal) {
                 for (slot, id, _) in binding.slots() {
                     records[r.id]["materials"][slot.to_string()] = json!(id);
@@ -248,7 +254,7 @@ pub fn inspect_mesh(
         "resident": budgets.usage(Pool::Resident).live,
         "planned_gpu": budgets.usage(Pool::PlannedGraphics).live,
         "reader_temporary_peak": budgets.usage(Pool::Temporary).peak,
-        "mesh": mesh, "scene": {"stored": rom.scene_stored, "decoded": rom.scene.len(),
+        "mesh": mesh, "scene": {"stored": rom.scene_stored, "decoded": rom.scene.as_ref().map_or(0,|s|s.data().len()),
             "compression": "zstd", "load_work": rom.scene_work, "records": records},
         "original_sizes": null, "runtime_usage": null, "previews": "unsupported"
     });

@@ -2,7 +2,9 @@
 //! same filtered scan. No guest data survives the call.
 use super::{
     Ball, Body, Budget, Hull, INVALID, Kind, Op, Query, Result, Scan, State, Target, UNSUPPORTED,
-    Vector, WORK, component, entries, ffi,
+    Vector, WORK,
+    baked::{Geometry, Shape},
+    component, entries, ffi,
     hull::{Cloud, Placement},
     number, posed, quaternion, radius, recycle, sequence,
     solids::{self, Scratch},
@@ -20,6 +22,30 @@ struct Record {
     key: Identity,
     fields: usize,
     kind: Kind,
+}
+
+// Scene targets are keyed by identity in the private Game registry. An
+// ordinary table (including a copy of the public fields) gets no such entry.
+unsafe fn asset(l: State, data: &[u8]) -> Result<Option<Shape<'_>>> {
+    unsafe {
+        if ffi::lua_type(l, -1) != ffi::LUA_TTABLE {
+            return Ok(None);
+        }
+        ffi::lua_pushvalue(l, -1);
+        ffi::lua_rawget(l, ffi::LUA_REGISTRYINDEX);
+        let at =
+            (ffi::lua_type(l, -1) == ffi::LUA_TNUMBER).then(|| ffi::lua_tointeger(l, -1) as usize);
+        ffi::lua_pop(l, 1);
+        let Some(at) = at else { return Ok(None) };
+        let (size, tail) = data
+            .get(at..)
+            .and_then(|s| s.split_first_chunk::<4>())
+            .ok_or(INVALID)?;
+        let bytes = tail
+            .get(..u32::from_le_bytes(*size) as usize)
+            .ok_or(INVALID)?;
+        Shape::read(bytes).map(Some).map_err(|_| INVALID)
+    }
 }
 
 unsafe fn record(l: State, budget: &mut Budget, requests: usize) -> Result<Record> {
@@ -153,6 +179,38 @@ struct Batch<'a, const K: usize> {
 }
 
 impl<const K: usize> Batch<'_, K> {
+    fn baked(&mut self, mut shape: Shape, cloud: &mut Cloud, scratch: &mut Scratch) -> Result<()> {
+        if self.dim != 3 {
+            return Err(UNSUPPORTED);
+        }
+        // Prepay the entire immutable slice and the filter pass before
+        // looking up a vertex. Narrow phase and hit handling stay shared.
+        let filters = 2 + self.rows.len().div_ceil(2) as u32;
+        scratch
+            .budget
+            .charge(6 + shape.bytes.len().div_ceil(4) as u32 + shape.count * filters)?;
+        for _ in 0..shape.count {
+            let (part, category, geometry) = shape.next().map_err(|_| INVALID)?;
+            let target = match geometry {
+                Geometry::Body(b) => Target::Body(b),
+                Geometry::Hull(pose, points) => {
+                    Target::Hull(Hull::baked(pose, cloud, points, scratch.budget)?)
+                }
+            };
+            self.visit(
+                Identity {
+                    id: shape.id,
+                    part,
+                    category,
+                },
+                true,
+                target,
+                scratch,
+            )?;
+        }
+        Ok(())
+    }
+
     unsafe fn primitive(
         &self,
         l: State,
@@ -422,14 +480,25 @@ pub(super) unsafe fn scan<const N: usize, const K: usize>(
     unsafe {
         for i in 0..n {
             ffi::lua_rawgeti(l, -1, (i + 1) as _);
-            let row = record(l, scratch.budget, batch.rows.len())?;
-            if ids[..i].contains(&row.key.id) {
-                return Err(INVALID);
-            }
-            ids[i] = row.key.id;
-            match row.kind {
-                Kind::Mesh | Kind::Compound => batch.parts(l, row, &mut cloud, &mut scratch)?,
-                _ => batch.leaf(l, row, None, &mut cloud, &mut scratch)?,
+            let mut claim = |id| {
+                if ids[..i].contains(&id) {
+                    return Err(INVALID);
+                }
+                ids[i] = id;
+                Ok(())
+            };
+            if let Some(scene) = &buffers.scene
+                && let Some(shape) = asset(l, scene.data())?
+            {
+                claim(shape.id)?;
+                batch.baked(shape, &mut cloud, &mut scratch)?;
+            } else {
+                let row = record(l, scratch.budget, batch.rows.len())?;
+                claim(row.key.id)?;
+                match row.kind {
+                    Kind::Mesh | Kind::Compound => batch.parts(l, row, &mut cloud, &mut scratch)?,
+                    _ => batch.leaf(l, row, None, &mut cloud, &mut scratch)?,
+                }
             }
             ffi::lua_pop(l, 1);
         }

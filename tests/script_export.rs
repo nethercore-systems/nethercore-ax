@@ -704,6 +704,134 @@ fn editable_duel_and_reordered_declarations() {
 }
 
 #[test]
+fn records_reject_invalid_shapes_before_replacing_a_game() {
+    let dir = project("shapes");
+    let config = dir.join("ax.toml");
+    let output = dir.join("game.axrom");
+    let source = format!(
+        "{PROJECT}{}",
+        r#"
+[scene.records.gate]
+kind="region"
+[scene.records.gate.shape]
+kind="compound"
+id=101
+category=1
+[[scene.records.gate.shape.children]]
+kind="ball"
+id=11
+radius=2
+[[scene.records.gate.shape.children]]
+kind="box"
+id=12
+half=[1,2,3]
+[scene.records.ramp]
+kind="region"
+[scene.records.ramp.shape]
+kind="hull"
+id=102
+category=1
+points=[[0,0,0],[0,1,0],[1,0,0],[0,0,1]]
+[scene.records.wall]
+kind="region"
+[scene.records.wall.shape]
+kind="mesh"
+id=103
+category=1
+vertices=[[0,0,0],[1,0,0],[0,1,0]]
+faces=[[17,1,2,3]]
+"#
+    );
+    fs::write(&config, &source).unwrap();
+    cli(&dir, &output, true);
+    let good = fs::read(&output).unwrap();
+    fs::write(
+        &config,
+        source.replace("[0,0,0],[0,1,0]", "[0,1,0],[0,0,0],[0,0,0]"),
+    )
+    .unwrap();
+    cli(&dir, &output, true);
+    assert_eq!(fs::read(&output).unwrap(), good);
+    for (from, to, why) in [
+        ("id=103", "id=102", "duplicate scene shape"),
+        ("id=12", "id=11", "unique child"),
+        ("half=[1,2,3]", "half=[1,0,3]", "half extents"),
+        ("radius=2", "radius=inf", "radius"),
+        ("kind=\"ball\"", "kind=\"compound\"", "compound child"),
+        ("[0,0,1]", "[1,1,0]", "noncoplanar"),
+        ("17,1,2,3", "17,1,2,4", "triangle index"),
+        ("17,1,2,3", "17,1,2,1", "degenerate"),
+        ("category=1", "category=-1", "category"),
+    ] {
+        fs::write(&config, source.replacen(from, to, 1)).unwrap();
+        let fault = cli(&dir, &output, false);
+        assert!(
+            fault.contains("ax.toml:") && fault.contains("shape") && fault.contains(why),
+            "{fault}"
+        );
+        assert_eq!(fs::read(&output).unwrap(), good);
+    }
+    fs::remove_dir_all(dir).unwrap();
+
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(&good[..], None).unwrap();
+    let usage = || [Resident, PlannedGraphics, Temporary].map(|p| budgets.usage(p).live);
+    let live = usage();
+    let at = frame::script_end(&good) + 4;
+    // Edit the uncompressed fields, then re-encode the frame with a valid checksum.
+    let mut reject = |change: &dyn Fn(&mut [u8]), why: &str| {
+        let mut bad = good.clone();
+        frame::edit(&mut bad, at, change);
+        let error = ax_core::cartridge::check_structure(&bad[..]).err().unwrap();
+        assert!(
+            !error.is_host_error() && error.to_string().contains(why),
+            "{error}"
+        );
+        let error = slot.read_rom(&bad[..], None).unwrap_err();
+        assert!(
+            !error.is_host_error() && error.to_string().contains(why),
+            "{error}"
+        );
+        assert_eq!(slot.installed().unwrap().source(), ENTRY);
+        assert_eq!(usage(), live);
+    };
+    reject(&|data| data[0] |= 4, "scene");
+    let at_shape = |data: &[u8], id| {
+        let key = [id, 0, 0, 0, 1, 0, 0, 0];
+        data.windows(key.len()).position(|w| w == key).unwrap()
+    };
+    reject(
+        &|data| data[at_shape(data, 101) + 13 + 8] = 5,
+        "compound child",
+    );
+    for (id, offset, value, why) in [
+        (101, 9, 0, "at least one part"),
+        (101, 13 + 25, 11, "unique child"),
+        (101, 13 + 21, 0, "radius"),
+        (102, 9, f32::INFINITY.to_bits(), "coordinate"),
+        (102, 37, u32::MAX, "truncated"),
+        (102, 41 + 12 + 8, 0, "unique hull"),
+        (103, 0, 102, "duplicate scene shape"),
+        (103, 9, u32::MAX, "truncated"),
+        (103, 53, 0, "part ID"),
+        (103, 65, 7, "triangle index"),
+        (103, 65, 1, "degenerate"),
+    ] {
+        reject(
+            &|data| {
+                let pos = at_shape(data, id) + offset;
+                data[pos..pos + 4].copy_from_slice(&value.to_le_bytes());
+            },
+            why,
+        );
+    }
+    slot.read_rom(&good[..], None).unwrap();
+    slot.unload();
+    assert_eq!(usage(), [0; 3]);
+}
+
+#[test]
 fn records_validate_before_publish_and_resident_allocation() {
     let dir = project("records");
     let output = dir.join("game.axrom");

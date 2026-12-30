@@ -224,14 +224,13 @@ pub struct Rom<'a> {
     sample_stored: usize,
     sky_stored: usize,
     model_stored: usize,
-    scene: Vec<u8>,
+    scene: Option<std::rc::Rc<AssetBytes>>,
     scene_stored: usize,
     atlas_stored: usize,
     shader_stored: usize,
     font_stored: usize,
     pub(crate) fonts: Option<std::rc::Rc<AssetBytes>>,
     scene_work: u32,
-    _scene_charge: Reservation<'a>,
     modes_end: usize,
     declarations_end: usize,
     title_start: usize,
@@ -817,16 +816,15 @@ impl Preview {
 
 impl Rom<'_> {
     pub(crate) fn scene(&self) -> Result<Option<scene::Scene<'_>>, RomError> {
-        if self.scene.is_empty() {
+        let Some(data) = &self.scene else {
             return Ok(None);
-        }
+        };
         Ok(Some(scene::Scene {
             _scratch: self
                 .budgets
                 .reserve(Pool::Temporary, scene::SCRATCH)
                 .map_err(temporary)?,
-            bytes: &self.scene,
-
+            data,
             work: self.scene_work,
         }))
     }
@@ -1253,9 +1251,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             };
             let base_upload = graphics(upload)?;
             // Reserve only the scene until all of its references and transforms check out.
-            let scene_charge = budgets
-                .reserve(Pool::Resident, scene_len)
-                .map_err(resident_error)?;
+            let scene_charge = budgets.hold_resident(scene_len).map_err(resident_error)?;
             let scene = decode_section(scene, scene_len, scene_at)?;
             let scene_work = if !scene.is_empty() {
                 let _work = budgets
@@ -1591,14 +1587,18 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 sample_stored: samples.len(),
                 sky_stored: skies.len(),
                 model_stored: tail.len(),
-                scene,
+                scene: (!scene.is_empty()).then(|| {
+                    std::rc::Rc::new(AssetBytes {
+                        bytes: scene,
+                        _resident: scene_charge,
+                    })
+                }),
                 scene_stored,
                 atlas_stored,
                 shader_stored,
                 font_stored,
                 fonts,
                 scene_work,
-                _scene_charge: scene_charge,
                 modes_end,
                 declarations_end,
                 schema,
