@@ -96,6 +96,25 @@ enum Target<'a> {
     Hull(Hull<'a>),
 }
 
+enum Kind {
+    Box,
+    Ball,
+    Capsule,
+    Hull,
+}
+
+impl Kind {
+    fn read(name: &[u8], dim: usize) -> Option<Self> {
+        match name {
+            b"box" => Some(Self::Box),
+            b"ball" => Some(Self::Ball),
+            b"capsule" => Some(Self::Capsule),
+            b"hull" if dim == 3 => Some(Self::Hull),
+            _ => None,
+        }
+    }
+}
+
 impl<'a> Target<'a> {
     // Validate the whole record, even for a masked or excluded target.
     unsafe fn read(
@@ -106,18 +125,8 @@ impl<'a> Target<'a> {
         cloud: &'a mut hull::Cloud,
         budget: &mut Budget,
     ) -> Result<Self> {
-        enum Kind {
-            Box,
-            Ball,
-            Hull,
-        }
         unsafe {
-            let kind = tag(l, 1, |name| match name {
-                b"box" => Some(Kind::Box),
-                b"ball" => Some(Kind::Ball),
-                b"hull" if dim == 3 => Some(Kind::Hull),
-                _ => None,
-            })?;
+            let kind = tag(l, 1, |name| Kind::read(name, dim))?;
             let p = vector(l, 4, dim)?;
             if let Kind::Hull = kind {
                 let q = if fields == 6 {
@@ -159,7 +168,10 @@ impl<'a> Target<'a> {
                 })));
             }
             if fields == 6 {
-                return Ok(Target::Body(posed(l, p, 5, dim)?));
+                return Ok(Target::Body(posed(l, kind, p, 5, dim)?));
+            }
+            if let Kind::Capsule = kind {
+                return Err(INVALID);
             }
             // Preserve the unsupported radius-shaped target with a box tag.
             if !has_ray {
@@ -240,8 +252,18 @@ impl Query {
     }
 }
 
-unsafe fn posed(l: State, center: [f32; 3], start: usize, dim: usize) -> Result<Body> {
+unsafe fn posed(l: State, kind: Kind, center: [f32; 3], start: usize, dim: usize) -> Result<Body> {
     unsafe {
+        if let Kind::Capsule = kind {
+            let axis = vector(l, start, dim)?;
+            if axis == [0.0; 3] {
+                return Err(INVALID);
+            }
+            return Ok(Body::capsule(dim, center, axis, radius(l, start + 1)?));
+        }
+        if !matches!(kind, Kind::Box) {
+            return Err(UNSUPPORTED);
+        }
         let half = vector(l, start, dim)?;
         if half[..dim].iter().any(|&x| x <= 0.0) {
             return Err(INVALID);
@@ -261,8 +283,8 @@ unsafe fn source(l: State, index: Key, dim: usize, center: [f32; 3]) -> Result<B
             if sequence(l, 3, INVALID)? != 3 {
                 return Err(INVALID);
             }
-            tag(l, 1, |name| (name == b"box").then_some(()))?;
-            let shape = posed(l, center, 2, dim)?;
+            let kind = tag(l, 1, |name| Kind::read(name, dim))?;
+            let shape = posed(l, kind, center, 2, dim)?;
             ffi::lua_pop(l, 1);
             Ok(shape)
         } else {
@@ -789,7 +811,7 @@ impl Request {
             Query::Ray { .. } => Ok(false),
             Query::Volume {
                 op: Op::Sweep,
-                source: Body::Rect(..) | Body::Box(..),
+                source: Body::Rect(..) | Body::Box(..) | Body::Capsule2(..) | Body::Capsule3(..),
                 ..
             } => Ok(true),
             _ => header.field("body", Err(UNSUPPORTED)),
@@ -810,7 +832,7 @@ impl Request {
 }
 
 // Validate every target once, even after a zero-distance hit or when no
-// request selected it. A group can contain both rays and box sweeps.
+// request selected it. A group can mix rays with box and capsule sweeps.
 unsafe fn scan<const N: usize, const K: usize>(
     l: State,
     n: usize,
@@ -930,7 +952,7 @@ unsafe fn single<const N: usize, const K: usize>(
     let contacts = match req.query {
         Query::Volume {
             op: Op::Sweep | Op::Contact,
-            source: Body::Box(..),
+            source: Body::Box(..) | Body::Capsule3(..),
             ..
         } => solids::SCRATCH_BYTES,
         _ => 0,
@@ -1111,10 +1133,12 @@ pub(crate) unsafe extern "C-unwind" fn query(l: State) -> i32 {
 }
 
 #[test]
-fn optional_box_normals_preserve_distance_bits() {
+fn optional_ray_normals_preserve_distance_bits() {
     let bits = |entry: Option<(f32, [f32; 3])>| entry.map(|(t, _)| t.to_bits());
     for (dim, body) in [
         (2, Body::rect([0.0; 3], [1.0; 3], 0.75)),
+        (2, Body::capsule(2, [0.0; 3], [0.25, 0.75, 0.0], 0.5)),
+        (3, Body::capsule(3, [0.0; 3], [0.25, 0.75, 0.125], 0.5)),
         (
             3,
             Body::cuboid([0.0; 3], [1.0; 3], [0.25, 0.5, 0.0, 1.0]).unwrap(),

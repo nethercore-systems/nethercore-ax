@@ -1,24 +1,29 @@
 -- Same lane and public observations as the box-ray correction test. The
 -- leading ball moves behind a tied ball and wall on a late press.
+local capsules = ax.session().params.capsules == 1
 local tick, gate, score, history = 0, 1.5, 0, {}
 local function update()
     if tick == 14 then return end
     if ax.input(1).buttons.pressed[1] == 1 then gate = 5.5 end
     local dim = 2 + tick % 2
     local function v(x, y) return if dim == 2 then {x,y} else {x,y,0} end
-    local function ball(id, category, x) return {"ball",id,category,v(x,0),1} end
-    local a, b = ball(9,1,gate+1), ball(3,2,4)
+    local function target(id, category, x)
+        if capsules then return {"capsule",id,category,v(x,0),v(0,1),1} end
+        return {"ball",id,category,v(x,0),1}
+    end
+    local a, b = target(9,1,gate+1), target(3,2,4)
     local c = {"box",7,2,if dim == 2 then {3,-1} else {3,-1,-1},
         if dim == 2 then {4,1} else {4,1,1}}
-    local set = {a,c,b,ball(11,1,8),ball(12,1,9),ball(13,1,10),ball(14,1,11)}
+    local set = {a,c,b,target(11,1,8),target(12,1,9),target(13,1,10),target(14,1,11)}
     local o,d = v(0,0),v(4,0)
     if tick < 2 then
         local function shot(x,y,limit)
             return assert(ax.query({"ray",dim,v(x,y),d,limit,{b},2,{},1,"normal"}))[1]
         end
-        local tangent = shot(0,1,4)
+        local top = if capsules then 2 else 1
+        local tangent = shot(0,top,4)
         assert(tangent[1] == 4 and tangent[3][2] == 1)
-        assert(not shot(0,1.01,5) and not shot(0,0,2.99))
+        assert(not shot(0,top+0.01,5) and not shot(0,0,2.99))
         for x=3,5 do
             local start = shot(x,0,0)
             assert(start[1] == 0 and 1/start[1] == math.huge and start[3] == nil)
