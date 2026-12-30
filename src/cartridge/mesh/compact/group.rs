@@ -110,10 +110,7 @@ impl<'a> Group<'a> {
         let first = &input.first().ok_or(INVALID)?.record;
         match first.storage() {
             Storage::Independent => {
-                let frame = codec::pixels::Frame::read(first.stream)?;
-                if codec::expanded(frame.stream)? != first.expanded {
-                    return Err(codec::INVALID);
-                }
+                let frame = codec::pixels::Frame::independent(first.stream, first.expanded)?;
                 return Ok(Self {
                     parts: &input[..1],
                     frame,

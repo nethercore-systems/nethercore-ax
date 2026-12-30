@@ -166,6 +166,16 @@ impl<'a> Frame<'a> {
         Ok(Self { stream, table })
     }
 
+    pub fn independent(input: &'a [u8], expected: usize) -> Result<Self, &'static str> {
+        let frame = Self::read(input)?;
+        // Preflight the new table against the mesh declaration. Ordinary
+        // v12 records still check their resident budget before inflation.
+        if !frame.table.is_empty() && super::expanded(frame.stream)? != expected {
+            return Err(super::INVALID);
+        }
+        Ok(frame)
+    }
+
     pub fn decode(self, data: &mut [u8]) -> Decoded<()> {
         super::decode(self.stream, data)?;
         if !self.table.is_empty() {
@@ -375,6 +385,7 @@ mod tests {
         let packed = &out[at..];
         let selected = Frame::read(packed).unwrap();
         assert_eq!(selected.table.len(), 2 * ENTRY);
+        assert!(Frame::independent(packed, prefix.len() + data.len() + 1).is_err());
         let mut decoded = vec![0; prefix.len() + data.len()];
         selected.decode(&mut decoded).unwrap();
         assert!(decoded.starts_with(prefix) && decoded[prefix.len()..] == data);

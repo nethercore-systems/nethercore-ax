@@ -8,7 +8,7 @@ use zstd::{stream::write::Encoder, zstd_safe};
 pub(super) const MAGIC: &[u8; 4] = b"AXZ1";
 const LEVEL: i32 = 9;
 const WINDOW_LOG: u32 = 21;
-pub(super) const INVALID: &str = "invalid Zstd frame or length";
+const INVALID: &str = "invalid Zstd frame or length";
 pub(super) const ENCODE: &str = "Zstd compression failed";
 
 // The single-pass decoder uses the destination as history. Bound its fixed
