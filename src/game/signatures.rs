@@ -168,7 +168,7 @@ pub(super) const GAME: &[Call] = &[
         path: "ax.rect",
         phase: DRAW,
         forms: &["(x: number, y: number, width: number, height: number, rgb: number) -> ()"],
-        help: "Record a positive-size opaque RGB24 rectangle. `ax.rect(4, 8, 24, 3, 0xff6600)`",
+        help: "Record a positive-size opaque RGB24 rectangle in the receipt. This draws no pixels. Use ax.sprite for a visible bar. `ax.rect(4, 8, 24, 3, 0xff6600)`",
     },
     Call {
         path: "ax.shader",
@@ -196,7 +196,7 @@ pub(super) const GAME: &[Call] = &[
         forms: &[
             "(font: number, text: string, x: number, y: number, rgba: number, clip: {number}?, align: (\"left\" | \"center\" | \"right\")?, material: AXShaderInstance?) -> ()",
         ],
-        help: "Draw bitmap text with linear RGBA tint. Align each line at x. Put an optional Canvas material after alignment. `ax.text(2, \"Ready\", 6, 4, 0xffffffff)`",
+        help: "Use font 1 for digits or font 2 for printable ASCII. Draw bitmap text with linear RGBA tint. Align each line at x. Put an optional Canvas material after alignment. `ax.text(2, \"Ready\", 6, 4, 0xffffffff)`",
     },
     Call {
         path: "ax.camera",
@@ -321,9 +321,16 @@ pub(super) fn check(file: &str) -> Result<(), Value> {
         .zip(file.lines())
         .take_while(|(a, b)| a == b)
         .count();
+    let declaration = generated.lines().nth(line);
+    // Each help line belongs to the declaration immediately below it.
+    let binding = if declaration.is_some_and(|s| s.trim_start().starts_with("--- ")) {
+        line + 1
+    } else {
+        line
+    };
     let path = generated
         .lines()
-        .take(line + 1)
+        .take(binding + 1)
         .filter_map(|s| {
             if let Some(alias) = s.strip_prefix("export type ") {
                 return alias.split_whitespace().next().map(str::to_owned);
@@ -344,7 +351,7 @@ pub(super) fn check(file: &str) -> Result<(), Value> {
     Err(super::diff(
         "Game",
         &path,
-        json!({"line":line+1, "declaration":generated.lines().nth(line),"fix":"run baseline::reference::regenerate"}),
+        json!({"line":line+1, "declaration":declaration,"fix":"run baseline::reference::regenerate"}),
         json!(file.lines().nth(line)),
     ))
 }
@@ -353,6 +360,8 @@ pub(super) fn check(file: &str) -> Result<(), Value> {
 fn stale_editor_signatures_name_the_game_binding() {
     let file = declarations();
     check(&file).unwrap();
+    let stale_help = file.replace(find("ax.rect").unwrap().help, "Old rectangle help.");
+    assert_eq!(check(&stale_help).unwrap_err()["path"], "ax.rect");
     for bad in [
         "input: (slot: string) -> AXInput",
         "input: (slot: number) -> number",
