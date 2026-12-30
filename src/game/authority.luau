@@ -901,7 +901,9 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             local id, asset, world = defaultID, default, nil
             if named then
                 id, asset, world = x, assets[x], y
-                assert(asset and type(world) == "table" and #world == 12, "expected mesh ID and affine world")
+                assert(asset and type(world) == "table" and #world == 12,
+                    if asset then "expected a 12-number affine world transform"
+                    else "Unknown mesh ID. Declare it under [meshes] in ax.toml. Game cannot create or fracture geometry at runtime.")
                 rgb, clip, seconds, options = z, rgb, clip, seconds
             else
                 assert(assetCount <= 1, "specify a mesh ID")

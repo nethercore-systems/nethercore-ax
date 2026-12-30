@@ -519,6 +519,13 @@ Use `{glow = strength}` inside `draw` to brighten one instance while keeping its
 
 Use `glow` alone in the material argument to keep the imported finish. To [dim or tint individual finishes](#switch-a-display-or-tint-a-uniform), pass `materials` in the options. An RGB24 number or a regular material table replaces the imported finish. The single-mesh form also accepts `ax.mesh(x, y, z)`. Without an imported material the default is white with roughness 0.8 and metallic 0.
 
+A computed mesh ID can only select immutable geometry declared in `ax.toml`. Game cannot create or fracture meshes at runtime. For a breakable box, declare `box` and `box_broken` under `[meshes]`. Track damage in `update` and use the same `broken` flag for collision and line-of-sight checks. Expose the flag in `sample` so `draw` can switch meshes while keeping the same 12-number affine transform.
+
+```luau
+local id = if ax.view().sample.broken then "box_broken" else "box"
+ax.mesh(id, world)
+```
+
 Keep **Normals** enabled. Export the UV set your material uses. For normal maps, include **Tangents** to keep an authored frame. If the file omits them, DevKit derives them from the triangles, normals and UVs. If a face has no usable UV direction, check its UV area or supply tangents. DevKit normalizes rotations and directions and aligns tangents to the surface. If it names a vertex or node, check for a zero direction, a tangent parallel to the normal, a sign other than ±1 or an invalid rotation. Use one UV set and Repeat sampler per material. Each image keeps its own size. A 2048×1024 color map can use a 512×512 normal map. When sizes differ, `ax-devkit inspect rom` lists `images.layer_sizes` in layer order. Set magnification and minification independently to nearest or linear. AX uses a single texture level. Enable **Backface Culling** for a front-only sheet or leave it off to light both faces.
 
 For a sign or cartoon surface that keeps its color as the lights move, use glTF `KHR_materials_unlit`. AX multiplies the base color, base texture and vertex color and respects the alpha mode and sides. This finish can omit normals. A lit replacement then uses the face normal.
