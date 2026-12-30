@@ -3,12 +3,12 @@ use super::{BoxRay, Budget, Hit, INVALID, Op, Result, UNSUPPORTED, balls::Ball};
 use parry2d::{
     bounding_volume::{Aabb as Aabb2, BoundingVolume as _},
     math::{Pose as Pose2, Vector as Vec2},
-    shape::{Cuboid as Rect, Shape as _},
+    shape::{Capsule as Capsule2, Cuboid as Rect, Shape as Shape2},
 };
 use parry3d::{
     bounding_volume::{Aabb as Aabb3, BoundingVolume as _},
     math::{Pose as Pose3, Rotation, Vector as Vec3},
-    shape::{Cuboid, Shape as _},
+    shape::{Capsule as Capsule3, Cuboid, Shape as Shape3},
 };
 
 #[derive(Clone, Copy)]
@@ -16,6 +16,8 @@ pub(super) enum Body {
     Ball(Ball),
     Rect(Pose2, Rect),
     Box(Pose3, Cuboid),
+    Capsule2(Vec2, Capsule2),
+    Capsule3(Vec3, Capsule3),
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +57,37 @@ pub(super) fn pose3(center: [f32; 3], q: [f32; 4]) -> Result<Pose3> {
 }
 
 impl Body {
+    // The half-axis already gives the direction in world space. Keep the
+    // segment centred locally so small offsets survive a large translation.
+    pub fn capsule(dim: usize, center: [f32; 3], axis: [f32; 3], radius: f32) -> Self {
+        if dim == 2 {
+            let v = Vec2::new(axis[0], axis[1]);
+            Self::Capsule2(
+                Vec2::new(center[0], center[1]),
+                Capsule2::new(-v, v, radius),
+            )
+        } else {
+            let v = Vec3::from_array(axis);
+            Self::Capsule3(Vec3::from_array(center), Capsule3::new(-v, v, radius))
+        }
+    }
+
+    fn rigid2(&self) -> Option<(Pose2, &dyn Shape2)> {
+        match self {
+            Self::Rect(p, shape) => Some((*p, shape)),
+            Self::Capsule2(c, shape) => Some((Pose2::from_translation(*c), shape)),
+            _ => None,
+        }
+    }
+
+    fn rigid3(&self) -> Option<(Pose3, &dyn Shape3)> {
+        match self {
+            Self::Box(p, shape) => Some((*p, shape)),
+            Self::Capsule3(c, shape) => Some((Pose3::from_translation(*c), shape)),
+            _ => None,
+        }
+    }
+
     pub fn rect(center: [f32; 3], half: [f32; 3], angle: f32) -> Self {
         Self::Rect(
             Pose2::new(Vec2::new(center[0], center[1]), angle),
@@ -87,46 +120,52 @@ impl Body {
 
     // Linear sweeps keep their rotation. Parry merges the two endpoint boxes.
     pub fn box_bounds(self, motion: Option<[f32; 3]>) -> Option<BoxBounds> {
-        Some(match self {
-            Self::Rect(p, shape) => BoxBounds::D2(match motion {
+        if let Some((p, shape)) = self.rigid2() {
+            Some(BoxBounds::D2(match motion {
                 Some([x, y, _]) => {
                     let mut end = p;
                     end.translation += Vec2::new(x, y);
                     shape.compute_swept_aabb(&p, &end)
                 }
                 None => shape.compute_aabb(&p),
-            }),
-            Self::Box(p, shape) => BoxBounds::D3(match motion {
+            }))
+        } else {
+            let (p, shape) = self.rigid3()?;
+            Some(BoxBounds::D3(match motion {
                 Some(v) => {
                     let mut end = p;
                     end.translation += Vec3::from_array(v);
                     shape.compute_swept_aabb(&p, &end)
                 }
                 None => shape.compute_aabb(&p),
-            }),
-            Self::Ball(_) => return None,
-        })
+            }))
+        }
     }
 
     pub fn ray(self, ray: &BoxRay, limit: f32, normal: bool) -> Result<Option<(f32, [f32; 3])>> {
-        use parry2d::query::RayCast as _;
-        use parry3d::query::RayCast as _;
-        match (self, ray) {
-            (Self::Ball(b), ray) => Ok(b.ray(ray, limit, normal)),
-            (Self::Rect(p, b), BoxRay::D2(r)) if !normal => {
-                Ok(b.cast_ray(&p, r, limit, true).map(|t| (t, [0.0; 3])))
-            }
-            (Self::Rect(p, b), BoxRay::D2(r)) => Ok(b
-                .cast_ray_and_get_normal(&p, r, limit, true)
-                .map(|h| (h.time_of_impact, [h.normal.x, h.normal.y, 0.0]))),
-            (Self::Box(p, b), BoxRay::D3(r)) if !normal => {
-                Ok(b.cast_ray(&p, r, limit, true).map(|t| (t, [0.0; 3])))
-            }
-            (Self::Box(p, b), BoxRay::D3(r)) => Ok(b
-                .cast_ray_and_get_normal(&p, r, limit, true)
-                .map(|h| (h.time_of_impact, h.normal.to_array()))),
-            _ => Err(UNSUPPORTED),
+        if let Self::Ball(b) = self {
+            return Ok(b.ray(ray, limit, normal));
         }
+        Ok(match ray {
+            BoxRay::D2(r) => {
+                let (p, b) = self.rigid2().ok_or(UNSUPPORTED)?;
+                if normal {
+                    b.cast_ray_and_get_normal(&p, r, limit, true)
+                        .map(|h| (h.time_of_impact, [h.normal.x, h.normal.y, 0.0]))
+                } else {
+                    b.cast_ray(&p, r, limit, true).map(|t| (t, [0.0; 3]))
+                }
+            }
+            BoxRay::D3(r) => {
+                let (p, b) = self.rigid3().ok_or(UNSUPPORTED)?;
+                if normal {
+                    b.cast_ray_and_get_normal(&p, r, limit, true)
+                        .map(|h| (h.time_of_impact, h.normal.to_array()))
+                } else {
+                    b.cast_ray(&p, r, limit, true).map(|t| (t, [0.0; 3]))
+                }
+            }
+        })
     }
 }
 
@@ -201,19 +240,17 @@ pub(super) fn hit(
     mut hit: Hit,
     scratch: &mut Scratch,
 ) -> Result<Option<Hit>> {
-    // The dispatcher uses heap-backed EPA for intersecting cuboids. Use
-    // Parry's bounded box manifold at the start and its linear GJK cast for
-    // separated pairs. Neither the contact set nor the simplex is warm-started.
+    // Use Parry's bounded manifolds at the start and its linear GJK cast
+    // for separated pairs. No heap-backed EPA or warm-started simplex.
     macro_rules! pair {
-        ($backend:ident, $kind:ident, $sweep:ident, $manifold:expr, $($i:literal),+) => {{
-            use $backend::{math::{Pose, Vector}, query::{self, DefaultQueryDispatcher, QueryDispatcher as _, details}, shape::{Ball, Shape}};
+        ($backend:ident, $rigid:ident, $sweep:ident, $manifold:expr, $($i:literal),+) => {{
+            use $backend::{math::{Pose, Vector}, query::{self, DefaultQueryDispatcher, PointQuery as _, QueryDispatcher as _, details}, shape::{Ball, Shape}};
             let v = |p: [f32; 3]| Vector::new($(p[$i]),+);
             fn parts<'a>(body: &'a Body, ball: &'a mut Option<Ball>) -> Result<(Pose, &'a dyn Shape)> {
                 match body {
-                    Body::$kind(p, shape) => Ok((*p, shape)),
                     Body::Ball(b) => Ok((Pose::from_translation(Vector::new($(b.center[$i]),+)),
                         ball.insert(Ball::new(b.radius)))),
-                    _ => Err(UNSUPPORTED),
+                    _ => body.$rigid().ok_or(UNSUPPORTED),
                 }
             }
             let (mut a_ball, mut b_ball) = (None, None);
@@ -223,6 +260,15 @@ pub(super) fn hit(
             // Keep concrete cuboids through Parry's intersection test and GJK
             // support calls. The dispatcher uses this same test for two boxes.
             let boxes = first.as_cuboid().zip(second.as_cuboid());
+            let (ca, cb) = (first.as_capsule(), second.as_capsule());
+            let capsules = ca.zip(cb);
+            // The generic capsule/box contact dispatcher needs EPA.
+            // Reject this operation for a selected pair even on a miss.
+            let capsule_box = ca.is_some() && second.as_cuboid().is_some()
+                || cb.is_some() && first.as_cuboid().is_some();
+            if capsule_box && op == Op::Contact {
+                return Err(UNSUPPORTED);
+            }
             let intersecting = if let Some((x, y)) = boxes {
                 details::intersection_test_cuboid_cuboid(&relative, x, y)
             } else {
@@ -230,23 +276,29 @@ pub(super) fn hit(
                     .map_err(|_| UNSUPPORTED)?.intersecting
             };
             let (normal, wa, wb) = if intersecting {
-                if op == Op::Overlap {
+                if op == Op::Overlap || capsule_box {
                     return Ok(Some(hit));
                 }
                 // Reserve the manifold or contact query before entering Parry.
                 scratch.budget.charge(72)?;
-                let (dist, n, pa, pb) = if let Some((x, y)) = boxes {
+                let (dist, n, pa, pb) = if boxes.is_some() || capsules.is_some() {
                     let m: &mut query::ContactManifold<(), ()> = $manifold;
                     m.points.clear();
-                    details::contact_manifold_cuboid_cuboid(&relative, x, y, 0.0, m);
+                    if let Some((x, y)) = boxes {
+                        details::contact_manifold_cuboid_cuboid(&relative, x, y, 0.0, m);
+                    } else if let Some((x, y)) = capsules {
+                        details::contact_manifold_capsule_capsule(&relative, x, y, 0.0, m);
+                    }
                     if let Some(c) = m.find_deepest_contact() {
                         (c.dist, a.rotation * m.local_n1, a * c.local_p1, b * c.local_p2)
-                    } else {
+                    } else if let Some((x, y)) = boxes {
                         // Tiny faces can clip to an empty set. Keep the proven
                         // intersection even if Parry has no single witness either.
                         let Some(c) = details::contact_cuboid_cuboid(&relative, x, y, 0.0)
                             else { return Ok(Some(hit)) };
                         (c.dist, a.rotation * c.normal1, a * c.point1, b * c.point2)
+                    } else {
+                        return Ok(Some(hit));
                     }
                 } else {
                     let c = query::contact(&a, first, &b, second, 1.0)
@@ -259,7 +311,15 @@ pub(super) fn hit(
                 if op == Op::Contact {
                     hit.metric = (-dist).max(0.0) + 0.0;
                 }
-                if a.translation == b.translation {
+                // Parry picks a fallback direction on the spine. A tiny
+                // capsule's radius can be absent from the ball contact depth.
+                let on_spine = match (ca, cb) {
+                    (Some(x), Some(y)) => -dist >= x.radius + y.radius,
+                    (Some(x), None) => x.segment.contains_point(&a, b.translation),
+                    (None, Some(y)) => y.segment.contains_point(&b, a.translation),
+                    _ => false,
+                };
+                if a.translation == b.translation || on_spine {
                     return Ok(Some(hit));
                 }
                 (n, pa, pb)
@@ -277,10 +337,10 @@ pub(super) fn hit(
     }
     match (source, target) {
         (Body::Ball(_), Body::Ball(_)) => return Err(UNSUPPORTED),
-        (Body::Rect(..), _) | (_, Body::Rect(..)) => {
+        (Body::Rect(..) | Body::Capsule2(..), _) | (_, Body::Rect(..) | Body::Capsule2(..)) => {
             pair!(
                 parry2d,
-                Rect,
+                rigid2,
                 sweep2,
                 &mut query::ContactManifold::new(),
                 0,
@@ -289,7 +349,7 @@ pub(super) fn hit(
         }
         _ => pair!(
             parry3d,
-            Box,
+            rigid3,
             sweep3,
             {
                 if scratch.manifold.points.capacity() == 0 {

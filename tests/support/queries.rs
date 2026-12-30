@@ -75,8 +75,8 @@ fn admission_and_recovery() {
     let r = c.run("validation", "15", "--neutral", 0);
     assert_eq!(r["result"]["tick"], 14);
     c.export(CART, include_str!("../fixtures/ball_queries.luau"));
-    let volumes = c.run("volumes", "28", "--neutral", 0);
-    assert_eq!(volumes["result"]["tick"], 27);
+    let volumes = c.run("volumes", "32", "--neutral", 0);
+    assert_eq!(volumes["result"]["tick"], 31);
     c.command = "run";
     let full = r#"
         local t = {}
@@ -229,13 +229,19 @@ fn admission_and_recovery() {
         assert(not ax.query(shot)[1])
         local pos = {0,0,0}
         local q = {"overlap",3,pos,1,{0,0,0},t,1,{},1}
-        for _,shape in ipairs({1,{"box",{1,1,1},{0,0,0,1}}}) do
+        for _,shape in ipairs({1,{"capsule",{0.25,0,0},0.75},{"box",{1,1,1},{0,0,0,1}}}) do
             q[4]=shape
             pos[1]=2
             assert(ax.query(q)[1][2]==7)
             pos[1]=2+1/4194304
             assert(not ax.query(q)[1])
         end
+        local cast = {"sweep",3,{3,0,0},{"capsule",{0.25,0,0},0.75},{-2,0,0},t,1,{},1}
+        local step = assert(ax.query(cast))[1]
+        assert(step[2]==7 and math.abs(step[1]-0.5)<0.0001 and step[3][1]<-0.999)
+        cast[3],cast[5]={1.5,0,0},{2,0,0}
+        local initial = assert(ax.query(cast))[1]
+        assert(initial[1]==0 and initial[3]==nil)
         -- A quarter turn puts the long dimension on world Z.
         for _,v in ipairs(points) do v[1]*=4 end
         t[1][6]={0,1,0,1}
@@ -263,8 +269,9 @@ fn admission_and_recovery() {
                 else
                     local start = if i == 6 then v(3,0,0) else o
                     local motion = v(4,0,0)
-                    rows[i] = {origin=start,body=box,motion=motion,mask=mask,exclude=skip,limit=1}
-                    compact[i] = {"sweep",dim,start,box,motion,t,mask,skip,1}
+                    local body = if i==2 then {"capsule",v(0,0.5,0),0.5} else box
+                    rows[i] = {origin=start,body=body,motion=motion,mask=mask,exclude=skip,limit=1}
+                    compact[i] = {"sweep",dim,start,body,motion,t,mask,skip,1}
                 end
             end
             local g = {dimension=dim,targets=t,rows=rows}
@@ -305,6 +312,7 @@ fn admission_and_recovery() {
             end
             reject("origin",3,false,"invalid")
             reject("body",4,1,"unsupported")
+            reject("body",4,{"capsule",o,1},"invalid")
             reject("motion",5,{},"invalid")
             reject("mask",7,-1,"invalid")
             reject("exclude",8,{0},"invalid")
@@ -511,7 +519,15 @@ fn ray_pair_work() {
         r["limits"]["peak_update_work"].as_u64().unwrap()
     };
     let balls = body.replace(r#""hull",i,1,{0,0,4*i},p"#, r#""ball",i,1,{0,0,4*i},1"#);
-    for (shape, rows, points) in [("hull", body, 8), ("ball", balls.as_str(), 0)] {
+    let capsules = body.replace(
+        r#""hull",i,1,{0,0,4*i},p"#,
+        r#""capsule",i,1,{0,0,4*i},{0,1,0},1"#,
+    );
+    for (shape, rows, points, cast) in [
+        ("hull", body, 8, 2),
+        ("ball", balls.as_str(), 0, 2),
+        ("capsule", capsules.as_str(), 0, 4),
+    ] {
         let masked = work(
             &format!("{shape}-masked"),
             &rows.replace("4,t,1,", "4,t,0,"),
@@ -523,10 +539,10 @@ fn ray_pair_work() {
         if points != 0 {
             // Build each bound once, then test only one hull in every row.
             assert_eq!(sparse - masked, 32 * 8);
-            assert_eq!(hit - sparse, 16 * (2 + 2 * 8 + 1));
+            assert_eq!(hit - sparse, 16 * (cast + 2 * 8 + 1));
         } else {
-            // Test every selected ball. Each actual hit adds one unit.
-            assert_eq!(sparse - masked, 16 * 32 * 2);
+            // Test every selected primitive. Each actual hit adds one unit.
+            assert_eq!(sparse - masked, 16 * 32 * cast);
             assert_eq!(hit - sparse, 16);
         }
     }
@@ -535,26 +551,25 @@ fn ray_pair_work() {
 #[test]
 fn moved_rom_and_deep_correction() {
     ax_compile_worker();
-    replay("box-ray-v2", SOURCE, false);
-    replay(
-        "ball-ray-v1",
-        include_str!("../fixtures/round_rays.luau"),
-        false,
-    );
+    replay("box-ray-v2", SOURCE, false, &[]);
+    let round = include_str!("../fixtures/round_rays.luau");
+    replay("ball-ray-v1", round, false, &[]);
     let lane = include_str!("../../examples/queries/balls.luau");
-    replay("ball-v1", lane, true);
-    replay("box-sweep-v1", lane, true);
-    replay("box-group-v1", lane, true);
+    replay("ball-v1", lane, true, &[]);
+    replay("box-sweep-v1", lane, true, &["crates"]);
+    replay("box-group-v1", lane, true, &["crates", "group"]);
+    replay("capsule-ray-v1", round, false, &["capsules"]);
+    replay("capsule-sweep-v1", lane, true, &["capsules"]);
+    replay("capsule-group-v1", lane, true, &["capsules", "group"]);
 }
 
-fn replay(profile: &str, source: &str, volumes: bool) {
+fn replay(profile: &str, source: &str, volumes: bool, params: &[&str]) {
     println!("query profile {profile}");
     let mut c = Case::with_project(profile, CART, source);
     let mut session: Value = serde_json::from_str(SESSION).unwrap();
-    if matches!(profile, "box-sweep-v1" | "box-group-v1") {
-        session["params"]["crates"] = json!(1);
-        if profile == "box-group-v1" {
-            session["params"]["group"] = json!(1);
+    if !params.is_empty() {
+        for &param in params {
+            session["params"][param] = json!(1);
         }
         c.put("session.json", session.to_string());
     }

@@ -1,8 +1,8 @@
 -- Each batch gets a fresh update. Exercise Z in 3D, not just a padded XY plane.
 local tick = 0
 local function update()
-    local dim = if tick < 14 then 2 else 3
-    local batch = if dim == 2 then tick else tick-14
+    local dim = if tick < 16 then 2 else 3
+    local batch = tick % 16
     local function v(x,y) return if dim == 2 then {x,y} else {0,y,x} end
     local function ball(id,x,y) return {"ball",id,1,v(x,y),1} end
     local zero = v(-0,0)
@@ -136,6 +136,63 @@ local function update()
         q[3],q[4] = v("0",0),1; reject("invalid")
         q[3] = v(0/0,0); reject("invalid")
         q[3] = zero; assert(check("contact")[3] == nil)
+    elseif batch == 14 then
+        -- Radius and half-axis are independent. Reject even a masked bad target.
+        local body = {"capsule",v(0,0.5),0.5}
+        local runner = {"capsule",5,2,v(1.25,0),body[2],0.5}
+        q[6] = {runner}
+        runner[5] = v(0,1e-60); reject("invalid")
+        runner[5] = body[2]
+        runner[6] = nil; reject("invalid")
+        runner[6] = 0; reject("invalid")
+        runner[6] = 0.5
+        q[4] = {"capsule",zero,1}; reject("invalid")
+        q[4] = {"capsule",v(0,1),1/0}; reject("invalid")
+        q[4] = {"capsule",{1},1}; reject("invalid")
+        q[4], q[7] = 1, 2
+        for i=1,2 do
+            local h = check("contact")
+            assert(h[1] == 0.25 and h[3][axis] == 1)
+            assert(h[4][axis] == (if i==1 then 1 else 0.5) and h[5][axis] == h[4][axis]-0.25)
+            q[6][1][4] = v(4,0)
+            q[5] = v(5,0)
+            local cast = check("sweep")
+            assert(math.abs(cast[1]-0.5) < 0.0001 and cast[3][axis] > 0.999)
+            q[4], q[5], q[6], q[7] = body, zero, {ball(3,1.25,0)}, 1
+        end
+        q[6] = {ball(7,0,0.25)}
+        assert(check("contact")[3] == nil)
+        -- The ball is still on the spine even when the tiny cap radius
+        -- falls out of the contact depth. There is no unique direction.
+        local r = 1/16777216
+        q[4], q[6][1][5] = {"capsule",v(0,1),r}, r
+        assert(check("contact")[3] == nil)
+        q[4] = body
+        runner[4], q[6], q[7] = v(0,0.25), {runner}, 2
+        assert(check("contact")[3] == nil)
+    elseif batch == 15 then
+        local body = {"capsule",v(0,0.6),0.4}
+        local identity = if dim == 2 then 0 else {0,0,0,1}
+        local half = if dim == 2 then {0.2,1} else {1,1,0.2}
+        local wall = {"box",2,2,v(3.2,0),half,identity}
+        local runner = {"capsule",7,1,v(0.25,0),body[2],body[3]}
+        q[4],q[6],q[7] = body,{runner,wall},3
+        reject("unsupported") -- no partial depth result for the runner
+        q[8] = {2}
+        local h = check("contact")
+        assert(h[2] == 7 and math.abs(h[1]-0.55)<0.00001 and h[3][axis] == 1)
+        q[7], q[8], q[5] = 2, {}, v(5,0)
+        local cast = check("sweep")
+        assert(cast[2] == 2 and math.abs(cast[1]-0.52)<0.0001 and cast[3][axis]>0.999)
+        q[3], q[5] = v(3,0), zero
+        assert(check("overlap")[2] == 2)
+        q[5] = v(-5,0)
+        local initial = check("sweep")
+        assert(initial[1] == 0 and initial[3] == nil)
+        q[4], q[6], q[7] = {"box",half,identity}, {runner}, 1
+        assert(check("sweep")[3][axis] < -0.999)
+        q[1],q[5] = "contact",zero
+        reject("unsupported") -- even separated box/capsule contact
     else
         local half = if dim == 2 then {1,1} else {1,1,1}
         local identity = if dim == 2 then 0 else {0,0,0,1}
@@ -242,6 +299,6 @@ local function update()
         end
     end
     tick += 1
-    if tick == 28 then ax.finish_match({draw=true}) end
+    if tick == 32 then ax.finish_match({draw=true}) end
 end
 return {init=function() end,update=update,draw=function() end}

@@ -97,7 +97,8 @@ if __name__ == "__main__":
     records = re.findall(r"AX-QUERIES (\{.*\})", data)
     check("test result: ok. 3 passed; 0 failed;" in data, "missing release observation")
     results = [json.loads(record) for record in records]
-    expected = ["box-ray-v2", "ball-ray-v1", "ball-v1", "box-sweep-v1", "box-group-v1"]
+    expected = ["box-ray-v2", "ball-ray-v1", "ball-v1", "box-sweep-v1", "box-group-v1",
+                "capsule-ray-v1", "capsule-sweep-v1", "capsule-group-v1"]
     check([r["profile"] for r in results] == expected, "missing query profile")
     for result in results:
         check(result["straight"] == result["corrected"] and len(result["straight"]) == 28

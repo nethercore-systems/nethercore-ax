@@ -99,8 +99,8 @@ impl<'a> Hull<'a> {
         })
     }
 
-    // Only selected pairs need bounds. A ray, an overlap and a swept box
-    // all test the same world-space points. Ball sweeps keep their direct cast.
+    // Rays, overlaps and sweeps of boxes and capsules use the same world
+    // bounds for a selected hull. Ball sweeps keep their direct cast.
     pub fn candidate(
         &self,
         query: &Query,
@@ -129,9 +129,10 @@ impl<'a> Hull<'a> {
             } => {
                 let other = match source {
                     Body::Box(p, shape) => shape.compute_aabb(p),
+                    Body::Capsule3(c, shape) => shape.compute_aabb(&Pose::from_translation(*c)),
                     Body::Ball(b) => Ball::new(b.radius)
                         .compute_aabb(&Pose::from_translation(Vector::from_array(b.center))),
-                    Body::Rect(..) => return Err(UNSUPPORTED),
+                    Body::Rect(..) | Body::Capsule2(..) => return Err(UNSUPPORTED),
                 };
                 bounds()?.intersects(&other)
             }
@@ -187,6 +188,7 @@ impl<'a> Hull<'a> {
         let ball;
         let (pose, shape): (Pose, &dyn SupportMap) = match &source {
             Body::Box(p, b) => (*p, b),
+            Body::Capsule3(c, b) => (Pose::from_translation(*c), b),
             Body::Ball(b) => {
                 ball = Ball::new(b.radius);
                 (Pose::from_translation(Vector::from_array(b.center)), &ball)

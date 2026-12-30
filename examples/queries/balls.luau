@@ -1,6 +1,7 @@
--- Move a unit ball or a crate eight metres along the same lane.
+-- Move a ball, crate or capsule eight metres along the same lane.
 local params = ax.session().params
 local crates = params.crates == 1
+local capsules = params.capsules == 1
 local tick, gate, score, rows = 0, 4, 0, {}
 local function update()
     if tick == 14 then return end
@@ -9,8 +10,11 @@ local function update()
     local function point(d) return if dim == 2 then {d,2} else {1,2,-d} end
     local half = if dim == 2 then {1,1} else {1,1,1}
     local rotation = if dim == 2 then 0 else {0,1,0,0}
-    local body = if crates then {"box",half,rotation} else 1
+    -- Two cap centres half a metre apart, plus two radii, span two metres.
+    local axis = if dim == 2 then {0.25,0} else {0,0,-0.25}
+    local body = if capsules then {"capsule",axis,0.75} elseif crates then {"box",half,rotation} else 1
     local function target(id, category, d)
+        if capsules then return {"capsule",id,category,point(d),axis,0.75} end
         if crates then return {"box",id,category,point(d),half,rotation} end
         return {"ball",id,category,point(d),1}
     end
@@ -22,7 +26,7 @@ local function update()
     local hits,err = ax.query(sweep({a,b,c},{},3))
     assert(err == nil and hits[4] == nil)
     local excluded
-    if crates and params.group == 1 then
+    if (crates or capsules) and params.group == 1 then
         local pair,why,detail = ax.query_group({
             dimension=dim, targets={c,b,a}, sweeps={
                 {origin=point(0),body=body,motion=motion,mask=3,exclude={},limit=1},
