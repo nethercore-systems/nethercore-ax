@@ -29,6 +29,11 @@ impl List {
         let list = self.quads.borrow();
         (list.len(), list.capacity())
     }
+    // Luau publishes the new HUD count only after the whole call succeeds.
+    // Leave earlier commands and the work charge intact on a caught error.
+    pub fn discard_from(&self, first: usize) {
+        self.quads.borrow_mut().truncate(first);
+    }
     pub fn take(&self) -> (Vec<Quad>, u32, bool, Option<MouseMode>) {
         self.projection.set(None);
         self.points.set(0);
@@ -219,7 +224,8 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
             ));
             return 0;
         }
-        let mut count = list.quads.borrow().len();
+        let first = list.quads.borrow().len();
+        let mut count = first;
         if kind == "canvas" {
             // Text may emit several quads. Mark the actual boundary in this list.
             return canvas_transform(l, list, count as u32);
@@ -297,6 +303,10 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
             let valid = std::str::from_utf8(bytes);
             let text =
                 valid.unwrap_or_else(|e| std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap());
+            let reject = |reason: &std::ffi::CStr| -> ! {
+                list.discard_from(first);
+                ffi::luaL_error(l, reason.as_ptr())
+            };
             let mut widest = 0;
             let mut lines = 0;
             // The bounded scalar count times any i32 advance or offset fits i64.
@@ -325,9 +335,7 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
                         Align::Right => line.chars().map(advance).sum(),
                     };
                 let coord = |v| {
-                    i32::try_from(v).unwrap_or_else(|_| {
-                        ffi::luaL_error(l, c"text exceeds coordinate range".as_ptr())
-                    })
+                    i32::try_from(v).unwrap_or_else(|_| reject(c"text exceeds coordinate range"))
                 };
                 for ch in line.chars() {
                     if let Some(face) = &face {
@@ -356,7 +364,7 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
                 }
             }
             if valid.is_err() {
-                ffi::luaL_error(l, c"invalid UTF-8 code".as_ptr());
+                reject(c"invalid UTF-8 code");
             }
             if measure {
                 ffi::lua_pushnumber(l, widest as f64);

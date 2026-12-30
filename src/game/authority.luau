@@ -442,48 +442,55 @@ local numbers = table.freeze({
     end,
 })
 
-local function copy_outcome(payload, players, team_ids, team_count)
-    assert(type(payload) == "table", "outcome must be a table")
-    local kind, body, teams = nil, nil, false
-    for key, value in next, payload do
-        if key == "teams" then
-            assert(value == true, "teams must be true when specified")
-            teams = true
-        else
-            assert(kind == nil, "one outcome form required")
-            assert(key == "draw" or key == "winners" or key == "scores" or key == "ranks", "unknown outcome form")
-            kind, body = key, value
-        end
+-- A caught error and the work before it are visible to Game. Use next
+-- only to count fields, then check values in schema or participant order.
+local function field_count(row, limit, reason)
+    local n = 0
+    for _ in next, row do
+        n += 1
+        if n > limit then error(reason) end
     end
+    return n
+end
 
+local function copy_outcome(payload, players, team_ids)
+    assert(type(payload) == "table", "outcome must be a table")
+    local teams = payload.teams
+    assert(teams == nil or teams == true, "teams must be true when specified")
+    field_count(payload, if teams then 2 else 1, "one outcome form required")
+    local kind = if payload.draw ~= nil then "draw" elseif payload.winners ~= nil then "winners"
+        elseif payload.scores ~= nil then "scores" elseif payload.ranks ~= nil then "ranks" else nil
+    assert(kind, "unknown outcome form")
+    local body = payload[kind]
     local values = {}
     if kind == "draw" then
         assert(body == true and not teams, "draw must stand alone")
     else
-        assert(kind and type(body) == "table", "expected winners, scores or ranks")
-        local limit = if teams then team_count else players
-        local count = 0
-        for k, v in next, body do
-            count += 1
-            assert(count <= limit, "too many outcome entries")
-            local id = if kind == "winners" then v else k
-            assert(integer(id, 1, 255) and (if teams then team_ids[id] else id <= players), "unknown participant")
+        assert(type(body) == "table", "expected winners, scores or ranks")
+        local limit = if teams then #team_ids else players
+        local remaining = field_count(body, limit, "too many outcome entries")
+        assert(remaining > 0, "empty outcome")
+        for i = 1, limit do
+            local k = if teams and kind ~= "winners" then team_ids[i] else i
+            local v = body[k]
+            if v == nil then continue end
+            remaining -= 1
             if kind == "winners" then
-                assert(integer(k, 1, limit), "invalid winner list index")
-                assert(values[id] == nil, "duplicate winner")
-                values[id] = 1
+                assert(integer(v, 1, 255) and (if teams then table.find(team_ids, v) else v <= players), "unknown participant")
+                assert(values[v] == nil, "duplicate winner")
+                values[v] = 1
             else
                 if kind == "ranks" then
                     assert(integer(v, 1, limit), "invalid rank")
                 else
                     assert(integer(v, -2147483648, 2147483647), "invalid score")
                 end
-                values[id] = v
+                values[k] = v
             end
         end
-        assert(count > 0, "empty outcome")
+        assert(remaining == 0, if kind == "winners" then "invalid winner list index" else "unknown participant")
     end
-    return {kind = kind, teams = teams, values = values}
+    return {kind = kind, teams = teams == true, values = values}
 end
 
 return function(ctx, records, assets, assetCount, bank, tracks, skies, query, read_input, freeze_tree, charge_scan, pattern_call, env, guestChunk)
@@ -516,12 +523,11 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
     end
     freeze_tree(ctx)
     local players = ctx.player_count
-    local team_ids, team_count = {}, 0
+    local team_ids = {}
     for slot = 1, players do
         local id = ctx.teams[slot]
-        if id ~= nil and not team_ids[id] then
-            team_ids[id] = true
-            team_count += 1
+        if id ~= nil and not table.find(team_ids, id) then
+            team_ids[#team_ids+1] = id
         end
     end
 
@@ -530,10 +536,10 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
     -- Only handles minted in this paint can supply effective values. Keep
     -- the private tables in the arena and snapshot each changed value once.
     local materials, screenSet
-    local function shade(material, first)
+    local function hud_shader(material)
         local send = materials and materials[material]
         assert(send, "expected a draw-local shader material or instance")
-        if first ~= hud then send("effect", first) end
+        return send
     end
     local function random_u16() return math.random(0, 65535) end
     local function check_slot(slot)
@@ -584,39 +590,51 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
         local listenerGain
         if options ~= nil then
             assert(type(options) == "table", "expected sound options")
-            for key, v in next, options do
-                if key == "gain" then
-                    assert(position(v) and v >= 0, "expected nonnegative gain")
-                    gain = v
-                elseif key == "listener_gain" then
-                    assert(type(v) == "table", "expected a table of gains by listener slot")
-                    listenerGain = v
-                elseif key == "pitch" then
-                    assert(position(v) and v > 0, "expected positive pitch")
-                    pitch = v
-                elseif key == "pan" then
-                    assert(position(v) and math.abs(v) <= 1, "expected pan from -1 to 1")
-                    pan = v
-                elseif key == "position" then
-                    x,y,z = point(v)
-                    if distance == 0 then distance = 1 end
-                elseif key == "distance" then
-                    assert(rawget(options, "position") and position(v) and v > 0, "distance needs a position and a positive value")
-                    distance = v
-                else
-                    error("unknown sound option")
-                end
+            local remaining = field_count(options, 6, "unknown sound option")
+            if options.gain ~= nil then
+                gain = options.gain
+                assert(position(gain) and gain >= 0, "expected nonnegative gain")
+                remaining -= 1
             end
+            if options.listener_gain ~= nil then
+                listenerGain = options.listener_gain
+                assert(type(listenerGain) == "table", "expected a table of gains by listener slot")
+                remaining -= 1
+            end
+            if options.pitch ~= nil then
+                pitch = options.pitch
+                assert(position(pitch) and pitch > 0, "expected positive pitch")
+                remaining -= 1
+            end
+            if options.pan ~= nil then
+                pan = options.pan
+                assert(position(pan) and math.abs(pan) <= 1, "expected pan from -1 to 1")
+                remaining -= 1
+            end
+            if options.position ~= nil then
+                x,y,z = point(options.position)
+                distance = 1
+                remaining -= 1
+            end
+            if options.distance ~= nil then
+                distance = options.distance
+                assert(options.position and position(distance) and distance > 0, "distance needs a position and a positive value")
+                remaining -= 1
+            end
+            assert(remaining == 0, "unknown sound option")
         end
         local row = {kind, id, asset, gain, pitch, pan, x,y,z, distance}
         if listenerGain then
-            -- Copy the sparse Game table into a dense, slot-ordered tail.
-            for slot = 1, players do row[10+slot] = 1 end
-            for slot, factor in next, listenerGain do
-                assert(integer(slot, 1, players), "expected a player slot in listener_gain")
-                assert(position(factor) and factor >= 0 and factor <= 1, "expected listener_gain from 0 to 1")
-                row[10+slot] = factor
+            local remaining = field_count(listenerGain, players, "expected a player slot in listener_gain")
+            for slot = 1, players do
+                local factor = listenerGain[slot]
+                if factor ~= nil then
+                    assert(position(factor) and factor >= 0 and factor <= 1, "expected listener_gain from 0 to 1")
+                    remaining -= 1
+                end
+                row[10+slot] = factor or 1
             end
+            assert(remaining == 0, "expected a player slot in listener_gain")
         end
         emit(kind, id, row)
     end
@@ -628,24 +646,29 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
         local gain, looping, seek, fade = 1, track[3] > 0, -1, 0
         if options ~= nil then
             assert(type(options) == "table", "expected music options")
-            for key, v in next, options do
-                if key == "gain" then
-                    assert(position(v) and v >= 0, "expected nonnegative gain")
-                    gain = v
-                elseif key == "loop" then
-                    assert(type(v) == "boolean", "expected a boolean loop flag")
-                    looping = v
-                elseif key == "seek" then
-                    assert(integer(v, 0, track[2]-1), if track[3] < 0 then
-                        "seek must be an order within the module" else "seek must be a frame within the trimmed stream")
-                    seek = v
-                elseif key == "fade" then
-                    assert(integer(v, 0, 4294967295), "expected fade duration in frames")
-                    fade = v
-                else
-                    error("unknown music option")
-                end
+            local remaining = field_count(options, 4, "unknown music option")
+            if options.gain ~= nil then
+                gain = options.gain
+                assert(position(gain) and gain >= 0, "expected nonnegative gain")
+                remaining -= 1
             end
+            if options.loop ~= nil then
+                looping = options.loop
+                assert(type(looping) == "boolean", "expected boolean loop flag")
+                remaining -= 1
+            end
+            if options.seek ~= nil then
+                seek = options.seek
+                assert(integer(seek, 0, track[2]-1), if track[3] < 0 then
+                    "seek must be an order within the module" else "seek must be a frame within the trimmed stream")
+                remaining -= 1
+            end
+            if options.fade ~= nil then
+                fade = options.fade
+                assert(integer(fade, 0, 4294967295), "expected fade duration in frames")
+                remaining -= 1
+            end
+            assert(remaining == 0, "unknown music option")
         end
         assert(not looping or track[3] <= 0 or seek < track[3], "seek must precede the loop end")
         emit(3, id, {3, id, track[1], gain, if looping then 1 else 0, seek, fade})
@@ -789,7 +812,6 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                 "expected shared, split or grid during draw")
             assert(not layout or layout == mode, "choose one screen layout per draw")
             if layout then return view end
-            layout = mode
             if view.slot and mode ~= "split" then
                 assert(not camera and not lights and not canvasWidth and not screenSet and #rects == 0 and hud == 0 and #meshes == 0,
                     "choose the screen layout before drawing")
@@ -803,6 +825,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                 screen.aspect = screen.width / screen.height
                 view = table.freeze(screen)
             end
+            layout = mode
             return view
         end,
         is_local = function(slot)
@@ -887,15 +910,19 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
         end,
         sprite = function(id, sx, sy, sw, sh, x, y, w, h, rgba, clip, material)
             assert(hud, "HUD requires draw")
-            local first = hud
-            hud = record("sprite", id, sx, sy, sw, sh, x, y, w, h, rgba, clip)
-            if material ~= nil then shade(material, first) end
+            local send = if material ~= nil then hud_shader(material) else nil
+            local last = record("sprite", id, sx, sy, sw, sh, x, y, w, h, rgba, clip)
+            if send then send("effect", hud) end
+            hud = last
         end,
         text = function(font, s, x, y, rgba, clip, align, material)
             assert(hud and type(s) == "string", "text requires draw and a string")
-            local first = hud
-            if #s > 0 then hud = record("text", font, s, x, y, rgba, clip, align) end
-            if material ~= nil then shade(material, first) end
+            local send = if material ~= nil then hud_shader(material) else nil
+            if #s > 0 then
+                local last = record("text", font, s, x, y, rgba, clip, align)
+                if send and last ~= hud then send("effect", hud) end
+                hud = last
+            end
         end,
         text_size = function(font, s)
             assert(hud and type(s) == "string", "text_size requires draw and a string")
@@ -937,20 +964,19 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             local cast
             if options.shadows ~= nil then
                 assert(type(options.shadows) == "boolean", "expected a boolean shadows option")
-                if options.shadows then
-                    shadows += 1
-                    cast = shadows
-                end
+                if options.shadows then cast = shadows + 1 end
             end
-            if not lights then lights = {[0]=0} end
+            -- Commit the light counts only if both validation and recording succeed.
+            local batch = lights or {[0]=0}
+            local row = #batch + 1
             if kind == "sky" then
-                assert(not lights.sky, "set one sky per view")
+                assert(not batch.sky, "set one sky per view")
                 local index = skies and skies[options.id]
                 assert(index, "unknown sky, check [skies] in ax.toml")
                 local yaw = if options.yaw == nil then 0 else options.yaw
                 assert(position(yaw), "expected sky yaw in radians")
-                record("light", #lights + 1, suns)
-                lights.sky = {index, yaw, color, intensity}
+                record("light", row, suns)
+                batch.sky = {index, yaw, color, intensity}
             elseif spatial then
                 local p, range = options.position, options.range
                 assert(type(p) == "table", "supply position = {x,y,z} for the light")
@@ -966,14 +992,17 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                         "expected spot angles 0 <= inner < outer <= pi/2 radians")
                     assert(not cast or outer < math.pi/2, "shadowed spot requires outer < pi/2")
                 end
-                lights[0] += 1
-                record("local_light", #lights + 1, lights[0], cast)
-                lights[#lights + 1] = {x,y,z,color,intensity,px,py,pz,range,inner,outer,cast}
+                record("local_light", row, batch[0] + 1, cast)
+                batch[0] += 1
+                batch[row] = {x,y,z,color,intensity,px,py,pz,range,inner,outer,cast}
             else
-                if kind == "directional" then suns += 1 end
-                record("light", #lights + 1, suns, cast)
-                lights[#lights + 1] = {x,y,z,color,intensity,cast}
+                local count = if kind == "directional" then suns + 1 else suns
+                record("light", row, count, cast)
+                suns = count
+                batch[row] = {x,y,z,color,intensity,cast}
             end
+            lights = batch
+            if cast then shadows = cast end
         end,
         project = function(at)
             assert(view, "project requires draw")
@@ -1242,12 +1271,13 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
         released = button(2),
         finish_match = function(payload)
             assert(inputs, "finish_match requires update")
-            local result = copy_outcome(payload, players, team_ids, team_count)
+            local result = copy_outcome(payload, players, team_ids)
             if first == nil then first = result end
         end,
         random_u16 = random_u16,
     })
     env.ax, env.random_u16 = ax, random_u16
+    env.pcall, env.xpcall = pcall, xpcall
     env.type, env.typeof, env.ipairs = type, typeof, ipairs
     env.rawget, env.rawset, env.rawequal = rawget, rawset, rawequal
     env.math, env.bit32 = numbers, bits

@@ -377,6 +377,12 @@ def check_faults(run, root, console, env):
          'Game cannot create or fracture geometry at runtime.'),
         ('mesh-world', draw.replace('BODY', 'ax.mesh("pickup", {1,0,0, 0,1,0, 0,0,1, 0,0})'),
          'main.luau:5: draw tick 0, view 1: expected a 12-number affine world transform'),
+        ('caught-map', draw.replace('BODY', 'assert(not pcall(ax.mesh, "pickup", world, {base_map=9999}))\n'
+                                           '    error("later draw failure", 0)'),
+         'main.luau:6: draw tick 0, view 1: later draw failure'),
+        ('replacement', update.replace('BODY', 'string.gsub(string.rep("x",500), "x", function()\n'
+                                               '        error("bad replacement", 0)\n    end)'),
+         'main.luau:3: update tick 0: bad replacement'),
         ('limitwork', update.replace('BODY', 'while true do end'), 'work_budget'),
         ('limitheap', update.replace('BODY', 'local s="x"; for i=1,24 do s=s..s end'), 'memory_budget'),
     ]:

@@ -366,6 +366,8 @@ fn standard_material_copies_and_rejects_overrides() {
             ax.mesh(0,0,0,{base=0, emission=rgb, blend="additive", vertex_color=true},
                 {cast_shadow=ax.view().slot==2})
             rgb[1] = 0
+            -- A rejected spot must neither select explicit lighting nor consume a shadow.
+            assert(not pcall(ax.light, "spot", {position={1,2,3},direction={1,0,0},range=0,shadows=true}))
             if ax.view().slot == 1 then
                 local t = {3e150,0,4e150}
                 ax.light("directional",{toward=t, intensity=3.5, shadows=true})
@@ -596,6 +598,9 @@ fn uniform_canvas_centers_in_each_view_at_the_smallest_scale() {
         r#"
         local function noop() end
         return {init=noop,update=noop,draw=function()
+            if ax.view().slot ~= ax.view().local_slots[1] then
+                assert(not pcall(ax.view, "shared"))
+            end
             local v = ax.view("grid")
             local c = ax.canvas(240, 240, "uniform")
             assert(c.scale == 2 and c.width == 480 and c.height == 480)
@@ -618,7 +623,8 @@ fn bitmap_recording_is_view_local_and_copies_clip_and_scalars() {
             local clip={-1,0,12,10}
             ax.text(1,'☃1',-2,0,4294967295,clip)
             clip[1]=99
-            if ax.view().slot == 1 then ax.canvas(320,180) end
+            if ax.view().slot == 1 then ax.canvas(320,180)
+            else assert(not pcall(ax.view, "grid")) end
             for i=1,30 do ax.sprite(2,1,1,1,1,i,0,1,1,0) end
         end}
     "#,
