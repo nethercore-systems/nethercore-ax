@@ -203,7 +203,7 @@ impl<const K: usize> Batch<'_, K> {
                     part,
                     category,
                 },
-                true,
+                !matches!(shape.kind, Kind::Ball | Kind::Mesh),
                 target,
                 scratch,
             )?;
