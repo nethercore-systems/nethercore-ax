@@ -62,7 +62,7 @@ A clone copies the allocated array and hash storage once into the 8 MiB arena. I
 
 ### Game list boundaries
 
-In [the sparse control](https://github.com/nethercore-systems/nethercore-ax/issues/343#issuecomment-7859974572), keys 1, 3 and 4 survive alongside two table keys. With identical insertion and deletion history, 28 of 96 independent Windows Luau 748 states reported a native length of 1 and 68 reported 4. This also changes where native insert appends and what remove takes. Registering the library alone leaves the `#` opcode intact.
+In [the sparse control](https://github.com/nethercore-systems/nethercore-ax/issues/343#issuecomment-7859974572), keys 1, 3 and 4 survive alongside two table keys. With identical insertion and deletion history, 28 of 96 independent Windows Luau 748 states reported a native length of 1 and 68 reported 4. This also changes where native insert appends and what remove takes. Registering the library alone leaves the `#` opcode intact. Keep `rawlen` pending until its native table border agrees with Game on this control across independent heaps and both hosts.
 
 Game uses a shared Luau probe for `#t`, `table.getn`, insert and remove. Check 1, 2, 4 and so on until a missing key, then bisect between the last present and first absent probe. Zero is the lower sentinel. Return the lower index when adjacent. Keys must stay within the signed 32-bit list range. The control returns 1, then 4 after filling key 2. A dense list has only one boundary. Shifts call the pinned `table.move` in overlap order, at most 32 elements per call, so loop interrupts account for longer moves.
 

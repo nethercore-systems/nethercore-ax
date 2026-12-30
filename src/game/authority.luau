@@ -355,7 +355,15 @@ local function lists(scan)
         while true do
             local v = t[first + n - 1]
             if v == nil or v == value then break end
-            if first + n == listLimit then error("list index overflow") end
+            if first + n == listLimit then
+                -- A skipped hole or match would stop native find before
+                -- its signed cursor overflows. Check those keys in order.
+                for i = first, listLimit - 2 do
+                    local item = t[i]
+                    if item == nil or item == value then return table.find(t, value, first) end
+                end
+                error("list index overflow")
+            end
             n = math.min(2 * n, listLimit - first)
         end
         scan(2 * n)

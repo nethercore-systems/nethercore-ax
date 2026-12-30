@@ -360,6 +360,12 @@ fn decision(profile: &str, path: &str) -> Value {
             "object-key traversal exposes allocation order",
             "docs/core-vm.md #343",
         ),
+        "rawlen" if game => (
+            "pending qualification",
+            "table",
+            "identical writes can give different native sparse borders on independent heaps",
+            "docs/core-vm.md #343",
+        ),
         "table.foreachi" if game => (
             "pending qualification",
             "table",
@@ -731,6 +737,8 @@ fn decision(profile: &str, path: &str) -> Value {
         row["exit"] = json!(match path {
             "next" | "pairs" | "table.foreach" if game =>
                 "prove stable ordered keys across allocations or enforce an ordered domain",
+            "rawlen" if game =>
+                "match Game length on the sparse control across independent heaps and hosts",
             "table.foreachi" if game =>
                 "use a bounded upstream traversal with the Game endpoint and callback mutations",
             "table.clear" | "table.maxn" if game =>

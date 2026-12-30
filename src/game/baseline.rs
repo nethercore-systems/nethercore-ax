@@ -1342,6 +1342,11 @@ fn native_table_operations_match_the_linked_interpreter() {
         assert(find(copy, child)==1 and find(copy, child, 2)==nil)
         assert(find(copy, child, "3.75")==3 and find(copy, nil)==nil)
         assert(find({[90]=false}, false, 90)==90)
+        local k = 2147483644
+        local edge = {[k]=1,[k+1]=1,[k+2]=2,[k+3]=1}
+        assert(find(edge,2,k)==k+2)
+        edge[k+2] = nil
+        assert(find(edge,2,k)==nil)
 
         local q = {1,2,3,4}
         local move = table.move
