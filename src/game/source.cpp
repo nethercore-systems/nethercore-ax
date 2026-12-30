@@ -105,12 +105,21 @@ struct Policy : AstVisitor {
     // Luau's inext increments a signed int. Keep the generator and its
     // initial index inside the loop. Only the exact callee may read ipairs.
     // A loop variable's typeof annotation can itself contain another loop.
-    static constexpr auto ordered = "Game supports ordered arrays with for i, value in ipairs(items) do. Use a numeric loop for explicit bounds";
+    static constexpr auto ordered = "Game supports ordered arrays with for i, value in ipairs(items) do and text with for i, code in utf8.codes(text) do. Use a numeric loop for explicit bounds";
     std::vector<AstExprGlobal*> iterators;
 
     bool visit(AstStatForIn* node) override {
         auto call = node->values.size == 1 ? node->values.data[0]->as<AstExprCall>() : nullptr;
-        auto callee = call && call->args.size == 1 ? call->func->as<AstExprGlobal>() : nullptr;
+        if (!call || call->self || call->args.size != 1)
+            return reject(node->location, ordered);
+        // Only the frozen global can supply this iterator. A local named
+        // utf8 could return a table and enable unordered iteration instead.
+        if (auto field = call->func->as<AstExprIndexName>()) {
+            auto base = field->expr->as<AstExprGlobal>();
+            if (!texture && base && base->name == "utf8" && field->index == "codes")
+                return true;
+        }
+        auto callee = call->func->as<AstExprGlobal>();
         if (!callee || callee->name != "ipairs")
             return reject(node->location, ordered);
         iterators.push_back(callee);

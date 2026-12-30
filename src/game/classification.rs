@@ -367,16 +367,40 @@ fn decision(profile: &str, path: &str) -> Value {
                 "docs/core-vm.md #344",
             )
         }
+        "string.char" | "@meta.string.__index.char" | "utf8.char" if game => (
+            "modified",
+            "string",
+            "native constructors with checked numeric conversions",
+            "docs/core-vm.md #344",
+        ),
+        "string.rep" | "@meta.string.__index.rep" if game => (
+            "modified",
+            "string",
+            "checked count and prepaid output before native repetition",
+            "docs/core-vm.md #344",
+        ),
+        "string.find" | "@meta.string.__index.find" if game => (
+            "modified",
+            "string",
+            "literal search with a checked start and prepaid comparisons",
+            "docs/core-vm.md #344",
+        ),
         "utf8" if game => (
             "modified",
             "utf8",
-            "read-only subset for text length and byte positions",
+            "read-only subset for text and byte positions",
             "docs/core-vm.md #344",
         ),
-        "utf8.len" | "utf8.offset" if game => (
+        "utf8.len" | "utf8.offset" | "utf8.codepoint" if game => (
             "modified",
             "utf8",
             "native scans with checked signed indices and prepaid work",
+            "docs/core-vm.md #344",
+        ),
+        "utf8.codes" if game => (
+            "modified",
+            "utf8",
+            "native iterator with checked cursor and prepaid text scan",
             "docs/core-vm.md #344",
         ),
         "tostring" if game => (
