@@ -1,5 +1,6 @@
 //! One checksummed Zstd frame per independently installed payload.
 //! Section metadata stays readable so we can charge destinations before decoding.
+pub(super) mod delta;
 use std::io::{self, Write};
 use zstd::{stream::write::Encoder, zstd_safe};
 

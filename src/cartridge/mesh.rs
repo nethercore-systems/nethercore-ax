@@ -30,6 +30,9 @@ pub(super) struct Entry {
     pub skin_end: u32,
     // Inline clip layout must survive the GPU upload, unlike the mesh header.
     pub skin_version: u8,
+    pub storage: compact::group::Storage,
+    // One-based physical body owner for a repeated part, zero otherwise.
+    pub body_source: u32,
     pub stored: u32,
     pub paint: u32,
     pub packing: &'static str,

@@ -2,10 +2,9 @@
 use super::{
     Budgets, CartridgeSlot, Pool, Read, Recipes, Rom, RomError, opus, resident_error, tracker,
 };
+use crate::cartridge::budget::READER_TEMPORARY;
 use crate::game::{Game, View};
 use serde_json::{Value, json};
-
-const READER_TEMPORARY: usize = 32 << 20;
 
 /// Native evidence only. Planned costs include the declared generated outputs,
 /// even though this check never runs a generator or creates a graphics device.
@@ -131,6 +130,12 @@ pub fn inspect_mesh(
                     "bindings": s.bindings().collect::<Vec<_>>()
                 }))
             });
+            if entry.storage != super::mesh::compact::group::Storage::Independent {
+                item["storage"] = json!(entry.storage);
+            }
+            if entry.body_source != 0 {
+                item["body_source"] = json!(entry.body_source);
+            }
             if let Some(part) = m.skin_part {
                 item["skin_part"] = json!(part + 1);
             }

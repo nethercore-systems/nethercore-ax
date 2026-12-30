@@ -11,6 +11,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub(super) const READER_TEMPORARY: usize = 32 << 20;
 pub(super) const RESIDENT_BYTES: usize = 512 << 20;
 pub(super) const PLANNED_GRAPHICS_BYTES: usize = 512 << 20;
 
@@ -146,7 +147,7 @@ impl Budgets {
     pub fn console() -> Self {
         Self {
             launch_limit: super::generation::LAUNCH_TEMPORARY,
-            ..Self::new(32 << 20)
+            ..Self::new(READER_TEMPORARY)
         }
     }
 

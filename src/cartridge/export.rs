@@ -210,6 +210,7 @@ pub struct MeshReport {
     pub resident: usize,
     pub animation_index_bytes: usize,
     pub planned_graphics: usize,
+    groups: mesh::compact::group::Savings,
     packed_geometry: usize,
     animation: usize,
     images: mesh::ImageCosts,
@@ -229,7 +230,7 @@ impl MeshReport {
     // Geometry, inline rigs and texels share a Zstd frame. Only direct
     // the author to one category if the other inputs cannot explain half.
     fn remedy(&self, f: &mut impl fmt::Write) -> fmt::Result {
-        let dominates = |bytes| self.packed - bytes < self.stored / 2;
+        let dominates = |bytes| self.packed + self.groups.omitted - bytes < self.stored / 2;
         let advice = if dominates(self.images.bytes) {
             "texture data dominates. Reduce map resolution or reuse images"
         } else if dominates(self.packed_geometry) {
@@ -412,6 +413,20 @@ impl Report {
                 "mesh {} id={} encoding={} original={} compiled={payload} stored={} resident={payload} planned_gpu={} packed={}",
                 m.source, m.id, m.encoding, m.original, m.stored, m.planned_graphics, m.packed
             )?;
+            let g = &m.groups;
+            if g.groups != 0 {
+                writeln!(
+                    f,
+                    "  mesh groups={} predicted={} parts={} aliases={} shared_frames={} independent={} saved={}",
+                    g.groups,
+                    g.predicted,
+                    g.members,
+                    g.aliases,
+                    g.shared,
+                    m.stored + g.saved,
+                    g.saved
+                )?;
+            }
             if let Some(model) = &m.model {
                 writeln!(
                     f,
@@ -439,8 +454,11 @@ impl Report {
                     "  before zstd geometry={} images={images} animation={} other={}",
                     m.packed_geometry,
                     m.animation,
-                    m.packed - images - m.packed_geometry - m.animation
+                    m.packed + g.omitted - images - m.packed_geometry - m.animation
                 )?;
+                if g.omitted != 0 {
+                    writeln!(f, "  less repeated part bodies={} before zstd", g.omitted)?;
+                }
             }
         }
         Ok(())
@@ -1152,6 +1170,19 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
         meshes.push(report);
     }
 
+    // Choose groups only after the last asset has contributed its parts.
+    let group_workspace = super::reader::group_workspace(primitives.len());
+    let mut parts = primitives.as_mut_slice();
+    for report in &mut meshes {
+        let n = report.model.as_ref().map_or(1, |model| model.primitives);
+        let (asset, rest) = parts.split_at_mut(n);
+        report.groups = mesh::compact::group::optimize(asset, group_workspace);
+        report.stored -= report.groups.saved;
+        report.packed = report.packed + report.groups.metadata() - report.groups.omitted;
+        parts = rest;
+    }
+    debug_assert!(parts.is_empty());
+
     let finishes = materials.pack(products, &generated?, primitives.len(), &mut images)?;
     let mut material_index = 0;
     let mut generated_bytes = 0;
@@ -1556,6 +1587,7 @@ impl MeshInput {
             resident: 0,
             animation_index_bytes,
             planned_graphics: 0,
+            groups: Default::default(),
             packed_geometry: 0,
             animation: 0,
             images: Default::default(),
