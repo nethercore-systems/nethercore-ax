@@ -68,9 +68,8 @@ pub(super) struct Offline<'a> {
 }
 
 impl Offline<'_> {
-    fn new(mut game: Game, schema: ActionSchema, slots: usize) -> Result<Self> {
+    fn new(game: Game, schema: ActionSchema, slots: usize) -> Result<Self> {
         let history = local_history(&schema, slots, WINDOW)?;
-        game.set_checkpoint_policy(CheckpointPolicy::RollbackOnly);
         Ok(Self {
             progress: None,
             sound: None,
@@ -133,6 +132,9 @@ pub fn play(
     let seats = Seats::live(&schema, &players, player.controls, true)?;
     let (audio, mut art) = media;
     let mut offline = Offline::new(game, schema, slots)?;
+    offline
+        .game
+        .set_checkpoint_policy(CheckpointPolicy::RollbackOnly);
     offline.progress = player.progress;
     offline.game.set_binding_labels(seats.labels(&players));
     offline.sound = crate::audio::Output::new(
