@@ -81,7 +81,7 @@ fn build_report_preserves_the_selected_kit() {
 fn staged_report_has_a_real_devkit() {
     for current in [false, true] {
         let temp = tempfile::tempdir().unwrap();
-        let (info, reused) = staged_kit(temp.path(), current);
+        let (info, reused) = staged_kit(&temp.path().join("Builds"), current);
         let mut out = Vec::new();
         report_builds(
             Ok(BuildReport::Staged { kit: info, reused }),
