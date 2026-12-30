@@ -20,6 +20,7 @@ enum Lane {
     Ray,
     Sweep,
     Reach,
+    Gate,
 }
 
 // Box ray rows: metres x 2, ID for all three hits, dimension,
@@ -28,6 +29,15 @@ enum Lane {
 // 3 and 7 both enter at 3 m. No backend or captured output as oracle.
 fn expected(tick: usize, moved: bool, lane: Lane) -> [[i32; 5]; 2] {
     let dim = 2 + (tick % 2) as i32;
+    if lane == Lane::Gate {
+        // The compound is first until the late press moves it behind the
+        // panels. The capsule stops one metre short of the sight ray.
+        return if moved && tick >= 1 {
+            [[5, 3, 5, 7, dim], [9, 9, 4, 3, 5]]
+        } else {
+            [[3, 9, 5, 3, dim], [5, 7, 2, 3, 11]]
+        };
+    }
     if lane != Lane::Ray {
         // The gap is centre distance minus two. B stays on the nearest tip.
         // A sits one metre from the start for closest, at B for a sweep.
@@ -63,15 +73,16 @@ fn difference(rows: &[[i32; 5]], moved: bool, lane: Lane) -> Option<(usize, &'st
                     Lane::Ray => "mask",
                     Lane::Sweep => "overlap/contact",
                     Lane::Reach => "reach",
+                    Lane::Gate => "capsule travel",
                 },
             ),
             (8..9, "exclude"),
             (
                 9..10,
-                if lane != Lane::Ray {
-                    "normal/witnesses"
-                } else {
-                    "seventh hit"
+                match lane {
+                    Lane::Gate => "gate part or panel face",
+                    Lane::Ray => "seventh hit",
+                    _ => "normal/witnesses",
                 },
             ),
         ] {
@@ -96,6 +107,9 @@ fn admission_and_recovery() {
     c.export(CART, include_str!("../fixtures/ball_queries.luau"));
     let volumes = c.run("volumes", "34", "--neutral", 0);
     assert_eq!(volumes["result"]["tick"], 33);
+    c.export(CART, include_str!("../fixtures/part_queries.luau"));
+    let parts = c.run("parts", "6", "--neutral", 0);
+    assert_eq!(parts["result"]["tick"], 5);
     c.command = "run";
     let full = r#"
         local t = {}
@@ -407,6 +421,19 @@ fn admission_and_recovery() {
         for i=1,16 do t[i] = {"ball",i,1,{1,0},1} end
         assert(ax.query({"contact",2,{0,0},1,{0,0},t,0,{},0})[1] == nil)
     "#;
+    // A row of two-sided wall panels. Only the first lies on this path.
+    // The last panel still needs to fit, even when the nearest hit is known.
+    let panels = r#"
+        local vertices,faces = {},{}
+        for i=1,96 do
+            local y,k = (i-1)*8, 3*i
+            vertices[k-2],vertices[k-1],vertices[k] = {3,y-2,-2},{3,y+2,-2},{3,y,2}
+            faces[i] = {1000-i,k-2,k-1,k}
+        end
+        local wall = {"mesh",9,1,vertices,faces}
+        local h = ax.query({"sweep",3,{0,0,0},{"capsule",{0,0.5,0},0.5},{4,0,0},{wall},1,{},1})
+        assert(h[1].part==999 and h[1][2]==9)
+    "#;
     let salvo_at = available - 1_761;
     let before_balls = available - (340 - 1); // One short for the masked batch.
     for (name, body, exit) in [
@@ -420,6 +447,8 @@ fn admission_and_recovery() {
             0,
         ),
         ("convoy", convoy, 0),
+        ("panels", panels, 0),
+        ("panels-over", &panels.replace("i=1,96", "i=1,640"), 4),
         (
             "initial-contacts",
             &convoy
@@ -491,6 +520,7 @@ fn admission_and_recovery() {
         match name {
             "salvos-at" => assert_eq!(scratch["peak"], 2 * 64 * 4 + 192),
             "grouped-rays" | "rebounds" => assert_eq!(scratch["peak"], 3_328),
+            "panels" => assert_eq!(scratch["peak"], 704 + 864 + 96 * (3 * 12 + 4)),
             "hull-room" => assert_eq!(scratch["peak"], 3_328 + 600 * 12),
             "hull-sweeps" | "hull-mixed" => assert_eq!(scratch["peak"], 3_328 + 864 + 600 * 12),
             _ => {}
@@ -587,6 +617,8 @@ fn moved_rom_and_deep_correction() {
     );
     let reach = include_str!("../../examples/queries/reach.luau");
     replay("hull-reach-v1", reach, Lane::Reach, &[]);
+    let gate = include_str!("../../examples/queries/gate.luau");
+    replay("gate-v1", gate, Lane::Gate, &[]);
 }
 
 fn replay(profile: &str, source: &str, lane: Lane, params: &[&str]) {

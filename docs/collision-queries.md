@@ -1,4 +1,4 @@
-# Game queries · rays and moving bodies (partial #17)
+# Game queries · rays and moving bodies
 
 Use `ax.query` in `update()` to find the first obstacle or all obstacles up to a limit. [Pulse](../examples/pulse/beam.luau) reflects an aimed shot off a rail. The [editable example](../examples/queries/main.luau) moves a gate on a button press. Luau owns its position, collision response and scoring. No registration, implicit scene collider, rendering, cache, native world or rollback callback.
 
@@ -156,6 +156,33 @@ The whole group succeeds or fails together. A refusal gives `nil`, a stable [rea
 
 **Compact rows.** `ax.query({first, second})` also scans once for any mix of nearest rays and sweeps of boxes or capsules in one dimension. In this form slot 6 of every row must be the **same table**. Equal copies return `target_set`. Each result is a list as for a single request. Look at `hits[i][1]` for the nearest hit. An empty list means a miss. Both forms validate every target, including excluded ones.
 
+## Identify a part
+
+A gate can have several colliders and still count as one target. Give it a position and a list of local shapes. Each child uses an ordinary ball, box, capsule or hull record. Here the ray hits the post at three metres.
+
+```luau
+local post = {"box",11,1,{-1,-2,-1},{1,2,1}}
+local rail = {"capsule",17,1,{0,2,0},{0,0,3},0.2}
+local gate = {"compound",9,1,{4,0,0},{post,rail}}
+local hits = assert(ax.query({"ray",3,{0,0,0},{1,0,0},10,{gate},1,{},1}))
+-- hits[1][2] == 9 and hits[1].part == 11
+```
+
+Optionally append the gate’s rotation as field 6, just like a hull. The parent rotates the child centres, axes and orientations before translating them. Min/max boxes use their local centres and half extents. The same category bit must be set on the parent, the child and the request mask. Excluding the gate removes all its children. Compounds cannot contain other compounds or meshes.
+
+For a static surface, pass a vertex list in world metres and a face list. Each face gives a positive ID and three one-based vertex indices. No draw mesh is needed. This shot lands on the shared diagonal, so the lower face ID wins.
+
+```luau
+local vertices = {{7,-3,-3},{7,3,-3},{7,3,3},{7,-3,3}}
+local wall = {"mesh",2,1,vertices,{{9,1,2,3},{5,1,3,4}}}
+local hits = assert(ax.query({"ray",3,{0,0,0},{1,0,0},10,{wall},1,{},1}))
+-- hits[1][1] == 7 and hits[1].part == 5
+```
+
+In 3D each triangle is a two-sided sheet. A ray can enter from either side and its normal faces the ray origin. A coplanar ray misses. There is no enclosed volume. In 2D use XY points for filled triangles. A ray starting inside a triangle returns zero without a normal. For either dimension an initially intersecting sweep returns zero without points. Use the direction and points of the winning face for a later impact. Parry tests the submitted faces individually, including their edges.
+
+Both lists of parts must be dense and nonempty. Child or face IDs must be unique positive u32s within their parent. Reject out-of-range indices and collinear or repeated corners. A hit has an optional `part` field in both compact and named results. It leaves the numeric slots and length unchanged. If several parts hit, the best metric wins, then the lowest part ID. A single part contributes at most one Parry result. For contact queries every selected child must support depth.
+
 ## Use a named slope
 
 In a copy of Queries, append this region to `ax.toml`. It locates the centre of a 0.25 m thick, 4 m wide slab. Its top rises from (−5, 0.003) to (−1.25, 1.5) in XY. The game supplies the query ID, half length and world tilt explicitly. A mesh is optional.
@@ -250,15 +277,16 @@ Use two components in 2D, three in 3D. Use dense sequences for vectors, targets 
 | Dimension | Operation | Target | Result |
 |---|---|---|---|
 | 2 / 3 | ray, any direction | circle / sphere, rectangle / box, capsule | `{distance,id}` or `{distance,id,normal}` |
-| 2 / 3 | ray, any direction | solid convex hull | `{distance,id}` or `{distance,id,normal}` |
-| 2 / 3 | ball, box or capsule overlap / linear sweep | solid convex hull | `{0,id}` / `{fraction,id,normal,A,B}` |
+| 2 / 3 | ray, any direction | solid convex hull or mesh | `{distance,id}` or `{distance,id,normal}` |
+| 2 / 3 | ball, box or capsule overlap / linear sweep | solid convex hull or mesh | `{0,id}` / `{fraction,id,normal,A,B}` |
 | 2 / 3 | ball, box or capsule overlap | ball, box or capsule | `{0,id}` by ID |
-| 2 / 3 | ball, box or capsule distance / closest | ball, box, capsule or solid convex hull | `{gap,id}` / `{gap,id,normal,A,B}` nearest first |
+| 2 / 3 | ball, box or capsule distance / closest | ball, box, capsule, solid convex hull or mesh | `{gap,id}` / `{gap,id,normal,A,B}` nearest first |
+| 2 / 3 | any operation supported by all selected children | compound | best child hit with `part` |
 | 2 / 3 | ball or box contact | ball or box | `{depth,id,normal,A,B}` deepest first |
 | 2 / 3 | capsule contact | ball or capsule, either order | `{depth,id,normal,A,B}` deepest first |
 | 2 / 3 | linear ball, box or capsule sweep | stationary ball, box or capsule | `{fraction,id,normal,A,B}` earliest first |
 
-For `ax.query`, success returns a fresh list and nil. No hit is an empty list. Results are ordered by the returned metric (ascending distance for rays), then ascending ID. Limit 1 keeps the best hit during the scan, using the same order as the full list. All targets still need to be valid, even after a hit at distance zero. One hit per unique ID, no child or feature ties. Limit 0 still validates and charges. A refusal returns nil and one reason, with no partial hits.
+For `ax.query`, success returns a fresh list and nil. No hit is an empty list. Results are ordered by the returned metric (ascending distance for rays), then ascending ID. Limit 1 keeps the best hit during the scan, using the same order as the full list. All targets still need to be valid, even after a hit at distance zero. Each target ID contributes at most one hit, including [compound and mesh targets](#identify-a-part). Limit 0 still validates and charges. A refusal returns nil and one reason, with no partial hits.
 
 - `invalid` for the wrong phase or malformed values
 - `unsupported` for other operations, shapes, dimensions or output tags
@@ -267,7 +295,7 @@ For `ax.query`, success returns a fresh list and nil. No hit is an empty list. R
 - `unsupported` for mixed dimensions, unsupported group operations or shapes or a group hit limit other than 1
 - `budget` for insufficient query scratch this update
 
-Hull sources, hull contact depth, capsule–box contact depth, other shapes and cooked assets remain unavailable. AX validates every target record and ID, then requires pair support only for selected targets. For example, give a wall category 1 and a ground hull category 2. With mask 1 a box can query contact depth against the wall using the same list it uses to sweep against both. Fatal Game work, memory and watchdog stops discard the tick.
+Only balls, boxes and capsules can be sources. Hull and mesh contact depth, capsule–box contact depth and cooked assets remain unavailable. AX validates every target record and ID, then requires pair support only for selected targets. For example, give a wall category 1 and a ground hull category 2. With mask 1 a box can query contact depth against the wall using the same list it uses to sweep against both. Fatal Game work, memory and watchdog stops discard the tick.
 
 Use [world metres](adr/0017-spatial-conventions.md). AX converts Luau geometry once to scalar binary32, rounds to nearest with ties to even and makes signed zero positive. It rejects nonfinite values and magnitudes above 1,048,576 after conversion. Coordinates, angles, rotations, ray directions and sweep displacements can settle to zero. AX rounds components below the normal binary32 range to positive zero and validates the resulting shape. Ray distance caps and the required zero motion for contacts, overlaps and gap queries still reject underflow and subnormals. Bounds must increase on every axis. Volume queries convert bounds to centre and half extents in binary32. Half extents must remain normal. A capsule needs a positive normal radius and at least one nonzero component in its half-axis after conversion. Use a ball for a segment of zero length.
 
@@ -295,11 +323,11 @@ In the [deck example](https://github.com/nethercore-systems/nethercore-ax/issues
 
 ## Development admission
 
-Each update has 25,000 work units shared with Luau and 1 MiB for temporary native query data. The native call pays 128 units before reading compact arguments. Every scan releases its reservation on return, including on failure. The VM can reuse empty buffers for points, excluded IDs and contacts. Checkpoints contain no query buffers. Returned tables use the 8 MiB Game heap. Retaining hits can fill that heap. Copy just the fields the game needs across updates.
+Each update has 25,000 work units shared with Luau and 1 MiB for temporary native query data. The native call pays 128 units before reading compact arguments. Every scan releases its reservation on return, including on failure. The VM can reuse empty buffers for points, excluded IDs, part IDs and contacts. Checkpoints contain no query buffers. Returned tables use the 8 MiB Game heap. Retaining hits can fill that heap. Copy just the fields the game needs across updates.
 
 A single ray, box or capsule request can have up to 64 targets, 64 exclusions and a hit limit up to 64. A ball source allows 16 of each. Groups accept 1–16 nearest rays and sweeps of boxes or capsules with up to 64 shared targets. Every request validates every target, including excluded and masked records.
 
-A single request with hit limit 0 or 1 reserves 704 native bytes. Other single requests reserve 1,040 bytes when both lists fit in 16 slots, otherwise 3,728 bytes. A group reserves 256 bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add 864 bytes for a 3D contact or sweep with a box or capsule source and 12 per point in the largest hull. A scan reserves memory before use. Native reservation failure returns `nil, "budget"` without partial hits. Work or heap exhaustion stops the update.
+A single request with hit limit 0 or 1 reserves 704 native bytes. Other single requests reserve 1,040 bytes when both lists fit in 16 slots, otherwise 3,728 bytes. A group reserves 256 bytes for target IDs, 4 per excluded ID and 192 per request slot (4, 8 or 16 slots, whichever fits first). Add 864 bytes for a 3D contact or sweep with a box or capsule source and room for the largest target. A hull needs 12 bytes per point. A compound needs 4 per child plus space for its largest hull. A mesh needs 12 per vertex and 4 per face. A scan reserves memory before use. Native reservation failure returns `nil, "budget"` without partial hits. Work or heap exhaustion stops the update.
 
 ### Shared targets
 
@@ -309,14 +337,14 @@ Each target costs 10 units to decode a five-field record or 16 for six fields. A
 
 | Work | Units |
 |---|---|
-| Ray against a ball or unposed hull / any six-field target | 2 / 4 |
+| Ray against a ball, mesh face or unposed hull / a six-field target or compound child | 2 / 4 |
 | Ray hit | 1 |
 | Volume test or sweep in 2D / 3D | 6 / 12 |
 | Volume hit in 2D / 3D | 6 / 12 |
 | Extra contact geometry at initial intersection for two boxes, two capsules or a ball against either | 72 |
 | Retain a hit for sorting when the hit limit exceeds one | 32 |
 
-A multi-hit scan ranks all hits even if only the first few are requested. Hulls also pay the [per-point charges](#convex-target-costs).
+Compounds and meshes each pay the ordinary target charge. A child pays its usual target charge again, and a face costs as much as a five-field record. Each mesh vertex costs 8. For a list of n children or faces, add 8 per entry and n × ceil(log₂ n) for checking unique IDs. These costs apply even to excluded parents. A multi-hit scan charges for ranking every hit, including parts that lose. Hulls also pay the [per-point charges](#convex-target-costs).
 
 **Example with two drivers.** Two 3D sweeps followed by two pairs of normal rays against 25 min/max boxes, each request excluding one ID, use a peak workspace of 1,896 bytes. If the other 24 boxes all hit with no initial intersections, the three groups cost 2,621 units. If the rays miss and every swept box is clear by bounds, the groups cost 1,373 units. Six separate calls cost 3,710 or 2,462 respectively. A miss that needs the detailed sweep still costs 12 units per 3D pair.
 
@@ -352,6 +380,8 @@ Set `capsules = 1` in place of `crates` for `capsule-sweep-v1` and `capsule-grou
 
 [reach.luau](../examples/queries/reach.luau) uses the same gate and score for `hull-reach-v1`. A unit ball approaches a diamond in 2D and an octahedron in 3D. The two rows show gaps in metres, a width of 2 within reach or 1 beyond reach, and the source and target points before any movement.
 
+[gate.luau](../examples/queries/gate.luau) uses a two-piece door and two indexed panels for `gate-v1`. It alternates 2D and 3D, reverses the part lists, compares single and grouped capsule sweeps and records the winning part in the last field of the second row.
+
 For native build evidence run the [Check workflow's Game step](../.github/workflows/check.yml) with a fresh release target directory. It checks exact locked Parry 0.31.1, target-specific normal/build features (including enhanced determinism and scalar math), and actual release compiler arguments. `--check-cfg` lists possible names, not enabled features. Inspect `query-profile.json` in each copy-floor artifact for rustc, native target defaults and path-redacted arguments, and `axis-box.trace` in each tick-trace artifact for all profiles' ROM/input identities and observations. Both host oracles and byte comparison must pass on the same candidate. Never upload raw verbose logs.
 
-Only the baseline x86-64 Windows MSVC and Linux GNU builds are candidates. Requalify changed flags, versions or numerics; [ADR 0007](adr/0007-deterministic-collision.md) governs. This does not qualify #17's wider matrix, #55's packaged range, a hardware floor or an owner compatibility freeze.
+Only the baseline x86-64 Windows MSVC and Linux GNU builds are candidates. Requalify changed flags, versions or numerics; [ADR 0007](adr/0007-deterministic-collision.md) governs. The [packaged range](https://github.com/nethercore-systems/nethercore-ax/issues/55), physical hardware and an owner compatibility freeze have separate checks.

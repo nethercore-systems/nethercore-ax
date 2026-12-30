@@ -81,8 +81,8 @@ export type AXTargets = {dimension: number, targets: {{any}}}
 export type AXRays = AXTargets & {rays: {AXRay}}
 export type AXSweeps = AXTargets & {sweeps: {AXSweep}}
 export type AXRows = AXTargets & {rows: {AXRay | AXSweep}}
-export type AXRayHit = {id: number, distance: number, normal: {number}?}
+export type AXRayHit = {id: number, part: number?, distance: number, normal: {number}?}
 export type AXSweepHit = {
-    id: number, fraction: number, normal: {number}?, source_point: {number}?, target_point: {number}?,
+    id: number, part: number?, fraction: number, normal: {number}?, source_point: {number}?, target_point: {number}?,
 }
 export type AXHit = AXRayHit | AXSweepHit

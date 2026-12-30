@@ -3,12 +3,12 @@ use super::{BoxRay, Budget, Hit, INVALID, Op, Result, UNSUPPORTED, balls::Ball};
 use parry2d::{
     bounding_volume::{Aabb as Aabb2, BoundingVolume as _},
     math::{Pose as Pose2, Vector as Vec2},
-    shape::{Capsule as Capsule2, Cuboid as Rect, Shape as Shape2},
+    shape::{Capsule as Capsule2, Cuboid as Rect, Shape as Shape2, Triangle as Triangle2},
 };
 use parry3d::{
     bounding_volume::{Aabb as Aabb3, BoundingVolume as _},
     math::{Pose as Pose3, Rotation, Vector as Vec3},
-    shape::{Capsule as Capsule3, Cuboid, Shape as Shape3},
+    shape::{Capsule as Capsule3, Cuboid, Shape as Shape3, Triangle as Triangle3},
 };
 
 #[derive(Clone, Copy)]
@@ -18,6 +18,8 @@ pub(super) enum Body {
     Box(Pose3, Cuboid),
     Capsule2(Vec2, Capsule2),
     Capsule3(Vec3, Capsule3),
+    Triangle2(Triangle2),
+    Triangle3(Triangle3),
 }
 
 #[derive(Clone, Copy)]
@@ -76,9 +78,21 @@ impl Body {
         }
     }
 
+    pub fn triangle(dim: usize, [a, b, c]: [Vec3; 3]) -> Result<Self> {
+        if !super::hull::noncollinear(a, b, c) {
+            return Err(INVALID);
+        }
+        Ok(if dim == 2 {
+            Self::Triangle2(Triangle2::new(a.truncate(), b.truncate(), c.truncate()))
+        } else {
+            Self::Triangle3(Triangle3::new(a, b, c))
+        })
+    }
+
     fn rigid2(&self) -> Option<(Pose2, &dyn Shape2)> {
         match self {
             Self::Rect(p, shape) => Some((*p, shape)),
+            Self::Triangle2(t) => Some((Pose2::IDENTITY, t)),
             Self::Capsule2(c, shape) => Some((Pose2::from_translation(*c), shape)),
             _ => None,
         }
@@ -87,6 +101,7 @@ impl Body {
     fn rigid3(&self) -> Option<(Pose3, &dyn Shape3)> {
         match self {
             Self::Box(p, shape) => Some((*p, shape)),
+            Self::Triangle3(t) => Some((Pose3::IDENTITY, t)),
             Self::Capsule3(c, shape) => Some((Pose3::from_translation(*c), shape)),
             _ => None,
         }
@@ -151,8 +166,16 @@ impl Body {
             BoxRay::D2(r) => {
                 let (p, b) = self.rigid2().ok_or(UNSUPPORTED)?;
                 if normal {
-                    b.cast_ray_and_get_normal(&p, r, limit, true)
-                        .map(|h| (h.time_of_impact, [h.normal.x, h.normal.y, 0.0]))
+                    b.cast_ray_and_get_normal(&p, r, limit, true).map(|h| {
+                        // Parry gives a solid 2D triangle a fallback +Y on
+                        // an interior start. There is no entry face there.
+                        let n = if matches!(self, Self::Triangle2(_)) && h.time_of_impact == 0.0 {
+                            [0.0; 3]
+                        } else {
+                            [h.normal.x, h.normal.y, 0.0]
+                        };
+                        (h.time_of_impact, n)
+                    })
                 } else {
                     b.cast_ray(&p, r, limit, true).map(|t| (t, [0.0; 3]))
                 }
@@ -304,7 +327,8 @@ pub(super) fn hit(
             // Reject this operation for a selected pair even on a miss.
             let capsule_box = ca.is_some() && second.as_cuboid().is_some()
                 || cb.is_some() && first.as_cuboid().is_some();
-            if capsule_box && op == Op::Contact {
+            let no_depth = capsule_box || second.as_triangle().is_some();
+            if no_depth && op == Op::Contact {
                 return Err(UNSUPPORTED);
             }
             let intersecting = if let Some((x, y)) = boxes {
@@ -314,7 +338,7 @@ pub(super) fn hit(
                     .map_err(|_| UNSUPPORTED)?.intersecting
             };
             let (normal, wa, wb) = if intersecting {
-                if op == Op::Overlap || op.separation() || capsule_box {
+                if op == Op::Overlap || op.separation() || no_depth {
                     return Ok(Some(hit));
                 }
                 // Reserve the manifold or contact query before entering Parry.
