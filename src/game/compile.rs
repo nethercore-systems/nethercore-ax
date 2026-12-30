@@ -319,8 +319,38 @@ pub(crate) fn validate_entry(source: &str) -> Result<usize, String> {
     }
 }
 
-pub(super) fn compile(source: &str) -> Result<Chunks, Fault> {
-    worker(source, PLAY, None)
+pub(super) fn compile(
+    source: &str,
+    diagnostics: Option<&super::Diagnostics>,
+) -> Result<Chunks, Fault> {
+    let Some(report) = diagnostics.filter(|d| d.is_player()) else {
+        return worker(source, PLAY, None);
+    };
+    // Use the same isolated Luau compiler and bounded diagnostic as export.
+    // Only the numeric location can cross into the player's report.
+    match worker(source, EXPORT, None) {
+        Err(Fault::Invalid(reason)) => {
+            report.invalid_source(&reason);
+            Err(Fault::Invalid("invalid Game source".into()))
+        }
+        other => other,
+    }
+}
+
+#[test]
+fn player_compile_failure_keeps_only_the_linked_line() {
+    crate::ax_compile_worker();
+    let report = super::Diagnostics::player();
+    assert!(matches!(
+        compile("local ok = 1\nlocal = 'PRIVATE'\n", Some(&report)),
+        Err(Fault::Invalid(ref s)) if s == "invalid Game source"
+    ));
+    assert_eq!(
+        report.take(),
+        Some((Some(2), "Luau could not compile this entry.".into()))
+    );
+    compile("return 1", Some(&report)).unwrap();
+    assert!(report.take().is_none());
 }
 
 pub(crate) fn compile_generator(

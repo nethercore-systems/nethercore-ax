@@ -555,7 +555,7 @@ impl Game {
         Self::from_rom_with_diagnostics(rom, context, delivery, None)
     }
 
-    /// The matching development host may retain a bounded local error.
+    /// A host can collect a local creator diagnostic or a shareable player report.
     /// Game cannot request, inspect or checkpoint this channel.
     pub fn from_rom_with_diagnostics(
         rom: &crate::cartridge::Rom<'_>,

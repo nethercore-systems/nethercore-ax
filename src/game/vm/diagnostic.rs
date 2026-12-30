@@ -69,16 +69,30 @@ struct Init {
     init_heap_peak_bytes: usize,
 }
 
+#[derive(Default, PartialEq)]
+enum Audience {
+    #[default]
+    Creator,
+    Player,
+    Limits,
+}
+
+#[derive(Clone, Copy)]
+struct Site {
+    line: u32,
+    via_ax: bool,
+}
+
 #[derive(Default)]
 struct Capture {
-    limits_only: bool,
+    audience: Audience,
     update_peaks: Cell<(u32, usize)>,
     draws: RefCell<Vec<DrawWork>>,
     load: Cell<Option<Load>>,
     work: Cell<Option<Charge>>,
     draw_fault: Cell<Option<String>>,
     draw_error: Cell<*const std::ffi::c_void>,
-    line: Cell<Option<u32>>,
+    site: Cell<Option<Site>>,
     memory: Cell<bool>,
     last: Cell<Option<(Option<u32>, String)>>,
 }
@@ -159,7 +173,7 @@ unsafe fn raise_draw_error(l: State, message: &CStr) -> ! {
         ffi::lua_concat(l, 2);
         if let Some(capture) = ffi::lua_getthreaddata(l).cast::<Capture>().as_ref() {
             capture.draw_error.set(ffi::lua_topointer(l, -1));
-            if capture.limits_only {
+            if capture.audience == Audience::Limits {
                 location(l);
             }
         }
@@ -221,6 +235,18 @@ pub(super) unsafe fn light_limit(l: State, kind: &str, count: usize, limit: usiz
 pub(super) unsafe fn model_fault(l: State, kind: &str) -> ! {
     unsafe {
         if let Some(capture) = ffi::lua_getthreaddata(l).cast::<Capture>().as_ref() {
+            if capture.audience == Audience::Player {
+                capture.draw_fault.set(Some(
+                    match kind {
+                        "clip" => "Check the animation clip used by this model.",
+                        "visible" => "The model's visibility must be true or false.",
+                        "skinned_nodes" => "This skin cannot override individual nodes.",
+                        _ => "Check the material or image used by this mesh.",
+                    }
+                    .into(),
+                ));
+                raise_draw_error(l, c"invalid model binding")
+            }
             let label = |index| {
                 if kind == "material" && ffi::lua_type(l, index) == ffi::LUA_TNUMBER {
                     return ffi::lua_tonumber(l, index).to_string();
@@ -373,9 +399,32 @@ impl Diagnostics {
     /// Only report measurements from the host's work meter.
     pub fn limits_only() -> Self {
         Self(Rc::new(Capture {
-            limits_only: true,
+            audience: Audience::Limits,
             ..Default::default()
         }))
+    }
+
+    /// For a shareable desktop report. Capture linked entry lines and AX
+    /// explanations, never guest exceptions, names or project paths.
+    pub fn player() -> Self {
+        Self(Rc::new(Capture {
+            audience: Audience::Player,
+            ..Default::default()
+        }))
+    }
+
+    pub(in crate::game) fn is_player(&self) -> bool {
+        self.0.audience == Audience::Player
+    }
+
+    pub(in crate::game) fn invalid_source(&self, reason: &str) {
+        let line = reason
+            .split_once(':')
+            .and_then(|(line, _)| line.parse::<u32>().ok())
+            .filter(|&n| n != 0);
+        self.0
+            .last
+            .set(Some((line, "Luau could not compile this entry.".into())));
     }
 
     pub(super) fn setup_refused(
@@ -536,6 +585,9 @@ impl Diagnostics {
                     Game::STARTUP_WORK
                 )
             }
+            None if self.is_player() && line.is_some() => {
+                "The script ran out of work units here.".into()
+            }
             None => return self.0.last.set(None),
         };
         self.0.last.set(Some((line, detail)));
@@ -606,11 +658,10 @@ impl Diagnostics {
                 && !error.is_null()
                 && unsafe { ffi::lua_topointer(l, -1) == error }
         });
-        let line = self
-            .0
-            .line
-            .take()
-            .filter(|_| !self.0.limits_only || draw_fault.is_some());
+        let site = self.0.site.take();
+        let line = site
+            .map(|s| s.line)
+            .filter(|_| self.0.audience != Audience::Limits || draw_fault.is_some());
         if stop == Some(Stop::Work) {
             return self.work_stop(phase, line, meter);
         }
@@ -629,11 +680,24 @@ impl Diagnostics {
             return;
         }
         self.0.last.set(None);
+        if self.is_player() && stop == Some(Stop::Memory) && line.is_some() {
+            self.0
+                .last
+                .set(Some((line, "Luau could not allocate more memory.".into())));
+        }
         if failed && stop.is_none() {
             let mut message = if let Some(message) = draw_fault {
                 message
-            } else if self.0.limits_only {
+            } else if self.0.audience == Audience::Limits {
                 String::new()
+            } else if self.is_player() {
+                if site.is_some_and(|s| s.via_ax) {
+                    "An AX call failed. Check its arguments and timing.".into()
+                } else if unsafe { ffi::lua_type(l, -1) } == ffi::LUA_TSTRING {
+                    "The game raised an unhandled Luau error.".into()
+                } else {
+                    "The game raised an error without a text message.".into()
+                }
             } else {
                 // Inspect only a raw string. No tostring, metamethod or guest code.
                 unsafe {
@@ -782,14 +846,20 @@ fn only_complete_numeric_ratios_pass_the_developer_path_filter() {
 unsafe extern "C-unwind" fn location(l: State) -> i32 {
     unsafe {
         let capture = &*ffi::lua_getthreaddata(l).cast::<Capture>();
+        let mut via_ax = false;
         for depth in 1..ffi::lua_stackdepth(l) {
             let mut frame: ffi::lua_Debug = std::mem::zeroed();
-            if ffi::lua_getinfo(l, depth, c"sl".as_ptr(), &mut frame) != 0
-                && !frame.source.is_null()
-                && CStr::from_ptr(frame.source) == c"game"
-                && frame.currentline > 0
+            if ffi::lua_getinfo(l, depth, c"sl".as_ptr(), &mut frame) == 0 || frame.source.is_null()
             {
-                capture.line.set(Some(frame.currentline as u32));
+                continue;
+            }
+            let source = CStr::from_ptr(frame.source);
+            via_ax |= source == c"authority";
+            if source == c"game" && frame.currentline > 0 {
+                capture.site.set(Some(Site {
+                    line: frame.currentline as u32,
+                    via_ax,
+                }));
                 break;
             }
         }
@@ -813,7 +883,7 @@ pub(super) unsafe fn guest_call(l: State, nargs: i32, results: i32) {
         let function = ffi::lua_gettop(l) - nargs;
         ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.location".as_ptr());
         ffi::lua_insert(l, function);
-        if capture.is_null() || (*capture).limits_only {
+        if capture.is_null() || (*capture).audience == Audience::Limits {
             ffi::lua_call(l, nargs, results);
         } else {
             let status = ffi::lua_pcall(l, nargs, results, function);

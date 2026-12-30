@@ -6,7 +6,7 @@ use crate::{
         budget::{Budgets, CartridgeSlot, Package},
         generation::{OpenCache, TextureCache},
     },
-    game::{Checkpoint, Context, Delivery, Fault, Game},
+    game::{Checkpoint, Context, Delivery, Diagnostics, Fault, Game},
     input::{ActionSample, ActionSchema, MAX_SLOTS},
     save_slot::{self, Saves},
 };
@@ -407,6 +407,17 @@ impl<'a> Peers<'a> {
         socket: impl NonBlockingSocket<u8> + 'static,
         producer: u8,
     ) -> Result<(Game, InputSession<Checkpoint>), Fault> {
+        self.start_with_diagnostics(socket, producer, None)
+    }
+
+    /// The local Console may collect a stop report. This observer never goes
+    /// into a checkpoint or over the connection.
+    pub fn start_with_diagnostics(
+        &self,
+        socket: impl NonBlockingSocket<u8> + 'static,
+        producer: u8,
+        diagnostics: Option<Diagnostics>,
+    ) -> Result<(Game, InputSession<Checkpoint>), Fault> {
         let s = &self.setup;
         let roster: Vec<_> = s
             .seats
@@ -430,7 +441,7 @@ impl<'a> Peers<'a> {
             &s.context,
             Delivery::Live,
             &save_slot::starting_values(&s.saves),
-            None,
+            diagnostics,
         )?;
         game.trace_inputs()?;
         Ok((game, history))

@@ -133,12 +133,16 @@ messages marked `[truncated]`. The map stays in DevKit. Standalone Console
 keeps the fault code, phase and available tick without guest text.
 
 If a game stops in the Windows launcher, **Game stopped** shows the reason,
-where the game stopped and short fingerprints for Console and the cartridge.
+stage, next step and short fingerprints for Console and the cartridge.
 Ticks start at zero. **Initial frame** means the game was drawing before its
-first update. Choose **Copy details** or press **F4** to pass the report to
-the author. **Back to My games** or **Esc** lets you retry or pick a different
-cartridge. Authors can reproduce the stop on the matching project in DevKit
-to see the source location.
+first update. **Linked Game line** counts lines in the cartridge's combined
+Luau entry. DevKit can map that line to the original project file and line
+when reproducing the fault with matching sources. Host failures such as
+a GPU error show the affected operation without a script location.
+
+Choose **Copy details** or press **F4** to pass the displayed report to the
+author. It omits project filenames, guest messages and local device names.
+**Back to My games** or **Esc** lets you retry or pick a different cartridge.
 
 Contributors: [verify a fresh installation](#check-the-distribution) without copying a release directory. For the independent score and pixel checks see [Race for one pickup](#race-for-one-pickup).
 
