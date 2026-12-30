@@ -1,5 +1,5 @@
-//! The public creator kit emitted by tools/kit_support.py. Never unpack arbitrary paths.
-use super::{Checked, Error, File, Result, store};
+//! Public AX archives emitted by tools/kit_support.py. Never unpack arbitrary paths.
+use super::{Checked, Error, File, Product, Result, store};
 use crate::launch;
 use sha2::{Digest, Sha256};
 use std::{
@@ -24,7 +24,20 @@ pub(super) const DIRS: [&str; 6] = [
     "examples/frames",
 ];
 
+const PLAYER: &str = "ax-console.exe";
+
+impl Product {
+    fn dirs(self) -> &'static [&'static str] {
+        match self {
+            Self::Kit => &DIRS,
+            #[cfg(windows)]
+            Self::Player => &["docs"],
+        }
+    }
+}
+
 struct Members<'a> {
+    product: Product,
     build: &'a Checked,
     output: Option<&'a Path>,
     files: BTreeMap<String, File>,
@@ -33,8 +46,9 @@ struct Members<'a> {
 }
 
 impl<'a> Members<'a> {
-    fn new(build: &'a Checked, output: Option<&'a Path>) -> Self {
+    fn new(product: Product, build: &'a Checked, output: Option<&'a Path>) -> Self {
         Self {
+            product,
             build,
             output,
             files: BTreeMap::new(),
@@ -46,18 +60,16 @@ impl<'a> Members<'a> {
     fn add(&mut self, raw: &[u8], size: u64, mode: u32, input: impl Read) -> Result<()> {
         let name = std::str::from_utf8(raw).map_err(|_| Error::InvalidArchive)?;
         let (dir, leaf) = name.rsplit_once('/').unwrap_or(("", name));
-        // Only the two applications can carry execute permission. No archive
+        // Only the expected applications can carry execute permission. No archive
         // entry chooses a directory, a drive, a device or a second spelling.
         let permitted = match dir {
-            "" => matches!(name, "LICENSE-MIT" | "LICENSE-APACHE" | "START.md" | SUMS),
+            "" if matches!(name, "LICENSE-MIT" | "LICENSE-APACHE" | SUMS) => true,
+            "docs" if leaf.ends_with("-LICENSE.txt") || leaf == "symphonia-SOURCES.txt" => true,
+            _ if self.product != Product::Kit => name == PLAYER,
+            "" => name == "START.md",
             "apps" => self.build.applications.contains_key(leaf),
             "docs" => {
-                leaf.ends_with(".md")
-                    || leaf.ends_with("-LICENSE.txt")
-                    || matches!(
-                        leaf,
-                        "ax-game.d.luau" | "luau-filter.json" | "symphonia-SOURCES.txt"
-                    )
+                leaf.ends_with(".md") || matches!(leaf, "ax-game.d.luau" | "luau-filter.json")
             }
             "authoring/textures" => leaf.ends_with(".luau") || leaf.ends_with(".toml"),
             "examples/frames" => matches!(leaf, "ax.toml" | "main.luau") || leaf.ends_with(".json"),
@@ -103,24 +115,33 @@ impl<'a> Members<'a> {
     }
 
     fn finish(&self) -> Result<()> {
-        for (name, identity) in &self.build.applications {
-            if self.files.get(&format!("apps/{name}")) != Some(identity) {
-                return Err(Error::InvalidArchive);
-            }
-        }
         // Cover all the kit's own entries, including historical notices. The
         // current checkout is not an inventory of an earlier signed build.
-        for required in [
-            "LICENSE-MIT",
-            "LICENSE-APACHE",
-            "START.md",
-            "docs/console.md",
-            "docs/ax-game.d.luau",
-            "docs/texture-generation.md",
-            "examples/frames/ax.toml",
-            "examples/frames/main.luau",
-            "authoring/textures/rgba.luau",
-        ] {
+        let required: &[&str] = if self.product == Product::Kit {
+            for (name, identity) in &self.build.applications {
+                if self.files.get(&format!("apps/{name}")) != Some(identity) {
+                    return Err(Error::InvalidArchive);
+                }
+            }
+            &[
+                "START.md",
+                "docs/console.md",
+                "docs/ax-game.d.luau",
+                "docs/texture-generation.md",
+                "examples/frames/ax.toml",
+                "examples/frames/main.luau",
+                "authoring/textures/rgba.luau",
+            ]
+        } else {
+            if self.files.get(PLAYER) != self.build.applications.get(PLAYER) {
+                return Err(Error::InvalidArchive);
+            }
+            &[PLAYER, "docs/symphonia-SOURCES.txt"]
+        };
+        for required in ["LICENSE-MIT", "LICENSE-APACHE"]
+            .into_iter()
+            .chain(required.iter().copied())
+        {
             if !self.files.contains_key(required) {
                 return Err(Error::InvalidArchive);
             }
@@ -143,7 +164,8 @@ impl<'a> Members<'a> {
 
     fn compare(mut self, root: &Path) -> Result<Vec<String>> {
         let mut verified = Vec::with_capacity(self.files.len());
-        for dir in std::iter::once("").chain(DIRS) {
+        let dirs = self.product.dirs();
+        for dir in std::iter::once("").chain(dirs.iter().copied()) {
             let path = if dir.is_empty() {
                 root.to_owned()
             } else {
@@ -163,7 +185,7 @@ impl<'a> Members<'a> {
                 } else {
                     format!("{dir}/{leaf}")
                 };
-                if DIRS.contains(&name.as_str()) {
+                if dirs.contains(&name.as_str()) {
                     continue;
                 }
                 let expected = self.files.remove(&name).ok_or(Error::Changed)?;
@@ -189,7 +211,7 @@ impl<'a> Members<'a> {
 }
 
 fn permissions(name: &str) -> u32 {
-    if name.starts_with("apps/") {
+    if name.starts_with("apps/") || name == PLAYER {
         0o755
     } else {
         0o644
@@ -203,29 +225,30 @@ fn matches_file(file: &fs::File, size: u64, hash: &str) -> Result<bool> {
 
 pub(super) fn inspect(
     mut archive: fs::File,
+    product: Product,
     build: &Checked,
-    kit: &Path,
+    output: &Path,
     install: bool,
 ) -> Result<Vec<String>> {
     archive.rewind()?;
-    if build.kit.size > MAX_DOWNLOAD || !matches_file(&archive, build.kit.size, &build.kit.sha256)?
-    {
+    let expected = product.archive(build)?;
+    if expected.size > MAX_DOWNLOAD || !matches_file(&archive, expected.size, &expected.sha256)? {
         return Err(Error::WrongAsset);
     }
     archive.rewind()?;
     if install {
-        launch::create(kit)?;
-        for dir in DIRS {
-            launch::create(&kit.join(dir))?;
+        launch::create(output)?;
+        for dir in product.dirs() {
+            launch::create(&output.join(dir))?;
         }
     }
-    let mut members = Members::new(build, install.then_some(kit));
+    let mut members = Members::new(product, build, install.then_some(output));
     decode(archive, &mut members)?;
     members.finish()?;
     if install {
         Ok(Vec::new())
     } else {
-        members.compare(kit)
+        members.compare(output)
     }
 }
 
@@ -237,7 +260,7 @@ fn restrict_members_before_reading_their_content() {
         .unwrap()
         .bind(&release, super::WINDOWS)
         .unwrap();
-    let mut members = Members::new(&checked, None);
+    let mut members = Members::new(Product::Kit, &checked, None);
     members
         .add(b"docs/console.md", 1, 0o644, &b"x"[..])
         .unwrap();

@@ -1,6 +1,6 @@
-//! Private, immutable per-tag directories. Only a final rename publishes a kit.
+//! Private, immutable per-tag directories. Only a final rename publishes a build.
 use super::{
-    Archive, Checked, Error, Result, archive,
+    Archive, Checked, Error, Product, Result, archive,
     github::{self, Publication},
     platform, valid_tag,
 };
@@ -14,10 +14,14 @@ use std::{
 };
 
 mod selection;
+#[cfg(windows)]
+mod standalone;
 use selection::Selection;
 pub use selection::{Action, Choice, Update, manage, run};
+#[cfg(windows)]
+pub use standalone::{Player, hold_player, player};
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 #[derive(Serialize)]
 pub struct Installed {
@@ -66,6 +70,10 @@ pub struct Listing {
 }
 
 fn root() -> Result<PathBuf> {
+    Ok(data()?.join("Builds"))
+}
+
+fn data() -> Result<PathBuf> {
     #[cfg(windows)]
     let base = env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(unix)]
@@ -73,7 +81,7 @@ fn root() -> Result<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
-    Ok(base.ok_or(Error::Storage)?.join("Nethercore/AX/Builds"))
+    Ok(base.ok_or(Error::Storage)?.join("Nethercore/AX"))
 }
 
 pub(super) fn directory(path: &Path) -> Result<bool> {
@@ -177,6 +185,20 @@ fn acquire(lease: File, shared: bool, busy: Error) -> Result<File> {
     Ok(lease)
 }
 
+// The stored attestation already exists on every managed release. Hold it
+// across the launch without blocking other tags or changes to the selection.
+fn lease(root: &Path, tag: &str, shared: bool) -> Result<File> {
+    let dir = root.join(tag);
+    if !directory(&dir)? {
+        return Err(Error::NotStaged);
+    }
+    acquire(
+        open(&dir.join("dev.jsonl"), launch::INPUT_BYTES as u64)?,
+        shared,
+        Error::InUse,
+    )
+}
+
 fn cached(
     root: &Path,
     tag: &str,
@@ -187,11 +209,25 @@ fn cached(
     if !directory(&dir)? {
         return Ok(None);
     }
-    for entry in fs::read_dir(&dir)? {
-        if !matches!(
-            entry?.file_name().to_str(),
-            Some("release.json" | "dev.json" | "dev.jsonl" | "archive" | "kit")
-        ) {
+    let (build, files) = retained(&dir, tag, host, expected, Product::Kit)?;
+    Ok(Some((Installed::new(&dir, build), files)))
+}
+
+fn retained(
+    dir: &Path,
+    tag: &str,
+    host: &str,
+    expected: Option<&[u8]>,
+    product: Product,
+) -> Result<(Checked, Vec<String>)> {
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if name != product.folder()
+            && !matches!(
+                name.to_str(),
+                Some("release.json" | "dev.json" | "dev.jsonl" | "archive")
+            )
+        {
             return Err(Error::Changed);
         }
     }
@@ -205,9 +241,15 @@ fn cached(
     if expected.is_some_and(|m| m != saved.manifest) {
         return Err(Error::Changed);
     }
-    let file = open(&dir.join("archive"), saved.checked.kit.size)?;
-    let files = archive::inspect(file, &saved.checked, &dir.join("kit"), false)?;
-    Ok(Some((Installed::new(&dir, saved.checked), files)))
+    let file = open(&dir.join("archive"), product.archive(&saved.checked)?.size)?;
+    let files = archive::inspect(
+        file,
+        product,
+        &saved.checked,
+        &dir.join(product.folder()),
+        false,
+    )?;
+    Ok((saved.checked, files))
 }
 
 pub fn list() -> Result<Listing> {
@@ -277,9 +319,24 @@ fn install_at<R: Read>(
     {
         return Ok((hit, true));
     }
-    if build.kit.size > archive::MAX_DOWNLOAD {
+    publish(root, Product::Kit, &release, download, &|| Ok(()))?;
+    Ok((Installed::new(&dir, release.checked), false))
+}
+
+fn publish<R: Read>(
+    root: &Path,
+    product: Product,
+    release: &Publication,
+    download: impl FnOnce(&Archive) -> Result<R>,
+    active: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    let build = &release.checked;
+    let archive = product.archive(build)?;
+    let dir = root.join(&build.build);
+    if archive.size > archive::MAX_DOWNLOAD {
         return Err(Error::InvalidArchive);
     }
+    active()?;
     let stage = tempfile::Builder::new()
         .prefix(".install-")
         .tempdir_in(root)?;
@@ -293,9 +350,11 @@ fn install_at<R: Read>(
         file.sync_all()?;
     }
     let mut file = File::create_new(stage.path().join("archive"))?;
-    let mut reader = download(&build.kit)?.take(build.kit.size + 1);
+    active()?;
+    let mut reader = download(archive)?.take(archive.size + 1);
     let mut buffer = [0; 64 << 10];
     loop {
+        active()?;
         let n = reader.read(&mut buffer).map_err(|_| Error::Network)?;
         if n == 0 {
             break;
@@ -303,11 +362,19 @@ fn install_at<R: Read>(
         file.write_all(&buffer[..n])?;
     }
     file.sync_all()?;
-    archive::inspect(file, build, &stage.path().join("kit"), true)?;
+    active()?;
+    archive::inspect(
+        file,
+        product,
+        build,
+        &stage.path().join(product.folder()),
+        true,
+    )?;
+    active()?;
     if directory(&dir)? {
         return Err(Error::Changed);
     }
     fs::rename(stage.path(), &dir)?;
     let _ = stage.keep();
-    Ok((Installed::new(&dir, release.checked), false))
+    Ok(())
 }

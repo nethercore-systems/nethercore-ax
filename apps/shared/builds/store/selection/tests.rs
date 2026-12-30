@@ -63,6 +63,7 @@ fn two_runs_survive_repin_and_revert_until_both_release_the_kit() {
     let audit = || {
         archive::inspect(
             File::open(dir.join("archive")).unwrap(),
+            crate::builds::Product::Kit,
             &publication(&bytes).checked,
             &info.path,
             false,

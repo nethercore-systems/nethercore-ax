@@ -36,6 +36,10 @@ pub(super) fn files(current: bool) -> Files {
     if current {
         files.insert("docs/dev-builds-LICENSE.txt".into(), vec![2]);
     }
+    checksums(files)
+}
+
+pub(super) fn checksums(mut files: Files) -> Files {
     let mut sums = format!("# AX {}\n", sample()["revision"].as_str().unwrap());
     for (name, bytes) in &files {
         sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes)));
@@ -48,7 +52,7 @@ pub(super) fn files(current: bool) -> Files {
 pub(super) fn pack(files: &Files) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
     for (name, bytes) in files {
-        let mode = if name.starts_with("apps/") {
+        let mode = if name.starts_with("apps/") || name == "ax-console.exe" {
             0o755
         } else {
             0o644
@@ -85,13 +89,17 @@ pub(super) fn pack(files: &Files) -> Vec<u8> {
 // Enter at the typed publication boundary with inert bytes. No signing keys or
 // test verifier. The real offline reader must refuse this synthetic bundle.
 pub(super) fn publication(bytes: &[u8]) -> Publication {
-    let mut m = sample();
-    let host = platform().unwrap();
     let name = if cfg!(windows) {
         builds::WIN_KIT
     } else {
         builds::LINUX_KIT
     };
+    with_archive(bytes, name)
+}
+
+pub(super) fn with_archive(bytes: &[u8], name: &str) -> Publication {
+    let mut m = sample();
+    let host = platform().unwrap();
     let kit = &mut m["hosts"][host]["archives"][name];
     kit["size"] = json!(bytes.len());
     kit["sha256"] = json!(format!("{:x}", Sha256::digest(bytes)));
@@ -121,6 +129,11 @@ pub(super) fn stage(root: &Path, original: &[u8], received: &[u8]) -> Result<(In
     install_at(root, Some(&tag), |_, _| Ok(release), |_| Ok(received))
 }
 
+pub fn staged_kit(root: &Path, current: bool) -> (Installed, bool) {
+    let bytes = pack(&files(current));
+    stage(root, &bytes, &bytes).unwrap()
+}
+
 #[test]
 fn stages_both_notice_sets_and_compares_every_retained_file() {
     for current in [false, true] {
@@ -138,6 +151,7 @@ fn stages_both_notice_sets_and_compares_every_retained_file() {
         let audit = || {
             archive::inspect(
                 File::open(root.join(&info.build).join("archive")).unwrap(),
+                Product::Kit,
                 &publication(&bytes).checked,
                 &info.path,
                 false,
@@ -165,17 +179,6 @@ fn stages_both_notice_sets_and_compares_every_retained_file() {
                 ..
             }]
         ));
-        let mut out = Vec::new();
-        crate::report_builds(
-            Ok(crate::BuildReport::Staged { kit: info, reused }),
-            true,
-            &mut out,
-        )
-        .unwrap();
-        let report: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(report["status"], "staged");
-        assert_eq!(report["reused"], false);
-        assert!(Path::new(report["devkit"].as_str().unwrap()).is_file());
     }
 }
 

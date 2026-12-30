@@ -1,7 +1,7 @@
 //! Only explicit managed operations read or change the per-user selection.
 use super::{
-    Error, Result, acquire, archive, cached, directory, launch, lock, open, platform, prepare,
-    read, root, transition, valid_tag,
+    Error, Result, archive, cached, directory, launch, lease, lock, platform, prepare, read, root,
+    transition, valid_tag,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -197,21 +197,6 @@ fn local_drive(path: &Path) -> Result<()> {
     } else {
         Err(Error::Project)
     }
-}
-
-// The stored attestation already exists on every generation of managed kit.
-// A run reserves it while holding the short store lock, then verifies and
-// waits without blocking changes to the selection or launches of other kits.
-fn lease(root: &Path, tag: &str, shared: bool) -> Result<File> {
-    let dir = root.join(tag);
-    if !directory(&dir)? {
-        return Err(Error::NotStaged);
-    }
-    acquire(
-        open(&dir.join("dev.jsonl"), launch::INPUT_BYTES as u64)?,
-        shared,
-        Error::InUse,
-    )
 }
 
 fn reserve(root: &Path, choice: Choice<'_>) -> Result<(String, File)> {

@@ -5,7 +5,7 @@ use ureq::{Body, http::Response};
 
 const REV: &str = "1111111111111111111111111111111111111111";
 
-fn tag(id: u64) -> String {
+pub fn tag(id: u64) -> String {
     format!("dev-{REV}-{id}-1")
 }
 
@@ -21,55 +21,6 @@ fn malformed_or_missing_choice_never_sends_a_request() {
     ] {
         let result = github::lookup(Some(&bad), WINDOWS, |_| panic!("unexpected request"));
         assert!(matches!(result, Err(Error::InvalidTag)));
-    }
-    for args in [
-        vec![],
-        vec!["check", "--exact"],
-        vec!["check", "--json", "--json"],
-        vec!["check", "--exact", "x", "--exact", "y"],
-        vec!["install", "--exact", "--json", "misplaced"],
-    ] {
-        assert_eq!(
-            crate::build_request(&args.into_iter().map(Into::into).collect::<Vec<_>>()),
-            Err(Error::Usage)
-        );
-    }
-}
-
-#[test]
-fn managed_run_forwards_only_public_commands_after_the_separator() {
-    use crate::{BuildRequest::Run, build_request};
-    use std::{ffi::OsString, path::Path};
-    let parse = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
-    let build = tag(3);
-    let empty = parse(&["run", "--"]);
-    assert_eq!(build_request(&empty), Ok(Run(Choice::Default, &[])));
-    let exact = parse(&["run", "--exact", &build, "--", "--version"]);
-    assert_eq!(
-        build_request(&exact),
-        Ok(Run(Choice::Exact(&build), &exact[4..]))
-    );
-    let project = parse(&["run", "--project", "A B", "--", "validate", "A B", "--json"]);
-    assert_eq!(
-        build_request(&project),
-        Ok(Run(Choice::Project(Path::new("A B")), &project[4..]))
-    );
-    let ordinary = parse(&["run", "--", "test", ".", "--suite", "night crew.json"]);
-    assert_eq!(
-        build_request(&ordinary),
-        Ok(Run(Choice::Default, &ordinary[2..]))
-    );
-    for args in [
-        &["run"][..],
-        &["run", "--version"],
-        &["run", "--project", ".", "--exact", &build, "--"],
-        &["run", "--", "builds", "list"],
-        &["run", "--", "--ax-compile-worker"],
-        &["run", "--", "export", ".", "a.axrom", "--workshop"],
-        &["run", "--", "test", ".", "--devkit-out=x"],
-        &["run", "--", "unknown"],
-    ] {
-        assert_eq!(build_request(&parse(args)), Err(Error::Usage), "{args:?}");
     }
 }
 
@@ -223,25 +174,26 @@ fn signed_fields_bind_both_kits_and_the_separate_player() {
         file["api"] = json!(format!("{API}/releases/assets/98"));
         assert!(matches!(bind(changed, WINDOWS), Err(Error::WrongAsset)));
     }
-    let mut out = Vec::new();
-    assert!(crate::report_builds(Err(Error::WrongAsset), true, &mut out).is_err());
-    let error: Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(error["reason"], "wrong_asset");
-    assert!(error.get("kit").is_none());
-    for (host, kit) in [(WINDOWS, WIN_KIT), (LINUX, LINUX_KIT)] {
-        out.clear();
-        crate::report_builds(
-            bind(m.clone(), host).map(crate::BuildReport::MetadataVerified),
-            true,
-            &mut out,
-        )
-        .unwrap();
-        let success: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(success["status"], "metadata_verified");
-        assert_eq!(success["kit"], m["hosts"][host]["archives"][kit]);
-        assert_eq!(success["applications"], m["hosts"][host]["applications"]);
-    }
 }
+
+pub fn metadata_cases() -> [(Checked, Value, Value); 2] {
+    let m = sample();
+    let release = serde_json::from_value(directory(&m, b"a", b"b")).unwrap();
+    [(WINDOWS, WIN_KIT), (LINUX, LINUX_KIT)].map(|(host, kit)| {
+        let checked = serde_json::from_value::<Manifest>(m.clone())
+            .unwrap()
+            .bind(&release, host)
+            .unwrap();
+        let target = &m["hosts"][host];
+        (
+            checked,
+            target["archives"][kit].clone(),
+            target["applications"].clone(),
+        )
+    })
+}
+
+pub use super::store::tests::staged_kit;
 
 fn exact(release: &Value, data: &[u8], bundle: &[u8], redirect: &str) -> Result<Checked> {
     let build = release["tag_name"].as_str().unwrap();

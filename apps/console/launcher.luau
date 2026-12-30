@@ -51,12 +51,16 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     local function line(id, text, top)
         widgets.row(rows, id, text, 12, top, 456, 20, 468, rows.bottom or 270)
     end
-    if event == 'reset' or state.room ~= room.mode then
+    if event == 'reset' or state.room ~= room.mode or state.pasting then
+        -- A failed paste can leave the previous invite in the room.
+        local failedPaste = state.pasting and message ~= ''
         state = {room=room.mode}
         if room.mode == 'host' then
             state.focus = if room.internet and not room.endpoint then 'lan_external' elseif selected then 'lan_offer' else 'lan_again'
         elseif room.mode == 'join' then
-            state.focus = if room.address then 'lan_connect' else 'lan_paste'
+            state.focus = if room.address and not failedPaste then 'lan_connect' else 'lan_paste'
+        elseif room.mode == 'player' then
+            state.focus = 'lan_stop'
         elseif room.mode == 'review' then
             state.focus = 'lan_accept'
         elseif #report > 0 then
@@ -285,9 +289,10 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             end
             line(nil, if room.joined == room.count then 'Everyone joined. Waiting for approval and transfer.' else 'Waiting for friends    '..room.joined..' / '..room.count..' joined', 76)
         end
-        line('lan_copy', 'Copy private invite    15 minutes from creation', 100)
-        line('settings', 'Match details    '..game.name, 122)
-        line('build', if state.build then 'Show connection' else 'Check game build...', 144)
+        line('lan_copy', 'Copy private invite    15 minutes from creation', 96)
+        line('settings', 'Match details    '..game.name, 117)
+        line('build', if state.build then 'Show connection' else 'Check game build...', 138)
+        line(nil, 'Using Dev? Send the AX release tag separately.', 159)
         line('lan_stop', 'Stop hosting and keep invite for a retry', 180)
         line('lan_end', 'End room and revoke invite', 202)
     elseif room.mode == 'join' then
@@ -300,10 +305,28 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             line('lan_forget', 'Forget this invite', 108)
         end
         line('lan_paste', 'Paste invite from clipboard', 130)
+        if room.canSwitch then
+            line('lan_tag', "Paste host's Dev tag to switch Console...", 152)
+            line(nil, 'Use the full dev- tag from AX GitHub Releases.', 174)
+        end
         line('lan_leave', 'Back to cartridges', 202)
+    elseif room.mode == 'player' then
+        line(nil, 'Use this Console once?', 4)
+        line(nil, room.tag[1], 28)
+        line(nil, room.tag[2], 48)
+        line(nil, 'Verify and keep this Windows player from', 76)
+        line(nil, 'GitHub at nethercore-systems/nethercore-ax.', 96)
+        line(nil, 'Opens Join with this invite. No default change.', 122)
+        line(nil, 'Choose Connect there. This window stays open.', 142)
+        if waiting then
+            line(nil, 'Checking and opening Console...', 174)
+        else
+            line('lan_player', 'Download if needed and open', 174)
+        end
+        line('lan_stop', 'Cancel', 196)
     elseif room.mode == 'review' then
         line(nil, room.title, 3)
-        line(nil, 'Unverified   '..room.bytes..' bytes    '..room.build, 24)
+        line(nil, 'Unverified   '..room.bytes..' bytes   Game build '..room.build, 24)
         local seats = ''
         for j=1,#room.seats do seats ..= (if j>1 then ',' else '')..room.seats[j] end
         line(nil, 'Host   '..room.address, 45)
@@ -598,7 +621,7 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
             return 'manage'
         end
         if state.build then state.build = false return nil end
-        if room.mode then return if waiting then 'lan_stop' else 'lan_leave' end
+        if room.mode then return if waiting or room.mode == 'player' then 'lan_stop' else 'lan_leave' end
         if waiting then return if invited then 'close' else 'cancel' end
         if state.party then state = {focus='party', friends=state.friends, advanced=state.advanced} return nil end
         if state.advanced then state = {focus='advanced'} return nil end
@@ -640,10 +663,11 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         return if action == 'remove_game' then {remove=item} else nil
     end
     if room.mode == 'join' and (event == 'Paste' or action == 'lan_paste') then
-        state.focus = 'lan_connect'
+        state.pasting = true
         return 'lan_paste'
     end
     if event == 'Paste' and not room.mode and not room.managing and not selected and not invited and not waiting and #report == 0 then
+        state.pasting = true
         return 'lan_invite'
     end
     if event == 'Paste' and room.mode == 'host' and room.forward then return 'lan_external' end

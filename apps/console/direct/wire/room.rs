@@ -26,7 +26,7 @@ pub(crate) use tls::public;
 pub(crate) use tls::{CODE_LIMIT, Host, Invite, LIFETIME, Stop};
 
 #[cfg(windows)]
-fn pipe(handle: &impl std::os::windows::io::AsRawHandle) -> bool {
+pub(crate) fn pipe(handle: &impl std::os::windows::io::AsRawHandle) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
     // SAFETY: the standard stream retains ownership throughout this call.
     unsafe { GetFileType(handle.as_raw_handle()) == FILE_TYPE_PIPE }
@@ -48,10 +48,13 @@ pub(crate) fn publish(invite: &Invite) -> Result<()> {
     if !pipe(&output) {
         return Err(usage("Share requires a private output pipe."));
     }
+    write_code(&mut output.lock(), invite)
+}
+
+pub(crate) fn write_code(out: &mut impl Write, invite: &Invite) -> Result<()> {
     let code = invite.code();
-    let mut out = output.lock();
-    send(&mut out, &(code.len() as u16).to_le_bytes())?;
-    send(&mut out, code.as_bytes())
+    send(out, &(code.len() as u16).to_le_bytes())?;
+    send(out, code.as_bytes())
 }
 
 pub(crate) fn receive_code() -> Result<Invite> {

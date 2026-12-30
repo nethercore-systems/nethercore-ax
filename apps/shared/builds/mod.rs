@@ -1,9 +1,10 @@
-//! Official AX builds. A staged kit is never an instruction to run it.
+//! Official AX builds. The two native apps expose different operations on the
+//! same signed releases. Staging alone never starts an application.
 mod archive;
 mod github;
 mod store;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 use serde::{Deserialize, Serialize};
 use sigstore_verify::{
@@ -13,6 +14,8 @@ use sigstore_verify::{
 };
 use std::{collections::BTreeMap, fmt};
 pub use store::{Action, Choice, Entry, Installed, Listing, Update, install, list, manage, run};
+#[cfg(windows)]
+pub use store::{Player, hold_player, player};
 
 const REPO: &str = "nethercore-systems/nethercore-ax";
 const WEB: &str = "https://github.com/nethercore-systems/nethercore-ax";
@@ -41,6 +44,7 @@ pub enum Error {
     Storage,
     StorageFull,
     Busy,
+    Cancelled,
     InvalidSelection,
     NoDefault,
     NoPrevious,
@@ -74,6 +78,7 @@ impl fmt::Display for Error {
             Self::Storage => "Cannot access the local AX build store. Check its location, permissions and available space.",
             Self::StorageFull => "Not enough space to stage this kit. Free space and retry.",
             Self::Busy => "The AX build store is busy. Wait for the other operation to finish and retry.",
+            Self::Cancelled => "The request was cancelled.",
             Self::InvalidSelection => "The local selection.json is invalid or too large. Preserve it and restore a valid copy before changing builds.",
             Self::NoDefault => "No default build. Select a staged tag or use builds run --exact DEV_TAG --.",
             Self::NoPrevious => "There is no previous default to restore.",
@@ -249,6 +254,9 @@ pub struct Checked {
     pub release: Link,
     pub target: String,
     pub kit: Archive,
+    #[cfg(windows)]
+    #[serde(skip)]
+    player: Option<Archive>,
     pub applications: BTreeMap<String, File>,
 }
 
@@ -257,6 +265,31 @@ const LINUX: &str = "ubuntu-24.04";
 const WIN_KIT: &str = "ax-dev-windows-x86_64.zip";
 const WIN_PLAYER: &str = "ax-console-windows-x86_64.zip";
 const LINUX_KIT: &str = "ax-dev-linux-x86_64.tar.gz";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Product {
+    Kit,
+    #[cfg(windows)]
+    Player,
+}
+
+impl Product {
+    fn archive(self, build: &Checked) -> Result<&Archive> {
+        match self {
+            Self::Kit => Ok(&build.kit),
+            #[cfg(windows)]
+            Self::Player => build.player.as_ref().ok_or(Error::UnsupportedHost),
+        }
+    }
+
+    fn folder(self) -> &'static str {
+        match self {
+            Self::Kit => "kit",
+            #[cfg(windows)]
+            Self::Player => "player",
+        }
+    }
+}
 
 impl Manifest {
     fn bind(mut self, release: &Release, platform: &str) -> Result<Checked> {
@@ -325,6 +358,8 @@ impl Manifest {
             release: self.release,
             target: host.target,
             kit: host.archives.remove(kit).ok_or(Error::InvalidManifest)?,
+            #[cfg(windows)]
+            player: host.archives.remove(WIN_PLAYER),
             applications: host.applications,
         })
     }
