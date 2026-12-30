@@ -29,16 +29,16 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `@meta.string.__index.gmatch` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `@meta.string.__index.gsub` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `@meta.string.__index.len` | upstream | Yes 10 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
-`@meta.string.__index.lower` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
+`@meta.string.__index.lower` | upstream | Mod 11 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `@meta.string.__index.match` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `@meta.string.__index.pack` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `@meta.string.__index.packsize` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `@meta.string.__index.rep` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
-`@meta.string.__index.reverse` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
+`@meta.string.__index.reverse` | upstream | Mod 11 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `@meta.string.__index.split` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `@meta.string.__index.sub` | upstream | Mod 6 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `@meta.string.__index.unpack` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
-`@meta.string.__index.upper` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
+`@meta.string.__index.upper` | upstream | Mod 11 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `@meta.vector` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `@meta.vector.__index` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `@runtime` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
@@ -64,64 +64,64 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `@runtime.types.thread` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `@runtime.types.userdata` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `@runtime.types.vector` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`_G` | upstream | No 11 | No 11 | No 11 | No 11 | No 11 | No 11 | No 11 | No 11 | No 11
+`_G` | upstream | No 12 | No 12 | No 12 | No 12 | No 12 | No 12 | No 12 | No 12 | No 12
 `_VERSION` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`assert` | upstream | Yes 12 | Yes 12 | Yes 12 | Yes 12 | Yes 12 | Yes 12 | Yes 12 | Yes 12 | Yes 12
-`ax` | AX | Yes 13 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.binding` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.camera` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.canvas` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.clear_save` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.finish_match` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.held` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.input` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.is_local` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.light` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.listener` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.loop` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.mesh` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.model` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.mouse_mode` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.music` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.nodes` | AX | Yes 13 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.pressed` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.project` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.query` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.query_group` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.random_u16` | AX | Mod 17 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.record` | AX | Yes 13 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.rect` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.released` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.sample_pose` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.save` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.session` | AX | Yes 13 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.shader` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.sound` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.sprite` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.stop_music` | AX | Yes 16 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.text` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.text_size` | AX | Yes 15 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`ax.view` | AX | Yes 18 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`bit32` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.arshift` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.band` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.bnot` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.bor` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.btest` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.bxor` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.byteswap` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.countlz` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.countrz` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.extract` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.lrotate` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.lshift` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.replace` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.rrotate` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`bit32.rshift` | upstream | Mod 19 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`buffer` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 20
-`buffer.copy` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Mod 21
-`buffer.create` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Mod 21
-`buffer.fill` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Mod 21
+`assert` | upstream | Yes 13 | Yes 13 | Yes 13 | Yes 13 | Yes 13 | Yes 13 | Yes 13 | Yes 13 | Yes 13
+`ax` | AX | Yes 14 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.binding` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.camera` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.canvas` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.clear_save` | AX | Yes 17 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.finish_match` | AX | Yes 17 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.held` | AX | Yes 17 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.input` | AX | Yes 17 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.is_local` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.light` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.listener` | AX | Yes 17 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.loop` | AX | Yes 17 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.mesh` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.model` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.mouse_mode` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.music` | AX | Yes 17 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.nodes` | AX | Yes 14 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.pressed` | AX | Yes 17 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.project` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.query` | AX | Yes 17 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.query_group` | AX | Yes 17 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.random_u16` | AX | Mod 18 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.record` | AX | Yes 14 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.rect` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.released` | AX | Yes 17 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.sample_pose` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.save` | AX | Yes 17 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.session` | AX | Yes 14 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.shader` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.sound` | AX | Yes 17 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.sprite` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.stop_music` | AX | Yes 17 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.text` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.text_size` | AX | Yes 16 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`ax.view` | AX | Yes 19 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`bit32` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.arshift` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.band` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.bnot` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.bor` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.btest` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.bxor` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.byteswap` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.countlz` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.countrz` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.extract` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.lrotate` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.lshift` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.replace` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.rrotate` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`bit32.rshift` | upstream | Mod 20 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`buffer` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 21
+`buffer.copy` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Mod 22
+`buffer.create` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Mod 22
+`buffer.fill` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Mod 22
 `buffer.fromstring` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `buffer.len` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `buffer.readbits` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
@@ -143,9 +143,9 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `buffer.writei8` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `buffer.writestring` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `buffer.writeu16` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`buffer.writeu32` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Mod 22
-`buffer.writeu8` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Mod 22
-`collectgarbage` | CLI/embedding only | No 23 | No 23 | No 23 | No 23 | No 23 | No 23 | No 23 | No 23 | No 23
+`buffer.writeu32` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Mod 23
+`buffer.writeu8` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Mod 23
+`collectgarbage` | CLI/embedding only | No 24 | No 24 | No 24 | No 24 | No 24 | No 24 | No 24 | No 24 | No 24
 `coroutine` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `coroutine.close` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `coroutine.create` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
@@ -155,91 +155,91 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `coroutine.status` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `coroutine.wrap` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `coroutine.yield` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`debug` | upstream | No 24 | No 24 | No 24 | No 24 | No 24 | No 24 | No 24 | No 24 | No 24
-`debug.info` | upstream | No 24 | No 24 | No 24 | No 24 | No 24 | No 24 | No 24 | No 24 | No 24
-`debug.traceback` | upstream | No 24 | No 24 | No 24 | No 24 | No 24 | No 24 | No 24 | No 24 | No 24
-`dofile` | CLI/embedding only | Syntax 25 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26
-`editor_clock` | AX | No 27 | No 27 | No 27 | Yes 28 | No 27 | No 27 | No 27 | No 27 | No 27
-`error` | upstream | Yes 12 | Yes 12 | Yes 12 | Yes 12 | Yes 12 | Yes 12 | Yes 12 | Yes 12 | Yes 12
-`gcinfo` | upstream | No 29 | No 29 | No 29 | No 29 | No 29 | No 29 | No 29 | No 29 | No 29
-`getfenv` | upstream | No 11 | No 11 | No 11 | No 11 | No 11 | No 11 | No 11 | No 11 | No 11
+`debug` | upstream | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25
+`debug.info` | upstream | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25
+`debug.traceback` | upstream | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25 | No 25
+`dofile` | CLI/embedding only | Syntax 26 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27
+`editor_clock` | AX | No 28 | No 28 | No 28 | Yes 29 | No 28 | No 28 | No 28 | No 28 | No 28
+`error` | upstream | Yes 13 | Yes 13 | Yes 13 | Yes 13 | Yes 13 | Yes 13 | Yes 13 | Yes 13 | Yes 13
+`gcinfo` | upstream | No 30 | No 30 | No 30 | No 30 | No 30 | No 30 | No 30 | No 30 | No 30
+`getfenv` | upstream | No 12 | No 12 | No 12 | No 12 | No 12 | No 12 | No 12 | No 12 | No 12
 `getmetatable` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`io` | CLI/embedding only | No 26 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26
-`ipairs` | upstream | Mod 30 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`load` | CLI/embedding only | No 31 | No 31 | No 31 | No 31 | No 31 | No 31 | No 31 | No 31 | No 31
-`loadfile` | CLI/embedding only | Syntax 25 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26
-`loadstring` | CLI/embedding only | Syntax 32 | No 31 | No 31 | No 31 | No 31 | No 31 | No 31 | No 31 | No 31
-`math` | upstream | Mod 33 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 20
-`math.abs` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.acos` | upstream | Mod 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.asin` | upstream | Mod 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.atan` | upstream | Mod 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.atan2` | upstream | Mod 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.ceil` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.clamp` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.cos` | upstream | Mod 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`io` | CLI/embedding only | No 27 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27
+`ipairs` | upstream | Mod 31 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`load` | CLI/embedding only | No 32 | No 32 | No 32 | No 32 | No 32 | No 32 | No 32 | No 32 | No 32
+`loadfile` | CLI/embedding only | Syntax 26 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27
+`loadstring` | CLI/embedding only | Syntax 33 | No 32 | No 32 | No 32 | No 32 | No 32 | No 32 | No 32 | No 32
+`math` | upstream | Mod 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 21
+`math.abs` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.acos` | upstream | Mod 36 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.asin` | upstream | Mod 36 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.atan` | upstream | Mod 36 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.atan2` | upstream | Mod 36 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.ceil` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.clamp` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.cos` | upstream | Mod 36 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `math.cosh` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.deg` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.e` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.deg` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.e` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `math.exp` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.floor` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 20
-`math.fmod` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.frexp` | upstream | Mod 36 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.huge` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.isfinite` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 20
-`math.isinf` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.isnan` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.ldexp` | upstream | Mod 37 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.lerp` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 20
+`math.floor` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 21
+`math.fmod` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.frexp` | upstream | Mod 37 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.huge` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.isfinite` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 21
+`math.isinf` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.isnan` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.ldexp` | upstream | Mod 38 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.lerp` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 21
 `math.log` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `math.log10` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.map` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.max` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.min` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.modf` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.nan` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.noise` | upstream | Mod 38 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.phi` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.pi` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.pow` | upstream | Mod 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Mod 39
-`math.rad` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.random` | upstream | Mod 40 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.randomseed` | upstream | No 41 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.round` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.sign` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.sin` | upstream | Mod 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.map` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.max` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.min` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.modf` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.nan` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.noise` | upstream | Mod 39 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.phi` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.pi` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.pow` | upstream | Mod 36 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Mod 40
+`math.rad` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.random` | upstream | Mod 41 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.randomseed` | upstream | No 42 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.round` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.sign` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.sin` | upstream | Mod 36 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `math.sinh` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.sqrt` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 20
-`math.sqrt2` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.tan` | upstream | Mod 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.sqrt` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 21
+`math.sqrt2` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`math.tan` | upstream | Mod 36 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `math.tanh` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`math.tau` | upstream | Yes 34 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`newproxy` | upstream | Pending 42 | Pending 42 | Pending 42 | Pending 42 | Pending 42 | Pending 42 | Pending 42 | Pending 42 | Pending 42
+`math.tau` | upstream | Yes 35 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`newproxy` | upstream | Pending 43 | Pending 43 | Pending 43 | Pending 43 | Pending 43 | Pending 43 | Pending 43 | Pending 43 | Pending 43
 `next` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
-`os` | upstream | No 43 | No 43 | No 43 | No 43 | No 43 | No 43 | No 43 | No 43 | No 43
-`os.clock` | upstream | No 43 | No 43 | No 43 | No 43 | No 43 | No 43 | No 43 | No 43 | No 43
-`os.date` | upstream | No 43 | No 43 | No 43 | No 43 | No 43 | No 43 | No 43 | No 43 | No 43
-`os.difftime` | upstream | Pending 44 | Pending 44 | Pending 44 | Pending 44 | Pending 44 | Pending 44 | Pending 44 | Pending 44 | Pending 44
-`os.time` | upstream | No 43 | No 43 | No 43 | No 43 | No 43 | No 43 | No 43 | No 43 | No 43
-`package` | CLI/embedding only | No 26 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26
+`os` | upstream | No 44 | No 44 | No 44 | No 44 | No 44 | No 44 | No 44 | No 44 | No 44
+`os.clock` | upstream | No 44 | No 44 | No 44 | No 44 | No 44 | No 44 | No 44 | No 44 | No 44
+`os.date` | upstream | No 44 | No 44 | No 44 | No 44 | No 44 | No 44 | No 44 | No 44 | No 44
+`os.difftime` | upstream | Pending 45 | Pending 45 | Pending 45 | Pending 45 | Pending 45 | Pending 45 | Pending 45 | Pending 45 | Pending 45
+`os.time` | upstream | No 44 | No 44 | No 44 | No 44 | No 44 | No 44 | No 44 | No 44 | No 44
+`package` | CLI/embedding only | No 27 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27
 `pairs` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `pcall` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`print` | upstream | No 45 | No 45 | No 45 | No 45 | No 45 | No 45 | No 45 | No 45 | No 45
-`project` | AX | No 14 | No 14 | No 14 | No 14 | Yes 46 | Yes 46 | Yes 46 | No 14 | No 14
-`project.edit` | AX | No 14 | No 14 | No 14 | No 14 | Bound 47 | Yes 46 | Yes 46 | No 14 | No 14
-`project.list` | AX | No 14 | No 14 | No 14 | No 14 | Yes 46 | Yes 46 | Yes 46 | No 14 | No 14
-`project.read` | AX | No 14 | No 14 | No 14 | No 14 | Yes 46 | Yes 46 | Yes 46 | No 14 | No 14
-`project.redo` | AX | No 14 | No 14 | No 14 | No 14 | Bound 47 | Yes 46 | Yes 46 | No 14 | No 14
-`project.save` | AX | No 14 | No 14 | No 14 | No 14 | Bound 48 | Bound 48 | Yes 46 | No 14 | No 14
-`project.undo` | AX | No 14 | No 14 | No 14 | No 14 | Bound 47 | Yes 46 | Yes 46 | No 14 | No 14
-`random_u16` | AX | Mod 17 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14 | No 14
-`rawequal` | upstream | Yes 49 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`rawget` | upstream | Yes 49 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`print` | upstream | No 46 | No 46 | No 46 | No 46 | No 46 | No 46 | No 46 | No 46 | No 46
+`project` | AX | No 15 | No 15 | No 15 | No 15 | Yes 47 | Yes 47 | Yes 47 | No 15 | No 15
+`project.edit` | AX | No 15 | No 15 | No 15 | No 15 | Bound 48 | Yes 47 | Yes 47 | No 15 | No 15
+`project.list` | AX | No 15 | No 15 | No 15 | No 15 | Yes 47 | Yes 47 | Yes 47 | No 15 | No 15
+`project.read` | AX | No 15 | No 15 | No 15 | No 15 | Yes 47 | Yes 47 | Yes 47 | No 15 | No 15
+`project.redo` | AX | No 15 | No 15 | No 15 | No 15 | Bound 48 | Yes 47 | Yes 47 | No 15 | No 15
+`project.save` | AX | No 15 | No 15 | No 15 | No 15 | Bound 49 | Bound 49 | Yes 47 | No 15 | No 15
+`project.undo` | AX | No 15 | No 15 | No 15 | No 15 | Bound 48 | Yes 47 | Yes 47 | No 15 | No 15
+`random_u16` | AX | Mod 18 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15 | No 15
+`rawequal` | upstream | Yes 50 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`rawget` | upstream | Yes 50 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `rawlen` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`rawset` | upstream | Yes 49 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`require` | CLI/embedding only | Syntax 25 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26 | No 26
-`select` | upstream | Yes 50 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 20
-`setfenv` | upstream | No 11 | No 11 | No 11 | No 11 | No 11 | No 11 | No 11 | No 11 | No 11
+`rawset` | upstream | Yes 50 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`require` | CLI/embedding only | Syntax 26 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27 | No 27
+`select` | upstream | Yes 51 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 21
+`setfenv` | upstream | No 12 | No 12 | No 12 | No 12 | No 12 | No 12 | No 12 | No 12 | No 12
 `setmetatable` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `string` | upstream | Mod 3 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `string.byte` | upstream | Mod 6 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
@@ -249,46 +249,46 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 `string.gmatch` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `string.gsub` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `string.len` | upstream | Yes 10 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
-`string.lower` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
+`string.lower` | upstream | Mod 11 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `string.match` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `string.pack` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `string.packsize` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `string.rep` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
-`string.reverse` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
+`string.reverse` | upstream | Mod 11 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `string.split` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `string.sub` | upstream | Mod 6 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
 `string.unpack` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
-`string.upper` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
-`table` | upstream | Mod 51 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`string.upper` | upstream | Mod 11 | Pending 4 | Pending 4 | Pending 4 | Observed 5 | Observed 5 | Observed 5 | Pending 4 | Pending 4
+`table` | upstream | Mod 52 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.clear` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`table.clone` | upstream | Yes 52 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`table.clone` | upstream | Yes 53 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.concat` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.create` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.find` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.foreach` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.foreachi` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.freeze` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`table.getn` | upstream | Mod 53 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`table.insert` | upstream | Mod 53 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`table.getn` | upstream | Mod 54 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`table.insert` | upstream | Mod 54 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.isfrozen` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.maxn` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.move` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`table.pack` | upstream | Yes 52 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`table.remove` | upstream | Mod 53 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`table.pack` | upstream | Yes 53 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`table.remove` | upstream | Mod 54 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.sort` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `table.unpack` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `tonumber` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`tostring` | upstream | Mod 54 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8
-`type` | upstream | Yes 49 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 20
-`typeof` | upstream | Yes 49 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`tostring` | upstream | Mod 55 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8 | Pending 8
+`type` | upstream | Yes 50 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Yes 21
+`typeof` | upstream | Yes 50 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `unpack` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`utf8` | upstream | Mod 55 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`utf8` | upstream | Mod 56 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `utf8.char` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `utf8.charpattern` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `utf8.codepoint` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `utf8.codes` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`utf8.len` | upstream | Mod 56 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
-`utf8.offset` | upstream | Mod 56 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`utf8.len` | upstream | Mod 57 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
+`utf8.offset` | upstream | Mod 57 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `vector` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `vector.abs` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
 `vector.angle` | upstream | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4 | Pending 4
@@ -320,52 +320,53 @@ Path | Origin | Game | Editor.off | Editor.unrequested | Editor.on | Document.re
 8. Pending: object identity text is not a stable representation (#350)
 9. Observed: object identity text is not a stable representation (#350)
 10. Yes: native byte length (docs/core-vm.md #344)
-11. No: host selects the guest environment (ADR 0008)
-12. Yes: protected call diagnostics (src/host.rs; src/game/authority.luau; document.rs)
-13. Yes: read-only Game API and context (src/game/authority.luau)
-14. No: other role's service (ADR 0008)
-15. Yes: draw only (src/game/authority.luau)
-16. Yes: update only (src/game/authority.luau)
-17. Mod: host-seeded integer RNG in any Game phase. Advances during draw are discarded (src/game/authority.luau)
-18. Yes: nil outside draw (src/game/authority.luau)
-19. Mod: checked numeric operands before native integer conversion (docs/core-vm.md #345)
-20. Yes: fixed work in a disposable texture invocation (src/cartridge/generation/guest.rs)
-21. Mod: charge the entire byte range before the upstream operation (src/cartridge/generation/guest.rs)
-22. Mod: guard the native cast before the upstream write (src/cartridge/generation/call.luau)
-23. No: collection belongs to the host (#350)
-24. No: no guest stack inspection (#350)
-25. Syntax: no filesystem loader; #217 fixed imports link offline (ADR 0014)
-26. No: no filesystem loader; #217 fixed imports link offline (ADR 0014)
-27. No: no requested and authorized clock (ADR 0010)
-28. Yes: requested elapsed-time grant (src/host.rs)
-29. No: host heap usage is not guest input (#350)
-30. Mod: native ordered prefix in direct for loops only (docs/core-vm.md #343)
-31. No: no guest compiler grant (docs/machine.md)
-32. Syntax: no guest compiler grant (docs/machine.md)
-33. Mod: read-only subset of the pinned library (docs/core-vm.md #342)
-34. Yes: native scalar operations and constants (docs/core-vm.md #342)
-35. Mod: Luau arguments with a shared scalar libm for angles and powers (docs/core-vm.md #342)
-36. Mod: native binary decomposition of finite numbers (docs/core-vm.md #342)
-37. Mod: native binary scaling with a checked signed exponent (docs/core-vm.md #342)
-38. Mod: native noise with numeric coordinates checked before rounding to signed cells (docs/core-vm.md #342)
-39. Mod: use the same deterministic scalar power as Game (src/host/scalar.rs)
-40. Mod: checked numeric bounds on the session stream (docs/core-vm.md #342)
-41. No: only the host seeds Game (src/game/authority.luau)
-42. Pending: userdata identity and lifetime unqualified (#350)
-43. No: no ambient time or calendar; Editor clock is a separate grant (ADR 0008; src/host.rs)
-44. Pending: pure difference; no clock read, not yet qualified (#350)
-45. No: no host log grant (#350)
-46. Yes: scoped document lease (ADR 0011; document.rs: Project::grant)
-47. Bound: read-only lease (document.rs: Project::grant)
-48. Bound: save not granted (document.rs: Project::grant)
-49. Yes: value inspection and raw access preserve read-only tables (docs/core-vm.md #341)
-50. Yes: Game argument selection (src/host.rs)
-51. Mod: read-only subset of the pinned library (docs/core-vm.md #343)
-52. Yes: shallow copies and counted lists within the Game heap (docs/core-vm.md #343)
-53. Mod: fixed integer probes for sparse borders and metered native shifts (docs/core-vm.md #343)
-54. Mod: native scalar text without object identity (docs/core-vm.md #344)
-55. Mod: read-only subset for text length and byte positions (docs/core-vm.md #344)
-56. Mod: native scans with checked signed indices and prepaid work (docs/core-vm.md #344)
+11. Mod: native byte transforms with prepaid scans and C locale case rules (docs/core-vm.md #344)
+12. No: host selects the guest environment (ADR 0008)
+13. Yes: protected call diagnostics (src/host.rs; src/game/authority.luau; document.rs)
+14. Yes: read-only Game API and context (src/game/authority.luau)
+15. No: other role's service (ADR 0008)
+16. Yes: draw only (src/game/authority.luau)
+17. Yes: update only (src/game/authority.luau)
+18. Mod: host-seeded integer RNG in any Game phase. Advances during draw are discarded (src/game/authority.luau)
+19. Yes: nil outside draw (src/game/authority.luau)
+20. Mod: checked numeric operands before native integer conversion (docs/core-vm.md #345)
+21. Yes: fixed work in a disposable texture invocation (src/cartridge/generation/guest.rs)
+22. Mod: charge the entire byte range before the upstream operation (src/cartridge/generation/guest.rs)
+23. Mod: guard the native cast before the upstream write (src/cartridge/generation/call.luau)
+24. No: collection belongs to the host (#350)
+25. No: no guest stack inspection (#350)
+26. Syntax: no filesystem loader; #217 fixed imports link offline (ADR 0014)
+27. No: no filesystem loader; #217 fixed imports link offline (ADR 0014)
+28. No: no requested and authorized clock (ADR 0010)
+29. Yes: requested elapsed-time grant (src/host.rs)
+30. No: host heap usage is not guest input (#350)
+31. Mod: native ordered prefix in direct for loops only (docs/core-vm.md #343)
+32. No: no guest compiler grant (docs/machine.md)
+33. Syntax: no guest compiler grant (docs/machine.md)
+34. Mod: read-only subset of the pinned library (docs/core-vm.md #342)
+35. Yes: native scalar operations and constants (docs/core-vm.md #342)
+36. Mod: Luau arguments with a shared scalar libm for angles and powers (docs/core-vm.md #342)
+37. Mod: native binary decomposition of finite numbers (docs/core-vm.md #342)
+38. Mod: native binary scaling with a checked signed exponent (docs/core-vm.md #342)
+39. Mod: native noise with numeric coordinates checked before rounding to signed cells (docs/core-vm.md #342)
+40. Mod: use the same deterministic scalar power as Game (src/host/scalar.rs)
+41. Mod: checked numeric bounds on the session stream (docs/core-vm.md #342)
+42. No: only the host seeds Game (src/game/authority.luau)
+43. Pending: userdata identity and lifetime unqualified (#350)
+44. No: no ambient time or calendar; Editor clock is a separate grant (ADR 0008; src/host.rs)
+45. Pending: pure difference; no clock read, not yet qualified (#350)
+46. No: no host log grant (#350)
+47. Yes: scoped document lease (ADR 0011; document.rs: Project::grant)
+48. Bound: read-only lease (document.rs: Project::grant)
+49. Bound: save not granted (document.rs: Project::grant)
+50. Yes: value inspection and raw access preserve read-only tables (docs/core-vm.md #341)
+51. Yes: Game argument selection (src/host.rs)
+52. Mod: read-only subset of the pinned library (docs/core-vm.md #343)
+53. Yes: shallow copies and counted lists within the Game heap (docs/core-vm.md #343)
+54. Mod: fixed integer probes for sparse borders and metered native shifts (docs/core-vm.md #343)
+55. Mod: native scalar text without object identity (docs/core-vm.md #344)
+56. Mod: read-only subset for text length and byte positions (docs/core-vm.md #344)
+57. Mod: native scans with checked signed indices and prepaid work (docs/core-vm.md #344)
 
 ## Disabled in this build
 

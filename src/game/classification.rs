@@ -352,6 +352,21 @@ fn decision(profile: &str, path: &str) -> Value {
                 "docs/core-vm.md #344",
             )
         }
+        "string.lower"
+        | "string.upper"
+        | "string.reverse"
+        | "@meta.string.__index.lower"
+        | "@meta.string.__index.upper"
+        | "@meta.string.__index.reverse"
+            if game =>
+        {
+            (
+                "modified",
+                "string",
+                "native byte transforms with prepaid scans and C locale case rules",
+                "docs/core-vm.md #344",
+            )
+        }
         "utf8" if game => (
             "modified",
             "utf8",

@@ -29,8 +29,61 @@ use std::{collections::BTreeMap, ffi::CStr, ptr, rc::Rc, time::Instant};
 
 type State = *mut ffi::lua_State;
 
+// X11 can change LC_CTYPE between init and playback. Luau's byte case
+// operations use the calling thread's C library. Keep the locale outside
+// the rollback image and its guard outside the protected Lua stack.
+#[cfg(target_os = "linux")]
+mod case {
+    use super::Fault;
+
+    pub(super) struct Locale(libc::locale_t);
+    pub(super) struct Restore<'a> {
+        previous: libc::locale_t,
+        _active: &'a Locale,
+    }
+
+    impl Locale {
+        pub(super) fn new() -> Result<Self, Fault> {
+            let locale = unsafe {
+                libc::newlocale(libc::LC_CTYPE_MASK, c"C".as_ptr(), std::ptr::null_mut())
+            };
+            if locale.is_null() {
+                return Err("cannot create Game character locale".into());
+            }
+            Ok(Self(locale))
+        }
+
+        pub(super) fn enter(&self) -> Result<Restore<'_>, Fault> {
+            let previous = unsafe { libc::uselocale(self.0) };
+            if previous.is_null() {
+                return Err("cannot select Game character locale".into());
+            }
+            Ok(Restore {
+                previous,
+                _active: self,
+            })
+        }
+    }
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            // The previous handle (possibly LC_GLOBAL_LOCALE) stays valid
+            // through this synchronous dispatch on the same thread.
+            unsafe { libc::uselocale(self.previous) };
+        }
+    }
+
+    impl Drop for Locale {
+        fn drop(&mut self) {
+            unsafe { libc::freelocale(self.0) };
+        }
+    }
+}
+
 pub(super) struct Vm {
     l: State,
+    #[cfg(target_os = "linux")]
+    locale: case::Locale,
     arena: Rc<Arena>,
     meter: Box<Meter>,
     paint: Box<Paint>,
@@ -64,18 +117,25 @@ unsafe extern "C-unwind" fn interrupt(l: State, gc: i32) {
     }
 }
 
-// Even offset(s, 0, i) can walk a full run of continuation bytes. Charge
-// before Luau scans the text or coerces either index from a numeric string.
-unsafe extern "C-unwind" fn charge_utf8(l: State) -> i32 {
+// Prepay only the operands Luau scans. UTF-8 calls also read numeric
+// strings as indices, while byte transforms take a single argument.
+unsafe extern "C-unwind" fn charge_scan(l: State) -> i32 {
     unsafe {
-        let mut bytes = 0;
-        for i in 1..=3 {
-            if ffi::lua_type(l, i) == ffi::LUA_TSTRING {
-                bytes += ffi::lua_objlen(l, i);
+        let nargs = ffi::lua_gettop(l);
+        let units = if nargs == 1 && ffi::lua_type(l, 1) == ffi::LUA_TNUMBER {
+            // Luau's numeric spelling fits in LUAI_MAXNUM2STR (48 bytes).
+            1
+        } else {
+            let mut bytes = 0;
+            for i in 1..=nargs {
+                if ffi::lua_type(l, i) == ffi::LUA_TSTRING {
+                    bytes += ffi::lua_objlen(l, i);
+                }
             }
-        }
+            bytes.div_ceil(64) as u32
+        };
         let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
-        if meter.charge(bytes.div_ceil(64) as u32).is_err() {
+        if meter.charge(units).is_err() {
             ffi::lua_pushnil(l);
             ffi::lua_error(l);
         }
@@ -400,6 +460,8 @@ impl Vm {
                 capture.load_failure(fault, nodes, arena.loading.take());
             }
         };
+        #[cfg(target_os = "linux")]
+        let locale = case::Locale::new()?;
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
         if l.is_null() {
             let fault = Fault::Guest("load", Some(Stop::Memory));
@@ -408,6 +470,8 @@ impl Vm {
         }
         let mut vm = Self {
             l,
+            #[cfg(target_os = "linux")]
+            locale,
             arena: arena.clone(),
             meter,
             paint: Box::new(Paint {
@@ -581,7 +645,7 @@ impl Vm {
             ffi::lua_pushcfunction(l, crate::collision::game::query);
             ffi::lua_pushcfunction(l, read_input);
             ffi::lua_pushcfunction(l, freeze_tree);
-            ffi::lua_pushcfunction(l, charge_utf8);
+            ffi::lua_pushcfunction(l, charge_scan);
             // The loader and authority share only the guest table, never trusted globals.
             Bindings::Game.push(l);
             load(l, c"game", &guest, ffi::lua_gettop(l));
@@ -655,6 +719,8 @@ impl Vm {
             }
             0
         }
+        #[cfg(target_os = "linux")]
+        let _locale = self.locale.enter()?;
         let allowance = match phase {
             "load" | "init" => self.meter.remaining(),
             "update" => Game::UPDATE_WORK,

@@ -279,7 +279,7 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, assets, assetCount, bank, tracks, skies, query, read_input, freeze_tree, charge_utf8, env, guestChunk)
+return function(ctx, records, assets, assetCount, bank, tracks, skies, query, read_input, freeze_tree, charge_scan, env, guestChunk)
     local defaultID, default = next(assets)
     default = default or {0, 0}
     local camera, lights
@@ -1049,11 +1049,19 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
         getn = count, insert = insert, remove = remove,
     })
     env.tostring = scalar_text
+    local function transform(op, ...)
+        -- Only the first argument is scanned. Leave coercion and errors to Luau.
+        charge_scan((...))
+        return op(...)
+    end
     env.string = table.freeze({
         len = string.len, byte = slice(string.byte), sub = slice(string.sub), format = format,
+        lower = function(...) return transform(string.lower, ...) end,
+        upper = function(...) return transform(string.upper, ...) end,
+        reverse = function(...) return transform(string.reverse, ...) end,
     })
     env.utf8 = table.freeze({
-        len = slice(scalar_count, charge_utf8), offset = slice(utf8.offset, charge_utf8),
+        len = slice(scalar_count, charge_scan), offset = slice(utf8.offset, charge_scan),
     })
     -- Primitive method lookup must use exactly the same grants as string.*.
     local methods = getmetatable("")
