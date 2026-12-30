@@ -531,6 +531,35 @@ fn module_and_init_share_one_seeded_stream() -> Result<(), String> {
 }
 
 #[test]
+fn protected_calls_cannot_commit_a_stopped_tick() -> Result<(), String> {
+    for (operation, reason) in [
+        ("table.create(1000000)", "VM work budget exhausted"),
+        ("table.create(600000)", "VM memory budget exhausted"),
+        ("while true do end", "VM work budget exhausted"),
+    ] {
+        // The smaller request fits the work allowance but not the arena.
+        let body = format!(
+            r#"ax.finish_match({{draw=true}})
+            xpcall(function() {operation} end, function() return "handled" end)"#
+        );
+        let mut game = Game::start(&MANIFEST, context(7), &callbacks(&body), Delivery::Live)?;
+        let mut published = vec![];
+        let err = run(&mut game, (vec![advance(0)], 0), &mut published).unwrap_err();
+        assert_eq!(err, reason, "{operation}");
+        assert_eq!((game.frame(), game.last_confirmed()), (0, None));
+        assert!(game.confirmed_result().is_none() && published.is_empty());
+    }
+    let body = "local ok, why = pcall(error, 'VM memory budget exhausted', 0)
+        assert(not ok and why == 'VM memory budget exhausted')
+        ax.finish_match({draw=true})";
+    let mut game = Game::start(&MANIFEST, context(7), &callbacks(body), Delivery::Live)?;
+    let mut published = vec![];
+    run(&mut game, (vec![advance(0)], 0), &mut published)?;
+    assert_eq!(published, [(0, OutcomeKind::Draw)]);
+    Ok(())
+}
+
+#[test]
 fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String> {
     let mut other = Game::start(&MANIFEST, context(7), ENTRY, Delivery::Live)?;
     let mut emitted = vec![];

@@ -6,6 +6,12 @@ AX has three host-selected profiles. Start with the profile that runs your code.
 
 Check [availability by profile](luau-profiles.md) before using a builtin. The [name filter](luau-filter.json) lists qualified suggestions, not signatures or permission to call an operation in every phase.
 
+### Catching Game errors
+
+Use `local ok, value = pcall(fn, ...)` or `xpcall(fn, handler, ...)`. Success returns `true` and all results. On failure, `pcall` returns `false` and the thrown value. The handler in `xpcall` receives that value and supplies the first result after `false`.
+
+A catch keeps earlier changes to Game tables. It never refunds work. If the work allowance, VM memory or host deadline runs out, AX still stops the call and the tick cannot commit.
+
 ### Game strings, numbers and tables
 
 Use `type`, `typeof`, `rawequal`, `rawget` and `rawset` for ordinary values. Raw writes still respect frozen inputs, views, session data and libraries. Game does not grant metatable access or object formatting.

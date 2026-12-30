@@ -166,6 +166,8 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
             c"rawset",
             c"rawequal",
             c"ipairs",
+            c"pcall",
+            c"xpcall",
         ];
         let game = extra == Some(c"select");
         for name in [c"assert", c"error"]
@@ -503,6 +505,15 @@ fn text_expansion_and_search_pay_before_native_work() {
     let base = replace(1, "text");
     assert_eq!(replace(101, "text") - base, 100);
     assert_eq!(base - replace(1, "unit"), 63);
+
+    // A failed matcher cannot change the price of the next loop edge.
+    let caught = |edges| {
+        draw(
+            &format!("assert(not pcall(string.match, text, '[')); for i=1,{edges} do end"),
+            false,
+        )
+    };
+    assert_eq!(caught(101) - caught(1), 100);
 }
 
 #[test]
@@ -1322,6 +1333,36 @@ fn pattern_captures_and_binary_fields_match_the_linked_interpreter() {
         assert(("I16"):unpack(("I16"):pack("17.9")) == 17)
         local x,y,pos = ("<fd"):unpack("_"..string.pack("<fd", 1.25, -0.0), 2)
         assert(x == 1.25 and 1/y == -math.huge and pos == 14)
+    "#,
+    );
+}
+
+#[test]
+fn protected_calls_match_the_linked_interpreter() {
+    check_native(
+        r#"
+        local function values(...) return ... end
+        local outer, inner, a, b, c = pcall(xpcall, values, error, 1, nil, 3)
+        assert(outer and inner and a == 1 and b == nil and c == 3)
+        assert(select('#', pcall(values)) == 1)
+        local t = {}
+        local ok, caught = pcall(function()
+            t.changed = true
+            error(t)
+        end)
+        assert(not ok and caught == t and t.changed)
+        local seen
+        local function handle(value)
+            seen = value
+            return t, "ignored"
+        end
+        local text = "VM work budget exhausted\0"
+        local success, result, extra = xpcall(error, handle, text, 0)
+        assert(not success and result == t and extra == nil and seen == text)
+        local handled, why = xpcall(error, error, t)
+        assert(not handled and why == "error in error handling")
+        local failed, payload = pcall(error, false)
+        assert(not failed and payload == false)
     "#,
     );
 }

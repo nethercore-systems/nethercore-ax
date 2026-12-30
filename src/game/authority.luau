@@ -1248,6 +1248,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
         random_u16 = random_u16,
     })
     env.ax, env.random_u16 = ax, random_u16
+    env.pcall, env.xpcall = pcall, xpcall
     env.type, env.typeof, env.ipairs = type, typeof, ipairs
     env.rawget, env.rawset, env.rawequal = rawget, rawset, rawequal
     env.math, env.bit32 = numbers, bits

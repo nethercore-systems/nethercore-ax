@@ -22,6 +22,14 @@ Luau checks the five-second host deadline on the first non-GC interrupt of each 
 
 - **Editor:** `Editor::start` loads trusted text, not Game compiler input. `HostVm::run` protects load and each handler separately and rejects nested host entry. mlua counts initialized VM allocations and stack growth. Its 2 MiB threshold checks ordinary allocator growth, not the peak during protected setup or compiler, Rust, C stack, file or process memory. Callback handles root Lua objects. Work, allocator failure and timeout latch across calls; an ordinary document script error is not itself a latched budget stop. `Editor::dispatch` cancels on any error, clearing held input and dropping handler and clock ownership. No guest teardown callback.
 
+## Catching errors in Game (#348)
+
+Game exposes Luau's [own protected calls](https://github.com/luau-lang/luau/blob/0.748/VM/src/lbaselib.cpp#L282-L356). An error unwinds the call. Mutations before it remain in the tick, and only AX restore rewinds the VM image. The [pattern call](../src/game/vm.rs) restores the enclosing interrupt rate on return or unwind. Keep Luau’s exception unwinding enabled. An extra protected call around the matcher would hide the line of a failing replacement. A draw diagnostic accompanies only the escaping Luau error value.
+
+A guest handler can [replace the error](https://github.com/luau-lang/luau/blob/0.748/VM/src/ldo.cpp#L870-L935) and let the outer call succeed. [Game](../src/game/vm.rs) still checks the deadline, work stop and actual [arena refusal](../src/game/arena.rs). A string that looks like a host fault has no authority. Keep the independent refusal check until a handled allocation failure is visible at the outer boundary. `protected_calls_cannot_commit_a_stopped_tick` checks stopped updates and recovery. `protected_calls_match_the_linked_interpreter` compares call results, and `rom_trace::production_rom` restores state after caught mutations.
+
+[HostVm](../src/host.rs) exposes no protected calls to its guests. A caught allocation error can disappear before mlua reports a failure to the host. Before granting access there, require the same terminal stop after a successful handler and check the affected profile, including cancellation for Editor.
+
 ## Game strings and shallow copies
 
 Game exposes Luau 748's native `string.len`, `table.pack` and `table.clone` (#344, #343). String methods share the same filtered, frozen table as global calls. The inventory checks the native entries, both lookup paths and excluded siblings. The interpreter reads a string's stored byte count, including NUL and malformed UTF-8. Its normal numeric coercion also accepts numbers, with bounded conversion before counting.

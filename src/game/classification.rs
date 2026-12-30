@@ -265,6 +265,18 @@ fn decision(profile: &str, path: &str) -> Value {
             "protected call diagnostics",
             "src/host.rs; src/game/authority.luau; document.rs",
         ),
+        "pcall" | "xpcall" if game => (
+            "supported",
+            "base",
+            "Luau catches guest errors while Game retains host stops",
+            "#348; docs/core-vm.md",
+        ),
+        "pcall" | "xpcall" => (
+            "pending qualification",
+            "base",
+            "HostVm can lose an allocator refusal caught inside Luau",
+            "#348; src/host.rs",
+        ),
         "math.pow" if profile == "Texture" => (
             "modified",
             "texture",
@@ -735,6 +747,8 @@ fn decision(profile: &str, path: &str) -> Value {
     let mut row = json!({"decision":status,"group":group,"rationale":reason,"evidence":evidence});
     if status == "pending qualification" {
         row["exit"] = json!(match path {
+            "pcall" | "xpcall" =>
+                "retain a caught memory stop at host return and check the profile's grants",
             "next" | "pairs" | "table.foreach" if game =>
                 "prove stable ordered keys across allocations or enforce an ordered domain",
             "rawlen" if game =>

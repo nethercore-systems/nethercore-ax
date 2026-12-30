@@ -77,6 +77,7 @@ struct Capture {
     load: Cell<Option<Load>>,
     work: Cell<Option<Charge>>,
     draw_fault: Cell<Option<String>>,
+    draw_error: Cell<*const std::ffi::c_void>,
     line: Cell<Option<u32>>,
     memory: Cell<bool>,
     last: Cell<Option<(Option<u32>, String)>>,
@@ -149,14 +150,28 @@ pub(super) unsafe fn draw_row(l: State, call: DrawCall, row: i64, cost: u32, rem
     unsafe { record(l, Operation::Draw(call, row), cost, remaining) }
 }
 
+// Build the same fixed string as luaL_error. Keep its identity only for this
+// dispatch so a caught draw error cannot supply detail for a later fault.
+unsafe fn raise_draw_error(l: State, message: &CStr) -> ! {
+    unsafe {
+        ffi::luaL_where(l, 1);
+        ffi::lua_pushstring(l, message.as_ptr());
+        ffi::lua_concat(l, 2);
+        if let Some(capture) = ffi::lua_getthreaddata(l).cast::<Capture>().as_ref() {
+            capture.draw_error.set(ffi::lua_topointer(l, -1));
+            if capture.limits_only {
+                location(l);
+            }
+        }
+        ffi::lua_error(l)
+    }
+}
+
 // Only the trusted wrapper supplies these image dimensions. Never echo a
 // guest table or exception in a standalone Console diagnostic.
 pub(super) unsafe fn source_fault(l: State) -> ! {
     unsafe {
         if let Some(capture) = ffi::lua_getthreaddata(l).cast::<Capture>().as_ref() {
-            if capture.limits_only {
-                location(l);
-            }
             let top = ffi::lua_gettop(l);
             capture.draw_fault.set(Some(if top >= 3 {
                 let size = |i| {
@@ -181,16 +196,13 @@ pub(super) unsafe fn source_fault(l: State) -> ! {
                 "ax.mesh source requires a single mapped primitive".into()
             }));
         }
-        ffi::luaL_error(l, c"invalid mesh source".as_ptr())
+        raise_draw_error(l, c"invalid mesh source")
     }
 }
 
 pub(super) unsafe fn light_limit(l: State, kind: &str, count: usize, limit: usize) -> ! {
     unsafe {
         if let Some(capture) = ffi::lua_getthreaddata(l).cast::<Capture>().as_ref() {
-            if capture.limits_only {
-                location(l);
-            }
             capture.draw_fault.set(Some(format!(
                 "ax.light: {kind} light {count} exceeds {limit} per view{}",
                 if kind == "local" {
@@ -200,7 +212,7 @@ pub(super) unsafe fn light_limit(l: State, kind: &str, count: usize, limit: usiz
                 },
             )));
         }
-        ffi::luaL_error(l, c"too many lights".as_ptr())
+        raise_draw_error(l, c"too many lights")
     }
 }
 
@@ -291,14 +303,9 @@ pub(super) unsafe fn model_fault(l: State, kind: &str) -> ! {
                     )
                 }
             };
-            // Standalone play keeps general guest errors private. This typed
-            // model failure can still point to the call while it is live.
-            if capture.limits_only {
-                location(l);
-            }
             capture.draw_fault.set(Some(message));
         }
-        ffi::luaL_error(l, c"invalid model binding".as_ptr())
+        raise_draw_error(l, c"invalid model binding")
     }
 }
 
@@ -592,8 +599,18 @@ impl Diagnostics {
                 bytes.max(meter.query_used()),
             ));
         }
-        let line = self.0.line.take();
-        let draw_fault = self.0.draw_fault.take();
+        let error = self.0.draw_error.take();
+        let draw_fault = self.0.draw_fault.take().filter(|_| {
+            failed
+                && stop.is_none()
+                && !error.is_null()
+                && unsafe { ffi::lua_topointer(l, -1) == error }
+        });
+        let line = self
+            .0
+            .line
+            .take()
+            .filter(|_| !self.0.limits_only || draw_fault.is_some());
         if stop == Some(Stop::Work) {
             return self.work_stop(phase, line, meter);
         }

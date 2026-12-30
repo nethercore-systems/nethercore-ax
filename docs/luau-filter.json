@@ -161,6 +161,7 @@
       "math.sqrt2",
       "math.tan",
       "math.tau",
+      "pcall",
       "random_u16",
       "rawequal",
       "rawget",
@@ -208,7 +209,8 @@
       "utf8.codepoint",
       "utf8.codes",
       "utf8.len",
-      "utf8.offset"
+      "utf8.offset",
+      "xpcall"
     ],
     "System": [
       "assert",

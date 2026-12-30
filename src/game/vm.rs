@@ -123,15 +123,22 @@ fn scan_units(bytes: u64) -> u32 {
 
 // Luau's matcher interrupts at every start and recursive retry. Only the
 // trusted wrapper can price that interval, or enter a replacement callback
-// at the ordinary rate. Call synchronously and preserve all captures. Errors
-// leave the entire protected dispatch, so Meter::begin resets the rate too.
+// at the ordinary rate. Restore the previous rate before a guest handler
+// can resume, including after errors in nested matches and replacements.
 unsafe extern "C-unwind" fn pattern_call(l: State) -> i32 {
+    // The pinned Luau VM throws C++ exceptions across C-unwind. Catching
+    // here would hide the failing replacement's stack from the DevKit.
+    struct Rate<'a>(&'a Meter, u32);
+    impl Drop for Rate<'_> {
+        fn drop(&mut self) {
+            self.0.interrupt_cost.set(self.1);
+        }
+    }
     unsafe {
         let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
         let units = scan_units(ffi::lua_tonumber(l, 1) as u64).max(1);
-        let previous = meter.interrupt_cost.replace(units);
+        let _rate = Rate(meter, meter.interrupt_cost.replace(units));
         ffi::lua_call(l, ffi::lua_gettop(l) - 2, ffi::LUA_MULTRET);
-        meter.interrupt_cost.set(previous);
         ffi::lua_gettop(l) - 1
     }
 }
@@ -767,14 +774,14 @@ impl Vm {
         #[cfg(test)]
         self.calls.push(phase);
         self.meter.end();
-        // luau_load can turn a real allocator refusal into a generic runtime
-        // error. Preserve its cause without interpreting guest error text.
+        // luau_load may report a generic error and a guest pcall can even
+        // return success to us. The arena's refusal survives either outcome.
         let refused = self.arena.refused.take();
         let memory = self
             .diagnostics
             .as_ref()
             .is_some_and(Diagnostics::take_memory);
-        let oom = status == ffi::LUA_ERRMEM || memory || (status != ffi::LUA_OK && refused);
+        let oom = status == ffi::LUA_ERRMEM || memory || refused;
         let stop = if Instant::now() >= deadline {
             Some(Stop::HostTimeout)
         } else {
