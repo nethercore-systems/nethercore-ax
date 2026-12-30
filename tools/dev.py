@@ -205,7 +205,12 @@ class Build:
         result = api('releases', 'POST', tag_name=self.tag, target_commitish=self.sha,
                      name=f'Dev {self.sha[:12]} · Check {self.run}.{self.attempt}', draft=True, prerelease=True,
                      body=f'AX Dev at {self.sha}. [Choose and verify a download]'
-                          f'({WEB}/blob/{self.sha}/README.md#dev-downloads).')
+                          f'({WEB}/blob/{self.sha}/README.md#dev-downloads).\n\n'
+                          '**Windows and Linux cannot play together in this Dev release.** '
+                          'Everyone needs the same Console executable from the host’s exact Dev tag. '
+                          'On Windows, `ax-console-windows-x86_64.zip` is enough. The Windows kit includes '
+                          'the same `ax-console.exe`. For scripted Linux sessions, use that tag’s Linux '
+                          'Console on every computer.')
         release = number(result['id'])
         self.draft(release, {})
         assets = {}

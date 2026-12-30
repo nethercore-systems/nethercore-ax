@@ -152,6 +152,13 @@ class Promotion(unittest.TestCase):
         self.assertEqual(released['make_latest'], 'false')
         self.assertEqual(released['target_commitish'], BUILD.sha)
         self.assertNotEqual(self.releases[91]['tag_name'], released['tag_name'])
+        body = released['body']
+        self.assertIn('Windows and Linux cannot play together', body)
+        self.assertIn('same Console executable', body)
+        self.assertIn('exact Dev tag', body)
+        self.assertIn('ax-console-windows-x86_64.zip', body)
+        self.assertIn('Linux Console', body)
+        self.assertIn(f'({dev.WEB}/blob/{BUILD.sha}/README.md#dev-downloads)', body)
         manifest = json.loads(self.uploads['92', 'dev.json'])
         self.assertEqual(manifest['revision'], BUILD.sha)
         self.assertEqual(manifest['check']['attempt'], 2)

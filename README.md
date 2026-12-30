@@ -35,7 +35,9 @@ Click to open the layers, drag to orbit and scroll to zoom. Pick one of eight pa
 
 ## Dev downloads
 
-Open [official AX releases](https://github.com/nethercore-systems/nethercore-ax/releases) and choose the newest **Dev** prerelease. Downloads are public and need no account. Dev follows a recent passing `main`. Breaking changes are expected. For an invitation, use the host's exact build. A matching commit alone does not guarantee a matching build.
+Open [official AX releases](https://github.com/nethercore-systems/nethercore-ax/releases). Downloads are public and need no account. For a new project, choose the newest **Dev** prerelease. Dev follows a recent passing `main`. Breaking changes are expected.
+
+**Windows and Linux cannot play together with these Dev downloads.** Everyone needs the same Console executable. Ask the host for the exact Dev tag. A matching commit alone does not guarantee a matching build. On Windows, the player ZIP is enough. The Windows kit from that tag includes the identical `ax-console.exe`. For scripted Linux sessions, use that tag’s Linux Console on every computer.
 
 | Goal | Asset |
 | --- | --- |
@@ -59,7 +61,7 @@ To return to a build, save its tag, manifest and bundle. Look up `dev-<full-comm
 2. Press **Enter** on **Play locally** to go straight into the game. Console starts with the smallest group the game supports. For couch play, choose **Change players on this PC** if available. The game decides whether to split the screen. **Advanced → Match settings** lets you choose a specific mode, teams, seed and game options.
 3. [Controls](docs/console.md#local-controls-on-windows) work as soon as the game has focus. Release any held buttons first. In Pickup, use Space for player 1 and right mouse for player 2. In Pulse, use WASD, arrows, Space and E for player 1 and a standard gamepad for player 2. **F1** opens shortcuts and controls while play continues. Use **Ctrl+F1** if the game uses F1. Outside the menu, **F5** restarts with the same setup and **Esc** returns to the launcher. Close the launcher to quit.
 
-To [play with friends](docs/peer-input.md#private-playtests), check the seats and choose **Play with friends**. Pick **Host over the Internet** for remote friends or **Host on the same network** for local play. Only share with trusted testers. They can retain the game. Extract the same Console release on every computer. Keep the [pair file](docs/peer-input.md#matched-console-releases) beside the executable when playing across Windows and Linux.
+To [play with friends](docs/peer-input.md#private-playtests), check the seats and choose **Play with friends**. Pick **Host over the Internet** for remote friends or **Host on the same network** for local play. Only share with trusted testers. They can retain the game. Share your exact Dev tag so everyone can get the same Windows Console. Playing across Windows and Linux requires a separately [matched Console release](docs/peer-input.md#matched-console-releases).
 
 For [testing multiple windows on one PC](docs/peer-input.md#host-and-join-on-windows-260), select a multiplayer group, then open **Advanced**. Adjust **Network seats** for three or more players and choose **Test in … windows on this PC**. In each new Console, open the same ROM and choose **Join**.
 
