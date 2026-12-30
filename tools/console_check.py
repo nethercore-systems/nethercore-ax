@@ -428,39 +428,42 @@ def check_faults(run, root, console, env):
     assert report['reason'] == 'guest_error' and not view['complete'] and view['mesh'] == 27
 
 
-def check_load_material(run, root):
+def check_load_material(run, root, smoke):
     # A separate Workshop worker must be able to check the same linked
-    # recipe that Console will run. Both cranes share the one output.
+    # recipe that Console will run. Two names share one job on the cranes.
     run('copy winch paint')
     project = root / 'paint'
     (project / 'ink.luau').write_bytes(
         b'--@module texture 1\nreturn function(j) buffer.fill(j.layers.base,0,255) end\n')
     manifest = project / 'ax.toml'
-    scene = manifest.read_bytes()
-    assert scene.count(b'mesh = "crane"') == 2
-    manifest.write_bytes(scene.replace(
-        b'mesh = "crane"', b'mesh = "crane"\nmaterials = { 2 = "white" }') + b"""
-[generators.ink]
-version = 1
-[materials.white]
+    left, right, rest = manifest.read_bytes().split(b'mesh = "crane"')
+    finish = b"""
 generator = "ink"
 version = 1
 width = 1
 height = 1
 layers = { base = "rgba8" }
-""")
+"""
+    manifest.write_bytes(left + b'mesh = "crane"\nmaterials = { 2 = "white" }'
+                         + right + b'mesh = "crane"\nmaterials = { 2 = "snow" }'
+                         + rest + b'\n[generators.ink]\nversion = 1\n'
+                         + b'[materials.white]' + finish + b'[materials.snow]' + finish)
     main = project / 'main.luau'
     draw = main.read_bytes()
     assert draw.count(b'materials = {Ivory') == 1
     main.write_bytes(draw.replace(b'materials = {Ivory', b'material = stand.material, materials = {Ivory'))
-    run('qualify paint')
+    qualified = run('qualify paint').stdout
     ledger = json.loads(run('export paint painted.axrom --workshop').stdout)
     game = (root / 'painted.axrom').read_bytes()
     assert bytes(ledger['digest']).hex() == digest(game)
     block = json.loads(run('inspect rom painted.axrom').stdout)['material_block']
+    assert block['outputs']['white']['recipe'] == block['outputs']['snow']['recipe']
     assert len(block['generation']['jobs']) == 1 and block['generation']['planned_rgba8_bytes'] == 4
     run('check paint painted')
     assert (root / 'painted/game.axrom').read_bytes() == game
+    usage = smoke('painted')['limits']['generation']
+    assert usage['jobs'] == 1 and usage['work'] > 0
+    assert str(usage['work']).encode() in qualified.split()
 
 
 def check_distribution(install, root, env, hashes, debug_console):
@@ -515,7 +518,7 @@ def check_distribution(install, root, env, hashes, debug_console):
     run('copy pickup p')
     run('check p stage')
     stage = root / 'stage'
-    smoke('stage')
+    assert 'generation' not in smoke('stage')['limits']
     command = 'run game.axrom --session session.json --ticks 1 --neutral --out first'
     run(['export', 'p', 'stage/Dusk ROAD.axrom'])
     assert (stage / 'Dusk ROAD.axrom').read_bytes() == (stage / 'game.axrom').read_bytes()
@@ -631,8 +634,7 @@ def check_distribution(install, root, env, hashes, debug_console):
     assert failed.name.encode() in p.stderr and not (failed / 'inputs-0.bin').exists()
     assert passed(run('test sensor').stdout, b'lanes')
     assert not failed.exists()
-    check_load_material(run, root)
-    smoke('painted')
+    check_load_material(run, root, smoke)
     run('copy room catalog')
     catalog = root / 'catalog'
     with wave.open(str(catalog / 'note.wav'), 'wb') as note:

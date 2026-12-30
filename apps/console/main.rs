@@ -482,6 +482,9 @@ impl<'a> Run<'a> {
             error.detail(e.to_string())
         })?;
         let rom = slot.installed().unwrap();
+        if let Some((jobs, work)) = rom.generation_usage() {
+            self.limits["generation"] = json!({"jobs": jobs, "work": work});
+        }
         let context = rom.resolve_params(&context);
         self.identity["context_sha256"] = json!(input::context_hash(&context, &saves));
         let cart = rom
