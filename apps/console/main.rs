@@ -32,7 +32,10 @@ use ax_core::{
         MAX_PACKAGED_BYTES,
         budget::{Budgets, CartridgeSlot, OwnedReservation, Pool, Reservation},
     },
-    game::{Checkpoint, Delivery, Diagnostics, Fault, Game, MatchResult, Screen, View, Work},
+    game::{
+        Checkpoint, CheckpointPolicy, Delivery, Diagnostics, Fault, Game, MatchResult, Screen,
+        View, Work,
+    },
     host::Stop,
     input::ActionSchema,
     scheduler::{RUN_TIMEOUT as TIMEOUT, TICK_HZ, tick_deadline_ns},
@@ -925,6 +928,11 @@ impl<'a> Run<'a> {
         let elapsed = || origin.elapsed().saturating_sub(paused.get());
         let limit_per_run = work_limit(ticks);
         let playback = matches!(render, Some(Render::Playback(..)));
+        // Probe records the current state. Texture, smoke, playback and
+        // requested captures can ask for an earlier corrected picture.
+        if self.pictures.is_none() && matches!(render, None | Some(Render::Probe(_))) {
+            game.set_checkpoint_policy(CheckpointPolicy::RollbackOnly);
+        }
         let mut saved = replay::Boundaries::default();
         let timeout = timed_run_timeout(ticks);
         self.limits["timeout_seconds"] = json!(timeout.as_secs());

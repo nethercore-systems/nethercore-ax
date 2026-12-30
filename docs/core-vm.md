@@ -220,6 +220,12 @@ For the prediction window and confirmed result run `cargo test --locked -p ax-co
 
 ## Restore a live Luau tick boundary
 
+Game keeps every requested checkpoint by default. Playback, captures, texture checks and the first-screen check can redraw a corrected tick from the checkpoint immediately after it. Hosts that only need the current picture or no picture can select `CheckpointPolicy::RollbackOnly` before dispatch. Console uses this for ordinary play, plain headless runs and peers without spectator recordings.
+
+For a batch confirming through tick C, rollback still needs every requested image from C + 1 onward. The earlier saves clear any old prediction in their cell without copying the VM. A correction can still load its starting image before the replay. Results, saves and audio wait for the whole batch to succeed.
+
+Run `cargo run --locked --release --example rollback -- retention` to compare the two policies at 120 Hz, 4 MiB and 12 late ticks. The CSV separates save requests from actual captures for 2 and 16 slots across two peers. Each sample times the correction and next advance together. The number of copies skipped depends on how far confirmation moves.
+
 `cargo run --locked --release --example rollback` compares the [fixed cart](../examples/rollback/cart.luau) with a separate uninterrupted VM, then reports full-image capture and restore times for 101 samples. One image holds 2,097,152 heap bytes, plus host metadata; retaining N images takes N times that payload. Capture includes allocating the copy. These are same-instance reference timings, not a full correction burst or a machine budget.
 
 The immovable arena includes the VM stack, globals, closure cells, tables (including the cyclic transform graph), engine RNG, allocator headers and GC state. The host seed and a retained instance identity must match before bytes are copied back. Capture happens with an empty host-call stack, first after `init`; restore does not call the cart. There is no separate mutable host simulation state in this fixture. It only compiles the bundled source: no borrowed `mlua` handles, host userdata, JIT, jobs, presentation, collision index or external resources are restored. The pointer-bearing image is neither a file nor a network format. The normal metered Game/Editor host is unchanged.

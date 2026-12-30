@@ -1,6 +1,6 @@
 //! Measure one receiver, from arrival through restore, repeated saves/updates, and present.
 use super::*;
-use ax_core::{InputSession, Sample};
+use ax_core::{InputSession, Sample, game::CheckpointPolicy};
 use ggrs::{GgrsRequest, InputStatus, PlayerType, SessionState};
 use std::{cell::RefCell, time::Duration};
 
@@ -76,6 +76,7 @@ struct Receiver {
     schema: ActionSchema,
     vm: Game,
     session: InputSession<Snapshot>,
+    policy: CheckpointPolicy,
     slots: usize,
     frame: i32,
     confirmed: i32,
@@ -86,6 +87,8 @@ struct Receiver {
 struct Work {
     restores: usize,
     replayed: usize,
+    saves: usize,
+    captures: usize,
     ns: u128,
 }
 impl Receiver {
@@ -102,11 +105,16 @@ impl Receiver {
             match req {
                 GgrsRequest::SaveGameState { cell, frame } => {
                     assert_eq!(frame, self.frame);
-                    let snap = self.vm.save();
-                    self.peak = self
-                        .peak
-                        .max(Rc::weak_count(&self.vm.arena) * snap.image.len());
-                    cell.save(frame, Some(snap), None);
+                    w.saves += 1;
+                    let snapshot = self.policy.retains(frame, confirmed).then(|| {
+                        w.captures += 1;
+                        let snap = self.vm.save();
+                        self.peak = self
+                            .peak
+                            .max(Rc::weak_count(&self.vm.arena) * snap.image.len());
+                        snap
+                    });
+                    cell.save(frame, snapshot, None);
                 }
                 GgrsRequest::LoadGameState { cell, frame } => {
                     assert!(frame > self.confirmed && frame < hi);
@@ -146,14 +154,22 @@ fn send(peer: &mut InputSession<()>, schema: &ActionSchema, slots: usize) -> Res
     }
     Ok(())
 }
-fn cell(hz: usize, mib: usize, slots: usize, ms: usize, samples: usize) -> Result<()> {
+fn cell(
+    hz: usize,
+    mib: usize,
+    slots: usize,
+    ms: usize,
+    samples: usize,
+    compare: Option<CheckpointPolicy>,
+) -> Result<()> {
     let depth = ms * hz / 1000;
     let prefix = format!("{SCENARIO},{hz},{mib},{slots},{ms},{depth}");
     let vm = match game(mib, slots) {
         Ok(x) => x,
         Err(e)
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory) =>
+            if compare.is_none()
+                && e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory) =>
         {
             println!("{prefix},unsupported_at_init,,,,,");
             return Ok(());
@@ -195,6 +211,7 @@ fn cell(hz: usize, mib: usize, slots: usize, ms: usize, samples: usize) -> Resul
         schema: schema.clone(),
         vm,
         session: a,
+        policy: compare.unwrap_or_default(),
         slots,
         frame: 0,
         confirmed: -1,
@@ -242,7 +259,20 @@ fn cell(hz: usize, mib: usize, slots: usize, ms: usize, samples: usize) -> Resul
             return Ok(());
         }
         assert_eq!(x.frame, first + depth as i32 + 1);
-        if i >= 4 {
+        if i < 4 {
+            continue;
+        }
+        if let Some(policy) = compare {
+            println!(
+                "{policy:?},{slots},{},{},{},{},{},{}",
+                i - 4,
+                burst.replayed,
+                burst.saves,
+                burst.captures,
+                burst.ns,
+                x.peak
+            );
+        } else {
             println!(
                 "{prefix},ok,{},{},{},{},{}",
                 i - 4,
@@ -264,16 +294,25 @@ pub(super) fn run() -> Result<()> {
         for mib in [1, 2, 4, 8, 16] {
             for slots in [2, 16] {
                 for ms in [0, 100, 150] {
-                    cell(hz, mib, slots, ms, 100)?;
+                    cell(hz, mib, slots, ms, 100, None)?;
                 }
             }
         }
     }
     Ok(())
 }
+pub(super) fn retention() -> Result<()> {
+    println!("policy,slots,sample,replayed,saves,captures,burst_ns,peak_image_bytes");
+    for slots in [2, 16] {
+        for policy in [CheckpointPolicy::Redraw, CheckpointPolicy::RollbackOnly] {
+            cell(120, 4, slots, 100, 100, Some(policy))?;
+        }
+    }
+    Ok(())
+}
 #[test]
 fn qualifies_actual_depth() -> Result<()> {
-    cell(60, 2, 2, 0, 1)?;
-    cell(60, 2, 16, 100, 1)?;
-    cell(120, 2, 2, 150, 1)
+    cell(60, 2, 2, 0, 1, None)?;
+    cell(60, 2, 16, 100, 1, None)?;
+    cell(120, 2, 2, 150, 1, None)
 }

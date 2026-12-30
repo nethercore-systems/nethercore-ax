@@ -1,7 +1,7 @@
 //! Socket-free, deterministic delivery slots around the real GGRS input session.
 #[path = "support/input.rs"]
 mod input;
-use ax_core::{InputSession, Sample};
+use ax_core::{InputSession, Sample, game::CheckpointPolicy};
 use ggrs::{Frame, GgrsRequest, InputStatus, Message, NonBlockingSocket, PlayerType, SessionState};
 use std::{
     cell::RefCell,
@@ -188,6 +188,12 @@ fn run(seed: u32, n: usize, mode: Mode, wrong: bool) -> Receipt {
         let (at, dup) = delivery(seed, mode, round);
         writeln!(schedule, "{round},{at:?},{dup}").unwrap();
         for (id, p) in peers.iter_mut().enumerate() {
+            // The receiver on the impaired link never redraws old frames.
+            let policy = if id == 0 {
+                CheckpointPolicy::RollbackOnly
+            } else {
+                CheckpointPolicy::Redraw
+            };
             let tick = p.session.tick();
             let mut value = axis(tick, id);
             if wrong && id == 1 && tick == 6 {
@@ -208,7 +214,11 @@ fn run(seed: u32, n: usize, mode: Mode, wrong: bool) -> Receipt {
                 match q {
                     GgrsRequest::SaveGameState { frame, cell } => {
                         assert_eq!(frame, p.frame);
-                        cell.save(frame, Some(p.state), None)
+                        cell.save(
+                            frame,
+                            policy.retains(frame, confirmed).then_some(p.state),
+                            None,
+                        )
                     }
                     GgrsRequest::LoadGameState { frame, cell } => {
                         assert!(frame > p.confirmed);

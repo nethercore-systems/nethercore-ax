@@ -192,9 +192,10 @@ fn replay() -> Result<()> {
 fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("bursts") => return bursts::run(),
+        Some("retention") => return bursts::retention(),
         Some("matrix") => return matrix::run(),
         None => replay()?,
-        Some(_) => return Err("usage: rollback [bursts|matrix]".into()),
+        Some(_) => return Err("usage: rollback [bursts|retention|matrix]".into()),
     }
     let mut game = Game::start(19)?;
     let mut captures = Vec::new();

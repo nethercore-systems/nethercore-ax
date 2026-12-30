@@ -1,7 +1,7 @@
 //! One desktop installation per play. Return to the same System event loop.
 use super::{Artwork, Budgets, EventLoop, Failure, Generation, Host, Instant, Path, Proof, Result};
 use crate::{
-    ActionSchema, Checkpoint, Game, InputSession, MAX_STALLS, WINDOW,
+    ActionSchema, Checkpoint, CheckpointPolicy, Game, InputSession, MAX_STALLS, WINDOW,
     direct::{Inspection, PeerFrame},
     local::Seats,
     local_history,
@@ -68,8 +68,9 @@ pub(super) struct Offline<'a> {
 }
 
 impl Offline<'_> {
-    fn new(game: Game, schema: ActionSchema, slots: usize) -> Result<Self> {
+    fn new(mut game: Game, schema: ActionSchema, slots: usize) -> Result<Self> {
         let history = local_history(&schema, slots, WINDOW)?;
+        game.set_checkpoint_policy(CheckpointPolicy::RollbackOnly);
         Ok(Self {
             progress: None,
             sound: None,

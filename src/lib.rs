@@ -123,7 +123,8 @@ impl<S: 'static> InputSession<S> {
         }
     }
     /// Supply the current tick's local samples in ascending local-slot order. On a stall, retry
-    /// unchanged. Apply *all* returned requests in order before using the confirmed frontier.
+    /// unchanged. Apply *all* returned requests in order before publishing confirmation.
+    /// The batch frontier can guide checkpoint retention during replay.
     pub fn step(
         &mut self,
         tick: Frame,
