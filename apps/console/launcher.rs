@@ -1141,17 +1141,13 @@ impl<'a> Launcher<'a> {
         );
         let (message, lines) = match result {
             Ok(lines) => ("", lines),
-            Err(e) if peer_stop(&e) => ("", stop_report(&e, &digest, &self.diagnostics)),
             Err(e) => {
                 retry =
                     !private && matches!(e.reason, "incompatible_setup" | "incompatible_context");
-                let message = if private {
-                    playtest_disconnect(peer, confirmed, e.reason)
-                        .unwrap_or_else(|| peer_message(&e))
-                } else {
-                    peer_message(&e)
-                };
-                (message, Vec::new())
+                match peer_recovery(&e, private, peer, confirmed) {
+                    Some(message) => (message, Vec::new()),
+                    None => ("", stop_report(&e, &digest, &self.diagnostics)),
+                }
             }
         };
         self.played(confirmed.is_some(), progress);
@@ -1344,26 +1340,24 @@ pub(crate) fn identity(digest: Option<&[u8; 32]>) -> String {
 // Setup and connection errors keep their room-specific recovery actions.
 // Failures while preparing or running the game use the local play report.
 #[cfg(windows)]
-fn peer_stop(e: &super::Failure) -> bool {
-    e.status == "guest_fault"
-        || matches!(e.field.as_str(), "graphics" | "audio" | "trackers")
-        || matches!(
-            e.reason,
-            "watchdog"
-                | "missing_callback"
-                | "invalid_source"
-                | "compiler_stopped"
-                | "peer_start"
-                | "session_failed"
-                | "event_limit"
-                | "binding_failed"
-        )
+fn peer_recovery(
+    e: &super::Failure,
+    private: bool,
+    peer: u8,
+    confirmed: Option<super::Frame>,
+) -> Option<&'static str> {
+    if e.status == "invalid_input" {
+        return Some(peer_message(e));
+    }
+    let message = playtest_disconnect(peer, confirmed, e.reason)?;
+    Some(if private { message } else { peer_message(e) })
 }
 
 // The same rows go to the clipboard. Only the local player capture supplies
 // detail. Failure.detail can contain OS messages or connection information.
 fn stop_report(e: &super::Failure, digest: &[u8; 32], capture: &Diagnostics) -> Vec<String> {
     let phase = match e.failed_tick {
+        Some(tick) if tick >= 0 && e.phase == "admission" => format!("play   tick {tick}"),
         Some(tick) if tick >= 0 => format!("{}   tick {tick}", e.phase),
         _ if e.phase == "draw" => "draw   initial frame".into(),
         _ => e.phase.into(),
@@ -1394,6 +1388,11 @@ fn stop_report(e: &super::Failure, digest: &[u8; 32], capture: &Diagnostics) -> 
     }
     rows.push(identity(Some(digest)));
     let advice = match e.reason {
+        "peer_history" | "peer_checkpoint" | "peer_sync" | "peer_stall" | "peer_random"
+        | "short_send" | "missing_ticket" | "peer_start" => {
+            "Start a new session. Report repeated stops."
+        }
+        "hash_failed" => "Reopen Console from a complete copy of the build.",
         "compiler_stopped" => "Close busy apps and retry. Check for a newer build.",
         "binding_failed" | "local_input" | "event_limit" => {
             "Reconnect the device and check Controls."
@@ -1436,6 +1435,15 @@ fn play_message(e: &super::Failure) -> &'static str {
         "bitmap_staging" | "target_memory" => "Not enough display memory. Try a smaller window.",
         "compiler_stopped" => "The Game compiler stopped before play.",
         "session_failed" | "peer_start" => "Console could not run this Game session.",
+        "peer_history" => "Console could not keep the match input history.",
+        "peer_checkpoint" => "Console could not restore a match checkpoint.",
+        "peer_sync" => "Console could not synchronize the match.",
+        "peer_stall" => "Console could not advance the match.",
+        "peer_random" => "Console could not prepare a private session.",
+        "short_send" => "Console could not send a complete message.",
+        "missing_ticket" => "Console could not read the session ticket.",
+        "hash_failed" => "Console could not identify its own build.",
+        "cancelled" => "The game was cancelled.",
         "recording_memory" => "Console ran out of room to prepare the frame.",
         "audio_memory" if e.field == "trackers" => {
             "Not enough memory to prepare the tracker music."
@@ -1447,6 +1455,11 @@ fn play_message(e: &super::Failure) -> &'static str {
         "event_limit" => "Console received too many input events.",
         "adapter" | "software_adapter" => "No compatible graphics adapter was available.",
         "device" => "Console could not open the graphics device.",
+        "incomplete_presentation" => "Console could not finish displaying the game.",
+        "stale_installation" => "Console could not reuse the previous scene.",
+        "mesh_material" | "material_images" | "palette_binding" => {
+            "Console could not apply a model's material."
+        }
         "device_error" if e.installing_scene => "The GPU failed while loading the scene.",
         "device_error" => "The GPU failed while displaying a frame.",
         "gpu_wait" => "Console failed while waiting for the GPU.",
