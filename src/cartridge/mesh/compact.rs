@@ -139,7 +139,7 @@ fn compress(
     body: &[u8],
     tail: &[u8],
     uv: &[Range],
-    has_pixels: bool,
+    images: Option<(super::Images<'_>, usize)>,
 ) -> Result<Vec<u8>> {
     #[cfg(test)]
     COMPRESSIONS.set(COMPRESSIONS.get() + 1);
@@ -157,7 +157,17 @@ fn compress(
         bytes.extend(r.1.to_le_bytes());
     }
     // Keep image and skin data in the caller's allocation.
-    codec::frame(&mut bytes, &[body, tail], has_pixels)?;
+    let at = bytes.len();
+    codec::frame(&mut bytes, &[body, tail], images.is_some())?;
+    // Smaller bodies compete in their final group. A large owner keeps
+    // its ordinary independent header and needs no group allocation.
+    if len as usize > group::LIMIT
+        && let Some((images, rig)) = images
+    {
+        let mut plan = codec::pixels::Plan::default();
+        images.plan_images(tail.len() - rig, &mut plan);
+        plan.shrink(&mut bytes, at, body, tail);
+    }
     bytes.extend(Sha256::digest(&bytes));
     Ok(bytes)
 }
@@ -206,9 +216,12 @@ pub(super) fn prepare(
 pub(super) fn encode(bytes: &[u8], float: bool, colors: bool) -> Result<Vec<u8>> {
     let mesh = StaticMesh::layout(bytes)?;
     let (header, body) = bytes.split_at(HEADER + mesh.id.len());
-    let has_pixels = mesh.images.is_some_and(|images| !images.pixels.is_empty());
+    let images = mesh
+        .images
+        .filter(|images| !images.pixels.is_empty())
+        .map(|i| (i, mesh.inline_bytes));
     if float {
-        return compress(header, mesh.stride, false, &[], body, &[], has_pixels);
+        return compress(header, mesh.stride, false, &[], body, &[], images);
     }
     let mut ranges = [Range::default(); 5];
     for (i, r) in ranges[..3].iter_mut().enumerate() {
@@ -252,7 +265,7 @@ pub(super) fn encode(bytes: &[u8], float: bool, colors: bool) -> Result<Vec<u8>>
         &packed,
         &body[mesh.geometry().len()..],
         uv,
-        has_pixels,
+        images,
     )
 }
 
@@ -349,10 +362,11 @@ fn large_surface_frames_keep_pixels_and_links() {
         let record = Record::parse(&bytes[..bytes.len() - super::CHECKSUM]).unwrap();
         let mut data = vec![0; record.resident];
         let body = &mut data[..record.expanded];
-        codec::decode(record.stream, body).unwrap();
+        let frame = codec::pixels::Frame::read(record.stream).unwrap();
+        frame.decode(body).unwrap();
         let mut ordinary = Vec::new();
         codec::encode(&mut ordinary, &[body]).unwrap();
-        let mut bounded = codec::stream(record.stream).unwrap();
+        let mut bounded = codec::stream(frame.stream).unwrap();
         assert_eq!(
             std::io::copy(&mut bounded, &mut std::io::sink()).unwrap(),
             record.expanded as u64
@@ -363,7 +377,7 @@ fn large_surface_frames_keep_pixels_and_links() {
             record.stream.len()
         );
         assert!(record.stream.len() < ordinary.len());
-        let mut broken = record.stream.to_vec();
+        let mut broken = frame.stream.to_vec();
         *broken.last_mut().unwrap() ^= 1;
         assert!(codec::decode(&broken, body).is_err());
         broken.pop();
@@ -800,7 +814,9 @@ impl<'a> Record<'a> {
 
     #[cfg(test)]
     fn decode(&self, bytes: &mut [u8]) -> codec::Decoded<()> {
-        self.install(bytes, |out| codec::decode(self.stream, out))
+        self.install(bytes, |out| {
+            codec::pixels::Frame::read(self.stream)?.decode(out)
+        })
     }
 
     // Both transports recover the canonical bytes at the front of the

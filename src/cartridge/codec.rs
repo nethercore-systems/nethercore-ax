@@ -1,13 +1,14 @@
 //! One checksummed Zstd frame per independently installed payload.
 //! Section metadata stays readable so we can charge destinations before decoding.
 pub(super) mod delta;
+pub(super) mod pixels;
 use std::io::{self, Write};
 use zstd::{stream::write::Encoder, zstd_safe};
 
 pub(super) const MAGIC: &[u8; 4] = b"AXZ1";
 const LEVEL: i32 = 9;
 const WINDOW_LOG: u32 = 21;
-const INVALID: &str = "invalid Zstd frame or length";
+pub(super) const INVALID: &str = "invalid Zstd frame or length";
 pub(super) const ENCODE: &str = "Zstd compression failed";
 
 // The single-pass decoder uses the destination as history. Bound its fixed
@@ -80,7 +81,7 @@ pub(super) fn frame(
 }
 
 pub(super) fn section(out: &mut Vec<u8>, data: &[u8]) -> Result<usize, &'static str> {
-    write_section(out, data, false)
+    write_section(out, data, None)
 }
 
 // A missing optional section is represented by a zero length, never by
@@ -88,12 +89,15 @@ pub(super) fn section(out: &mut Vec<u8>, data: &[u8]) -> Result<usize, &'static 
 pub(super) fn write_section(
     out: &mut Vec<u8>,
     data: &[u8],
-    has_pixels: bool,
+    images: Option<&pixels::Plan>,
 ) -> Result<usize, &'static str> {
     let start = out.len();
     out.extend([0; 4]);
     if !data.is_empty() {
-        frame(out, &[data], has_pixels)?;
+        frame(out, &[data], images.is_some())?;
+        if let Some(plan) = images {
+            plan.shrink(out, start + 4, &[], data);
+        }
     }
     let stored = out.len() - start - 4;
     let word = u32::try_from(stored).map_err(|_| "section length overflow")?;
@@ -183,7 +187,10 @@ fn keep_the_ordinary_section_on_ties_and_overflow() {
         let mut ordinary = vec![42];
         let size = section(&mut ordinary, bytes).unwrap();
         let mut selected = vec![42];
-        assert_eq!(write_section(&mut selected, bytes, true).unwrap(), size);
+        assert_eq!(
+            write_section(&mut selected, bytes, Some(&pixels::Plan::default())).unwrap(),
+            size
+        );
         assert!(selected == ordinary);
         size
     };

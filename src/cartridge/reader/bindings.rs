@@ -420,6 +420,21 @@ impl MaterialPlan {
         })
     }
 
+    pub(in crate::cartridge) fn plan_images(
+        &self,
+        bytes: &[u8],
+        plan: &mut crate::cartridge::codec::pixels::Plan,
+    ) {
+        for &offset in &self.outputs {
+            let mut tail = &bytes[offset as usize..];
+            if let (_, _, Layers::Images(images)) =
+                layer_set(&mut tail).expect("validated material")
+            {
+                images.plan_images(bytes.len() - tail.len(), plan);
+            }
+        }
+    }
+
     pub(in crate::cartridge) fn index_bytes(&self) -> usize {
         self.outputs.len() * 4
             + self.selections.len() * size_of::<Selection>()

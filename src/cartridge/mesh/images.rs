@@ -378,6 +378,23 @@ impl<'a> Images<'a> {
         Ok(images)
     }
 
+    // Local layers are consecutive, ending at the first byte after
+    // the image bank. Backward links consume no pixel bytes.
+    pub(in crate::cartridge) fn plan_images(
+        self,
+        end: usize,
+        plan: &mut crate::cartridge::codec::pixels::Plan,
+    ) {
+        let mut offset = end - self.pixels.len();
+        for (i, size) in self.sizes().enumerate() {
+            if self.source(i).is_none() {
+                plan.push(offset, size);
+                offset += size[0] as usize * size[1] as usize * 4;
+            }
+        }
+        debug_assert_eq!(offset, end);
+    }
+
     pub fn mixed_sizes(self) -> bool {
         !self.dimensions.is_empty()
     }
