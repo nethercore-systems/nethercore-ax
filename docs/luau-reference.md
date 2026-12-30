@@ -25,6 +25,16 @@ For an ASCII glyph atlas, read each code with `label:byte(i)`. Use `label:sub(i,
 
 Positions start at 1 and the end is inclusive. Negative positions count back from the end. Numeric positions must fit a signed 32-bit integer after truncation. An empty range gives no results for `byte` and `""` for `sub`. Use a loop for long labels because `byte(i, j)` returns one value per byte. These operations can split a UTF-8 character.
 
+Use one item name for a heading and a pickup message.
+
+```luau
+local item = "Iron Pin"
+local heading = item:upper()                              -- IRON PIN
+local message = "Picked up " .. string.lower(item) .. "."  -- Picked up iron pin.
+```
+
+`string.upper` and `string.lower` change ASCII letters only. For example, `("Café"):upper()` gives `"CAFé"`. `string.reverse` reverses bytes, so `("ABC"):reverse()` gives `"CBA"` but reversing a multibyte character can break UTF-8. All three accept method calls and charge one scan unit per started 64 input bytes. For a fixed label, prepare the text once when the item changes.
+
 Use `utf8.len` and `utf8.offset` to shorten a label at a code point boundary. For example, keep the first 15 code points and add three dots when a label exceeds 18.
 
 ```luau

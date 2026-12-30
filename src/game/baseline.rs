@@ -208,7 +208,10 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
                             CStr::from_ptr(lua_tostring(l, -2)).to_bytes()
                         ),
                         (b"math", b"random" | b"noise" | b"frexp" | b"ldexp")
-                            | (b"string", b"byte" | b"sub" | b"format")
+                            | (
+                                b"string",
+                                b"byte" | b"sub" | b"format" | b"lower" | b"upper" | b"reverse"
+                            )
                             | (b"utf8", b"len" | b"offset")
                             | (b"table", b"getn" | b"insert" | b"remove")
                     );
@@ -409,6 +412,53 @@ fn utf8_scans_charge_the_view_and_recover_after_refusal() {
     ));
     game.vm.as_mut().unwrap().spent = 0;
     assert!(game.draw(&[None]).unwrap()[0].work_units >= scans);
+}
+
+#[test]
+fn byte_transforms_prepay_only_the_input_and_restore_after_refusal() {
+    use super::{Fault, Game, Stop};
+
+    #[cfg(target_os = "linux")]
+    let caller = unsafe { libc::uselocale(std::ptr::null_mut()) };
+    let draw = |input: &str| {
+        let mut game = draw_tests::start(
+            &format!(
+                r#"
+                local s = "i"
+                for i=1,19 do s=s..s end
+                local text = {input}
+                local expected = tostring(text)
+                local drawn = false
+                local function skip() end
+                return {{init=skip, update=skip, draw=function()
+                    assert(not drawn)
+                    drawn = true
+                    local label = string.upper(text, s)
+                    assert(string.lower(label, s) == expected and label:reverse(s) == label)
+                end}}
+            "#
+            ),
+            Delivery::Live,
+        );
+        if input == "s" {
+            game.vm.as_mut().unwrap().spent = Game::DRAW_WORK - 3 * (524288 / 64);
+            assert!(matches!(
+                game.draw(&[None]),
+                Err(Fault::Guest("draw", Some(Stop::Work)))
+            ));
+            #[cfg(target_os = "linux")]
+            assert_eq!(unsafe { libc::uselocale(std::ptr::null_mut()) }, caller);
+            game.vm.as_mut().unwrap().spent = 0;
+        }
+        game.draw(&[None]).unwrap()[0].work_units
+    };
+    let fixed = draw("''");
+    assert_eq!(draw("77"), fixed + 3);
+    assert_eq!(draw("s:sub(1,64)"), fixed + 3);
+    assert_eq!(draw("s:sub(1,65)"), fixed + 6);
+    assert_eq!(draw("s"), fixed + 3 * (524288 / 64));
+    #[cfg(target_os = "linux")]
+    assert_eq!(unsafe { libc::uselocale(std::ptr::null_mut()) }, caller);
 }
 
 #[test]
@@ -940,6 +990,11 @@ fn game_operations_match_the_linked_interpreter() {
         assert(string.byte(42, "2") == 50 and raw:sub(2.9, nil) == "\0\255Z")
         assert(raw:sub(-2147483648.5, 2147483647.5) == raw and raw:byte(0, 1) == 65)
         local bytes = "Dü中\0X"
+        assert(raw.upper == string.upper and raw.lower == string.lower and raw.reverse == string.reverse)
+        assert(("iI\0\255"):upper(false) == "II\0\255" and string.lower(bytes, {}) == "dü中\0x")
+        assert(bytes:upper() == bytes and ("Ii"):lower() == "ii")
+        assert(raw:reverse() == "Z\255\0A" and string.reverse("ü") == "\188\195")
+        assert(string.upper(42) == "42" and string.lower(-3.5) == "-3.5" and string.reverse(123) == "321")
         assert(bytes.len == string.len and bytes:len() == 8 and string.len(bytes) == 8)
         assert(("\255\0\128"):len() == 3 and string.len("") == 0 and string.len(12345) == 5)
         local count, at = utf8.len, utf8.offset
