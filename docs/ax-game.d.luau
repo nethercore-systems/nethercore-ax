@@ -139,7 +139,7 @@ declare ax: {
     mouse_mode: (mode: "free" | "confined" | "captured") -> (),
     --- Draw only. Fit later sprites and text once per view. Earlier draws keep view pixels. Match sizes across local cameras with `ax.canvas(320, 180, "uniform")`.
     canvas: (width: number, height: number, sizing: "uniform"?) -> AXCanvas,
-    --- Draw only. Record a positive-size opaque RGB24 rectangle. `ax.rect(4, 8, 24, 3, 0xff6600)`
+    --- Draw only. Record a positive-size opaque RGB24 rectangle in the receipt. This draws no pixels. Use ax.sprite for a visible bar. `ax.rect(4, 8, 24, 3, 0xff6600)`
     rect: (x: number, y: number, width: number, height: number, rgb: number) -> (),
     --- Draw only. Resolve a draw-local material and its typed parameters. Pass a Canvas material to ax.sprite or ax.text, or a Surface shader to a mesh or model finish. Choose a Screen effect once per stage and view with m.screen("hdr") or m.screen("display"). `local m = ax.shader("grade"); m.screen("hdr")`
     shader: (id: string) -> AXShader,
@@ -147,7 +147,7 @@ declare ax: {
     sprite: (id: number, sx: number, sy: number, sw: number, sh: number, x: number, y: number, width: number, height: number, rgba: number, clip: {number}?, material: AXShaderInstance?) -> (),
     --- Draw only. Return the longest line advance and total line height. `local w, h = ax.text_size(2, "Ready")`
     text_size: (font: number, text: string) -> (number, number),
-    --- Draw only. Draw bitmap text with linear RGBA tint. Align each line at x. Put an optional Canvas material after alignment. `ax.text(2, "Ready", 6, 4, 0xffffffff)`
+    --- Draw only. Use font 1 for digits or font 2 for printable ASCII. Draw bitmap text with linear RGBA tint. Align each line at x. Put an optional Canvas material after alignment. `ax.text(2, "Ready", 6, 4, 0xffffffff)`
     text: (font: number, text: string, x: number, y: number, rgba: number, clip: {number}?, align: ("left" | "center" | "right")?, material: AXShaderInstance?) -> (),
     --- Draw only. Set one nonvertical camera. Give a vertical angle in radians or vertical span, then 0 < near < far. Optional fog fades to linear RGB24 over 0 <= start < finish metres. `ax.camera("perspective", {0,2,4}, {0,0,0}, 1, 0.1, 400, {color=0x246878, start=15, finish=288})`
     camera: (mode: "perspective" | "orthographic", eye: {number}, target: {number}, vertical: number, near: number, far: number, fog: AXFog?) -> (),

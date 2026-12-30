@@ -163,7 +163,9 @@ Lay out against `w` and `h` in logical units. The fitted rectangle begins at `c.
 
 By default each view fits separately. With `ax.canvas(w, h, "uniform")`, use the same logical size in each view to get the same scale across this screen. AX fits to the smallest local cell and centers the result in each actual view. For example, four 240×240 canvases in a 1920×1439 grid all use 2× instead of the bottom pair jumping to 3×. At 1920×1440 all four use 3×. Fractional fit also uses the common size. Camera aspect, local seats and remote screens stay independent.
 
-Use `ax.sprite(id, sx, sy, sw, sh, x, y, w, h, rgba[, clip, material])` and `ax.text(font, string, x, y, rgba[, clip, align, material])` with a packed `0xRRGGBBAA` tint. Red, green and blue are **linear** multipliers on the decoded sprite or glyph. Alpha is straight opacity. Each byte runs from 0 to 255. Use `0xffffffff` to keep the source colors and opacity. On opaque white, `0xff766aff` gives about [255, 181, 173, 255] in an sRGB capture. See [check a HUD color](console.md#check-a-hud-color). The CPU rectangle recorder `ax.rect` takes opaque RGB24.
+Use `ax.sprite(id, sx, sy, sw, sh, x, y, w, h, rgba[, clip, material])` and `ax.text(font, string, x, y, rgba[, clip, align, material])` with a packed `0xRRGGBBAA` tint. Red, green and blue are **linear** multipliers on the decoded sprite or glyph. Alpha is straight opacity. Each byte runs from 0 to 255. Use `0xffffffff` to keep the source colors and opacity. On opaque white, `0xff766aff` gives about [255, 181, 173, 255] in an sRGB capture. See [check a HUD color](console.md#check-a-hud-color).
+
+Use font 1 for digits and font 2 for printable ASCII. For a solid bar, stretch and tint the white texel at (1, 1) in sprite 1 as shown below. `ax.rect` records an opaque RGB24 rectangle in the draw receipt and draws no pixels.
 
 Round projected positions after converting to canvas coordinates. Sprite and text positions and clip edges must be signed 32-bit integers. Sprite source coordinates must be nonnegative integers. Source and destination widths and heights must be positive integers.
 
@@ -191,7 +193,7 @@ gain = { default = { scalar = 0.25 }, min = 0, max = 1, label = "Intensity" }
 tint = { default = { color = [1.0, 0.5, 0.0, 1.0] } }
 ```
 
-Inside `draw()`, compare the default with a local override. Change `0.25` to `0.5` and export again. The first orange bar doubles in width. The second stays at 75 pixels.
+Inside `draw()`, compare the default with a local override. Change `0.25` to `0.5` in `pulse.toml` and export again. The top orange bar grows from 25 to 50 canvas units. The bottom bar stays at 75.
 
 ```luau
 local m = ax.shader("pulse")
@@ -200,8 +202,8 @@ local a, b = m.instance(), m.instance()
 b.set(gain, 0.75)
 local first, second = a.get(gain), b.get(gain)
 assert(type(first) == "number" and type(second) == "number")
-ax.rect(10, 10, math.max(1, math.floor(first * 100)), 8, 0xff8020)
-ax.rect(10, 22, math.max(1, math.floor(second * 100)), 8, 0xff8020)
+ax.sprite(1, 1, 1, 1, 1, 10, 10, math.max(1, math.floor(first * 100)), 8, 0xff8020ff)
+ax.sprite(1, 1, 1, 1, 1, 10, 22, math.max(1, math.floor(second * 100)), 8, 0xff8020ff)
 ```
 
 Each `ax.shader` call creates a separate material. Use its parameter handles only with that material and its instances. Each handle exposes `name`, `kind` and `default`. An instance uses its override first, then the current shared value from `m.set(gain, value)`, then the default. Pass `nil` to clear an override. Vectors and colors are copied and frozen. All handles and changes disappear with the draw. Resolve them again after reload. Simulation has no access.
