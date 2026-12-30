@@ -29,6 +29,11 @@ impl List {
         let list = self.quads.borrow();
         (list.len(), list.capacity())
     }
+    // Luau publishes the new HUD count only after the whole call succeeds.
+    // Leave earlier commands and the work charge intact on a caught error.
+    pub fn discard_from(&self, first: usize) {
+        self.quads.borrow_mut().truncate(first);
+    }
     pub fn take(&self) -> (Vec<Quad>, u32, bool, Option<MouseMode>) {
         self.projection.set(None);
         self.points.set(0);
@@ -298,10 +303,8 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
             let valid = std::str::from_utf8(bytes);
             let text =
                 valid.unwrap_or_else(|e| std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap());
-            // On a caught error Luau still has the old HUD count. Drop only
-            // this label's rows and keep the charge for its valid prefix.
             let reject = |reason: &std::ffi::CStr| -> ! {
-                list.quads.borrow_mut().truncate(first);
+                list.discard_from(first);
                 ffi::luaL_error(l, reason.as_ptr())
             };
             let mut widest = 0;

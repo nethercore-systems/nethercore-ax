@@ -254,6 +254,17 @@ fn replacement_uses_its_own_declarations() {
 fn attach_typed_changes_to_ordered_hud_ranges() {
     let ctx = context(7);
     let root = project();
+    let dir = root.path();
+    fs::write(
+        dir.join("ax.toml"),
+        format!("{CONFIG}\n[shaders.wash]\nfile='wash.toml'"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("wash.toml"),
+        DEFINITION.replace("canvas", "screen"),
+    )
+    .unwrap();
     script(
         root.path(),
         r#"
@@ -270,7 +281,12 @@ fn attach_typed_changes_to_ordered_hud_ranges() {
         stamp(a)
         ax.canvas(320,180)
         m.set(gain, 0.75)
-        -- Neither failed label may leave its first glyph in the next shader run.
+        -- An invalid shader or partial label must leave no rows behind.
+        local wash = ax.shader("wash")
+        for _, bad in ipairs({table.clone(a), wash}) do
+            assert(not pcall(stamp, bad))
+            assert(not pcall(ax.text, 2, "Z", 0, 0, 0xffffffff, nil, nil, bad))
+        end
         assert(not pcall(ax.text, 2, "Z"..string.char(255), 0, 0, 0xffffffff))
         assert(not pcall(ax.text, 2, "ZY", 2147483647, 0, 0xffffffff))
         ax.text(2, "AB", 0,0,0xffffffff,nil,"left",a)

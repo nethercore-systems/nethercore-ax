@@ -83,7 +83,14 @@ pub(super) unsafe fn record(l: State, list: &Paint, meter: &Meter, submit: Optio
         if let Some(domain) = submit
             && argc == 3
         {
-            let shader = shader::draw_index(bytes, name(2), domain).unwrap_or_else(|e| fail(e));
+            let shader = shader::draw_index(bytes, name(2), domain).unwrap_or_else(|e| {
+                // Canvas binds an already recorded range. A rejected material
+                // must not leave its sprite or label visible without shading.
+                if domain == Domain::Canvas {
+                    list.hud.discard_from(ffi::lua_tointeger(l, 3) as usize);
+                }
+                fail(e)
+            });
             if domain == Domain::Surface {
                 let mut out = list.effects.borrow_mut();
                 let at = out.edits.len();

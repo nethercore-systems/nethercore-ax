@@ -598,6 +598,9 @@ fn uniform_canvas_centers_in_each_view_at_the_smallest_scale() {
         r#"
         local function noop() end
         return {init=noop,update=noop,draw=function()
+            if ax.view().slot ~= ax.view().local_slots[1] then
+                assert(not pcall(ax.view, "shared"))
+            end
             local v = ax.view("grid")
             local c = ax.canvas(240, 240, "uniform")
             assert(c.scale == 2 and c.width == 480 and c.height == 480)
@@ -620,7 +623,8 @@ fn bitmap_recording_is_view_local_and_copies_clip_and_scalars() {
             local clip={-1,0,12,10}
             ax.text(1,'☃1',-2,0,4294967295,clip)
             clip[1]=99
-            if ax.view().slot == 1 then ax.canvas(320,180) end
+            if ax.view().slot == 1 then ax.canvas(320,180)
+            else assert(not pcall(ax.view, "grid")) end
             for i=1,30 do ax.sprite(2,1,1,1,1,i,0,1,1,0) end
         end}
     "#,

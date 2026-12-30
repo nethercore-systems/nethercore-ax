@@ -530,10 +530,10 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
     -- Only handles minted in this paint can supply effective values. Keep
     -- the private tables in the arena and snapshot each changed value once.
     local materials, screenSet
-    local function shade(material, first)
+    local function hud_shader(material)
         local send = materials and materials[material]
         assert(send, "expected a draw-local shader material or instance")
-        if first ~= hud then send("effect", first) end
+        return send
     end
     local function random_u16() return math.random(0, 65535) end
     local function check_slot(slot)
@@ -789,7 +789,6 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                 "expected shared, split or grid during draw")
             assert(not layout or layout == mode, "choose one screen layout per draw")
             if layout then return view end
-            layout = mode
             if view.slot and mode ~= "split" then
                 assert(not camera and not lights and not canvasWidth and not screenSet and #rects == 0 and hud == 0 and #meshes == 0,
                     "choose the screen layout before drawing")
@@ -803,6 +802,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                 screen.aspect = screen.width / screen.height
                 view = table.freeze(screen)
             end
+            layout = mode
             return view
         end,
         is_local = function(slot)
@@ -887,15 +887,19 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
         end,
         sprite = function(id, sx, sy, sw, sh, x, y, w, h, rgba, clip, material)
             assert(hud, "HUD requires draw")
-            local first = hud
-            hud = record("sprite", id, sx, sy, sw, sh, x, y, w, h, rgba, clip)
-            if material ~= nil then shade(material, first) end
+            local send = if material ~= nil then hud_shader(material) else nil
+            local last = record("sprite", id, sx, sy, sw, sh, x, y, w, h, rgba, clip)
+            if send then send("effect", hud) end
+            hud = last
         end,
         text = function(font, s, x, y, rgba, clip, align, material)
             assert(hud and type(s) == "string", "text requires draw and a string")
-            local first = hud
-            if #s > 0 then hud = record("text", font, s, x, y, rgba, clip, align) end
-            if material ~= nil then shade(material, first) end
+            local send = if material ~= nil then hud_shader(material) else nil
+            if #s > 0 then
+                local last = record("text", font, s, x, y, rgba, clip, align)
+                if send and last ~= hud then send("effect", hud) end
+                hud = last
+            end
         end,
         text_size = function(font, s)
             assert(hud and type(s) == "string", "text_size requires draw and a string")
