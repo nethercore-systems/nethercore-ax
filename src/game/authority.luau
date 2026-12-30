@@ -60,7 +60,7 @@ end
 local INT_LO, INT_HI = -2147483649, 2147483648
 local function slice(op, scan)
     return function(s, first, last)
-        if scan then scan(s, first, last) end
+        if scan then scan(0, s, first, last) end
         -- A missing endpoint uses Luau's default. A failed conversion must not.
         local i = if first == nil then nil else tonumber(first)
         local j = if last == nil then nil else tonumber(last)
@@ -72,19 +72,28 @@ local function slice(op, scan)
     end
 end
 
--- This byte can never belong to a scalar. Ask Luau about earlier starts
--- in the original string so even a clipped scalar keeps its error position.
-local function scalar_count(s, first, last)
+-- A 0xff lead with seven continuations would shift a 32-bit word by 35
+-- in Luau 748. Leave invalid indices and all other decoding to Luau.
+local function decode(s, first, last, points)
     local bad = type(s) == "string" and string.find(s, "\255", first, true)
     if bad then
-        local stop = math.modf(last or -1)
+        local stop = math.modf(last or (if points then first or 1 else -1))
         if stop < 0 then stop += #s + 1 end
         if bad <= stop and stop <= #s then
+            if points then error("invalid UTF-8 code") end
+            -- Keep the first error position even for a clipped scalar.
             local _, earlier = utf8.len(s, first, bad - 1)
             return nil, earlier or bad
         end
     end
+    if points then return utf8.codepoint(s, first, last) end
     return utf8.len(s, first, last)
+end
+
+local function signed(v)
+    local n = tonumber(v)
+    assert(n and n > INT_LO and n < INT_HI, "expected a signed 32-bit number")
+    return n
 end
 
 local function unary(op)
@@ -1049,19 +1058,85 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
         getn = count, insert = insert, remove = remove,
     })
     env.tostring = scalar_text
+
+    local function characters(op, ...)
+        local n = select("#", ...)
+        if n == 1 then
+            local v = ...
+            if type(v) == "string" then charge_scan(0, v) end
+            return op(signed(v))
+        end
+        charge_scan(0, ...)
+        local args = {...}
+        for i = 1, n do signed(args[i]) end
+        return op(...)
+    end
+
+    local function rep(s, times)
+        if type(times) == "string" then charge_scan(0, times) end
+        local n = signed(times)
+        if n >= 1 then charge_scan(string.len(s) * math.floor(n)) end
+        return string.rep(s, n)
+    end
+
+    local function find(s, needle, first, plain)
+        charge_scan(0, needle, first)
+        local start = if first == nil then 1 else signed(first)
+        -- Use the native literal path only. The byte set is SPECIALS in lstrlib.
+        if not plain and string.find(needle, "[-^$*+?.([%%]") then
+            error("Game supports literal search. Use string.find(text, needle, start, true)")
+        end
+        local size, width = string.len(s), string.len(needle)
+        if width <= size then charge_scan((size - width + 1) * width) end
+        return string.find(s, needle, start, true)
+    end
+
+    local function codepoint(s, i, j)
+        charge_scan(0, s, i, j)
+        if i ~= nil then i = signed(i) end
+        if j ~= nil then j = signed(j) end
+        return decode(s, i, j, true)
+    end
+
+    local function codes(s)
+        local next_code, text, first = utf8.codes(s)
+        charge_scan(0, text)
+        -- A valid subject bounds each native step to one code point. The
+        -- returned iterator can also be called by hand on unrelated bytes.
+        local valid = decode(text) ~= nil
+        local function advance(subject: any, cursor)
+            if type(cursor) == "string" then charge_scan(0, cursor) end
+            local i = tonumber(cursor) or 0
+            -- iter_aux subtracts one from a signed int before clipping.
+            assert(i > -2147483648 and i < INT_HI, "invalid UTF-8 cursor")
+            if (not valid or subject ~= text) and type(subject) == "string" and i < #subject then
+                charge_scan(0, subject)
+                -- Skip the same continuation run as iter_aux. Do not reject
+                -- a valid prefix just because a later start is malformed.
+                local p = if i < 1 then 1 else string.find(subject, "[^\128-\191]", math.floor(i) + 1)
+                if p and string.byte(subject, p) == 255 then error("invalid UTF-8 code") end
+            end
+            return next_code(subject, i)
+        end
+        return advance, text, first
+    end
+
     local function transform(op, ...)
-        -- Only the first argument is scanned. Leave coercion and errors to Luau.
-        charge_scan((...))
+        charge_scan(0, (...))
         return op(...)
     end
     env.string = table.freeze({
         len = string.len, byte = slice(string.byte), sub = slice(string.sub), format = format,
+        char = function(...) return characters(string.char, ...) end,
+        rep = rep, find = find,
         lower = function(...) return transform(string.lower, ...) end,
         upper = function(...) return transform(string.upper, ...) end,
         reverse = function(...) return transform(string.reverse, ...) end,
     })
     env.utf8 = table.freeze({
-        len = slice(scalar_count, charge_scan), offset = slice(utf8.offset, charge_scan),
+        len = slice(decode, charge_scan), offset = slice(utf8.offset, charge_scan),
+        char = function(...) return characters(utf8.char, ...) end,
+        codepoint = codepoint, codes = codes,
     })
     -- Primitive method lookup must use exactly the same grants as string.*.
     local methods = getmetatable("")

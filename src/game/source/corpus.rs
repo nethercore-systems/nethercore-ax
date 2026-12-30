@@ -105,6 +105,17 @@ fn grammar() {
         ("for i in ipairs({ipairs}) do end", gated),
         ("for i in ipairs({}) do local f=ipairs end", gated),
         ("for i in ipairs({}) do local n=#{} end", run),
+        (
+            "local last=0; for i,c in utf8.codes('é!') do last=i+c end; assert(last==36)",
+            run,
+        ),
+        (
+            "local utf8={codes=function() return {} end}; for i in utf8.codes('x') do end",
+            gated,
+        ),
+        ("for i in utf8:codes('x') do end", gated),
+        ("for i in utf8.codes('x'),{} do end", gated),
+        ("for i in utf8.codes(ipairs) do end", gated),
         ("local function hidden() return #{} end", run),
         (
             "assert(select('#',...) == 0 and #{} == 0) -- keep the module boundary",

@@ -117,23 +117,22 @@ unsafe extern "C-unwind" fn interrupt(l: State, gc: i32) {
     }
 }
 
-// Prepay only the operands Luau scans. UTF-8 calls also read numeric
-// strings as indices, while byte transforms take a single argument.
+// Trusted authority supplies an expansion or comparison bound, then the
+// operands scanned by Luau (including strings used as numeric arguments).
 unsafe extern "C-unwind" fn charge_scan(l: State) -> i32 {
     unsafe {
         let nargs = ffi::lua_gettop(l);
-        let units = if nargs == 1 && ffi::lua_type(l, 1) == ffi::LUA_TNUMBER {
-            // Luau's numeric spelling fits in LUAI_MAXNUM2STR (48 bytes).
-            1
-        } else {
-            let mut bytes = 0;
-            for i in 1..=nargs {
-                if ffi::lua_type(l, i) == ffi::LUA_TSTRING {
-                    bytes += ffi::lua_objlen(l, i);
-                }
+        let mut bytes = ffi::lua_tonumber(l, 1) as u64;
+        for i in 2..=nargs {
+            match ffi::lua_type(l, i) {
+                ffi::LUA_TSTRING => bytes += ffi::lua_objlen(l, i) as u64,
+                // A unary byte transform can coerce a number (at most 48 bytes).
+                ffi::LUA_TNUMBER if nargs == 2 => bytes += 1,
+                _ => {}
             }
-            bytes.div_ceil(64) as u32
-        };
+        }
+        // A repeated string can exceed both the VM and a u32 work count.
+        let units = u32::try_from(bytes.div_ceil(64)).unwrap_or(u32::MAX);
         let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
         if meter.charge(units).is_err() {
             ffi::lua_pushnil(l);

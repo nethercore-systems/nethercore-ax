@@ -25,6 +25,10 @@ For an ASCII glyph atlas, read each code with `label:byte(i)`. Use `label:sub(i,
 
 Positions start at 1 and the end is inclusive. Negative positions count back from the end. Numeric positions must fit a signed 32-bit integer after truncation. An empty range gives no results for `byte` and `""` for `sub`. Use a loop for long labels because `byte(i, j)` returns one value per byte. These operations can split a UTF-8 character.
 
+Use `string.char(72, 80)` to build `"HP"` from bytes in 0–255. Repeat a run with `("."):rep(3)`. A count of zero or less gives an empty string. Repetition charges one unit per started 64 output bytes before allocating space.
+
+For a delimiter, `local first, last = text:find("[hp]", 1, true)` finds the literal four bytes or returns nil. Use the fourth argument `true` for punctuation that could start a pattern. Simple calls such as `text:find("HP")` also work. Game excludes patterns. The cost accounts for comparing the full delimiter at each possible start, so keep delimiters short.
+
 Use one item name for a heading and a pickup message.
 
 ```luau
@@ -51,6 +55,20 @@ local width = ax.text_size(2, label)
 `utf8.len(s [, i [, j]])` counts code points starting in the byte range, including embedded zeros. Malformed text returns `nil` and the first bad byte position. Validate before calling `utf8.offset(s, n [, i])`. Positive n counts forward from byte i (default 1). Negative n counts back from just before i (default `#s + 1`). The result can be one byte past the end, or `nil` beyond that. Use `n = 0` to find the start of the code point containing i. Starting on a continuation byte with nonzero n raises an error.
 
 Both calls charge for the whole input. Reuse the shortened label while the text stays the same. Combining marks can still separate from their base, and the chosen font determines glyphs and width.
+
+For variable-width sprites, use `utf8.codes` to look up advances by code point. For example, give the heart an advance of 12 pixels, the space 3 and the digit 8.
+
+```luau
+local label = utf8.char(0x2665) .. " " .. tostring(3)
+local advance = {[0x2665] = 12, [32] = 3}
+local width = 0
+for offset, code in utf8.codes(label) do
+    width += advance[code] or 8
+end
+-- width is 23. The three byte offsets are 1, 4 and 5.
+```
+
+Use `utf8.codepoint(label, 1)` to read the first code point. Adding an inclusive end position returns one value per code point starting in that byte range. Use the loop to walk a long label in one pass. Both readers raise an error on malformed text, so check `utf8.len` first for data of unknown quality. For Unicode text, pass `utf8.char` values in 0–0x10FFFF excluding 0xD800–0xDFFF. Luau encodes those surrogate values into bytes that its own readers reject. The built-in font still covers printable ASCII. Supply your own glyphs for icons.
 
 For a fixed list of moves, `table.pack` records how many arguments you supplied. Add a move in one place and the menu wraps at the new count.
 
@@ -359,7 +377,7 @@ for i, name in ipairs(upper) do
 end
 ```
 
-The loop starts at index 1, reads each entry as it goes and stops at the first `nil`. It visits `false` and skips named fields. If gaps are intentional, use a numeric loop with explicit bounds. Write `ipairs(items)` directly, with one argument. Aliases, manual iterator calls, `pairs`, `next` and bare `in items` are unavailable.
+The loop starts at index 1, reads each entry as it goes and stops at the first `nil`. It visits `false` and skips named fields. If gaps are intentional, use a numeric loop with explicit bounds. After `in`, write `ipairs(items)` for an array or [`utf8.codes(text)`](#game-strings-numbers-and-tables) for text directly, with one argument. Game excludes aliases in this position, manual calls to `ipairs`, `pairs`, `next` and bare `in items`.
 
 For a working multi-file Game, run `ax-devkit copy pulse duel`. The first line of [main.luau](../examples/pulse/main.luau), `--@import hit beam`, binds `hit` to the first value returned by [beam.luau](../examples/pulse/beam.luau). Put the module beside the entry and start it with `--@module game 1`. The first word after `--@import` names a local variable. Use an ASCII letter or underscore followed by letters, digits or underscores. Mixed case works, for example `--@import checkHit beam`. The second word names the module. Use a lowercase file stem without a path or extension. The development linker resolves [fixed imports](adr/0014-offline-modules.md) at export and each Game evaluates the module once at load. Give each directive its own comment line. Runtime `require` is unavailable. Run `ax-devkit test duel --scenario dodge` to exercise the imported hit test.
 
@@ -389,7 +407,7 @@ Read `ax.session().starting_saves[slot]` in `init()`. Each one-based slot has a 
 [Pickup](../examples/pickup/round.luau) stores a format digit and the winner’s streak, capped at five. It validates both on load. At the finish it calls `ax.save(slot, "1" .. tostring(duel.streak[slot]))` and uses `ax.clear_save(loser)` when a streak ends. Run `ax-devkit copy pickup race` and `ax-devkit test race --scenario late` to see how the winning slot changes after correction.
 
 - Call either function only in `update()` for a valid player. The last request for that slot on that tick wins. AX discards wrong predictions and publishes only confirmed changes. Leaving a game never creates a request.
-- Version and validate your own bytes. Allow up to 65,536 bytes per slot, including your version. Binary zero is fine. Encode at milestones instead of on every tick. For frequent byte conversion you can prepare a table of `string.format("%c", i)` for 0 through 255 at module load.
+- Version and validate your own bytes. Allow up to 65,536 bytes per slot, including your version. Binary zero is fine. Encode at milestones instead of on every tick. Use `string.char(version, item, count)` for three byte-sized fields.
 - Every player’s starting bytes are visible to the game. Keep personal data out. The [Windows launcher](console.md#local-progress-on-windows) loads and stores progress. In a private room, all peers get every participating player’s full save for this cartridge. Only the owning Console writes that slot after confirmation. Load [test saves](console.md#testing-with-saves) in a project or replay without writing any profiles.
 
 For a small field, read one byte with `bytes:byte(i)`. To scan many item IDs, read short runs and reuse the returned values. This example counts occupied slots in a bag where zero means empty. Luau clips the last read at the end of the string.

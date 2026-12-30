@@ -210,9 +210,20 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
                         (b"math", b"random" | b"noise" | b"frexp" | b"ldexp")
                             | (
                                 b"string",
-                                b"byte" | b"sub" | b"format" | b"lower" | b"upper" | b"reverse"
+                                b"byte"
+                                    | b"sub"
+                                    | b"char"
+                                    | b"rep"
+                                    | b"find"
+                                    | b"format"
+                                    | b"lower"
+                                    | b"upper"
+                                    | b"reverse"
                             )
-                            | (b"utf8", b"len" | b"offset")
+                            | (
+                                b"utf8",
+                                b"len" | b"offset" | b"char" | b"codepoint" | b"codes"
+                            )
                             | (b"table", b"getn" | b"insert" | b"remove")
                     );
                 if guarded {
@@ -321,13 +332,18 @@ fn restore_replays_game_rng_not_document_state() {
     let mut game = draw_tests::start(
         r#"
         assert(not editor_clock and not project and not math.randomseed)
-        assert(not string.rep and not ("").rep and not table.clear)
+        assert(not string.gsub and not ("").gsub and not table.clear)
         local clone, len, fmt, label = table.clone, string.len, ("").format, tostring
         local count, at = utf8.len, utf8.offset
+        local advance, name, cursor = utf8.codes("A💎")
+        cursor = advance(name, cursor)
         local noise, split, scale = math.noise, math.frexp, math.ldexp
         assert(random_u16 == ax.random_u16)
         return {init=function() end, draw=function() end, update=function()
             assert(not project and not editor_clock)
+            local code
+            cursor, code = advance(name, cursor)
+            assert(cursor == 2 and code == 0x1f48e)
             assert(noise == math.noise and noise(0.1, -2.3, 4.7) == -0.2979402542114258)
             assert(split == math.frexp and scale == math.ldexp and 1/scale(split(-0.0)) == -math.huge)
             local x='x'
@@ -412,6 +428,41 @@ fn utf8_scans_charge_the_view_and_recover_after_refusal() {
     ));
     game.vm.as_mut().unwrap().spent = 0;
     assert!(game.draw(&[None]).unwrap()[0].work_units >= scans);
+}
+
+#[test]
+fn text_expansion_and_search_pay_before_native_work() {
+    use super::{Fault, Game, Stop};
+
+    let draw = |body: &str, refusal: bool| {
+        let mut game = draw_tests::start(
+            &format!(
+                r#"
+                local unit = 'x'
+                local text = unit:rep(4096)
+                local function skip() end
+                return {{init=skip, update=skip, draw=function()
+                    {body}
+                end}}"#
+            ),
+            Delivery::Live,
+        );
+        if refusal {
+            game.vm.as_mut().unwrap().spent = Game::DRAW_WORK - 64;
+            assert!(matches!(
+                game.draw(&[None]),
+                Err(Fault::Guest("draw", Some(Stop::Work)))
+            ));
+            game.vm.as_mut().unwrap().spent = 0;
+        }
+        game.draw(&[None]).unwrap()[0].work_units
+    };
+    let repeat = |n| draw(&format!("unit:rep({n})"), n == 4096);
+    assert_eq!(repeat(65), repeat(64) + 1);
+    assert_eq!(repeat(4096), repeat(64) + 63);
+    let find = |needle| draw(&format!("text:find('{needle}', 1, true)"), true);
+    assert_eq!(find("xy"), find("y") + 64);
+    assert!(draw("utf8.codes(text)", true) >= 64);
 }
 
 #[test]
@@ -1144,7 +1195,7 @@ fn game_operations_match_the_linked_interpreter() {
 }
 
 // Only supported arguments reach the unguarded upstream interpreter.
-fn check_native_math(cases: &str) {
+fn check_native(cases: &str) {
     raw(&format!("{cases} return {{}}"));
     draw_tests::start(
         &format!("{cases} local function f() end return {{init=f, update=f, draw=f}}"),
@@ -1153,8 +1204,46 @@ fn check_native_math(cases: &str) {
 }
 
 #[test]
+fn glyphs_and_literal_fields_match_the_linked_interpreter() {
+    check_native(
+        r#"
+        local bytes, code = string.char, utf8.char
+        assert(bytes() == "" and code() == "" and ("65"):char(0, 255.75) == "A\0\255")
+        assert(bytes(0, "65.9", -0.5) == "\0A\0" and code("233") == "é")
+        assert(code(0xd800) == "\237\160\128" and not utf8.len(code(0xd800)))
+        local label = code(0, 65, 233, 0x2665, 0x1f48e, 0x10ffff)
+        assert(label == "\0Aé♥💎\244\143\191\191")
+        assert(utf8.codepoint(label, -8) == 0x1f48e)
+        local a,b,c = utf8.codepoint(label, "2.5", 5)
+        assert(a == 65 and b == 233 and c == 0x2665)
+        assert(utf8.codepoint("\255A\255", 2) == 65 and utf8.codepoint(123) == 49)
+        assert(select('#',utf8.codepoint(label, 3, 1)) == 0)
+        local rebuilt = ""
+        for pos, cp in utf8.codes(label) do
+            assert(pos == #rebuilt + 1)
+            rebuilt ..= code(cp)
+        end
+        assert(rebuilt == label)
+        local advance, text, start = utf8.codes("éA\255")
+        assert(text == "éA\255" and start == 0)
+        local i, cp = advance(text, start)
+        assert(i == 1 and cp == 233 and advance(text, i) == 3)
+        assert(advance("a\128B", "1") == 3 and advance("A", false) == 1)
+        assert(select('#',advance("A", 1)) == 0)
+        assert(("A\0"):rep("2.9") == "A\0A\0" and string.rep(42, 2) == "4242")
+        assert((""):rep(2147483647) == "" and ("x"):rep(-2) == "")
+        local l,r = label:find("é♥", -13)
+        assert(l == 3 and r == 7 and label:find("\0A") == 1)
+        local find = string.find
+        assert(find("a.b", ".", 1, true) == 2 and find(123,23) == 2)
+        assert(find("ab", "", 3) == 3 and find("ab", "a", 4) == nil)
+    "#,
+    );
+}
+
+#[test]
 fn game_binary_scaling_keeps_signed_zero_and_rounds_subnormal_ties_to_even() {
-    check_native_math(
+    check_native(
         r#"
         local split, scale = math.frexp, math.ldexp
         local tiny = 2.2250738585072014e-308 / 4503599627370496
@@ -1171,7 +1260,7 @@ fn game_binary_scaling_keeps_signed_zero_and_rounds_subnormal_ties_to_even() {
 
 #[test]
 fn game_noise_uses_the_same_native_cells_on_both_hosts() {
-    check_native_math(
+    check_native(
         r#"
         local noise = math.noise
         assert(noise(0.25) == 0.146484375 and noise(256.25, nil, nil) == noise(0.25))
