@@ -97,7 +97,7 @@ In a paced room the host sends all available inputs before it waits for a missin
 
 ### Scripted invite checks
 
-A trusted parent can test the handoff with the [same Cue recording](#two-consoles-on-a-private-lan-30) on Windows or Linux. Each participant needs its own schema and local inputs for this check. The guest starts without a ROM or session file. Use one release across all peers.
+A trusted parent can test the handoff with the [same Cue recording](#two-consoles-on-a-private-lan-30) on Windows or Linux. Each participant needs its own schema and local inputs for this check. The guest starts without a ROM or session file. Use identical Console executables or a separately [matched release](#matched-console-releases).
 
 ```text
 ax-console peer game.axrom --session session.json --share HOST_IPV4 --owners 0,1 --input-schema schema.json --inputs local.bin --ticks 1555 --paced --out host
