@@ -738,6 +738,9 @@ def check_distribution(install, root, env, hashes, debug_console):
     staged, = set(root.glob('ax-test-*')) - prior
     assert passed(suite, b'tie') and passed(suite, b'second')
     assert passed(suite, b'late') and passed(suite, b'opening')
+    # Only late declares frames. The ordinary run leaves that plan unopened.
+    frame_hint = b'Frame plan skipped. Use --capture or turn on Frames in Workshop.'
+    assert suite.count(frame_hint) == 1, suite
     # Ordinary scenarios exercise a real correction without a replay block.
     assert suite.count(b'rollback verified') == 4
     assert b'--paced' not in suite
@@ -923,6 +926,7 @@ def check_distribution(install, root, env, hashes, debug_console):
     spec.write_text(json.dumps(stalled))
     failure = run('test edited --scenario late', 1).stdout
     assert b'late failed: tick 181: stall_limit' in failure
+    assert frame_hint not in failure
     spec.write_bytes(saved)
     entry = root / 'edited/main.luau'
     source = entry.read_bytes()
@@ -994,7 +998,8 @@ def check_distribution(install, root, env, hashes, debug_console):
     frames.write_text(json.dumps(dict(json.loads(request), size=[4097,2160])))
     msg = run('test edited --capture --scenario late', 1).stderr
     assert b'frames.json:' in msg and b'4097x2160' in msg and b'4096 pixels per axis' in msg
-    assert passed(run('test edited --scenario late').stdout, b'late')
+    output = run('test edited --scenario late').stdout
+    assert passed(output, b'late') and frame_hint in output, output
     frames.write_bytes(request)
     entry = root / 'edited/main.luau'
     original = entry.read_bytes()

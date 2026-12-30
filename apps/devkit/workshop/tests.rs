@@ -2650,7 +2650,8 @@ fn paired_frames() -> Result<()> {
     command(&mut bank, "suite")?;
     let passed = report(&mut bank)?;
     assert!(
-        passed.contains("Captured 15 frames for bank (0 with reference pixels)."),
+        passed.contains("Captured 15 frames for bank (0 with reference pixels).")
+            && !passed.contains("Frame plan skipped"),
         "{passed}"
     );
     command(&mut bank, "compare")?;
@@ -3259,6 +3260,11 @@ fn paired_preview() -> Result<()> {
             && text.contains("second passed")
             && text.contains("late passed")
             && text.contains("opening passed"),
+        "{text}"
+    );
+    assert_eq!(
+        text.matches("turn on Frames in Workshop").count(),
+        1,
         "{text}"
     );
     assert!(a.point("replay").is_err());

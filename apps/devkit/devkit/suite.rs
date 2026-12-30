@@ -1492,7 +1492,12 @@ pub fn execute(
             } else {
                 String::new()
             };
-            format!("Checked draw tick 0 after confirmation for {count} {unit}{across}.")
+            let hint = if case.frames.is_some() {
+                "\nFrame plan skipped. Use --capture or turn on Frames in Workshop."
+            } else {
+                ""
+            };
+            format!("Checked draw tick 0 after confirmation for {count} {unit}{across}.{hint}")
         } else if let Some(pictures) = &pictures
             && !matches!(passes[0], Some(Pass::Replay))
         {
