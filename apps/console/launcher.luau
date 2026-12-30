@@ -51,12 +51,14 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
     local function line(id, text, top)
         widgets.row(rows, id, text, 12, top, 456, 20, 468, rows.bottom or 270)
     end
-    if event == 'reset' or state.room ~= room.mode then
+    if event == 'reset' or state.room ~= room.mode or state.pasting then
+        -- A failed paste can leave the previous invite in the room.
+        local failedPaste = state.pasting and message ~= ''
         state = {room=room.mode}
         if room.mode == 'host' then
             state.focus = if room.internet and not room.endpoint then 'lan_external' elseif selected then 'lan_offer' else 'lan_again'
         elseif room.mode == 'join' then
-            state.focus = if room.address then 'lan_connect' else 'lan_paste'
+            state.focus = if room.address and not failedPaste then 'lan_connect' else 'lan_paste'
         elseif room.mode == 'player' then
             state.focus = 'lan_stop'
         elseif room.mode == 'review' then
@@ -661,10 +663,11 @@ return function(event, x, y, names, selected, setup, slots, message, windows, ow
         return if action == 'remove_game' then {remove=item} else nil
     end
     if room.mode == 'join' and (event == 'Paste' or action == 'lan_paste') then
-        state.focus = 'lan_connect'
+        state.pasting = true
         return 'lan_paste'
     end
     if event == 'Paste' and not room.mode and not room.managing and not selected and not invited and not waiting and #report == 0 then
+        state.pasting = true
         return 'lan_invite'
     end
     if event == 'Paste' and room.mode == 'host' and room.forward then return 'lan_external' end

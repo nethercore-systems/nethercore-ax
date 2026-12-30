@@ -442,6 +442,18 @@ impl<'a> Launcher<'a> {
         }
     }
 
+    fn paste_invite(&mut self, text: Result<String>) {
+        self.lobby.page = Page::Join;
+        self.message = match text.ok().and_then(|code| Invite::parse(&code).ok()) {
+            Some(invite) => {
+                self.lobby.guest = Some(invite);
+                ""
+            }
+            None if self.lobby.guest.is_some() => "Paste failed. Previous invite still selected.",
+            None => PASTE,
+        };
+    }
+
     pub(super) fn lobby(&mut self, action: &[u8]) -> Result<()> {
         self.message = "";
         match action {
@@ -461,12 +473,7 @@ impl<'a> Launcher<'a> {
                 self.lobby.addresses.rotate_left(1);
             }
             b"offer" | b"again" => self.offer(action == b"again")?,
-            b"paste" | b"invite" => {
-                if action == b"invite" {
-                    self.lobby.page = Page::Join;
-                }
-                self.lobby.guest = Some(Invite::parse(&clipboard()?).map_err(|_| PASTE)?);
-            }
+            b"paste" | b"invite" => self.paste_invite(clipboard()),
             b"tag" if self.can_switch_player() => {
                 self.choose_player(clipboard().map_err(|_| player::TAG)?)?;
             }
@@ -842,6 +849,46 @@ fn room_arrivals_share_one_redraw_and_worker_exit_wakes_the_launcher() {
     assert!(!menu.poll() && menu.take_redraw());
     assert!(!menu.waiting && menu.lobby.task.is_none());
     assert!(menu.message.contains("declined"));
+}
+
+#[test]
+fn failed_replacement_does_not_connect_the_previous_room() {
+    let budgets = crate::Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    // Read only the action IDs. Stand in for the clipboard and never connect.
+    let action = |menu: &Launcher<'_>, event: &str| {
+        menu.dispatch(event, [-1.; 2])
+            .unwrap()
+            .0
+            .as_string()
+            .unwrap()
+            .to_string_lossy()
+    };
+    assert_eq!(action(&menu, "Paste"), "lan_invite");
+    menu.paste_invite(Err(PASTE));
+    assert!(menu.shows(PASTE) && menu.lobby.guest.is_none());
+    assert_eq!(action(&menu, "Enter"), "lan_paste");
+    let original = Invite::example();
+    menu.paste_invite(Ok(original.code()));
+    assert_eq!(action(&menu, "Enter"), "lan_connect");
+
+    assert_eq!(action(&menu, "Paste"), "lan_paste");
+    menu.paste_invite(Ok(format!("dev-{}-1-1", "a".repeat(40))));
+    assert!(menu.shows("Paste failed. Previous invite still selected."));
+    assert_eq!(action(&menu, "Enter"), "lan_paste");
+    menu.click("lan_leave", None);
+    assert_eq!(action(&menu, "Paste"), "lan_invite");
+    menu.paste_invite(Err(PASTE));
+    assert_eq!(action(&menu, "Enter"), "lan_paste");
+    assert!(menu.lobby.guest.as_ref().unwrap().code() == original.code());
+
+    let mut replacement = original;
+    replacement.address.set_port(replacement.address.port() + 1);
+    menu.paste_invite(Ok(replacement.code()));
+    assert!(menu.message.is_empty());
+    assert!(menu.lobby.guest.as_ref().unwrap().code() == replacement.code());
+    assert_eq!(action(&menu, "Enter"), "lan_connect");
+    assert!(!menu.waiting && menu.lobby.task.is_none() && menu.connection.is_none());
 }
 
 #[test]
