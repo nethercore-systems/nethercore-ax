@@ -55,6 +55,16 @@ return {
         -- Catching an error preserves this tick's writes. A correction restores both.
         local ok, changed = pcall(add, math.clamp(mask, 0, 3))
         assert(not ok and changed == state)
+        -- Neither object key is a slot. Their hash order must not decide
+        -- which value Game sees rejected first, even on a corrected tick.
+        local bad = {winners = {[{}] = 0, [{}] = 1}}
+        local accepted, reason = pcall(ax.finish_match, bad)
+        assert(not accepted and string.find(reason, "invalid winner list index", 1, true))
+        -- Neither object key is a slot. Their hash order must not decide
+        -- which value Game sees rejected first, even on a corrected tick.
+        local bad = {winners = {[{}] = 0, [{}] = 1}}
+        local accepted, reason = pcall(ax.finish_match, bad)
+        assert(not accepted and string.find(reason, "invalid winner list index", 1, true))
         -- Each form consumes one word and gives the same inclusive range.
         random += if state.turn == 1 then math.random(65536) - 1
             elseif state.turn == 2 then math.random(0,65535) else ax.random_u16()

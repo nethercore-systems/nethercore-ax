@@ -964,6 +964,19 @@ fn first_outcome_is_copied_at_call_and_can_use_team_ids() -> Result<(), String> 
     let outcome = &game.confirmed_result().unwrap().outcome;
     assert!(outcome.teams);
     assert_eq!(outcome.values, BTreeMap::from([(10, 1), (20, 1)]));
+
+    // Winner keys are list positions, even when the IDs are sparse.
+    let mut ctx = context(2);
+    ctx.teams = vec![Some(20), Some(10)];
+    let entry = callbacks(
+        "assert(not pcall(ax.finish_match, {teams=true,winners={[20]=10}}))
+        ax.finish_match({teams=true,winners={[2]=10}})",
+    );
+    let mut game = Game::start(&manifest, ctx, &entry, Delivery::Live)?;
+    run(&mut game, (vec![advance(0)], 0), &mut vec![])?;
+    let outcome = &game.confirmed_result().unwrap().outcome;
+    assert!(outcome.teams);
+    assert_eq!(outcome.values, BTreeMap::from([(10, 1)]));
     Ok(())
 }
 

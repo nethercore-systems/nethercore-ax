@@ -24,6 +24,8 @@ Luau checks the five-second host deadline on the first non-GC interrupt of each 
 
 ## Catching errors in Game (#348)
 
+An update can branch on the error it catches. For outcomes and audio options, [the Game wrapper](../src/game/authority.luau) counts fields up to the legal maximum, then checks values in a fixed order. A table keyed by objects must give the same refusal and spend the same work regardless of hash order.
+
 Game exposes Luau's [own protected calls](https://github.com/luau-lang/luau/blob/0.748/VM/src/lbaselib.cpp#L282-L356). An error unwinds the call. Mutations before it remain in the tick, and only AX restore rewinds the VM image. The [pattern call](../src/game/vm.rs) restores the enclosing interrupt rate on return or unwind. Keep Luau’s exception unwinding enabled. An extra protected call around the matcher would hide the line of a failing replacement. A draw diagnostic accompanies only the escaping Luau error value.
 
 A guest handler can [replace the error](https://github.com/luau-lang/luau/blob/0.748/VM/src/ldo.cpp#L870-L935) and let the outer call succeed. [Game](../src/game/vm.rs) still checks the deadline, work stop and actual [arena refusal](../src/game/arena.rs). A string that looks like a host fault has no authority. Keep the independent refusal check until a handled allocation failure is visible at the outer boundary. `protected_calls_cannot_commit_a_stopped_tick` checks stopped updates and recovery. `protected_calls_match_the_linked_interpreter` compares call results, and `rom_trace::production_rom` restores state after caught mutations.
