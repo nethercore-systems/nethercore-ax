@@ -41,9 +41,13 @@ export type AXMusic = {gain: number?, loop: boolean?, seek: number?, fade: numbe
 -- Affine matrices use three column vectors followed by XYZ translation.
 export type AXAffine = {number}
 export type AXMaterialBinding = {[number]: string}
+export type AXShape = {
+    id: number, kind: string, category: number, parts: number,
+    min: {number}, max: {number},
+}
 export type AXRecord = {
     id: string, kind: string, mesh: string?, material: AXMaterialBinding?, world: AXAffine,
-    properties: {[string]: number | string},
+    properties: {[string]: number | string}, shape: AXShape?,
 }
 export type AXJoint = {translation: {number}, rotation: {number}, scale: {number}}
 export type AXNode = AXJoint & {name: string, parent: number?, primitives: number}
@@ -79,7 +83,8 @@ export type AXQueryError = "invalid" | "unsupported" | "target_limit" | "exclusi
 export type AXCast = {origin: {number}, mask: number, exclude: {number}, limit: number}
 export type AXRay = AXCast & {direction: {number}, distance: number, normal: boolean}
 export type AXSweep = AXCast & {body: {any}, motion: {number}}
-export type AXTargets = {dimension: number, targets: {{any}}}
+export type AXTarget = AXShape | {read [number]: unknown}
+export type AXTargets = {dimension: number, read targets: {read [number]: AXTarget}}
 export type AXRays = AXTargets & {rays: {AXRay}}
 export type AXSweeps = AXTargets & {sweeps: {AXSweep}}
 export type AXRows = AXTargets & {rows: {AXRay | AXSweep}}

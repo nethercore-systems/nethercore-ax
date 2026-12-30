@@ -746,6 +746,160 @@ fn tool_bakes_edited_material() {
 }
 
 #[test]
+fn records_room_colliders_are_independent_of_visual_meshes() {
+    let room = include_str!("../../examples/pickup/room.toml");
+    let shapes = r#"
+[scene.records.plinth.shape]
+kind = "box"
+id = 1
+category = 1
+half = [0.75, 0.6, 0.25]
+
+[scene.records.pickup.shape]
+kind = "ball"
+id = 2
+category = 1
+radius = 0.5
+
+[scene.records.fence]
+kind = "region"
+translation = [5,5,0]
+[scene.records.fence.shape]
+kind = "compound"
+id = 8
+category = 7
+[[scene.records.fence.shape.children]]
+kind = "capsule"
+id = 9
+axis = [0,1,0]
+radius = 1
+category = 2
+[[scene.records.fence.shape.children]]
+kind = "box"
+id = 1
+half = [1,2,1]
+category = 1
+[[scene.records.fence.shape.children]]
+kind = "hull"
+id = 6
+category = 4
+translation = [2,0,0]
+points = [[0,-1,-1],[0,1,-1],[0,0,1],[1,0,0]]
+
+[scene.records.wall]
+kind = "region"
+translation = [9,5,0]
+[scene.records.wall.shape]
+kind = "mesh"
+id = 7
+category = 3
+vertices = [[0,-2,-2],[0,2,-2],[0,2,2],[0,-2,2]]
+faces = [[5,1,2,3],[3,1,3,4]]
+"#;
+    let entry = r#"
+        local plinth, pickup = ax.record("plinth"), ax.record("pickup")
+        assert(plinth.mesh == "block" and pickup.mesh == "globe")
+        assert(not ax.record("cube").shape and not ax.record("floor").shape)
+        local fence, wall = ax.record("fence"), ax.record("wall")
+        assert(not wall.mesh and wall.shape.parts == 2 and fence.shape.category == 7)
+        assert(plinth.properties.base == 0x00ccff and plinth.shape.kind == "box")
+        local tick = 0
+        return {init=function() end,draw=function() end,update=function()
+            local function ray(origin,targets,mask)
+                return ax.query({"ray",3,origin,{1,0,0},12,targets,mask,{},3,"normal"})
+            end
+            local hits = assert(ray({-4,0.6,0},{plinth.shape},1))
+            assert(math.abs(hits[1][1] - 2.046447) < 0.001 and hits[1][2] == 1)
+            local orb = assert(ray({-4,1.1,0},{pickup.shape},1))
+            assert(orb[1][1] == 3.5 and orb[1][2] == 2)
+            local origin = {0,5,0}
+            local scene = {wall.shape,fence.shape}
+            local both = assert(ray(origin,scene,3))
+            assert(#both == 2 and both[1][2] == 8 and both[1].part == 1)
+            assert(both[2][1] == 9 and both[2].part == 3)
+            local tip = assert(ray(origin,scene,4))[1]
+            assert(tip.part == 6 and math.abs(tip[1] - 7) < 0.001)
+            local named = assert(ax.query_group({dimension=3,targets=scene,rows={
+                {origin=origin,direction={1,0,0},distance=10,mask=2,exclude={},normal=true,limit=1},
+                {origin=origin,motion={10,0,0},body={"capsule",{0,0.5,0},1},mask=2,exclude={8},limit=1}
+            }}))
+            assert(named[1].part == 9 and named[2].id == 7 and math.abs(named[2].fraction - 0.8) < 0.001)
+            local rival = {"ball",6,3,{10,5,0},1}
+            assert(ray(origin,{wall.shape,rival},3)[1][2] == 6)
+            rival[2] = 7
+            local bad,why = ray(origin,{rival,wall.shape},3)
+            assert(not bad and why == "invalid")
+            local fake = {kind="mesh", id=7, category=3}
+            assert(not ray(origin,{fake},3))
+            assert(not ax.query({"ray",2,{0,5},{1,0},12,scene,3,{},1}))
+            tick+=1
+            if tick==2 then ax.finish_match({scores={named[1].part,both[2].part}}) end
+        end}
+    "#;
+    let files: &[(&str, &[u8])] = &[
+        (
+            "block/mesh.json",
+            include_bytes!("../../examples/pickup/block/mesh.json"),
+        ),
+        (
+            "globe/mesh.json",
+            include_bytes!("../../examples/pickup/globe/mesh.json"),
+        ),
+    ];
+    let source = format!("{room}{shapes}");
+    let c = Case::with_sources("room-shapes", &source, entry, files);
+    let records = &c.inspect()["scene"]["records"];
+    assert!(records["cube"].get("shape").is_none());
+    assert_eq!(
+        records["wall"]["shape"],
+        json!({"kind":"mesh","id":7,"category":3,"min":[9.,3.,-2.],"max":[9.,7.,2.],"parts":2})
+    );
+    let report = c.run("colliders", "2", "--neutral", 0);
+    assert_eq!(report["result"], score(9, 3));
+
+    // Edit the same source through the shared Luau document path. Keep
+    // nested tuples and leave a successful edit untouched on failure.
+    for &(name, bytes) in files {
+        let path = c.root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let config = c.root.join("ax.toml");
+    fs::write(&config, room).unwrap();
+    let project = Project::open(&c.root, LIMITS).unwrap();
+    let (editor, _lease) = project.grant(Access::EditAndSave).unwrap();
+    editor
+        .run(|lua| lua.globals().set("shapes", shapes))
+        .unwrap();
+    run(
+        &editor,
+        r#"
+        local function read() return assert(project.read("ax.toml")) end
+        local d=read()
+        assert(project.edit("ax.toml",d.revision,d.source .. shapes))
+        d=read()
+        local r=d.scene.records
+        assert(r.wall.shape.vertices[2][3] == -2 and r.wall.shape.faces[1][1] == 5)
+        assert(r.fence.shape.children[1].axis[2] == 1)
+        local ok,e=project.edit("ax.toml",d.revision,(d.source:gsub("3,1,3,4","3,1,3,0")))
+        assert(not ok and e.record == "wall" and e.field == "shape" and read().revision == d.revision)
+        assert(project.save("ax.toml",d.revision))
+    "#,
+    );
+    let saved = fs::read_to_string(config).unwrap();
+    assert_eq!(saved, source);
+    c.export_sources(&saved, entry, files);
+    assert_eq!(
+        hash(c.cwd.join("game.axrom")),
+        report["identity"]["rom_sha256"]
+    );
+    println!(
+        "AX room shapes {} {}",
+        report["identity"]["rom_sha256"], report["limits"]["peak_update_work"]
+    );
+}
+
+#[test]
 fn records_document_round_trip() {
     let c = Case::new("document");
     let dir = c.root.join("source");

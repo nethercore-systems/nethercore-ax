@@ -431,7 +431,8 @@ impl Vm {
             }
             return Err(Fault::Guest("load", Some(Stop::Work)));
         }
-        let meter = Box::new(Meter::budget(available - setup_work as u32));
+        let mut meter = Box::new(Meter::budget(available - setup_work as u32));
+        meter.queries.scene = scene.and_then(Scene::shapes);
         let skins = || assets().filter_map(|(_, mesh, _)| mesh.skin.map(|skin| (mesh.id, skin)));
         let motions: Vec<_> = skins()
             .map(|(_, skin)| {
@@ -1464,6 +1465,35 @@ unsafe fn push_scene(l: State, scene: &Scene<'_>, rom: Option<&crate::cartridge:
             if !record.mesh.is_empty() {
                 text(record.mesh);
                 ffi::lua_rawsetfield(l, -2, c"mesh".as_ptr());
+            }
+            if let Some(c) = record.shape {
+                ffi::lua_createtable(l, 0, 6);
+                text(c.shape.kind.name());
+                ffi::lua_rawsetfield(l, -2, c"kind".as_ptr());
+                for (name, n) in [
+                    (c"id", c.shape.id),
+                    (c"category", c.shape.category),
+                    (c"parts", c.shape.count),
+                ] {
+                    ffi::lua_pushnumber(l, n.into());
+                    ffi::lua_rawsetfield(l, -2, name.as_ptr());
+                }
+                for (name, xyz) in [(c"min", c.bounds.mins), (c"max", c.bounds.maxs)] {
+                    ffi::lua_createtable(l, 3, 0);
+                    for (i, v) in xyz.to_array().into_iter().enumerate() {
+                        ffi::lua_pushnumber(l, v.into());
+                        ffi::lua_rawseti(l, -2, (i + 1) as _);
+                    }
+                    ffi::lua_setreadonly(l, -1, 1);
+                    ffi::lua_rawsetfield(l, -2, name.as_ptr());
+                }
+                ffi::lua_setreadonly(l, -1, 1);
+                // Key by the frozen table itself. Copies cannot pick an
+                // offset, and rollback restores the same identity.
+                ffi::lua_pushvalue(l, -1);
+                ffi::lua_pushinteger(l, c.offset as _);
+                ffi::lua_rawset(l, ffi::LUA_REGISTRYINDEX);
+                ffi::lua_rawsetfield(l, -2, c"shape".as_ptr());
             }
             if let Some(binding) = rom.and_then(|rom| rom.binding(record.ordinal)) {
                 // Use the exact frozen table as the key in this asset's private

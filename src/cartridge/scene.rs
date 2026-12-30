@@ -1,10 +1,14 @@
 //! Flat development scene. No guest code, parent pointers or geometry queries.
-use super::{budget::Reservation, export::Diagnostic, valid_id};
+mod shape;
+use super::{AssetBytes, budget::Reservation, export::Diagnostic, valid_id};
+use crate::collision::game::baked::Shape;
 use glam::{DAffine3, DQuat};
 use robust::{Coord3D, orient3d};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 use toml_edit::{Item, TableLike, Value};
 
+// Bits in the scene header. Older scenes have only the mesh bit.
+const SHAPES_V1: u8 = 2;
 const NUMBER: u8 = 1;
 const STRING: u8 = 2;
 const RECORD: u8 = 3;
@@ -20,7 +24,7 @@ pub(super) fn number(value: &Value) -> Option<f64> {
         .filter(|n| n.is_finite())
 }
 
-fn local(node: &dyn TableLike) -> Result<DAffine3, &'static str> {
+fn local(node: &dyn TableLike) -> Result<(DAffine3, DQuat), &'static str> {
     let read = |key, out: &mut [f64]| -> Result<(), &'static str> {
         if let Some(item) = node.get(key) {
             let a = item
@@ -42,10 +46,10 @@ fn local(node: &dyn TableLike) -> Result<DAffine3, &'static str> {
     if s.contains(&0.) {
         return Err("scale");
     }
-    Ok(DAffine3::from_scale_rotation_translation(
-        s.into(),
-        unit_rotation(r).ok_or("rotation")?,
-        t.into(),
+    let q = unit_rotation(r).ok_or("rotation")?;
+    Ok((
+        DAffine3::from_scale_rotation_translation(s.into(), q, t.into()),
+        q,
     ))
 }
 
@@ -181,6 +185,7 @@ pub(super) fn encode(
                     | "scale"
                     | "properties"
                     | "materials"
+                    | "shape"
             )
         }) {
             return Err(Diagnostic::at("record", id, key, "unknown record field"));
@@ -212,7 +217,9 @@ pub(super) fn encode(
             fields.insert(name.to_owned(), declaration);
         }
     }
-    let mut out = vec![u8::from(!mesh.is_empty()), nodes.len() as u8];
+    let shapes = nodes.values().any(|(node, _)| node.contains_key("shape"));
+    let flags = u8::from(!mesh.is_empty()) | if shapes { SHAPES_V1 } else { 0 };
+    let mut out = vec![flags, nodes.len() as u8];
     for id in nodes.keys() {
         text(&mut out, id)?;
     }
@@ -223,7 +230,7 @@ pub(super) fn encode(
     }
     // Resolve in parent-first order without recursion or a depth limit. No
     // progress means all remaining paths enter a cycle (missing IDs fail first).
-    let mut worlds = BTreeMap::new();
+    let mut worlds = BTreeMap::<_, (DAffine3, DQuat)>::new();
     while worlds.len() < nodes.len() {
         let before = worlds.len();
         for (&id, &(node, local)) in &nodes {
@@ -238,7 +245,9 @@ pub(super) fn encode(
                 let Some(&base) = worlds.get(parent) else {
                     continue;
                 };
-                base * local
+                // Collider sizes are explicit. Carry rigid rotation separately
+                // so a visual scale or shear never stretches a collision shape.
+                (base.0 * local.0, base.1 * local.1)
             } else {
                 local
             };
@@ -259,6 +268,7 @@ pub(super) fn encode(
             ));
         }
     }
+    let mut collider_ids = std::collections::BTreeSet::new();
     for (record, (&id, &(node, _))) in nodes.iter().enumerate() {
         out.push(match node.get("kind").and_then(Item::as_str) {
             Some("marker") => 1,
@@ -283,7 +293,7 @@ pub(super) fn encode(
             materials.bind(record as u8, id, asset, slots)?;
         }
         text(&mut out, asset)?;
-        let world = worlds[id].to_cols_array().map(|n| n as f32);
+        let world = worlds[id].0.to_cols_array().map(|n| n as f32);
         if !valid_world(&world) {
             return Err(Diagnostic::at(
                 "records",
@@ -293,6 +303,26 @@ pub(super) fn encode(
             ));
         }
         out.extend(world.into_iter().flat_map(f32::to_le_bytes));
+        if shapes {
+            let at = out.len();
+            out.extend([0; 4]);
+            if let Some(item) = node.get("shape") {
+                let fail = |why| Diagnostic::at("record", id, "shape", why);
+                let table = item
+                    .as_table_like()
+                    .ok_or_else(|| fail("expected a shape table"))?;
+                let (pose, rotation) = worlds[id];
+                shape::encode(table, pose.translation, rotation, &mut out).map_err(fail)?;
+                let asset = Shape::read(&out[at + 4..]).map_err(fail)?;
+                asset.bounds().map_err(fail)?;
+                if !collider_ids.insert(asset.id) {
+                    return Err(fail("duplicate scene shape ID"));
+                }
+                let len =
+                    u32::try_from(asset.bytes.len()).map_err(|_| fail("shape data too large"))?;
+                out[at..at + 4].copy_from_slice(&len.to_le_bytes());
+            }
+        }
         let Some(values) = node.get("properties") else {
             out.push(0);
             continue;
@@ -357,14 +387,17 @@ pub(super) fn encode(
 }
 
 pub(crate) struct Scene<'a> {
-    pub(super) bytes: &'a [u8],
-
+    pub(super) data: &'a Rc<AssetBytes>,
     pub(super) _scratch: Reservation<'a>,
     pub work: u32,
 }
 impl Scene<'_> {
+    pub fn shapes(&self) -> Option<Rc<AssetBytes>> {
+        (self.data.data()[0] & SHAPES_V1 != 0).then(|| self.data.clone())
+    }
+
     pub fn visit(&self, visit: impl FnMut(Record<'_>)) {
-        scan(self.bytes, None, visit).expect("validated immutable scene");
+        scan(self.data.data(), None, visit).expect("validated immutable scene");
     }
 }
 
@@ -373,8 +406,16 @@ pub(crate) enum Property<'a> {
     Number(f64),
     Text(&'a str),
 }
+pub(crate) struct Collider<'a> {
+    pub shape: Shape<'a>,
+    pub bounds: parry3d::bounding_volume::Aabb,
+    /// Offset of the length word inside the immutable scene.
+    pub offset: usize,
+}
+
 pub(crate) struct Record<'a> {
     pub ordinal: u8,
+    pub shape: Option<Collider<'a>>,
     pub id: &'a str,
     pub kind: &'static str,
     pub mesh: &'a str,
@@ -391,6 +432,7 @@ pub(super) const SCRATCH: usize = size_of::<Ids>()
     + size_of::<Fields>()
     + size_of::<Properties>()
     + size_of::<Record>()
+    + size_of::<[u32; MAX]>()
     + BASIS_SCRATCH
     + size_of::<super::StaticMesh>();
 
@@ -421,7 +463,8 @@ pub(super) fn scan(
 ) -> Result<u32, &'static str> {
     let mut r = Cursor(bytes);
     let presence = r.byte()?;
-    if mesh.is_some_and(|ids| presence != u8::from(!ids.is_empty())) {
+    let shapes = presence & SHAPES_V1 != 0;
+    if presence > 3 || mesh.is_some_and(|ids| presence & 1 != u8::from(!ids.is_empty())) {
         return Err("scene mesh presence mismatch");
     }
     let count = usize::from(r.byte()?);
@@ -454,6 +497,7 @@ pub(super) fn scan(
         }
         previous = name;
     }
+    let mut collider_ids = [0; MAX];
     let mut props: Properties = [("", Property::Text("")); MAX];
     // Native table writes plus one unit per 16 bytes scanned/interned.
     let mut work = 1 + bytes.len().div_ceil(16);
@@ -474,6 +518,31 @@ pub(super) fn scan(
         if !valid_world(&world) {
             return Err("invalid scene transform");
         }
+        let offset = bytes.len() - r.0.len();
+        let len = if shapes {
+            u32::from_le_bytes(r.take()?) as usize
+        } else {
+            0
+        };
+        let shape = if len != 0 {
+            let (data, tail) = r.0.split_at_checked(len).ok_or("truncated scene shape")?;
+            r.0 = tail;
+            let shape = Shape::read(data)?;
+            if collider_ids[..ordinal].contains(&shape.id) {
+                return Err("duplicate scene shape ID");
+            }
+            collider_ids[ordinal] = shape.id;
+            let bounds = shape.bounds()?;
+            // One private lookup, frozen descriptor and its world bounds.
+            work += 14;
+            Some(Collider {
+                shape,
+                bounds,
+                offset,
+            })
+        } else {
+            None
+        };
         let n = usize::from(r.byte()?);
         if n > fields.len() || n > r.0.len() / 3 {
             return Err("invalid property count");
@@ -506,12 +575,16 @@ pub(super) fn scan(
         work += 18 + n;
         visit(Record {
             ordinal: ordinal as u8,
+            shape,
             id,
             kind,
             mesh: asset,
             world,
             properties: &props[..n],
         });
+    }
+    if shapes && collider_ids.iter().all(|&i| i == 0) {
+        return Err("missing scene shapes");
     }
     if !r.0.is_empty() {
         return Err("trailing scene data");

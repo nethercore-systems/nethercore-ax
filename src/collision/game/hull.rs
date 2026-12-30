@@ -40,6 +40,10 @@ impl Cloud {
         self.points
             .sort_unstable_by(|a, b| a.to_array().partial_cmp(&b.to_array()).unwrap());
         self.points.dedup();
+        self.prepare_blocks();
+    }
+
+    fn prepare_blocks(&mut self) {
         let width = self.width();
         if width >= 8 {
             for (bounds, block) in self.blocks.iter_mut().zip(self.points.chunks(width)) {
@@ -104,7 +108,10 @@ pub(super) struct Hull<'a> {
 
 impl<'a> Hull<'a> {
     pub fn new(pose: Placement, cloud: &'a mut Cloud) -> Result<Self> {
-        if !spans_space(&cloud.points, matches!(pose, Placement::D2(_))) {
+        if !spans_space(
+            cloud.points.iter().copied(),
+            matches!(pose, Placement::D2(_)),
+        ) {
             return Err(INVALID);
         }
         Ok(Self {
@@ -112,6 +119,26 @@ impl<'a> Hull<'a> {
             submitted: cloud.points.len() as u32,
             cloud,
             prepared: false,
+        })
+    }
+
+    pub fn baked(
+        pose: parry3d::math::Pose,
+        cloud: &'a mut Cloud,
+        points: super::baked::Points<'_>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let n = points.iter().len();
+        budget.scratch(n * size_of::<Vector>())?;
+        cloud.points.clear();
+        cloud.points.reserve_exact(n);
+        cloud.points.extend(points.iter());
+        cloud.prepare_blocks();
+        Ok(Self {
+            pose: Placement::D3(pose),
+            cloud,
+            submitted: n as u32,
+            prepared: true,
         })
     }
 
@@ -264,28 +291,27 @@ pub(super) fn noncollinear(a: Vector, b: Vector, c: Vector) -> bool {
 
 // Require three noncollinear points in the plane or four noncoplanar points
 // in space. Exact predicates only validate the dimension.
-fn spans_space(points: &[Vector], planar: bool) -> bool {
+pub(super) fn spans_space(mut points: impl Iterator<Item = Vector>, planar: bool) -> bool {
     // Validation precedes filtering, so choose a basis in input order.
-    let Some((a, rest)) = points.split_first() else {
+    let Some(a) = points.next() else {
         return false;
     };
-    let mut candidates = rest.iter();
-    let Some(b) = candidates.find(|&v| v != a) else {
+    let Some(b) = points.find(|&v| v != a) else {
         return false;
     };
-    let Some(c) = candidates.find(|&&v| noncollinear(*a, *b, v)) else {
+    let Some(c) = points.find(|&v| noncollinear(a, b, v)) else {
         return false;
     };
     if planar {
         return true; // All z components are zero.
     }
-    let xyz = |p: &Vector| Coord3D {
+    let xyz = |p: Vector| Coord3D {
         x: p.x,
         y: p.y,
         z: p.z,
     };
     // Every earlier point was on the line through a and b.
-    candidates.any(|p| orient3d(xyz(a), xyz(b), xyz(c), xyz(p)) != 0.0)
+    points.any(|p| orient3d(xyz(a), xyz(b), xyz(c), xyz(p)) != 0.0)
 }
 
 #[test]

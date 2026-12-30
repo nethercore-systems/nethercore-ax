@@ -1311,10 +1311,14 @@ fn copy_item(lua: &Lua, item: &Item, canonical_zero: bool) -> mlua::Result<Value
             out.raw_set(key, copy_item(lua, child, canonical_zero)?)?;
         }
         Ok(Value::Table(out))
-    } else if let Some(a) = item.as_array() {
-        let out = lua.create_table_with_capacity(a.len(), 0)?;
-        for (i, v) in a.iter().enumerate() {
-            out.raw_set(i + 1, scalar(v)?)?;
+    } else if let Some(n) = item
+        .as_array()
+        .map(|a| a.len())
+        .or_else(|| item.as_array_of_tables().map(|a| a.len()))
+    {
+        let out = lua.create_table_with_capacity(n, 0)?;
+        for i in 0..n {
+            out.raw_set(i + 1, copy_item(lua, &item[i], canonical_zero)?)?;
         }
         Ok(Value::Table(out))
     } else {
