@@ -38,7 +38,8 @@ fn context(seed: u16) -> Context {
 const ENTRY: &str = r#"
 local ctx=ax.session()
 local n, x, r = 0, 0, random_u16()
-local state={x=0}; local alias=state
+local state={x=0, bytes=buffer.create(4)}; local alias=state
+local bytes=state.bytes
 return {
     init=function() assert(n==0 and ctx.params.length==3 and ctx.slots[2]==2); n=1 end,
     draw=function() error('unexpected draw') end,
@@ -46,10 +47,12 @@ return {
         n+=1
         local a,b=ax.input(1),ax.input(2)
         x+=a.axis+b.held+a.motion[2]+b.pressed-b.released
+        assert(bytes==state.bytes and buffer.tostring(bytes)==string.pack("<i4", state.x))
         alias.x+=x
+        buffer.writei32(bytes, 0, alias.x)
         r=random_u16()+r
         if n==2 and x<0 then ax.finish_match({winners={1}}) end
-        if n==4 then ax.finish_match({scores={state.x,r}}) end
+        if n==4 then ax.finish_match({scores={buffer.readi32(state.bytes,0),r}}) end
     end
 }
 "#;
@@ -575,6 +578,24 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
         "bit32.extract(1,31,2)",
         "bit32.extract(1,2147483647,2)",
         "bit32.replace(1,2,0,0)",
+        "rawset(buffer,'create',error)",
+        "tostring(buffer.create(1))",
+        "buffer.create(-1)",
+        "buffer.create(0/0)",
+        "buffer.readu8(buffer.create(1),-1)",
+        "buffer.writei32(buffer.create(4),2147483648,0)",
+        "buffer.writeu32(buffer.create(4),0,0x8000000000000000)",
+        "buffer.writef32(buffer.create(4),0,1e39)",
+        "buffer.writef64(buffer.create(8),0,0/0)",
+        "buffer.readf64(buffer.create(8),1)",
+        "buffer.readbits(buffer.create(5),0,33)",
+        "buffer.writebits(buffer.create(1),7,2,0)",
+        "buffer.readbits(buffer.create(1),1,-1)",
+        "buffer.writestring(buffer.create(2),0,'a',2)",
+        "buffer.readstring(buffer.create(1),0,2)",
+        "buffer.fill(buffer.create(2),-2147483648,1)",
+        "local b=buffer.create(1); buffer.copy(b,1,b)",
+        "local b=buffer.create(1); buffer.copy(b,0,b,2,0)",
         "rawset(string,'format',error)",
         "rawset(string,'lower',error)",
         "string.upper({})",
@@ -989,6 +1010,7 @@ fn module_and_init_stop_runaway_work_and_recover_on_a_fresh_launch() -> Result<(
     Game::start(&MANIFEST, context(7), entry, Delivery::Live)?;
     for (body, fault) in [
         ("while true do end", "VM work budget exhausted"),
+        ("buffer.create(8*1024*1024)", "VM memory budget exhausted"),
         (
             "local s='a'; for i=1,24 do s=s..s end",
             "VM memory budget exhausted",

@@ -58,6 +58,7 @@ end
 
 -- Open endpoints include fractions that truncate to a signed int.
 local INT_LO, INT_HI = -2147483649, 2147483648
+local MAX_F32 = 3.4028234663852886e38
 local function slice(op, scan)
     return function(s, first, last)
         if scan then scan(0, s, first, last) end
@@ -94,6 +95,93 @@ local function signed(v)
     local n = tonumber(v)
     assert(n and n > INT_LO and n < INT_HI, "expected a signed 32-bit number")
     return n
+end
+
+-- Buffer storage belongs to the VM. Luau checks the actual extent, but
+-- converts offsets to signed indices first and does not poll on bulk copies.
+local function buffers(charge)
+    local function index(v)
+        if type(v) == "string" then
+            charge(0, v)
+            v = tonumber(v)
+        end
+        assert(v and v > -1 and v < INT_HI, "expected a nonnegative buffer index or size")
+        return v
+    end
+
+    local function size(count)
+        local n = index(count)
+        charge(n)
+        return n
+    end
+
+    local function span(bytes, first, count)
+        -- Optional lengths use the truncated offset, including for a
+        -- zero-byte transfer exactly at the end of a buffer.
+        if count ~= nil then return size(count) end
+        local n = buffer.len(bytes) - math.modf(first)
+        charge(n)
+        return n
+    end
+
+    local function value(v)
+        if type(v) == "string" then charge(0, v) end
+        return word(tonumber(v), "expected a buffer word in the signed 64-bit range")
+    end
+
+    local function read(op)
+        return function(b, i) return op(b, index(i)) end
+    end
+
+    local function write(op)
+        return function(b, i, v) return op(b, index(i), value(v)) end
+    end
+
+    local function float(op, single)
+        return function(b, i, v)
+            if type(v) == "string" then charge(0, v) end
+            local n = tonumber(v)
+            assert(n and math.isfinite(n) and (not single or math.abs(n) <= MAX_F32),
+                "expected a finite value in range for this buffer field")
+            return op(b, index(i), n)
+        end
+    end
+
+    return table.freeze({
+        len = buffer.len,
+        create = function(n) return buffer.create(size(n)) end,
+        fromstring = function(s)
+            charge(2 * string.len(s)) -- native zeroing, then copy
+            return buffer.fromstring(s)
+        end,
+        tostring = function(b)
+            charge(buffer.len(b))
+            return buffer.tostring(b)
+        end,
+        readi8 = read(buffer.readi8), readu8 = read(buffer.readu8),
+        readi16 = read(buffer.readi16), readu16 = read(buffer.readu16),
+        readi32 = read(buffer.readi32), readu32 = read(buffer.readu32),
+        readf32 = read(buffer.readf32), readf64 = read(buffer.readf64),
+        writei8 = write(buffer.writei8), writeu8 = write(buffer.writeu8),
+        writei16 = write(buffer.writei16), writeu16 = write(buffer.writeu16),
+        writei32 = write(buffer.writei32), writeu32 = write(buffer.writeu32),
+        writef32 = float(buffer.writef32, true), writef64 = float(buffer.writef64, false),
+        readbits = function(b, bit, width) return buffer.readbits(b, index(bit), index(width)) end,
+        writebits = function(b, bit, width, v) return buffer.writebits(b, index(bit), index(width), value(v)) end,
+        readstring = function(b, i, n) return buffer.readstring(b, index(i), size(n)) end,
+        writestring = function(b, i, s, n)
+            local count = size(if n == nil then string.len(s) else n)
+            return buffer.writestring(b, index(i), s, count)
+        end,
+        copy = function(to, i, from, j, n)
+            local first = if j == nil then 0 else index(j)
+            return buffer.copy(to, index(i), from, first, span(from, first, n))
+        end,
+        fill = function(b, i, v, n)
+            local first = index(i)
+            return buffer.fill(b, first, value(v), span(b, first, n))
+        end,
+    })
 end
 
 local function unary(op)
@@ -294,7 +382,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
     local camera, lights
     local suns, shadows = 0, 0
     local function position(v)
-        return type(v) == "number" and math.abs(v) <= 3.4028234663852886e38
+        return type(v) == "number" and math.abs(v) <= MAX_F32
     end
     -- CPU placement bit in MeshDraw, stripped before material upload.
     local NO_CAST = 32
@@ -1053,6 +1141,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
     env.type, env.typeof, env.ipairs = type, typeof, ipairs
     env.rawget, env.rawset, env.rawequal = rawget, rawset, rawequal
     env.math, env.bit32 = numbers, bits
+    env.buffer = buffers(charge_scan)
     env.table = table.freeze({
         clone = table.clone, pack = table.pack,
         getn = count, insert = insert, remove = remove,
@@ -1165,7 +1254,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                 if type(values[i]) == "number" then extra += 48 end
             elseif code == "d" or code == "n" or code == "f" then
                 local v = tonumber(values[i])
-                assert(v and math.abs(v) < math.huge and (code ~= "f" or math.abs(v) <= 3.4028234663852886e38),
+                assert(v and math.abs(v) < math.huge and (code ~= "f" or math.abs(v) <= MAX_F32),
                     "string.pack expects a finite value in range for this float")
             else
                 -- Luau 748 casts through long long even for unsigned fields.

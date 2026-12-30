@@ -182,7 +182,7 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
             }
         }
         let libraries: &[&CStr] = if game {
-            &[c"math", c"table", c"string", c"utf8"]
+            &[c"math", c"table", c"string", c"utf8", c"buffer"]
         } else if extra == Some(c"next") {
             &[c"string"]
         } else {
@@ -200,39 +200,38 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
             while lua_next(l, -2) != 0 {
                 // Numbers are pinned by value in access.rs. Game guards
                 // conversion domains before calling these native functions.
-                let guarded = game
-                    && lua_type(l, -2) == LUA_TSTRING
-                    && matches!(
-                        (
-                            library.to_bytes(),
-                            CStr::from_ptr(lua_tostring(l, -2)).to_bytes()
-                        ),
-                        (b"math", b"random" | b"noise" | b"frexp" | b"ldexp")
-                            | (
-                                b"string",
-                                b"byte"
-                                    | b"sub"
-                                    | b"char"
-                                    | b"rep"
-                                    | b"find"
-                                    | b"match"
-                                    | b"gmatch"
-                                    | b"gsub"
-                                    | b"split"
-                                    | b"pack"
-                                    | b"packsize"
-                                    | b"unpack"
-                                    | b"format"
-                                    | b"lower"
-                                    | b"upper"
-                                    | b"reverse"
-                            )
-                            | (
-                                b"utf8",
-                                b"len" | b"offset" | b"char" | b"codepoint" | b"codes"
-                            )
-                            | (b"table", b"getn" | b"insert" | b"remove")
-                    );
+                let guarded = game && lua_type(l, -2) == LUA_TSTRING && {
+                    let key = CStr::from_ptr(lua_tostring(l, -2)).to_bytes();
+                    library == c"buffer" && key != b"len"
+                        || matches!(
+                            (library.to_bytes(), key),
+                            (b"math", b"random" | b"noise" | b"frexp" | b"ldexp")
+                                | (
+                                    b"string",
+                                    b"byte"
+                                        | b"sub"
+                                        | b"char"
+                                        | b"rep"
+                                        | b"find"
+                                        | b"match"
+                                        | b"gmatch"
+                                        | b"gsub"
+                                        | b"split"
+                                        | b"pack"
+                                        | b"packsize"
+                                        | b"unpack"
+                                        | b"format"
+                                        | b"lower"
+                                        | b"upper"
+                                        | b"reverse"
+                                )
+                                | (
+                                    b"utf8",
+                                    b"len" | b"offset" | b"char" | b"codepoint" | b"codes"
+                                )
+                                | (b"table", b"getn" | b"insert" | b"remove")
+                        )
+                };
                 if guarded {
                     same &= lua_type(l, -1) == LUA_TFUNCTION && lua_iscfunction(l, -1) == 0;
                 }
@@ -1314,6 +1313,114 @@ fn pattern_captures_and_binary_fields_match_the_linked_interpreter() {
         assert(x == 1.25 and 1/y == -math.huge and pos == 14)
     "#,
     );
+}
+
+#[test]
+fn native_buffer_fields_match_the_linked_interpreter() {
+    check_native(
+        r#"
+        local b = buffer.create("14")
+        local alias = table.clone({[b]=b})[b]
+        assert(type(b)=="buffer" and typeof(b)=="buffer" and rawequal(b, alias))
+        assert(buffer.len(b)==14 and buffer.tostring(alias)==("\0"):rep(14))
+        buffer.writei8(b, 0, -1)
+        buffer.writeu16(alias, "1", 0xabcd)
+        buffer.writei32(b, 3, -2)
+        assert(buffer.readstring(b, 0, 7)=="\255\205\171\254\255\255\255")
+        assert(buffer.readi8(b, 0)==-1 and buffer.readu8(b, 0)==255)
+        assert(buffer.readi16(b, 1)==-21555 and buffer.readu16(b, 1)==0xabcd)
+        assert(buffer.readu32(b, 3)==0xfffffffe and buffer.readi32(b, 3)==-2)
+        buffer.writeu8(b, 0.75, "257.9")
+        buffer.writei16(b, 1, 65535)
+        assert(buffer.readu8(b,0)==1 and buffer.readi16(b,1)==-1)
+        buffer.fill(b, 0, 511)
+        buffer.writebits(b, 7, 32, 0x80000000)
+        assert(buffer.readbits(b, 7, 32)==0x80000000)
+        assert(buffer.readstring(b, 0, 5)=="\127\0\0\0\192")
+        buffer.writebits(b, 111, 1, 2)
+        buffer.writebits(b, 112, 0, -1)
+        assert(buffer.readu8(b, 13)==127 and buffer.readbits(b, 112, 0)==0)
+
+        buffer.writef32(b, 1, "1.25")
+        buffer.writef64(b, 5, -0.0)
+        assert(buffer.readstring(b, 1, 12)==string.pack("<fd", 1.25, -0.0))
+        assert(buffer.readf32(b, 1)==1.25 and 1/buffer.readf64(b, 5)==-math.huge)
+        buffer.writeu32(b, 1, 0x7fc01234)
+        local nan = buffer.readf32(b, 1)
+        assert(nan~=nan and buffer.readu32(b, 1)==0x7fc01234)
+        local bits = "\1\0\0\0\0\0\248\127"
+        buffer.writestring(b, 5, bits)
+        nan = buffer.readf64(b, 5)
+        assert(nan~=nan and buffer.readstring(b, 5, 8)==bits)
+
+        local a = buffer.fromstring("abcd\0f")
+        local saved = buffer.tostring(a)
+        buffer.copy(a, 1, a, 0, 5)
+        assert(buffer.tostring(a)=="aabcd\0" and saved=="abcd\0f")
+        buffer.copy(a, 0, a, 1.75)
+        assert(buffer.tostring(a)=="abcd\0\0")
+        buffer.copy(b, 0, a)
+        buffer.writestring(b, 1, "12!", 2)
+        buffer.fill(b, 4.5, 65)
+        assert(buffer.tostring(b)=="a12d"..("A"):rep(10))
+        local empty = buffer.create(0)
+        buffer.copy(empty, 0, b, 14)
+        buffer.fill(empty, 0, 0)
+        assert(buffer.readstring(empty, 0, 0)=="" and buffer.len(buffer.fromstring(""))==0)
+    "#,
+    );
+}
+
+#[test]
+fn native_buffer_bulk_work_tracks_zeroing_and_copying() {
+    use super::{Fault, Game, Stop};
+
+    // The unguarded library completes in three calls and one return, even
+    // when it clears and fills half a MiB. Revisit the debit if Luau polls.
+    let vm = HostVm::new(2 << 20, 4, crate::host::FIXTURE_WATCHDOG).unwrap();
+    for n in [1, 524288] {
+        let end = vm.run(|lua| {
+            lua.load_std_libs(mlua::StdLib::BUFFER)?;
+            lua.load(format!(
+                "local b=buffer.create({n}); buffer.fill(b,0,17); return buffer.readu8(b,{n}-1)"
+            ))
+            .eval::<u8>()
+        });
+        assert_eq!(end.unwrap(), 17);
+    }
+
+    let draw = |n| {
+        let mut game = draw_tests::start(
+            &format!(
+                r#"
+                local s = ("x"):rep({n})
+                local function skip() end
+                return {{init=skip, update=skip, draw=function()
+                    local a = buffer.create({n})
+                    local b = buffer.fromstring(s)
+                    buffer.fill(b, 0, 0)
+                    buffer.writestring(a, 0, s)
+                    buffer.copy(b, 0, a)
+                    assert(buffer.readstring(b, 0, {n})==s and buffer.tostring(b)==s)
+                end}}"#
+            ),
+            Delivery::Live,
+        );
+        if n == 4096 {
+            game.vm.as_mut().unwrap().spent = Game::DRAW_WORK - 256;
+            assert!(matches!(
+                game.draw(&[None]),
+                Err(Fault::Guest("draw", Some(Stop::Work)))
+            ));
+            game.vm.as_mut().unwrap().spent = 0;
+        }
+        game.draw(&[None]).unwrap()[0].work_units
+    };
+    let fixed = draw(0);
+    for n in [32u32, 33, 64, 65, 4096] {
+        // fromstring both clears and copies each byte. Six other transfers.
+        assert_eq!(draw(n), fixed + (2 * n).div_ceil(64) + 6 * n.div_ceil(64));
+    }
 }
 
 #[test]

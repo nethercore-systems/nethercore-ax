@@ -68,6 +68,14 @@ Game uses a shared Luau probe for `#t`, `table.getn`, insert and remove. Check 1
 
 The isolated compiler uses Luau's operand locations and a fresh local name for unary length. Only compiled input changes. Preserve original line numbers, evaluate the operand once and count string bytes with `string.len`. Texture has a separate profile. Remove the lowering and wrappers when the pinned library and opcode agree on this control across independent heaps, restore and both hosts, and bulk shifts have bounded work accounting.
 
+## Game buffers
+
+Game uses the scalar Luau 748 `buffer` library (#346). The pinned configuration stores zeroed bytes inline in a GC object (`lbuffer.cpp`). Its upstream size ceiling is 1 GiB. The 8 MiB Game arena must already fit the VM, headers, alignment, other live objects and temporary strings, so the practical maximum is smaller. Aliases, table keys and data share the ordinary checkpoint. No host side storage or serialization is involved. Draw restores every byte, even on a guest fault. Vector access remains behind the disabled upstream vector library flag and needs separate width and numerical checks before exposure.
+
+Direct registration lets both a one-byte and a 512 KiB create, fill and last-byte read complete in four work units. The bulk operations in `lbuflib.cpp` do not poll while moving bytes. [Game](../src/game/authority.luau) prepays one unit per started 64 bytes of clearing or transfer, including string results. `fromstring` pays for clearing and copying together. The VM charges ordinary calls as well. The native `len` needs no guard.
+
+Luau converts offsets and counts before checking the resulting range. Game checks the nonnegative truncated signed-int domain first, including before default length subtraction. This covers every bit in the arena. Integer values pass through Luau's signed 64-bit conversion. Float writes require a finite value in range. Reads can observe NaNs. Use integer or byte reads when the exact payload matters. Native Luau still performs all storage access, extent checks and overlap handling. Remove each guard when the linked implementation checks its conversion domain or polls in proportion to bytes, then rerun `native_buffer`, the wrong-argument and memory controls, and the [corrected Game](#check-game-lifecycle-and-isolation) and draw checks.
+
 ## Game numeric libraries
 
 The [Game environment](../src/game/authority.luau) selects native Luau 748 base operations and a frozen subset of `math` (#341, #342). The inventory compares native closure identity and constant values. Raw table writes use the VM's read-only check. Type names and equality expose no formatted pointers. Metatables, weak references, table length, object identity text and host environments stay outside this grant. No Editor or System change.

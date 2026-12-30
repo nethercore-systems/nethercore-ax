@@ -514,6 +514,43 @@ fn decision(profile: &str, path: &str) -> Value {
             "only the host seeds Game",
             "src/game/authority.luau",
         ),
+        "buffer" if game => (
+            "modified",
+            "buffer",
+            "read-only library for mutable bytes in the Game arena",
+            "docs/core-vm.md #346",
+        ),
+        "buffer.len" if game => (
+            "supported",
+            "buffer",
+            "native stored byte length",
+            "docs/core-vm.md #346",
+        ),
+        "buffer.create" | "buffer.fromstring" | "buffer.tostring" | "buffer.readstring"
+        | "buffer.writestring" | "buffer.copy" | "buffer.fill"
+            if game =>
+        {
+            (
+                "modified",
+                "buffer",
+                "check lengths and prepay native zeroing and transfers",
+                "docs/core-vm.md #346",
+            )
+        }
+        "buffer.readi8" | "buffer.readu8" | "buffer.readi16" | "buffer.readu16"
+        | "buffer.readi32" | "buffer.readu32" | "buffer.writei8" | "buffer.writeu8"
+        | "buffer.writei16" | "buffer.writeu16" | "buffer.writei32" | "buffer.writeu32"
+        | "buffer.readbits" | "buffer.writebits" | "buffer.readf32" | "buffer.readf64"
+        | "buffer.writef32" | "buffer.writef64"
+            if game =>
+        {
+            (
+                "modified",
+                "buffer",
+                "native fields with checked indices, integer casts and finite float writes",
+                "docs/core-vm.md #346",
+            )
+        }
         "bit32" | "bit32.arshift" | "bit32.band" | "bit32.bnot" | "bit32.bor" | "bit32.btest"
         | "bit32.bxor" | "bit32.byteswap" | "bit32.countlz" | "bit32.countrz" | "bit32.extract"
         | "bit32.lrotate" | "bit32.lshift" | "bit32.replace" | "bit32.rrotate" | "bit32.rshift"

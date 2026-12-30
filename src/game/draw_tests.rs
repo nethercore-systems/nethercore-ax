@@ -460,12 +460,14 @@ fn draw_effects_are_discarded_even_on_error() {
         local nested = {value=7}
         local key, keyed = {{value=11}}, {value=13}
         key[2]=key[1]
-        local sample = {a=nested, b=nested, [key]=keyed}
+        local bytes = buffer.fromstring("A\0B")
+        local sample = {a=nested, b=nested, [key]=keyed, pixels=bytes}
         sample.self = sample
         local hidden, retained, n = {{value=9}}, nil, 0
         local function clean()
             assert(ax.view()==nil and ax.session().viewer==nil and retained==nil)
             assert(hidden[1].value==9 and nested.value==7)
+            assert(buffer.tostring(bytes)=="A\0B")
             assert(key[3]==nil and key[1]==key[2] and key[1].value==11 and keyed.value==13)
         end
         clean()
@@ -484,6 +486,9 @@ fn draw_effects_are_discarded_even_on_error() {
                 assert(select('#',...)==0 and retained==nil and n==1)
                 local v=ax.view()
                 assert(v.sample.self.a==nested and v.sample.b==nested)
+                assert(v.sample.pixels==bytes and buffer.tostring(bytes)=="A\0B")
+                buffer.fill(v.sample.pixels, 0, 255)
+                assert(buffer.tostring(bytes)=="\255\255\255")
                 retained=v; n=42; hidden[1].value=0
                 ax.rect(v.slot, ax.random_u16(), 1, 1, 0)
                 if v.slot==2 then BAD end
@@ -516,6 +521,7 @@ fn draw_effects_are_discarded_even_on_error() {
         "keyed.value=8",
         "local alias=v.sample.self.b; alias.value=8",
         "v.sample.a={}",
+        "v.sample.pixels=buffer.create(0)",
         "v.slot=1",
         "ax.session().teams[1]=2",
         "ax.session().starting_saves[1]='x'",
