@@ -395,7 +395,7 @@ local function occupied(bytes)
 end
 ```
 
-A range returns one value per byte. Reading an entire save into a table can consume much more memory than the save itself. Check `limits.load.init_work` and `limits.load.init_heap_peak_bytes` in the test report with your full roster.
+A range returns one value per byte. Reading an entire save into a table can consume much more memory than the save itself. Test with your full roster. Check `limits.load.init_work` and `limits.load.init_heap_peak_bytes` in the report. `limits.load.remaining_work` shows how much of the [shared startup budget](console.md#load-cost) remains after restoring those saves.
 
 ### Suggest controls and show live prompts
 

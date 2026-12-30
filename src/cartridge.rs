@@ -44,6 +44,7 @@ pub struct CartridgeLimits {
     pub generation_temporary_bytes: usize,
     /// Included in generation_temporary_bytes.
     pub generation_vm_bytes: usize,
+    /// Generation spends from the same startup balance as Game setup, modules and init.
     pub generation_work: u32,
 }
 

@@ -26,6 +26,10 @@ struct DrawWork {
 #[derive(Clone, Copy, Default, serde::Serialize)]
 struct Load {
     setup_work: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup_required: Option<usize>,
+    total_work: u32,
+    remaining_work: u32,
     #[serde(flatten)]
     heap: Option<LoadHeap>,
     #[serde(flatten)]
@@ -34,11 +38,29 @@ struct Load {
     init: Option<Init>,
 }
 
+impl Load {
+    fn at(remaining_work: u32) -> Self {
+        Self {
+            total_work: Game::STARTUP_WORK - remaining_work,
+            remaining_work,
+            ..Self::default()
+        }
+    }
+
+    fn advance(&mut self, meter: &Meter) -> u32 {
+        let spent = self.remaining_work - meter.remaining();
+        self.remaining_work = meter.remaining();
+        self.total_work += spent;
+        spent
+    }
+}
+
 #[derive(Clone, Copy, serde::Serialize)]
 struct Module {
     model_nodes: usize,
     module_work: u32,
-    luau_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    luau_bytes: Option<usize>,
 }
 
 #[derive(Clone, Copy, serde::Serialize)]
@@ -349,35 +371,60 @@ impl Diagnostics {
         }))
     }
 
+    pub(super) fn setup_refused(
+        &self,
+        available: u32,
+        required: usize,
+        catalog: usize,
+        scene: usize,
+    ) {
+        let load = Load {
+            setup_required: Some(required),
+            ..Load::at(available)
+        };
+        self.0.load.set(Some(load));
+        let detail = format!(
+            "Load needs {required} setup units before Game code, including {catalog} for assets and {scene} for scene records. Generation used {}, leaving {available} of {} shared startup units.",
+            load.total_work,
+            Game::STARTUP_WORK
+        );
+        self.0.last.set(Some((None, detail)));
+    }
+
+    pub(super) fn setup(&self, meter: &Meter, setup_work: usize) {
+        self.0.load.set(Some(Load {
+            setup_work,
+            ..Load::at(meter.remaining())
+        }));
+    }
+
     pub(super) unsafe fn loaded(
         &self,
         l: State,
-        setup_work: usize,
+        complete: bool,
         model_nodes: usize,
         meter: &Meter,
         heap: LoadHeap,
     ) {
-        // Called only after the successful module-load collection.
-        let luau_bytes = unsafe {
+        // Only a successful module load completed the collection.
+        let luau_bytes = complete.then(|| unsafe {
             1024 * ffi::lua_gc(l, ffi::LUA_GCCOUNT, 0) as usize
                 + ffi::lua_gc(l, ffi::LUA_GCCOUNTB, 0) as usize
-        };
-        self.0.load.set(Some(Load {
-            setup_work,
-            heap: Some(heap),
-            module: Some(Module {
-                model_nodes,
-                module_work: Game::STARTUP_WORK - meter.remaining(),
-                luau_bytes,
-            }),
-            init: None,
-        }));
+        });
+        let mut load = self.0.load.get().expect("module follows setup");
+        load.heap = Some(heap);
+        load.module = Some(Module {
+            model_nodes,
+            module_work: load.advance(meter),
+            luau_bytes,
+        });
+        self.0.load.set(Some(load));
     }
 
     pub(super) fn initialized(&self, meter: &Meter, heap: LoadHeap) {
         let mut load = self.0.load.get().expect("init follows module load");
         load.init = Some(Init {
-            init_work: Game::STARTUP_WORK - meter.remaining(),
+            init_work: load.advance(meter),
             init_heap_peak_bytes: heap.heap_peak_bytes,
         });
         self.0.load.set(Some(load));
@@ -429,54 +476,62 @@ impl Diagnostics {
         (!draws.is_empty()).then(|| draws.clone())
     }
 
-    /// Setup failures can precede the first Game instruction. Report only
-    /// measured sizes, in both standalone and paired runs.
-    pub(super) fn load_failure(
-        &self,
-        fault: &Fault,
-        setup: usize,
-        catalog: usize,
-        nodes: usize,
-        scene: usize,
-        heap: Option<LoadHeap>,
-    ) {
-        self.0.load.set(Some(Load {
-            setup_work: setup,
-            heap,
-            ..Load::default()
-        }));
-        let max = Game::STARTUP_WORK;
-        let cause = match fault {
-            Fault::Guest("load", Some(Stop::Work)) if setup > max as usize => format!(
-                "load needs {setup} setup units before Game code, including {catalog} for assets and {scene} for scene records. Budget {max}"
-            ),
-            Fault::Guest("load", Some(Stop::Work)) => format!(
-                "Game module exhausted {max} work units. Separate setup used {setup}, including {catalog} for assets and {scene} for scene records"
-            ),
-            Fault::Guest("load", Some(Stop::Memory)) => {
-                let mut detail = String::from("Game heap full during load.");
-                if let Some(heap) = heap {
-                    if let Some(r) = heap.refusal {
-                        detail.push_str(&format!(
-                            " Requested {} bytes with {} free.",
-                            r.requested_bytes,
-                            Game::HEAP_BYTES - r.used_bytes
-                        ));
-                    }
-                    detail.push_str(&format!(
-                        " Peak {} of {} bytes.",
-                        heap.heap_peak_bytes,
-                        Game::HEAP_BYTES
-                    ));
-                }
-                if nodes > 0 {
-                    detail.push_str(&format!(" The cartridge has {nodes} model nodes."));
-                }
-                detail
-            }
-            _ => return,
+    /// Includes allocation failures before the first Game instruction.
+    pub(super) fn load_failure(&self, fault: &Fault, nodes: usize, heap: Option<LoadHeap>) {
+        let mut load = self.0.load.get().expect("load follows setup");
+        load.heap = heap;
+        self.0.load.set(Some(load));
+        let Fault::Guest("load", Some(Stop::Memory)) = fault else {
+            return;
         };
-        self.0.last.set(Some((None, cause)));
+        let mut detail = String::from("Game heap full during load.");
+        if let Some(heap) = heap {
+            if let Some(r) = heap.refusal {
+                detail.push_str(&format!(
+                    " Requested {} bytes with {} free.",
+                    r.requested_bytes,
+                    Game::HEAP_BYTES - r.used_bytes
+                ));
+            }
+            detail.push_str(&format!(
+                " Peak {} of {} bytes.",
+                heap.heap_peak_bytes,
+                Game::HEAP_BYTES
+            ));
+        }
+        if nodes > 0 {
+            detail.push_str(&format!(" The cartridge has {nodes} model nodes."));
+        }
+        self.0.last.set(Some((None, detail)));
+    }
+
+    // Called before the current phase is added to the receipt, including
+    // when init cannot even reserve its one native unit.
+    pub(super) fn work_stop(&self, phase: &str, line: Option<u32>, meter: &Meter) {
+        let detail = match self.0.work.take() {
+            Some(charge) => charge.message(),
+            None if matches!(phase, "load" | "init") => {
+                let load = self.0.load.get().expect("startup follows setup");
+                let current = load.remaining_work - meter.remaining();
+                let setup = load.setup_work;
+                let previous = load.module.map_or(0, |m| m.module_work);
+                let generation = load.total_work - setup as u32 - previous;
+                let (stage, charges) = match phase {
+                    "init" if current == 0 => {
+                        ("init", format!("module {previous}, init needs 1 to start"))
+                    }
+                    "init" => ("init", format!("module {previous}, init {current}")),
+                    _ => ("module", format!("module {current}")),
+                };
+                format!(
+                    "Game {stage} stopped with {} of {} shared startup units left. Generation {generation}, setup {setup}, {charges}. Reduce the largest cost.",
+                    meter.remaining(),
+                    Game::STARTUP_WORK
+                )
+            }
+            None => return self.0.last.set(None),
+        };
+        self.0.last.set(Some((line, detail)));
     }
 
     pub(crate) unsafe fn query(
@@ -538,8 +593,11 @@ impl Diagnostics {
             ));
         }
         let line = self.0.line.take();
-        let work = self.0.work.take();
         let draw_fault = self.0.draw_fault.take();
+        if stop == Some(Stop::Work) {
+            return self.work_stop(phase, line, meter);
+        }
+        let work = self.0.work.take();
         if stop == Some(Stop::HostTimeout) {
             // Host timing only. Never blame a line sampled during a slow call.
             let elapsed = Game::WATCHDOG + deadline.elapsed();
@@ -551,17 +609,6 @@ impl Diagnostics {
                     Game::WATCHDOG.as_secs(),
                 ),
             )));
-            return;
-        }
-        if stop == Some(Stop::Work) {
-            self.0.last.set(match work {
-                Some(charge) => Some((line, charge.message())),
-                None if phase == "init" => Some((
-                    None,
-                    format!("Game init exhausted {} work units", Game::STARTUP_WORK),
-                )),
-                None => None,
-            });
             return;
         }
         self.0.last.set(None);
