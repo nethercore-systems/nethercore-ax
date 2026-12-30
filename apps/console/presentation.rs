@@ -274,7 +274,10 @@ impl Generation {
                     format!("{cause} during presentation on {adapter} (submitted frames {count}).")
                 }
             };
-            return Err(fault("device_error").detail(detail));
+            return Err(Failure {
+                installing_scene: submissions.is_none(),
+                ..fault("device_error").detail(detail)
+            });
         }
         Ok(())
     }

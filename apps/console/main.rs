@@ -79,6 +79,8 @@ struct Failure {
     detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     game_line: Option<u32>,
+    #[serde(skip)]
+    installing_scene: bool,
 }
 
 impl Failure {
@@ -92,6 +94,7 @@ impl Failure {
             failed_tick: None,
             detail: None,
             game_line: None,
+            installing_scene: false,
         }
     }
     fn input(reason: &'static str, field: &'static str) -> Self {
@@ -110,6 +113,16 @@ impl Failure {
     fn detail(mut self, message: String) -> Self {
         self.detail = Some(message);
         self
+    }
+    // Match only failures produced by this Game. Never attach a previous
+    // call site to a device, input or network failure.
+    fn game_diagnostic(&self, capture: &Diagnostics) -> Option<(Option<u32>, String)> {
+        match (self.status, self.reason) {
+            ("guest_fault", "guest_error" | "work_budget" | "memory_budget")
+            | ("host_fault", "watchdog")
+            | ("invalid_rom", "invalid_source") => capture.take(),
+            _ => None,
+        }
     }
     fn phase(mut self, phase: &'static str) -> Self {
         self.phase = phase;
@@ -1300,11 +1313,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
         run.execute(args, dir, &budgets)
     };
     if let Err(failure) = &mut result
-        && matches!(
-            failure.reason,
-            "guest_error" | "work_budget" | "memory_budget" | "watchdog"
-        )
-        && let Some((line, cause)) = run.diagnostics.take()
+        && let Some((line, cause)) = failure.game_diagnostic(&run.diagnostics)
     {
         failure.game_line = line;
         failure.detail.get_or_insert(cause);

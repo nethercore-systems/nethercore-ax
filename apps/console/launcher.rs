@@ -2,7 +2,7 @@
 use super::{Budgets, Delivery, Game, input, launch, rows};
 use ax_core::{
     cartridge::{Rom, budget::Reservation},
-    game::Context,
+    game::{Context, Diagnostics},
     host::HostVm,
     peer::Selection,
 };
@@ -276,6 +276,7 @@ pub struct Launcher<'a> {
     recording: Option<PathBuf>,
     late: Option<u16>,
     pub(super) report: Vec<String>,
+    diagnostics: Diagnostics,
     #[cfg(windows)]
     invitation: super::direct::Invitation,
     #[cfg(windows)]
@@ -345,6 +346,7 @@ impl<'a> Launcher<'a> {
             recording: None,
             late: None,
             report: vec![],
+            diagnostics: Diagnostics::player(),
             #[cfg(windows)]
             invitation,
             #[cfg(windows)]
@@ -1127,26 +1129,25 @@ impl<'a> Launcher<'a> {
             profile,
         };
         let digest = *round.digest();
+        self.diagnostics = Diagnostics::player();
         let player = self.peer_player(controls, &round, progress.as_ref());
-        let (confirmed, result) = super::direct::window(events, self.budgets, wire, round, player);
+        let (confirmed, result) = super::direct::window(
+            events,
+            self.budgets,
+            wire,
+            round,
+            player,
+            self.diagnostics.clone(),
+        );
         let (message, lines) = match result {
             Ok(lines) => ("", lines),
-            Err(e)
-                if e.status == "guest_fault"
-                    || matches!(e.reason, "watchdog" | "missing_callback" | "invalid_source") =>
-            {
-                ("", stop_report(&e, &digest))
-            }
             Err(e) => {
                 retry =
                     !private && matches!(e.reason, "incompatible_setup" | "incompatible_context");
-                let message = if private {
-                    playtest_disconnect(peer, confirmed, e.reason)
-                        .unwrap_or_else(|| peer_message(&e))
-                } else {
-                    peer_message(&e)
-                };
-                (message, Vec::new())
+                match peer_recovery(&e, private, peer, confirmed) {
+                    Some(message) => (message, Vec::new()),
+                    None => ("", stop_report(&e, &digest, &self.diagnostics)),
+                }
             }
         };
         self.played(confirmed.is_some(), progress);
@@ -1200,7 +1201,7 @@ impl<'a> Launcher<'a> {
             Ok(()) => self.back(""),
             Err(PlayError::Setup(message)) => self.back(message),
             Err(PlayError::Stopped(e)) => {
-                let report = stop_report(&e, &self.digest);
+                let report = stop_report(&e, &self.digest, &self.diagnostics);
                 self.back("");
                 self.report = report;
             }
@@ -1240,7 +1241,15 @@ impl<'a> Launcher<'a> {
         }
         let (context, _) = self.setup.as_ref().ok_or("Choose a cartridge.")?;
         let rom = self.inspection.as_ref().ok_or("Choose a cartridge.")?.rom();
-        let launch = || Game::from_rom(rom, context, Delivery::Live);
+        self.diagnostics = Diagnostics::player();
+        let launch = || {
+            Game::from_rom_with_diagnostics(
+                rom,
+                context,
+                Delivery::Live,
+                Some(self.diagnostics.clone()),
+            )
+        };
         #[cfg(windows)]
         let game = if self.owner == 0
             && self.preset.is_some()
@@ -1248,7 +1257,13 @@ impl<'a> Launcher<'a> {
         {
             let values = progress.launch(context.teams.len());
             let starts = ax_core::save_slot::starting_values(&values);
-            Game::from_rom_with_saves(rom, context, Delivery::Live, &starts, None)
+            Game::from_rom_with_saves(
+                rom,
+                context,
+                Delivery::Live,
+                &starts,
+                Some(self.diagnostics.clone()),
+            )
         } else {
             launch()
         };
@@ -1322,23 +1337,87 @@ pub(crate) fn identity(digest: Option<&[u8; 32]>) -> String {
     )
 }
 
-// Release players see only AX's own codes and short fingerprints. Guest
-// text, file names and source locations belong to the matching DevKit.
-fn stop_report(e: &super::Failure, digest: &[u8; 32]) -> Vec<String> {
+// Setup and connection errors keep their room-specific recovery actions.
+// Failures while preparing or running the game use the local play report.
+#[cfg(windows)]
+fn peer_recovery(
+    e: &super::Failure,
+    private: bool,
+    peer: u8,
+    confirmed: Option<super::Frame>,
+) -> Option<&'static str> {
+    if e.status == "invalid_input" {
+        return Some(peer_message(e));
+    }
+    let message = playtest_disconnect(peer, confirmed, e.reason)?;
+    Some(if private { message } else { peer_message(e) })
+}
+
+// The same rows go to the clipboard. Only the local player capture supplies
+// detail. Failure.detail can contain OS messages or connection information.
+fn stop_report(e: &super::Failure, digest: &[u8; 32], capture: &Diagnostics) -> Vec<String> {
     let phase = match e.failed_tick {
+        Some(tick) if tick >= 0 && e.phase == "admission" => format!("play   tick {tick}"),
         Some(tick) if tick >= 0 => format!("{}   tick {tick}", e.phase),
         _ if e.phase == "draw" => "draw   initial frame".into(),
         _ => e.phase.into(),
     };
-    vec![
+    let mut rows = vec![
         "Game stopped".into(),
         play_message(e).into(),
         format!("Stage    {phase}"),
         format!("Reason   {}", e.reason),
-        identity(Some(digest)),
-        "Share these details with the game author.".into(),
-        "Return to My games to retry or open another game.".into(),
-    ]
+    ];
+    if let Some((line, detail)) = e.game_diagnostic(capture) {
+        if let Some(line) = line {
+            rows.push(format!("Linked Game line {line}"));
+        }
+        // At 480 x 270 ten rows fit above Back and Copy details.
+        let mut rest = detail.as_str();
+        while rest.len() > 56 && rows.len() < 7 {
+            let prefix = &rest[..rest.floor_char_boundary(56)];
+            let end = prefix.rfind(' ').unwrap_or(prefix.len());
+            rows.push(prefix[..end].to_owned());
+            rest = rest[end..].trim_start();
+        }
+        if rest.len() > 56 {
+            rows.push(format!("{}...", &rest[..rest.floor_char_boundary(53)]));
+        } else if !rest.is_empty() {
+            rows.push(rest.to_owned());
+        }
+    }
+    rows.push(identity(Some(digest)));
+    let advice = match e.reason {
+        "peer_history" | "peer_checkpoint" | "peer_sync" | "peer_stall" | "peer_random"
+        | "short_send" | "missing_ticket" | "peer_start" => {
+            "Start a new session. Report repeated stops."
+        }
+        "hash_failed" => "Reopen Console from a complete copy of the build.",
+        "compiler_stopped" => "Close busy apps and retry. Check for a newer build.",
+        "binding_failed" | "local_input" | "event_limit" => {
+            "Reconnect the device and check Controls."
+        }
+        "target_size" | "surface_size" | "target_memory" | "frame_staging" => {
+            "Use a smaller window or set MSAA to 1x in Graphics."
+        }
+        "window" | "event_loop" | "no_window" => "Close other windows and reopen Console.",
+        "watchdog" | "stall_limit" => "Close busy apps and retry. Report repeated stops.",
+        "adapter" | "software_adapter" | "device" | "device_error" | "gpu_wait"
+        | "output_format" | "depth_format" | "hdr_format" | "sky_dimensions"
+        | "atlas_dimensions" => "Try another GPU in Graphics or update its driver.",
+        "audio_memory" => "Ask the author to reduce the game's audio memory use.",
+        "tracker_decode" | "music_decode" => "Ask the author to check the game's music.",
+        "frame_memory" | "pose_range" | "camera_range" | "rig_placement" => {
+            "Share these details with the game author."
+        }
+        _ if e.status == "invalid_input" => "Return to My games and check your choices.",
+        _ if matches!(e.status, "host_fault" | "unsupported") => {
+            "Restart Console. Share details if it stops again."
+        }
+        _ => "Share these details with the game author.",
+    };
+    rows.push(advice.into());
+    rows
 }
 
 fn play_message(e: &super::Failure) -> &'static str {
@@ -1349,11 +1428,60 @@ fn play_message(e: &super::Failure) -> &'static str {
         "watchdog" => "The game took too long to respond.",
         "stall_limit" => "The game could not keep up with the clock.",
         "missing_callback" => "The game is missing a required function.",
-        "invalid_source" => "Check the session, mode and cartridge source.",
+        "invalid_source" => "Console could not load the game script.",
         "local_controls" => "Check Controls. Reset missing keys or pad bindings.",
         "local_capacity" => "Too many players here. Try more Consoles.",
         "frame_memory" => "Scene exceeds the game's graphics memory limit.",
         "bitmap_staging" | "target_memory" => "Not enough display memory. Try a smaller window.",
+        "compiler_stopped" => "The Game compiler stopped before play.",
+        "session_failed" | "peer_start" => "Console could not run this Game session.",
+        "peer_history" => "Console could not keep the match input history.",
+        "peer_checkpoint" => "Console could not restore a match checkpoint.",
+        "peer_sync" => "Console could not synchronize the match.",
+        "peer_stall" => "Console could not advance the match.",
+        "peer_random" => "Console could not prepare a private session.",
+        "short_send" => "Console could not send a complete message.",
+        "missing_ticket" => "Console could not read the session ticket.",
+        "hash_failed" => "Console could not identify its own build.",
+        "cancelled" => "The game was cancelled.",
+        "recording_memory" => "Console ran out of room to prepare the frame.",
+        "audio_memory" if e.field == "trackers" => {
+            "Not enough memory to prepare the tracker music."
+        }
+        "audio_memory" => "Not enough memory to start the audio mixer.",
+        "tracker_decode" => "Console could not decode the tracker music.",
+        "music_decode" => "Console could not play the game's music.",
+        "local_input" | "binding_failed" => "Console could not read the local controls.",
+        "event_limit" => "Console received too many input events.",
+        "adapter" | "software_adapter" => "No compatible graphics adapter was available.",
+        "device" => "Console could not open the graphics device.",
+        "incomplete_presentation" => "Console could not finish displaying the game.",
+        "stale_installation" => "Console could not reuse the previous scene.",
+        "mesh_material" | "material_images" | "palette_binding" => {
+            "Console could not apply a model's material."
+        }
+        "device_error" if e.installing_scene => "The GPU failed while loading the scene.",
+        "device_error" => "The GPU failed while displaying a frame.",
+        "gpu_wait" => "Console failed while waiting for the GPU.",
+        "presentation_timeout" => "The display took too long to show a frame.",
+        "surface" | "surface_validation" | "surface_lost" => {
+            "Console could not draw to the game window."
+        }
+        "pose_range" | "rig_placement" => "Console could not pose a 3D model.",
+        "camera_range" => "Console could not position the camera.",
+        "frame_staging" => "Not enough memory to prepare the display frame.",
+        "bitmap_resident" => "Not enough memory to load the game images.",
+        "sky_dimensions" | "atlas_dimensions" => "A game image is too large for this GPU.",
+        "output_format" | "depth_format" | "hdr_format" => {
+            "This GPU cannot use the required display format."
+        }
+        "mesh_staging" | "mesh_resident" => "Not enough memory to load the 3D models.",
+        "sky_staging" | "sky_resident" => "Not enough memory to load the sky.",
+        "window" | "event_loop" | "no_window" => "Console could not open the game window.",
+        "target_size" | "surface_size" => "The window size cannot be used for this view.",
+        _ if e.field == "graphics" => "Console could not display the game.",
+        _ if e.status == "invalid_input" => "Check the selected session and controls.",
+        _ if e.status == "host_fault" => "Console could not complete this operation.",
         _ => "Game stopped. Check cartridge and display settings.",
     }
 }

@@ -828,6 +828,15 @@ fn live_player_joins_a_recording() {
     let hash = format!("{:x}", expected.finalize());
     for (r, mode) in [(host.finish(0), "live"), (guest.finish(0), "recording")] {
         assert_eq!(r["identity"]["window"], mode);
+        // A window alone never opts a peer command into launcher diagnostics.
+        for field in [
+            "load",
+            "draw_breakdown",
+            "peak_update_work",
+            "query_scratch",
+        ] {
+            assert!(r["limits"].get(field).is_none(), "{mode}: {field}");
+        }
         assert_eq!(r["requested"], 4);
         assert_eq!(r["last_confirmed"], 3);
         assert_eq!(r["peer"]["confirmed_inputs_sha256"], hash);

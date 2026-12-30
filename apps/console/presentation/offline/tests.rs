@@ -66,7 +66,13 @@ fn explain_stopped_pickup_and_play_again() {
         let mut entry = source.clone();
         if !anchor.is_empty() {
             let stop = if ticks == 7 {
-                "duel.n = (duel.n or 0) + 1 assert(duel.n < 7, 'PRIVATE')"
+                fs::write(
+                    root.join("controls.luau"),
+                    "--@module game 1\r\nreturn function()\r\n    ax.input(0)\r\nend\r\n",
+                )
+                .unwrap();
+                entry.insert_str(0, "--@import steer controls\n");
+                "duel.n = (duel.n or 0) + 1 if duel.n == 7 then steer() end"
             } else {
                 "assert(false, 'PRIVATE')"
             };
@@ -116,13 +122,53 @@ fn explain_stopped_pickup_and_play_again() {
             assert!(menu.shows(&format!("Stage    {phase}")), "{lines}");
             assert!(menu.shows("Reason   guest_error") && lines.contains("ROM "));
             assert!(!lines.contains("PRIVATE") && !lines.contains("pickup.axrom"));
-            assert!(menu.report.iter().all(|s| s.len() <= 56));
+            let line = menu
+                .report
+                .iter()
+                .find_map(|s| s.strip_prefix("Linked Game line "))
+                .unwrap_or_else(|| panic!("{lines}"))
+                .parse::<usize>()
+                .unwrap();
+            if ticks == 7 {
+                assert_eq!(
+                    built.source_map().location(line),
+                    Some(("controls.luau", 3))
+                );
+                assert!(!lines.contains("controls.luau"));
+                assert!(menu.shows("AX call"));
+            } else {
+                assert_eq!(built.source_map().location(line).unwrap().0, "main.luau");
+            }
+            assert!(menu.report.len() <= 10 && menu.report.iter().all(|s| s.len() <= 56));
             assert!(!button(
                 &mut menu,
                 if ticks == 0 { "Escape" } else { "Enter" }
             ));
         }
         assert!(menu.report.is_empty() && menu.shows("My games"));
+    }
+
+    // Even a local adapter label is private. The report uses the operation
+    // at which the callback was observed, never a previous Game line.
+    let gpu = Generation::default();
+    gpu.failure_callback()("GPU validation error");
+    let adapter = serde_json::json!({"adapter":"PRIVATE", "backend":"Dx12"});
+    for (submitted, step) in [(None, "loading the scene"), (Some(1), "displaying a frame")] {
+        let err = gpu.check_device(&adapter, submitted).unwrap_err();
+        assert!(err.detail.as_deref().unwrap().contains("PRIVATE"));
+        menu.select(rom.clone()).unwrap();
+        menu.finish_play(Err(err.into()));
+        button(&mut menu, "reset");
+        menu.check_report_keys();
+        let lines = menu.report.join("\n");
+        assert!(
+            lines.contains("device_error") && lines.contains(step),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("Graphics") && !lines.contains("PRIVATE") && !lines.contains("Linked")
+        );
+        assert!(!button(&mut menu, "Escape"));
     }
 }
 

@@ -1931,6 +1931,82 @@ fn graphics_errors_on_return_to_library() {
 }
 
 #[test]
+fn audio_stops_name_the_operation_without_private_detail() {
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    for (fault, operation) in [
+        (crate::Failure::host("audio_memory", "audio"), "mixer"),
+        (crate::Failure::host("audio_memory", "trackers"), "tracker"),
+        (crate::Failure::rom("tracker_decode", "trackers"), "decode"),
+    ] {
+        assert!(peer_recovery(&fault, true, 1, None).is_none());
+        let reason = fault.reason;
+        menu.finish_play(Err(fault.detail("PRIVATE track".into()).into()));
+        let rows = menu.report.join("\n");
+        assert!(rows.contains(operation) && rows.contains(reason), "{rows}");
+        assert!(rows.contains("author") && !rows.contains("PRIVATE") && !rows.contains("Linked"));
+        assert!(menu.report.iter().all(|s| s.len() <= 56));
+    }
+}
+
+#[test]
+fn peer_stops_keep_the_failed_step_and_let_the_room_handle_disconnects() {
+    for (reason, operation) in [
+        ("peer_history", "history"),
+        ("peer_checkpoint", "checkpoint"),
+        ("peer_sync", "synchronize"),
+        ("peer_stall", "advance"),
+    ] {
+        let failure = crate::Failure::host(reason, "peer")
+            .at(42)
+            .detail("PRIVATE room".into());
+        for private in [true, false] {
+            assert!(
+                peer_recovery(&failure, private, 0, Some(40)).is_none(),
+                "{reason}"
+            );
+        }
+        let rows = stop_report(&failure, &[0x23; 32], &Diagnostics::player());
+        let report = rows.join("\n");
+        for expected in [
+            reason,
+            operation,
+            "play   tick 42",
+            "ROM 232323232323",
+            "session",
+        ] {
+            assert!(report.contains(expected), "{report}");
+        }
+        assert!(!report.contains("Linked") && !report.contains("PRIVATE"));
+        assert!(rows.iter().all(|s| s.len() <= 56));
+    }
+    for reason in [
+        "peer_io",
+        "peer_timeout",
+        "peer_disconnected",
+        "window_closed",
+    ] {
+        let fault = crate::Failure::host(reason, "peer");
+        assert!(
+            peer_recovery(&fault, true, 1, Some(40))
+                .unwrap()
+                .contains("Rejoin")
+        );
+        assert_eq!(
+            peer_recovery(&fault, false, 0, None),
+            Some(peer_message(&fault))
+        );
+    }
+    for reason in ["incompatible_setup", "incompatible_context"] {
+        let fault = crate::Failure::input(reason, "peer");
+        assert_eq!(
+            peer_recovery(&fault, true, 1, None),
+            Some(peer_message(&fault))
+        );
+    }
+}
+
+#[test]
 fn peer_schema_message() {
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();

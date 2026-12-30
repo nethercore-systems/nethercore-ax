@@ -353,6 +353,9 @@ struct Window<'a> {
     muted: bool,
     invited: bool,
     player: crate::video::Player<'a>,
+    // Only the launcher consumes a stop report. A peer command may also
+    // open a window, but must keep the same receipts as headless play.
+    stop_report: Option<Diagnostics>,
 }
 
 #[cfg(windows)]
@@ -362,6 +365,7 @@ pub(super) fn window(
     wire: Wire,
     round: Round<'_>,
     player: crate::video::Player<'_>,
+    diagnostics: Diagnostics,
 ) -> (Option<Frame>, Result<Vec<String>>) {
     let seats = crate::local::seat_names(round.locals.as_deref().unwrap_or(&[wire.slot]));
     let mut run = Run::default();
@@ -379,6 +383,7 @@ pub(super) fn window(
             muted: false,
             invited,
             player,
+            stop_report: Some(diagnostics),
         }),
     );
     (run.last_confirmed, result.map(|()| report(run, seats)))
@@ -905,6 +910,7 @@ pub(super) fn execute<'a>(
             muted,
             invited,
             player: Default::default(),
+            stop_report: None,
         }),
     )
 }
@@ -1095,8 +1101,13 @@ fn play<'a>(
             Sink::Disabled
         };
         let end_frame = ticks.map(i32::from);
-        let (mut game, mut history) =
-            peers.start(link.port(0), 1).map_err(|fault| match fault {
+        #[cfg(windows)]
+        let diagnostics = window.as_ref().and_then(|w| w.stop_report.clone());
+        #[cfg(not(windows))]
+        let diagnostics = None;
+        let (mut game, mut history) = peers
+            .start_with_diagnostics(link.port(0), 1, diagnostics)
+            .map_err(|fault| match fault {
                 Fault::Host(_) => Failure::host("peer_start", "game"),
                 other => Failure::from(other),
             })?;

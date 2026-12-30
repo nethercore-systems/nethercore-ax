@@ -443,7 +443,7 @@ impl Vm {
             wrapper,
             guest,
             reads,
-        } = super::compile::compile(source)?;
+        } = super::compile::compile(source, diagnostics.as_ref())?;
         // Reserve the full setup before allocating hierarchies or starting
         // Game code. Protected batches below share the prepaid balance.
         catalog_work += nodes * models::ROW_WORK;
