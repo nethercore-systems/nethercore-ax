@@ -38,7 +38,9 @@ For `arena16` (`fire:button`, `move:vector`, `brake:scalar`, `look:delta`), one 
 
 ## Matched Console releases
 
-Identical executables pass the build check without a list. A release can ship the same 144-byte `ax-console.pair` in both archives. Only Windows x64 and Linux x64 check it. Missing, invalid or stale files leave the identical-executable rule in force. The list qualifies a combination of builds for trusted playtests. A peer can misrepresent what it runs. Local diagnostic identity and replay checks always use the actual local executable.
+**The [Dev downloads](../README.md#dev-downloads) require identical Console executables.** Windows and Linux cannot play together with these downloads. The DevKit and Console in a creator kit work together locally. That pairing does not qualify the two platforms for multiplayer.
+
+Identical executables pass the build check without a list. A separately qualified release can ship the same 144-byte `ax-console.pair` in both archives. Only Windows x64 and Linux x64 check it. Missing, invalid or stale files leave the identical-executable rule in force. The list qualifies only the two exact Console builds it names for trusted playtests. A peer can misrepresent what it runs. Local diagnostic identity and replay checks always use the actual local executable.
 
 For release qualification, generate a fresh Ed25519 key offline. Set `AX_PAIR_PUBLIC_KEY` for both Cargo builds to the unpadded URL-safe Base64 of the raw 32-byte public key. Keep the signing key in the release process only. Sign the 80 bytes formed by `AX.console.pair`, byte 1, then the raw SHA-256 hashes of the Windows and Linux Console executables in that order. Append the 64-byte signature. Discard the key. Distribute only the exact executables and list that passed mixed admission, transfer, rollback, confirmed result and refusal checks.
 
@@ -46,7 +48,9 @@ An invited host checks each joining build. The offer names the host and the othe
 
 ## Private playtests
 
-Extract the same Console release on each computer. You need Windows to use the interactive launcher, join with just Console and a private invite, or play with live local input. The host supplies the exported cartridge. Windows x64 and Linux x64 builds from a [matched release](#matched-console-releases) can run together in a trusted session with the same `ax-console.pair` beside both executables. On Linux, use the [scripted headless peer commands](#two-consoles-on-a-private-lan-30) with your own local inputs and schema. Every guest needs a route to the host. AX runs without a public lobby, account or hosted service.
+The host supplies the exported cartridge. Ask for the host’s exact Dev tag. On Windows, extract `ax-console-windows-x86_64.zip` or use the identical `ax-console.exe` in that tag’s Windows kit. You need Windows to use the interactive launcher, join with just Console and a private invite, or play with live local input. For [scripted Linux sessions](#two-consoles-on-a-private-lan-30), use the identical Linux Console on every computer with your own local inputs and schema.
+
+Only a separately [matched release](#matched-console-releases) can mix Windows x64 and Linux x64 in a trusted session. Keep that release’s `ax-console.pair` beside both executables. Every guest needs a route to the host. AX runs without a public lobby, account or hosted service.
 
 **Everyone in the room receives each player’s full save for this game.** This includes guests who choose **Play once**. [Profile order and recovery](console.md#local-progress-on-windows) apply to your local seats.
 
@@ -57,7 +61,7 @@ Choose a connection before offering the game.
 
 1. Open the `.axrom` in Console, or drop it into Workshop and choose **Open in Console**. Choose **Play with friends**. Console selects a multiplayer group if needed. Use **Match settings** for the mode, player count, team assignments, seed and game parameters. For two players use **Swap online player** to change which seat belongs to this Console. With four, **Network seats** starts with two per machine. Select **Consoles** once for 2+1+1 or twice for four solo machines, then **Apply seats**. The game controls shared and split views.
 2. Pick the connection above. For forwarded IPv4, **This PC** must match the router’s forwarding target. Paste the router’s **public IPv4** separately. Choose **Start hosting**, allow Console through Windows Firewall on your trusted network if prompted and leave that screen open. Listening locally does not prove the port is reachable from outside. Verify the invite address, choose **Copy private invite** and send the whole code privately. Anyone with it who can connect can claim a seat and keep or redistribute the game. Keep codes out of logs, screenshots and public issues.
-3. Each guest pastes the private invite with **Ctrl+V** on **My games**, or opens **Join playtest** and selects **Paste invite from clipboard**. Check the address, then **Connect**. Everyone needs the same release. Connections fill the remaining Consoles in arrival order.
+3. Each guest pastes the private invite with **Ctrl+V** on **My games**, or opens **Join playtest** and selects **Paste invite from clipboard**. Check the address, then **Connect**. Connections fill the remaining Consoles in arrival order.
 
    If Console refuses your build before assigning a seat, ask the host which release to use. Open that Console and paste the same private invite while it is still valid. The hosting launcher keeps waiting and other guests keep their places. Retrying does not extend the original 15 minutes.
 4. On the guest screen, check the host, game, size, build and seats. **Match details** shows the host’s mode, teams, seed and game parameters. **Check game build** shows the full SHA-256 and any proposed LAN peers. Compare it with the host if unsure. **Decline** cancels the offer for everyone. Choose **Save to library and play** to keep a copy, **Play once** to skip adding the ROM to your library, or **Join with my copy** to reuse verified bytes without a transfer.
@@ -93,7 +97,7 @@ In a paced room the host sends all available inputs before it waits for a missin
 
 ### Scripted invite checks
 
-A trusted parent can test the handoff with the [same Cue recording](#two-consoles-on-a-private-lan-30) on Windows or Linux. Each participant needs its own schema and local inputs for this check. The guest starts without a ROM or session file. Use one release across all peers.
+A trusted parent can test the handoff with the [same Cue recording](#two-consoles-on-a-private-lan-30) on Windows or Linux. Each participant needs its own schema and local inputs for this check. The guest starts without a ROM or session file. Use identical Console executables or a separately [matched release](#matched-console-releases).
 
 ```text
 ax-console peer game.axrom --session session.json --share HOST_IPV4 --owners 0,1 --input-schema schema.json --inputs local.bin --ticks 1555 --paced --out host
@@ -150,7 +154,7 @@ Keep `pickup.axrom`, `duel.json`, `schema.json`, `hold.bin` and `release.bin` to
 
 ## Two Consoles on a private LAN (#30)
 
-For automated play on two machines, use the **same Console release**, exported ROM, session and schema on both. Give each process only its local seats’ recording. For automatic game handoff see [private playtests](#private-playtests). This provisioned CLI path has no discovery, relay, port forwarding or public listener.
+For automated play on two machines, use **identical Console executables** or a [matched release](#matched-console-releases). Use the same exported ROM, session and schema on both. Give each process only its local seats’ recording. For automatic game handoff see [private playtests](#private-playtests). This provisioned CLI path has no discovery, relay, port forwarding or public listener.
 
 1. Run `ax-devkit copy cue band` and `ax-devkit test band --scenario encore`. In the printed test directory, split `inputs-0.bin` into alternating 44-byte samples. Give the first sample of each tick to seat 1, the second to seat 2. Keep the original file for comparison.
 2. From a separate working directory per Console, start `ax-console peer game.axrom --session session.json --input-schema schema.json --inputs local.bin --owners 0,1 --ticks 1555 --paced LINK --out match`. Replace `LINK` with `--lan-host LOCAL_IP:0,GUEST_IP` on the listener and `--lan-join HOST_IP` on the guest. Supply literal private IPv4 addresses. For a local control, use `127.0.0.1` throughout. The listener accepts only the designated source IP and closes after pairing. TCP handles loss and ordering. Either end can own either seat.

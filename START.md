@@ -1,6 +1,8 @@
 # Start with Nethercore AX Dev
 
-Check the archive against a trusted publication before running downloaded programs. Extract the whole kit to a trusted folder. Keep both programs together in `apps`. Each Dev build may change the game format or behavior. Keep the exact pair you used for a project or recording.
+Check the archive against a trusted publication before running downloaded programs. Extract the whole kit to a trusted folder. Keep DevKit and Console together in `apps`. Each Dev build may change the game format or behavior. Keep the exact pair you used for a project or recording.
+
+**Windows and Linux cannot play together in this Dev release.** Everyone needs the same Console executable from the host’s exact Dev tag. On Windows, friends can use the player ZIP without DevKit. It contains the same `ax-console.exe` as the Windows kit. For scripted Linux sessions, use that tag’s Linux Console on every computer.
 
 ## Run your first game
 
