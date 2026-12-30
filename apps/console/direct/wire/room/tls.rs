@@ -62,6 +62,16 @@ fn allowed(address: SocketAddr, single_port: bool) -> bool {
 }
 
 impl Invite {
+    #[cfg(all(test, windows))]
+    pub(crate) fn example() -> Self {
+        Self {
+            address: (std::net::Ipv4Addr::LOCALHOST, 42670).into(),
+            single_port: false,
+            token: [1; 32],
+            cert: CertificateDer::from(vec![2]),
+        }
+    }
+
     // Copy only through the explicit clipboard action or a private parent pipe.
     pub fn code(&self) -> String {
         let prefix = if self.single_port { SINGLE_PORT } else { LAN };
@@ -250,7 +260,7 @@ impl Stop {
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Relaxed);
     }
-    pub(super) fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.0.load(Ordering::Relaxed)
     }
 }

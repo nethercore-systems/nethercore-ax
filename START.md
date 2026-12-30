@@ -4,6 +4,8 @@ Check the archive against a trusted publication before running downloaded progra
 
 **Windows and Linux cannot play together in this Dev release.** Everyone needs the same Console executable from the host’s exact Dev tag. On Windows, friends can use the player ZIP without DevKit. It contains the same `ax-console.exe` as the Windows kit. For scripted Linux sessions, use that tag’s Linux Console on every computer.
 
+Hosting on Windows? Open the [AX release](https://github.com/nethercore-systems/nethercore-ax/releases) you downloaded. Copy the full tag starting with `dev-` beside the tag icon. Send it separately from **Copy private invite**. The game’s build label identifies the cartridge. After pasting the invite, a friend can choose **Paste host’s Dev tag** to open the matching Console for this session.
+
 ## Run your first game
 
 Open a terminal in the extracted folder. The commands below add `apps` to this terminal's search path and make a separate work folder alongside the kit. Choose a new name if `ax-work` already exists. Use a local drive with hard links.

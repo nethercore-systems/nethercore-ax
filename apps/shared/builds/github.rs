@@ -149,7 +149,10 @@ fn body(response: &mut Response<Body>, limit: u64) -> Result<Vec<u8>> {
         .map_err(failure)
 }
 
-fn requests(time: Duration) -> impl FnMut(&str) -> Result<Response<Body>> {
+fn requests(
+    time: Duration,
+    active: &dyn Fn() -> Result<()>,
+) -> impl FnMut(&str) -> Result<Response<Body>> {
     let agent: Agent = Agent::config_builder()
         .https_only(true)
         .proxy(None)
@@ -159,6 +162,7 @@ fn requests(time: Duration) -> impl FnMut(&str) -> Result<Response<Body>> {
         .into();
     let deadline = Instant::now() + time;
     move |url| {
+        active()?;
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .ok_or(Error::Timeout)?;
@@ -173,11 +177,26 @@ fn requests(time: Duration) -> impl FnMut(&str) -> Result<Response<Body>> {
 }
 
 pub(super) fn read(exact: Option<&str>, platform: &str) -> Result<Publication> {
-    lookup(exact, platform, requests(TIME))
+    read_while(exact, platform, &|| Ok(()))
+}
+
+pub(super) fn read_while(
+    exact: Option<&str>,
+    platform: &str,
+    active: &dyn Fn() -> Result<()>,
+) -> Result<Publication> {
+    lookup(exact, platform, requests(TIME, active))
 }
 
 pub(super) fn download(kit: &Archive) -> Result<impl std::io::Read + use<>> {
-    let response = asset(&kit.url, &mut requests(Duration::from_secs(300)))?;
+    download_while(kit, &|| Ok(()))
+}
+
+pub(super) fn download_while(
+    kit: &Archive,
+    active: &dyn Fn() -> Result<()>,
+) -> Result<impl std::io::Read + use<>> {
+    let response = asset(&kit.url, &mut requests(Duration::from_secs(300), active))?;
     Ok(response
         .into_body()
         .into_with_config()

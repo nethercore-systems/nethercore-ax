@@ -1,5 +1,7 @@
 //! Native services for the bundled launcher. Only the System UI can request
 //! clipboard access or network I/O. No socket or credential enters Luau.
+mod player;
+
 use super::{Cartridge, Launcher, Result, file, peer_message, progress::Progress};
 use crate::{
     Failure,
@@ -48,6 +50,7 @@ enum Page {
     Closed,
     Host,
     Join,
+    Player(String),
     Sharing(usize),
     Connecting,
     Review(Box<Preview>),
@@ -81,6 +84,8 @@ struct Joined {
 }
 
 enum Notice {
+    PlayerReady,
+    PlayerDone(&'static str),
     Joined(usize),
     Review(Box<Preview>, bool),
     Admit(Box<Preview>, Arc<Package>),
@@ -89,6 +94,7 @@ enum Notice {
 }
 
 enum Reply {
+    OpenPlayer,
     Decline,
     Join(Vec<String>),
     Ready { save: bool },
@@ -129,6 +135,15 @@ impl Task {
         + Send
         + 'static,
     ) -> Result<Self> {
+        Self::worker(wake, move |stop, post, reply| {
+            Notice::Done(work(stop, post, reply).map(Box::new))
+        })
+    }
+
+    fn worker(
+        wake: Option<Wake>,
+        work: impl FnOnce(&Stop, &dyn Fn(Notice) -> bool, Receiver<Reply>) -> Notice + Send + 'static,
+    ) -> Result<Self> {
         let stop = Stop::default();
         let signal = stop.clone();
         let (tx, inbox) = mpsc::channel();
@@ -145,7 +160,7 @@ impl Task {
                     true
                 };
                 let result = work(&signal, &post, rx);
-                let _ = sender.send(Notice::Done(result.map(Box::new)));
+                let _ = sender.send(result);
             })
             .map_err(|_| "Cannot start the playtest.")?;
         Ok(Self { stop, inbox, reply })
@@ -292,7 +307,16 @@ impl Lobby {
                 }
                 "host"
             }
-            Page::Join => "join",
+            Page::Join => {
+                data.set("canSwitch", menu.can_switch_player())?;
+                "join"
+            }
+            Page::Player(tag) => {
+                // The complete dev-<revision> and the two decimal IDs each
+                // fit one label. System has no string library.
+                data.set("tag", [&tag[..44], &tag[44..]])?;
+                "player"
+            }
             Page::Sharing(n) => {
                 data.set("joined", *n)?;
                 "sharing"
@@ -441,8 +465,13 @@ impl<'a> Launcher<'a> {
                 if action == b"invite" {
                     self.lobby.page = Page::Join;
                 }
-                self.lobby.guest = None;
                 self.lobby.guest = Some(Invite::parse(&clipboard()?).map_err(|_| PASTE)?);
+            }
+            b"tag" if self.can_switch_player() => {
+                self.choose_player(clipboard().map_err(|_| player::TAG)?)?;
+            }
+            b"player" => {
+                self.open_player(|tag, stop| crate::builds::player(tag, || stop.cancelled()))?
             }
             b"connect" => self.connect()?,
             b"accept" | b"once" | b"decline" if matches!(self.lobby.page, Page::Review(_)) => {
@@ -653,6 +682,16 @@ impl<'a> Launcher<'a> {
         self.lobby.redraw |= !matches!(next, Err(TryRecvError::Empty));
         while let Ok(notice) = next {
             match notice {
+                Notice::PlayerReady => {
+                    // Only the still-current task gets a launch permit. Back
+                    // drops the channels even if the result was already queued.
+                    let _ = self.lobby.task.as_ref()?.reply.send(Reply::OpenPlayer);
+                    return Some(false);
+                }
+                Notice::PlayerDone(message) => {
+                    self.end_offer(message);
+                    return Some(false);
+                }
                 Notice::Joined(count) => self.lobby.page = Page::Sharing(count),
                 Notice::Review(preview, cached) => {
                     self.lobby.cached = cached;
@@ -691,7 +730,7 @@ impl<'a> Launcher<'a> {
                         if matches!(self.lobby.page, Page::Connecting)
                             && e.reason == "incompatible_setup"
                         {
-                            "Open the host's Console release. Paste the invite again."
+                            "Check seats or match the host's Console. Retry."
                         } else {
                             message(&e)
                         },
@@ -809,6 +848,9 @@ fn room_arrivals_share_one_redraw_and_worker_exit_wakes_the_launcher() {
 fn refused_guest_can_paste_the_invite_again() {
     let budgets = crate::Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    menu.open_profile(Some(profile.path().to_owned()), true);
+    menu.lobby.guest = Some(Invite::example());
     let (event, wake) = mpsc::channel();
     menu.set_room_wake(move || {
         let _ = event.send(());
@@ -824,7 +866,9 @@ fn refused_guest_can_paste_the_invite_again() {
     wake.recv_timeout(std::time::Duration::from_secs(5))
         .unwrap();
     assert!(!menu.poll() && !menu.waiting);
-    assert!(menu.shows("host's Console release. Paste the invite again."));
+    assert!(menu.lobby.guest.is_some());
+    assert!(menu.button("lan_tag").is_some());
+    assert!(menu.shows("Check seats or match the host's Console. Retry."));
     assert!(menu.button("lan_paste").is_some());
 }
 

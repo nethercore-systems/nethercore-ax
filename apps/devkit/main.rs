@@ -1,7 +1,9 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod build_tests;
 #[path = "../shared/builds/mod.rs"]
-mod builds;
+pub mod builds;
 mod devkit;
 mod examples;
 #[path = "../shared/launch.rs"]

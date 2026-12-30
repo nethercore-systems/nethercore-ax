@@ -484,13 +484,35 @@ fn pick(_: &Window, _: Choice) -> Result<Option<PathBuf>> {
     Err("Offline play requires Windows.")
 }
 
-fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
+pub(super) enum Start {
+    Standalone(Option<PathBuf>),
+    Preview(PathBuf),
+    #[cfg(windows)]
+    Join,
+}
+
+fn run(start: Start) -> Result<()> {
+    let budgets = Budgets::console();
+    let menu = Launcher::new(&budgets)?;
+    #[cfg(windows)]
+    let mut menu = menu;
+    #[cfg(windows)]
+    let _player = if matches!(start, Start::Join) {
+        Some(menu.receive_invite()?)
+    } else {
+        None
+    };
+    let (path, standalone) = match start {
+        Start::Standalone(path) => (path, true),
+        Start::Preview(path) => (Some(path), false),
+        #[cfg(windows)]
+        Start::Join => (None, true),
+    };
     #[cfg(test)]
     crate::compile_tests::device_boundary();
     let mut events = EventLoop::new().map_err(|_| "event_loop")?;
-    let budgets = Budgets::console();
     let mut desktop = Desktop {
-        menu: Launcher::new(&budgets)?,
+        menu,
         play: false,
         budgets: &budgets,
         errors: events.create_proxy(),
@@ -602,10 +624,13 @@ fn report(text: &str) {
     }
 }
 
-pub(super) fn open(path: Option<PathBuf>, standalone: bool) -> ExitCode {
+pub(super) fn open(start: Start) -> ExitCode {
     // A backend panic also has no console on Windows. Never resume a failed session.
-    match std::panic::catch_unwind(|| run(path, standalone)).unwrap_or(Err("presentation")) {
+    match std::panic::catch_unwind(|| run(start)).unwrap_or(Err("presentation")) {
         Ok(()) => ExitCode::SUCCESS,
+        // Only the requesting Console reports a failed private handoff.
+        #[cfg(windows)]
+        Err("handoff") => ExitCode::FAILURE,
         Err(e) => {
             #[cfg(windows)]
             report(message(e));
