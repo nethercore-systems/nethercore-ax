@@ -15,19 +15,31 @@ use std::{cell::RefCell, rc::Rc};
 const CART: &str = include_str!("../../examples/queries/ax.toml");
 const SOURCE: &str = include_str!("../../examples/queries/main.luau");
 
+#[derive(Clone, Copy, PartialEq)]
+enum Lane {
+    Ray,
+    Sweep,
+    Reach,
+}
+
 // Box ray rows: metres x 2, ID for all three hits, dimension,
 // mask/exclusion winners, then the seventh hit ID.
 // The ray grazes y=0. Gate 9 at 1.5 m moves to 5.5 m on press;
 // 3 and 7 both enter at 3 m. No backend or captured output as oracle.
-fn expected(tick: usize, moved: bool, volumes: bool) -> [[i32; 5]; 2] {
+fn expected(tick: usize, moved: bool, lane: Lane) -> [[i32; 5]; 2] {
     let dim = 2 + (tick % 2) as i32;
-    if volumes {
-        // Unit half-widths: travel = target centre minus two. Witness is one metre further.
+    if lane != Lane::Ray {
+        // The gap is centre distance minus two. B stays on the nearest tip.
+        // A sits one metre from the start for closest, at B for a sweep.
         let sign = if dim == 2 { 1 } else { -1 };
+        let witness = |b| {
+            let a = if lane == Lane::Reach { 1 } else { b };
+            1000 + (100 + 10 * a + b) * sign
+        };
         return if moved && tick >= 1 {
-            [[4, 3, 4, 7, dim], [8, 9, 1, 3, 1000 + 155 * sign]]
+            [[4, 3, 4, 7, dim], [8, 9, 1, 3, witness(5)]]
         } else {
-            [[2, 9, 4, 3, dim], [4, 7, 2, 3, 1000 + 133 * sign]]
+            [[2, 9, 4, 3, dim], [4, 7, 2, 3, witness(3)]]
         };
     }
     if moved && tick >= 1 {
@@ -37,19 +49,26 @@ fn expected(tick: usize, moved: bool, volumes: bool) -> [[i32; 5]; 2] {
     }
 }
 
-fn difference(rows: &[[i32; 5]], moved: bool, volumes: bool) -> Option<(usize, &'static str)> {
+fn difference(rows: &[[i32; 5]], moved: bool, lane: Lane) -> Option<(usize, &'static str)> {
     for (tick, row) in rows.chunks_exact(2).enumerate() {
-        let expected = expected(tick, moved, volumes);
+        let expected = expected(tick, moved, lane);
         for (range, name) in [
             (0..2, "nearest"),
             (2..4, "second"),
             (4..5, "dimension"),
             (5..7, "third"),
-            (7..8, if volumes { "overlap/contact" } else { "mask" }),
+            (
+                7..8,
+                match lane {
+                    Lane::Ray => "mask",
+                    Lane::Sweep => "overlap/contact",
+                    Lane::Reach => "reach",
+                },
+            ),
             (8..9, "exclude"),
             (
                 9..10,
-                if volumes {
+                if lane != Lane::Ray {
                     "normal/witnesses"
                 } else {
                     "seventh hit"
@@ -75,8 +94,8 @@ fn admission_and_recovery() {
     let r = c.run("validation", "15", "--neutral", 0);
     assert_eq!(r["result"]["tick"], 14);
     c.export(CART, include_str!("../fixtures/ball_queries.luau"));
-    let volumes = c.run("volumes", "32", "--neutral", 0);
-    assert_eq!(volumes["result"]["tick"], 31);
+    let volumes = c.run("volumes", "34", "--neutral", 0);
+    assert_eq!(volumes["result"]["tick"], 33);
     c.command = "run";
     let full = r#"
         local t = {}
@@ -551,19 +570,26 @@ fn ray_pair_work() {
 #[test]
 fn moved_rom_and_deep_correction() {
     ax_compile_worker();
-    replay("box-ray-v2", SOURCE, false, &[]);
+    replay("box-ray-v2", SOURCE, Lane::Ray, &[]);
     let round = include_str!("../fixtures/round_rays.luau");
-    replay("ball-ray-v1", round, false, &[]);
+    replay("ball-ray-v1", round, Lane::Ray, &[]);
     let lane = include_str!("../../examples/queries/balls.luau");
-    replay("ball-v1", lane, true, &[]);
-    replay("box-sweep-v1", lane, true, &["crates"]);
-    replay("box-group-v1", lane, true, &["crates", "group"]);
-    replay("capsule-ray-v1", round, false, &["capsules"]);
-    replay("capsule-sweep-v1", lane, true, &["capsules"]);
-    replay("capsule-group-v1", lane, true, &["capsules", "group"]);
+    replay("ball-v1", lane, Lane::Sweep, &[]);
+    replay("box-sweep-v1", lane, Lane::Sweep, &["crates"]);
+    replay("box-group-v1", lane, Lane::Sweep, &["crates", "group"]);
+    replay("capsule-ray-v1", round, Lane::Ray, &["capsules"]);
+    replay("capsule-sweep-v1", lane, Lane::Sweep, &["capsules"]);
+    replay(
+        "capsule-group-v1",
+        lane,
+        Lane::Sweep,
+        &["capsules", "group"],
+    );
+    let reach = include_str!("../../examples/queries/reach.luau");
+    replay("hull-reach-v1", reach, Lane::Reach, &[]);
 }
 
-fn replay(profile: &str, source: &str, volumes: bool, params: &[&str]) {
+fn replay(profile: &str, source: &str, lane: Lane, params: &[&str]) {
     println!("query profile {profile}");
     let mut c = Case::with_project(profile, CART, source);
     let mut session: Value = serde_json::from_str(SESSION).unwrap();
@@ -573,7 +599,7 @@ fn replay(profile: &str, source: &str, volumes: bool, params: &[&str]) {
         }
         c.put("session.json", session.to_string());
     }
-    let difference = |rows: &[[i32; 5]], moved| difference(rows, moved, volumes);
+    let difference = |rows: &[[i32; 5]], moved| difference(rows, moved, lane);
     let mut samples = [[Sample::default(); 2]; 14];
     samples[1][0].buttons.held = 1;
     samples[1][0].buttons.pressed = 1;
@@ -595,7 +621,7 @@ fn replay(profile: &str, source: &str, volumes: bool, params: &[&str]) {
     assert_eq!(cpu["identity"]["player_sha256"], hash(CONSOLE));
     println!("Console SHA-256: {}", cpu["identity"]["player_sha256"]);
     assert!(cpu["identity"].get("mesh").is_none());
-    let mut want = score(48, if volumes { 10 } else { 11 });
+    let mut want = score(48, if lane == Lane::Ray { 11 } else { 10 });
     want["tick"] = json!(13);
     assert_eq!(cpu["result"], want);
     // Keep the author's working copy outside the Console's directory.
