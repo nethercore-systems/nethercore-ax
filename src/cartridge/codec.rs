@@ -17,7 +17,15 @@ pub(super) fn encoder<W: Write>(
     out: &mut W,
     len: usize,
 ) -> Result<Encoder<'static, &mut W>, &'static str> {
-    let mut encoder = Encoder::new(out, LEVEL).map_err(|_| ENCODE)?;
+    encoder_at(out, len, LEVEL)
+}
+
+pub(super) fn encoder_at<W: Write>(
+    out: &mut W,
+    len: usize,
+    level: i32,
+) -> Result<Encoder<'static, &mut W>, &'static str> {
+    let mut encoder = Encoder::new(out, level).map_err(|_| ENCODE)?;
     encoder.window_log(WINDOW_LOG).map_err(|_| ENCODE)?;
     encoder.include_checksum(true).map_err(|_| ENCODE)?;
     encoder

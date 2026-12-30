@@ -47,7 +47,7 @@ fn console_scratch_grows_only_for_the_launch_charge() {
     // A recording can leave room for the directory but not a multi-map copy.
     let mut job = row(1, SOLID);
     job.recipe.layers = &[Slot::Base, Slot::Normal];
-    let (batch, _) = load.launch(&[job]).unwrap();
+    let (batch, _) = load.launch(&[job], None).unwrap();
     let _recording = pools
         .hold_temporary(ordinary - 1 - size_of::<Stack>())
         .unwrap();
@@ -107,7 +107,7 @@ fn only_declared_launch_pixels_can_exceed_the_scratch_heap() {
         let mut load = Load::startup(&pools, Default::default());
         // A small heap makes the boundary cheap to exercise.
         load.limits.heap = LIMITS.heap;
-        load.launch(std::slice::from_ref(job))
+        load.launch(std::slice::from_ref(job), None)
     };
     let mut job = row(1, SOLID);
     job.recipe.size = [512, 512];

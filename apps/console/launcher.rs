@@ -247,6 +247,8 @@ pub struct Launcher<'a> {
     #[cfg(windows)]
     library: Option<library::Library>,
     #[cfg(windows)]
+    texture_profile: Option<PathBuf>,
+    #[cfg(windows)]
     pub(crate) progress: Option<progress::Progress>,
     #[cfg(windows)]
     bindings: controls::Bindings,
@@ -312,6 +314,8 @@ impl<'a> Launcher<'a> {
             first_hidden: None,
             #[cfg(windows)]
             library: None,
+            #[cfg(windows)]
+            texture_profile: None,
             #[cfg(windows)]
             progress: None,
             #[cfg(windows)]
@@ -430,7 +434,15 @@ impl<'a> Launcher<'a> {
 
     fn load(&mut self, path: &Path) -> Result<[u8; 32]> {
         let result = regular_file(path, "axrom").and_then(|file| {
-            let selected = Selection::inspect(self.budgets, file).map_err(Problem::cartridge)?;
+            #[cfg(windows)]
+            let selected = if let Some(base) = self.texture_profile.as_deref() {
+                Selection::inspect_local(self.budgets, file, &|| library::textures(base))
+            } else {
+                Selection::inspect(self.budgets, file)
+            };
+            #[cfg(not(windows))]
+            let selected = Selection::inspect(self.budgets, file);
+            let selected = selected.map_err(Problem::cartridge)?;
             if !selected.rom().has_actions() {
                 return Err(Problem::Unsupported);
             }

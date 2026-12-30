@@ -498,14 +498,10 @@ fn run(path: Option<PathBuf>, standalone: bool) -> Result<()> {
         result: Ok(()),
     };
     #[cfg(windows)]
-    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        desktop.menu.open_library(std::path::Path::new(&base));
-    }
-    #[cfg(windows)]
-    if standalone && desktop.menu.owner == 0 {
-        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        desktop.menu.progress = Some(crate::launcher::progress::Progress::open(base.as_deref()));
-    }
+    desktop.menu.open_profile(
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+        standalone,
+    );
     if let Some(path) = path
         && let Err(message) = desktop.menu.select_startup(path, standalone)
     {

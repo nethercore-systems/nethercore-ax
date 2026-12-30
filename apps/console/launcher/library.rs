@@ -4,6 +4,7 @@ use super::{
     Budgets, Cartridge, Launcher, Problem, Result, file, launch, local_path, regular_file,
 };
 use crate::files;
+use ax_core::cartridge::generation::TextureCache;
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -301,6 +302,19 @@ pub(super) fn target(path: &Path) -> io::Result<()> {
     }
 }
 
+// Called only for a local selection with an admitted generator directory.
+// Clearing Textures must not replace the profile's private signing key.
+pub(super) fn textures(base: &Path) -> Option<TextureCache> {
+    let key = Library::folder(base, "Library")?.join("textures.key");
+    TextureCache::open(
+        Library::folder(base, "Textures")?,
+        &key,
+        launch::current_hash().ok()?.into(),
+        target,
+    )
+    .ok()
+}
+
 // Keep the last complete record if a write fails. Concurrent Consoles use
 // separate staging files. Only replace files in private AX storage.
 pub(super) fn publish(
@@ -371,6 +385,16 @@ impl Cartridge {
 }
 
 impl Launcher<'_> {
+    pub(crate) fn open_profile(&mut self, base: Option<PathBuf>, standalone: bool) {
+        if let Some(root) = &base {
+            self.open_library(root);
+        }
+        if standalone && self.owner == 0 {
+            self.progress = Some(super::progress::Progress::open(base.as_deref()));
+            self.texture_profile = base;
+        }
+    }
+
     // Desktop opens one profile at startup, before the first player action.
     pub(crate) fn open_library(&mut self, base: &Path) {
         self.library_warning = Some("Library unavailable. Check folder access.");

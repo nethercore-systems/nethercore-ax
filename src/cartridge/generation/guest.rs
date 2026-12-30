@@ -1,5 +1,9 @@
 //! Isolated, synchronous invocation. Only immutable output bytes outlive the VM.
-use super::{Definition, Failure, Layer, Load, Param, Pool, Problem, Source, Stop, units};
+use super::{
+    Definition, Failure, Layer, Load, Param, Pool, Problem, Source, Stop,
+    cache::{Lookup, Plan},
+    units,
+};
 use crate::{
     game::{DIAGNOSTIC_CHARS, Fault, Game, compile_generator},
     host::{Bindings, HostVm},
@@ -41,6 +45,7 @@ impl Load<'_> {
         recipe: Definition<'_, S>,
         layer_bytes: usize,
         images: &mut Vec<Layer>,
+        cache: Option<&mut Plan<'_>>,
     ) -> Result<(), Failure> {
         let source = recipe.source.into();
         self.charge("compiler", 1 + units(source.len()))?;
@@ -77,6 +82,17 @@ impl Load<'_> {
         self.charge("setup", 1 + recipe.params.len() + recipe.layers.len())?;
 
         let _heap = self.reserve("VM", Pool::Temporary, self.limits.heap)?;
+        // Startup, planning, bytecode and setup apply even to a hit. Only
+        // substitute the exact debit from this point through final copy-out.
+        let pending =
+            match cache.map(|c| c.lookup(self, recipe.size, recipe.layers, layer_bytes, images)) {
+                Some(Lookup::Hit(work)) => {
+                    self.charge("generation", work as usize)?;
+                    return Ok(());
+                }
+                Some(Lookup::Miss(save)) => Some((save, self.work())),
+                _ => None,
+            };
         // Keep a host root for the frozen layer map through final collection.
         // No guest allocation can reuse a resident buffer's payload allowance.
         let mut roots = None;
@@ -136,6 +152,11 @@ impl Load<'_> {
             Ok(())
         });
         self.check()?;
+        if result.is_ok()
+            && let Some((save, before)) = pending
+        {
+            *save = self.work() - before;
+        }
         result.map_err(|e| match e.downcast_ref::<Stop>().copied() {
             Some(Stop::Work) => {
                 let (name, request) = native.failed.get().unwrap_or((stage.get(), 1));

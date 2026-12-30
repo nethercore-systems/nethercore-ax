@@ -4,6 +4,7 @@ use crate::{
     cartridge::{
         Artwork, Rom, RomError, SoundBank,
         budget::{Budgets, CartridgeSlot, Package},
+        generation::{OpenCache, TextureCache},
     },
     game::{Checkpoint, Context, Delivery, Fault, Game},
     input::{ActionSample, ActionSchema, MAX_SLOTS},
@@ -80,17 +81,28 @@ pub struct Selection<'a> {
 
 impl<'a> Selection<'a> {
     pub fn inspect(budgets: &'a Budgets, input: impl Read) -> Result<Self, RomError> {
-        Self::read(budgets, input, None)
+        Self::read(budgets, input, None, None)
+    }
+
+    /// A standalone selection may open private local storage after validation.
+    /// Peer installation and session validation never opt in.
+    pub fn inspect_local(
+        budgets: &'a Budgets,
+        input: impl Read,
+        open: &dyn Fn() -> Option<TextureCache>,
+    ) -> Result<Self, RomError> {
+        Self::read(budgets, input, None, Some(open))
     }
 
     fn read(
         budgets: &'a Budgets,
         input: impl Read,
         context: Option<&Context>,
+        cache: OpenCache<'_>,
     ) -> Result<Self, RomError> {
         let mut cart = CartridgeSlot::new(budgets);
         let mut reader = Hashed(input, Sha256::new());
-        cart.read_rom(&mut reader, context)?;
+        cart.read_local(&mut reader, context, cache)?;
         Ok(Self {
             cart,
             digest: reader.1.finalize().into(),
@@ -130,7 +142,8 @@ pub struct Installation<'a> {
 
 impl<'a> Installation<'a> {
     pub fn read(budgets: &'a Budgets, input: impl Read, context: &Context) -> Result<Self, String> {
-        let file = Selection::read(budgets, input, Some(context)).map_err(|e| e.to_string())?;
+        let file =
+            Selection::read(budgets, input, Some(context), None).map_err(|e| e.to_string())?;
         Self::admitted(file.cart, context, file.digest)
     }
 

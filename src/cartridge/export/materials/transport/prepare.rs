@@ -1,10 +1,9 @@
 //! Only the local compiler can create this short-lived reply. It has
 //! validated the complete archive, including unused modules and all rows.
 //! No cartridge bytes are ever interpreted as bytecode by the Player.
-use super::{Call, Directory, Game, Job, Root, Setting, Sha256, game, generation};
+use super::{Call, Directory, Game, Job, Root, Setting, game, generation};
 use crate::cartridge::budget::{Budgets, Pool};
 use bitcode::{Decode, Encode};
-use sha2::Digest;
 
 const PIPE: usize = Game::COMPILER_REPLY + 1;
 
@@ -101,6 +100,7 @@ fn failure(e: generation::Failure, id: &str) -> Error {
 pub(in crate::cartridge) fn generate(
     bytes: &[u8],
     budgets: &Budgets,
+    open: generation::OpenCache<'_>,
 ) -> Result<(generation::Batch, u32), Error> {
     let table = Directory::read(bytes)?;
     let mut load = generation::Load::startup(budgets, Default::default());
@@ -142,20 +142,30 @@ pub(in crate::cartridge) fn generate(
     }
     let records: Vec<_> = jobs.iter().map(Job::record).collect();
     let name = |i: usize| &set.roots[set.calls[i].root as usize].id;
-    let (batch, work) = load.launch(&records).map_err(|e| {
+    let mut cache = open.and_then(|open| open()).map(|cache| {
+        cache.plan(
+            &records,
+            set.calls.iter().map(|call| call.expected.as_slice()),
+        )
+    });
+    let (batch, work) = load.launch(&records, cache.as_mut()).map_err(|e| {
         let id = name(e.record);
         failure(e, id)
     })?;
     for (i, call) in set.calls.iter().enumerate() {
-        for (layer, expected) in batch.layers(i).unwrap().iter().zip(&call.expected) {
-            if Sha256::digest(&layer.bytes)[..] != *expected {
-                return Err(Error::Invalid(format!(
-                    "Texture {} {} differs from qualification. Requalify or bake explicitly.",
-                    name(i),
-                    layer.slot.name()
-                )));
-            }
+        if !cache.as_ref().is_some_and(|c| c.verified(i))
+            && let Some(slot) = generation::mismatch(batch.layers(i).unwrap(), &call.expected)
+        {
+            return Err(Error::Invalid(format!(
+                "Texture {} {} differs from qualification. Requalify or bake explicitly.",
+                name(i),
+                slot.name()
+            )));
         }
+    }
+    // Never retain a partial set or a result which disagrees with qualification.
+    if let Some(cache) = cache {
+        cache.store(&load, &batch);
     }
     Ok((batch, work))
 }
