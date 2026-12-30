@@ -1706,6 +1706,27 @@ fn static_mesh_clean_exports_and_recovery() {
         std::env::consts::OS, Sha256::digest(&good), Sha256::digest(&edited)
     ).unwrap();
     let old = view.geometry().to_vec();
+    // Reseal Pickup as a group whose second part is missing. A bogus
+    // directory must not acquire any of the replacement mesh's storage.
+    let mut bad = good.clone();
+    let start = 20 + manifest + c;
+    assert_eq!(bad[start], 12);
+    bad[start] = 13;
+    let stream = start + 37 + "pickup".len() + 4;
+    bad.splice(stream..stream, [0, 2, 0, 0, 0]);
+    let seal = bad.len() - 32;
+    let digest = Sha256::digest(&bad[start..seal]);
+    bad[seal..].copy_from_slice(&digest);
+    let prior_peak = budgets.usage(Resident).peak;
+    let err = slot.read_rom(bad.as_slice(), None).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid packed mesh group"),
+        "{err}"
+    );
+    assert_eq!(budgets.usage(Resident).peak, prior_peak);
+    assert_eq!(live(), [resident, 0, 108]);
+    assert_eq!(slot.installed().unwrap().mesh().unwrap().geometry(), old);
+
     for (pool, available) in [
         (Temporary, (32 << 20) - peak),
         (Resident, budgets.remaining(Resident) - resident),

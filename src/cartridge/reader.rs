@@ -1138,6 +1138,14 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     .ok_or(invalid(at, "mesh length overflow"))?;
                 parts.push(part);
             }
+            // Check references and frame spans before reserving any resident
+            // storage. Walk the same borrowed directory again at decode time
+            // so even a large model needs no second table of groups.
+            let mut pending = parts.as_slice();
+            while let Some(lead) = pending.first() {
+                let group = Group::read(pending).map_err(|e| invalid(lead.at, e))?;
+                pending = &pending[group.parts.len()..];
+            }
             let model_at = bytes.len() - tail.len();
             let (model_stream, model_len) = if envelope == 9 || (envelope >= 10 && !tail.is_empty())
             {

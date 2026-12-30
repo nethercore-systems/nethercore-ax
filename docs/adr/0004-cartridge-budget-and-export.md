@@ -42,7 +42,7 @@ After size, framing, manifest and optional session checks, reserve `M + S` again
 
 For [pickup](../../examples/pickup), `mesh = "pickup"` before `[modes]` selects the regular root file [mesh.json](../../examples/pickup/mesh.json). The value is a logical ID using the mode ID syntax, never a path or a content hash. Omit the declaration for byte-identical envelope 2, even when the file exists. This is a development reference, not release packing or a machine asset-count limit.
 
-Set the envelope word to **3**. Keep the header, manifest, expanded length and exactly C bytes of compressed source as above. At `20 + M + C` require exactly one mesh record through EOF. Use [mesh v12](#compressed-presentation-meshes-42) on disk. Its static target has the following little-endian `static-v1` layout in memory.
+Set the envelope word to **3**. Keep the header, manifest, expanded length and exactly C bytes of compressed source as above. At `20 + M + C` require exactly one mesh record through EOF. Use [mesh v12 or a single-part mesh v13 group](#compressed-presentation-meshes-42) on disk. Its static target has the following little-endian `static-v1` layout in memory.
 
 | Offset | Field |
 |---|---|
