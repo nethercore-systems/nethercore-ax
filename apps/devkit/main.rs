@@ -185,6 +185,7 @@ In update(), beam.luau casts a ray and reflects it off a box. See also
   ax-devkit test sensor
 Use ax.query_group for named rays and box or capsule sweeps against shared targets.
 Use ax.query with \"distance\" for gaps or \"closest\" to include surface points.
+For a compound or triangle mesh, hit.part gives the child or face ID.
 See the annotated rows and hits in sensor/main.luau.
 A single ray, box or capsule query accepts up to 64 targets, excluded IDs
 and hits. A ball source allows 16. Ask for 1 hit for the nearest. Check

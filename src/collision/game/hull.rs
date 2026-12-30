@@ -254,6 +254,14 @@ impl<'a> Hull<'a> {
     }
 }
 
+// Shared input validation for hull bases and indexed mesh faces.
+pub(super) fn noncollinear(a: Vector, b: Vector, c: Vector) -> bool {
+    [(0, 1), (0, 2), (1, 2)].into_iter().any(|(i, j)| {
+        let project = |p: Vector| Coord { x: p[i], y: p[j] };
+        orient2d(project(a), project(b), project(c)) != 0.0
+    })
+}
+
 // Require three noncollinear points in the plane or four noncoplanar points
 // in space. Exact predicates only validate the dimension.
 fn spans_space(points: &[Vector], planar: bool) -> bool {
@@ -265,12 +273,7 @@ fn spans_space(points: &[Vector], planar: bool) -> bool {
     let Some(b) = candidates.find(|&v| v != a) else {
         return false;
     };
-    let Some(c) = candidates.find(|&&v| {
-        [(0, 1), (0, 2), (1, 2)].into_iter().any(|(i, j)| {
-            let project = |p: Vector| Coord { x: p[i], y: p[j] };
-            orient2d(project(*a), project(*b), project(v)) != 0.0
-        })
-    }) else {
+    let Some(c) = candidates.find(|&&v| noncollinear(*a, *b, v)) else {
         return false;
     };
     if planar {
