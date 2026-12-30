@@ -394,6 +394,8 @@ AX makes the view and its sample read-only before each camera runs. Each newly f
 
 Use `ax-devkit check PROJECT OUTPUT` to export and start the cartridge with the project's session. Check `OUTPUT/receipt/report.json` before sharing. A plain export skips Game execution.
 
+After Console installs generated textures, `limits.generation.jobs` counts distinct jobs and `limits.generation.work` gives their combined charge against the [startup allowance](machine.md#asset-generator-budget). Two materials sharing the same recipe inputs count once. These figures are separate from Game’s `limits.load`. The field is absent when all textures are stored, generation fails or you only inspect the ROM.
+
 **First screen.** DevKit requests `ax-console run --check-draw` for `check` and each ordinary test scenario. Console waits for tick 0 to be confirmed, then records the Game's draw commands at 1920×1080 and discards them. For more than four seats, Console checks consecutive groups of up to four at that same tick. It stops at the first error. Each group gets one shared draw or one draw per local view. The report lists each group’s slots and view count in `limits.draw_groups`. The view count is null for a failed group. `limits.draw_breakdown` describes the last group, with view numbers starting at 1. A successful check records `limits.draw_tick`.
 
 The rollback comparison and detached replay skip this extra draw. Only updates run during resimulation. To check pixels or later screens, request [frame capture](#capture-confirmed-frames-without-a-window). Scenarios with requested pictures use their own tick and view selections.

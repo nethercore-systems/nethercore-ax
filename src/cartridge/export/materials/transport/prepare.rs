@@ -101,7 +101,7 @@ fn failure(e: generation::Failure, id: &str) -> Error {
 pub(in crate::cartridge) fn generate(
     bytes: &[u8],
     budgets: &Budgets,
-) -> Result<generation::Batch, Error> {
+) -> Result<(generation::Batch, u32), Error> {
     let table = Directory::read(bytes)?;
     let mut load = generation::Load::startup(budgets, Default::default());
     let (set, _workspace) = {
@@ -142,7 +142,7 @@ pub(in crate::cartridge) fn generate(
     }
     let records: Vec<_> = jobs.iter().map(Job::record).collect();
     let name = |i: usize| &set.roots[set.calls[i].root as usize].id;
-    let (batch, _) = load.launch(&records).map_err(|e| {
+    let (batch, work) = load.launch(&records).map_err(|e| {
         let id = name(e.record);
         failure(e, id)
     })?;
@@ -157,5 +157,5 @@ pub(in crate::cartridge) fn generate(
             }
         }
     }
-    Ok(batch)
+    Ok((batch, work))
 }

@@ -80,7 +80,8 @@ end"#,
     let mut catalog = encode_manifest(&config).unwrap().materials;
     let issue = build(root).err().unwrap();
     assert!(issue.contains("No verified material output") && issue.contains("qualify"));
-    assert_eq!(qualify(root, limits)?.jobs, 2);
+    let generated_load = qualify(root, limits)?;
+    assert_eq!(generated_load.jobs, 2);
     assert!(
         validate(root, None, false)
             .project
@@ -170,7 +171,8 @@ layers = { base = "rgba8" }
     };
     bake_one("stripes")?;
     assert!(build(root).err().unwrap().contains("stale"));
-    assert_eq!(qualify(root, limits)?.jobs, 1);
+    let mixed_load = qualify(root, limits)?;
+    assert_eq!(mixed_load.jobs, 1);
     let both = build(root)?;
     let block = &inspect_mesh(both.bytes(), |_| panic!("partial material preview")).unwrap()["material_block"];
     assert_eq!(block["generation"]["module_count"], 4);
@@ -192,6 +194,7 @@ layers = { base = "rgba8" }
     let mut player = CartridgeSlot::new(&pools);
     player.read_rom(baked.bytes(), None).unwrap();
     let rom = player.installed().unwrap();
+    assert_eq!(rom.generation_usage(), None);
     let crane = rom.assets().next().unwrap();
     // AXZ1 v14 puts every primitive and model after the material frame.
     // Compare the actual packed suffix, then check a crossed UV in the bake.
@@ -283,9 +286,10 @@ layers = { base = "rgba8" }
     let rom_upload = rom.upload_bytes();
     let reference = finishes(rom);
     assert!(!reference.is_empty());
-    for (next, generated) in [(&both, 128), (&cart, 192)] {
+    for (next, generated, load) in [(&both, 128, mixed_load), (&cart, 192, generated_load)] {
         player.read_rom(next.bytes(), None)?;
         let admitted = player.installed().unwrap();
+        assert_eq!(admitted.generation_usage(), Some((load.jobs, load.work)));
         assert_eq!(finishes(admitted), reference);
         assert_eq!(pools.usage(Pool::Temporary).live, 0);
         assert_eq!(
@@ -410,6 +414,8 @@ layers = {{ base = "rgba8" }}
     let mut player = CartridgeSlot::new(&pools);
     player.read_rom(game.bytes(), None)?;
     let old = player.installed().unwrap();
+    let usage = Some((measured.jobs, measured.work));
+    assert_eq!(old.generation_usage(), usage);
     let old_ptr = old.source().as_ptr();
     let views = old.draw_meshes().skip(old.mesh_count());
     let mut first = None;
@@ -471,6 +477,7 @@ layers = {{ base = "rgba8" }}
         assert_eq!(live(), baseline);
         assert_eq!(pools.remaining(Pool::Temporary), 32 << 20);
         assert_eq!(player.installed().unwrap().source().as_ptr(), old_ptr);
+        assert_eq!(player.installed().unwrap().generation_usage(), usage);
         data[start + offset] ^= mask;
     }
     let structure = check_structure(raw)?;

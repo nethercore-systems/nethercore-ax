@@ -517,7 +517,7 @@ pub(super) struct Materials {
     pub stored: usize,
     pub data: AssetBytes,
     pub plan: MaterialPlan,
-    pub generated: Option<Stacks>,
+    pub generated: Option<(Stacks, u32)>,
 }
 
 impl Materials {
@@ -530,7 +530,7 @@ impl Materials {
         let Some(payload) = self.plan.recipes(&self.data.bytes) else {
             return Ok(());
         };
-        let batch = transport::generate(payload, budgets).map_err(|error| match error {
+        let (batch, work) = transport::generate(payload, budgets).map_err(|error| match error {
             transport::PreparationError::Invalid(why) => {
                 RomError(at, why.into(), "re-export", super::Cause::Rom)
             }
@@ -560,7 +560,7 @@ impl Materials {
             }
         }
         graphics.absorb(upload);
-        self.generated = Some(prepared);
+        self.generated = Some((prepared, work));
         Ok(())
     }
 }
@@ -616,6 +616,12 @@ impl Artwork {
         self.materials.as_ref().map_or(0, |m| m.plan.views.len())
     }
 
+    /// Distinct verified Texture jobs and total work while the CPU layers are installed.
+    pub fn generation_usage(&self) -> Option<(usize, u32)> {
+        let (outputs, work) = self.materials.as_ref()?.generated.as_ref()?;
+        Some((outputs.stacks.len(), *work))
+    }
+
     /// Draw indices address this installation order. Alternate finishes borrow
     /// the original primitive's vertex, index and pose data even across aliases.
     /// Return the source index, material view and any opaque base override.
@@ -646,7 +652,7 @@ impl Artwork {
                     let mut owner = v.output.index as usize;
                     part.images = match images {
                         Layers::Images(stored) => Some(stored),
-                        Layers::Recipe { job, size } => m.generated.as_ref().map(|set| {
+                        Layers::Recipe { job, size } => m.generated.as_ref().map(|(set, _)| {
                             let row = &set.stacks[job];
                             owner = row.owner;
                             mesh::Images::stack(size, maps.0.count_ones(), &row.bytes)
