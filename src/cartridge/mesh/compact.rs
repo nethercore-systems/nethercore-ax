@@ -137,6 +137,7 @@ fn compress(
     body: &[u8],
     tail: &[u8],
     uv: &[Range],
+    has_pixels: bool,
 ) -> Result<Vec<u8>> {
     #[cfg(test)]
     COMPRESSIONS.set(COMPRESSIONS.get() + 1);
@@ -154,7 +155,7 @@ fn compress(
         bytes.extend(r.1.to_le_bytes());
     }
     // Keep image and skin data in the caller's allocation.
-    codec::encode(&mut bytes, &[body, tail])?;
+    codec::frame(&mut bytes, &[body, tail], has_pixels)?;
     bytes.extend(Sha256::digest(&bytes));
     Ok(bytes)
 }
@@ -203,8 +204,9 @@ pub(super) fn prepare(
 pub(super) fn encode(bytes: &[u8], float: bool, colors: bool) -> Result<Vec<u8>> {
     let mesh = StaticMesh::layout(bytes)?;
     let (header, body) = bytes.split_at(HEADER + mesh.id.len());
+    let has_pixels = mesh.images.is_some_and(|images| !images.pixels.is_empty());
     if float {
-        return compress(header, mesh.stride, false, &[], body, &[]);
+        return compress(header, mesh.stride, false, &[], body, &[], has_pixels);
     }
     let mut ranges = [Range::default(); 5];
     for (i, r) in ranges[..3].iter_mut().enumerate() {
@@ -248,6 +250,7 @@ pub(super) fn encode(bytes: &[u8], float: bool, colors: bool) -> Result<Vec<u8>>
         &packed,
         &body[mesh.geometry().len()..],
         uv,
+        has_pixels,
     )
 }
 
@@ -315,6 +318,61 @@ fn catalog_checks_current_partitions_without_compressing() {
     fs::remove_dir_all(root).unwrap();
     assert!(COMPRESSIONS.get() > catalog);
     assert_eq!(catalog, 0);
+}
+
+#[test]
+fn large_surface_frames_keep_pixels_and_links() {
+    // A tiled colour map, a borrowed data map and a local normal. Keep the
+    // colour even on fully transparent pixels, including across tile seams.
+    let mut bank = super::ImageBank::default();
+    let (owner, _) =
+        super::prepare("owner", super::painted_triangle([1, 2, 3]), 0, &mut bank).unwrap();
+    let mut source = super::painted_triangle([4, 2, 5]);
+    let images = source.surface.as_mut().unwrap().images.as_mut().unwrap();
+    let sizes = [[2048, 2048], [1, 1], [1, 1]];
+    images.layer_sizes = sizes.to_vec();
+    let pixels: Vec<_> = (0..2048 * 2048u32)
+        .map(|i| {
+            let tile = (i / 32) % (64 * 192);
+            let [r, g, b, a] = tile.wrapping_mul(0x9e37_79b9).to_le_bytes();
+            [r, g, b, if tile.is_multiple_of(7) { 0 } else { a }]
+        })
+        .collect();
+    images.layers[0] = pixels.into();
+    let (raw, _) = super::prepare("local", source, 1, &mut bank).unwrap();
+    let expected = StaticMesh::layout(&raw).unwrap().images.unwrap();
+    let first = StaticMesh::layout(&owner).unwrap().images;
+    for float in [false, true] {
+        let bytes = encode(&raw, float, false).unwrap();
+        let record = Record::parse(&bytes[..bytes.len() - super::CHECKSUM]).unwrap();
+        let mut data = vec![0; record.resident];
+        let body = &mut data[..record.expanded];
+        codec::decode(record.stream, body).unwrap();
+        let mut ordinary = Vec::new();
+        codec::encode(&mut ordinary, &[body]).unwrap();
+        let mut bounded = codec::stream(record.stream).unwrap();
+        assert_eq!(
+            std::io::copy(&mut bounded, &mut std::io::sink()).unwrap(),
+            record.expanded as u64
+        );
+        println!(
+            "float={float} ordinary={} selected={}",
+            ordinary.len(),
+            record.stream.len()
+        );
+        assert!(record.stream.len() < ordinary.len());
+        let mut broken = record.stream.to_vec();
+        *broken.last_mut().unwrap() ^= 1;
+        assert!(codec::decode(&broken, body).is_err());
+        broken.pop();
+        assert!(codec::decode(&broken, body).is_err());
+        record.decode(&mut data).unwrap();
+        let read = StaticMesh::layout(&data).unwrap().images.unwrap();
+        assert!(read.pixels == expected.pixels);
+        assert!(read.sizes().eq(sizes));
+        assert_eq!(read.source(1), Some((0, 1)));
+        read.check_sources(1, |_| first).unwrap();
+    }
 }
 
 #[test]

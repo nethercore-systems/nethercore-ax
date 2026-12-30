@@ -128,7 +128,7 @@ pub(super) fn pack(
         report.directory = directory.len();
         block.extend_from_slice(&(directory.len() as u32).to_le_bytes());
         block.extend(directory);
-        super::super::codec::encode(block, &[pixels.as_flattened()])?;
+        super::super::codec::frame(block, &[pixels.as_flattened()], true)?;
         block.extend(Sha256::digest(&*block));
         report.stored = block.len();
     }
