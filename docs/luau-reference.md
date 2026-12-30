@@ -113,6 +113,27 @@ table.insert(layouts, 2, "Tower")
 
 A string's `#` counts bytes. In a table, `false` is an entry and `nil` makes a hole. With holes, the [chosen boundary](core-vm.md#game-list-boundaries) can skip entries or stop early. Use a separate count when gaps are meaningful.
 
+For a leaderboard, sort the seat numbers so the score table stays indexed by seat. Break ties explicitly. Luau’s sort is unstable.
+
+```luau
+local scores = {12, 20, 20, 9}
+local order = {1, 2, 3, 4}
+table.sort(order, function(a, b)
+    if scores[a] == scores[b] then return a < b end
+    return scores[a] > scores[b]
+end)
+local podium = table.concat(order, " / ", 1, 3) -- 2 / 3 / 1
+local rank = table.find(order, 1) -- 3
+```
+
+Use a dense list and a strict comparison. Game sorts a shallow snapshot of positions 1 through `#t` and copies it back. A hole inside that range fails. Leave the input alone during comparison. Changes there would be overwritten and freezing the destination prevents the copy. Comparisons use the current callback’s work allowance.
+
+`table.find(t, value, start)` starts at 1 by default and stops at the first hole. `table.concat` joins strings and numbers. Both `unpack(t, first, last)` and `table.unpack` return the selected values, including holes. Concat and unpack default to 1 through `#t`. Use `unpack(t, 1, t.n)` to preserve trailing nils from `table.pack`.
+
+`table.create(n)` reserves space for an empty array. Supply a second argument to fill all slots with the same value or reference. `table.move(t, first, last, to, destination)` copies an inclusive range, including nils. Omit the destination to shift within `t`. Overlap works in either direction. Use signed 32-bit indices.
+
+`table.freeze(t)` protects just that table and returns it. Use `table.isfrozen(t)` before freezing it again. The tables reachable through a draw view stay read-only during draw, even behind a shallow freeze.
+
 Use `table.clone` to edit a copy of a placement or a set of [node controls](#draw-an-intact-blender-model). The outer table is writable even when the original is frozen. Nested values still point to the originals. Replace a whole entry to leave the shared data alone.
 
 ```luau

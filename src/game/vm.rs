@@ -1340,25 +1340,34 @@ unsafe fn load(l: State, name: &CStr, bytes: &[u8], env: i32) {
     }
 }
 
-// The trusted wrapper passes one table. Walk it on the metered Luau
-// stack. Pending work is either a fresh table
-// or a parent table followed by its numeric raw-iteration cursor.
+// Slot 1 holds the visited set on the metered Luau heap. A table may
+// already be shallow-frozen before the host reaches its keys or values.
+// Each pending item is a table, optionally followed by its resume cursor.
 unsafe extern "C-unwind" fn freeze_tree(l: State) -> i32 {
     unsafe {
         let meter = &*(*ffi::lua_callbacks(l)).userdata.cast::<Meter>();
-        while ffi::lua_gettop(l) > 0 {
+        ffi::lua_createtable(l, 0, 0);
+        ffi::lua_insert(l, 1);
+        while ffi::lua_gettop(l) > 1 {
+            ffi::luaL_checkstack(l, 3, c"freezing game data".as_ptr());
             let mut cursor = 0;
             if ffi::lua_type(l, -1) == ffi::LUA_TNUMBER {
                 cursor = ffi::lua_tointeger(l, -1) as i32;
                 ffi::lua_pop(l, 1);
-            } else if ffi::lua_getreadonly(l, -1) != 0 {
-                ffi::lua_pop(l, 1);
-                continue;
             } else {
-                // Mark before descending. A key or value can lead back here.
+                ffi::lua_pushvalue(l, -1);
+                ffi::lua_rawget(l, 1);
+                let seen = ffi::lua_toboolean(l, -1) != 0;
+                ffi::lua_pop(l, 1);
+                if seen {
+                    ffi::lua_pop(l, 1);
+                    continue;
+                }
+                ffi::lua_pushvalue(l, -1);
+                ffi::lua_pushboolean(l, 1);
+                ffi::lua_rawset(l, 1);
                 ffi::lua_setreadonly(l, -1, 1);
             }
-            ffi::luaL_checkstack(l, 3, c"freezing game data".as_ptr());
             loop {
                 // One unit per entry and one terminal step per new table.
                 if meter.charge(1).is_err() {

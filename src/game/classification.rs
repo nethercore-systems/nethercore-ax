@@ -330,6 +330,54 @@ fn decision(profile: &str, path: &str) -> Value {
             "shallow copies and counted lists within the Game heap",
             "docs/core-vm.md #343",
         ),
+        "table.freeze" | "table.isfrozen" if game => (
+            "supported",
+            "table",
+            "native shallow protection, with a separate visited set for draw views",
+            "docs/core-vm.md #343",
+        ),
+        "table.create" | "table.move" | "table.find" if game => (
+            "modified",
+            "table",
+            "check integer conversion and prepay the native range or search bound",
+            "docs/core-vm.md #343",
+        ),
+        "table.concat" | "table.unpack" | "unpack" if game => (
+            "modified",
+            "table",
+            "use the Game list boundary for an omitted end and charge bytes or entries",
+            "docs/core-vm.md #343",
+        ),
+        "table.sort" if game => (
+            "modified",
+            "table",
+            "native sort on a dense snapshot with metered comparisons and checked writeback",
+            "docs/core-vm.md #343",
+        ),
+        "next" | "pairs" | "table.foreach" if game => (
+            "pending qualification",
+            "table",
+            "object-key traversal exposes allocation order",
+            "docs/core-vm.md #343",
+        ),
+        "rawlen" if game => (
+            "pending qualification",
+            "table",
+            "identical writes can give different native sparse borders on independent heaps",
+            "docs/core-vm.md #343",
+        ),
+        "table.foreachi" if game => (
+            "pending qualification",
+            "table",
+            "callbacks observe the native sparse border fixed at entry",
+            "docs/core-vm.md #343",
+        ),
+        "table.clear" | "table.maxn" if game => (
+            "pending qualification",
+            "table",
+            "unpolled scans include empty allocated slots",
+            "docs/core-vm.md #343",
+        ),
         "string" | "@meta.string" | "@meta.string.__index" if game => (
             "modified",
             "string",
@@ -686,10 +734,18 @@ fn decision(profile: &str, path: &str) -> Value {
     };
     let mut row = json!({"decision":status,"group":group,"rationale":reason,"evidence":evidence});
     if status == "pending qualification" {
-        row["exit"] = json!(if game {
-            "#336 bounded cost and restored state, deterministic replay and #340 access checks"
-        } else {
-            "#336 metering and cancellation, explicit grant review and #340 access checks"
+        row["exit"] = json!(match path {
+            "next" | "pairs" | "table.foreach" if game =>
+                "prove stable ordered keys across allocations or enforce an ordered domain",
+            "rawlen" if game =>
+                "match Game length on the sparse control across independent heaps and hosts",
+            "table.foreachi" if game =>
+                "use a bounded upstream traversal with the Game endpoint and callback mutations",
+            "table.clear" | "table.maxn" if game =>
+                "meter allocated capacity before repeated scans of an emptied table",
+            _ if game =>
+                "#336 bounded cost and restored state, deterministic replay and #340 access checks",
+            _ => "#336 metering and cancellation, explicit grant review and #340 access checks",
         });
     }
     row
