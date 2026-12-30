@@ -92,9 +92,9 @@ fn launch_charges_the_whole_set_including_two_distinct_programs() {
         err.problem,
         Problem::Limit {
             counter: "work",
-            limit: 25_000_000,
+            limit,
             ..
-        }
+        } if limit == Game::STARTUP_WORK as usize
     ));
     assert_eq!(live(&pools), [32 << 20, 0, 0]);
 }

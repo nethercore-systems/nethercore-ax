@@ -20,7 +20,7 @@ fn cartridge_and_launch_limits() {
     assert_eq!(LIMITS.planned_graphics_bytes, 512 * MIB);
     assert_eq!(LIMITS.generation_temporary_bytes, 64 * MIB);
     assert_eq!(LIMITS.generation_vm_bytes, 32 * MIB);
-    assert_eq!(LIMITS.generation_work, 25_000_000);
+    assert_eq!(LIMITS.generation_work, ax_core::game::Game::STARTUP_WORK);
 }
 
 #[test]

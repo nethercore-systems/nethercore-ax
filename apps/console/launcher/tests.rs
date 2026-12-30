@@ -40,9 +40,19 @@ crane = "crane/mesh.glb"
 kind = "region"
 mesh = "crane"
 materials = { 2 = "ink" }
+[scene.records.right]
+kind = "region"
+mesh = "crane"
+materials = { 2 = "snow" }
 [generators.ink]
 version = 1
 [materials.ink]
+generator = "ink"
+version = 1
+width = 1024
+height = 1024
+layers = { base = "rgba8" }
+[materials.snow]
 generator = "ink"
 version = 1
 width = 1024
@@ -66,14 +76,29 @@ layers = { base = "rgba8" }
         let mut menu = Launcher::new(&pools).unwrap();
         menu.open_profile(Some(home.path().to_owned()), standalone);
         menu.select_startup(path.clone(), standalone).unwrap();
+        let rom = menu.rom().unwrap();
+        assert_eq!(rom.generation_usage(), Some((1, measured.work)));
+        let capture = ax_core::game::Diagnostics::limits_only();
+        Game::from_rom_with_diagnostics(
+            rom,
+            &menu.setup.as_ref().unwrap().0,
+            Delivery::Live,
+            Some(capture.clone()),
+        )
+        .unwrap();
+        let load = serde_json::to_value(capture.load_usage().unwrap()).unwrap();
+        let stages = ["setup_work", "module_work", "init_work"].map(|k| load[k].as_u64().unwrap());
+        let total = u64::from(measured.work) + stages.iter().sum::<u64>();
+        assert_eq!(load["total_work"], total);
         assert_eq!(
-            menu.rom().unwrap().generation_usage(),
-            Some((1, measured.work))
+            load["remaining_work"],
+            u64::from(Game::STARTUP_WORK) - total
         );
+        stages
     };
     select(false); // Workshop sets preview only after selection.
     assert!(!outputs.exists());
-    select(true);
+    let cold = select(true);
     let entry = fs::read_dir(&outputs)?.next().unwrap()?.path();
     let valid = fs::read(&entry)?;
     let lock = fs::File::open(local.join("Library/textures.key"))?;
@@ -84,7 +109,7 @@ layers = { base = "rgba8" }
     drop(lock);
     select(true);
     assert_eq!(fs::read(&entry)?, valid);
-    select(true);
+    assert_eq!(select(true), cold);
     for pool in [Pool::Resident, Pool::Temporary, Pool::PlannedGraphics] {
         assert_eq!(pools.usage(pool).live, 0);
     }

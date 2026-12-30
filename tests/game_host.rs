@@ -927,8 +927,9 @@ fn real_session_releases_wrong_prediction_at_the_window() -> Result<(), String> 
 }
 
 #[test]
-fn load_and_init_each_receive_a_fresh_work_allowance() -> Result<(), String> {
-    let entry = "local function sum() local s=0; for i=1,6000 do s+=i end; return s end; local first=sum(); return {init=function() assert(sum()==first) end, update=function() end, draw=function() end}";
+fn module_and_init_stop_runaway_work_and_recover_on_a_fresh_launch() -> Result<(), String> {
+    // Both valid calls can now exceed the old 32,000-unit phase limit.
+    let entry = "local function sum() local s=0; for i=1,40000 do s+=i end; return s end; local first=sum(); return {init=function() assert(sum()==first) end, update=function() end, draw=function() end}";
     Game::start(&MANIFEST, context(7), entry, Delivery::Live)?;
     for (body, fault) in [
         ("while true do end", "VM work budget exhausted"),

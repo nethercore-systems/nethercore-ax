@@ -29,6 +29,10 @@ pub(super) unsafe fn vector(l: State, values: &[f32], frozen: bool) {
     }
 }
 
+// Ten TRS components, name, parent, primitive count and index. Setup pays
+// for the entire hierarchy, including rows the compiler can leave in the ROM.
+pub(super) const ROW_WORK: usize = 14;
+
 // The hierarchy is immutable from the first Game instruction. Build it in
 // bounded protected calls before initializing the game. A batch can span
 // several models or end inside one. Only registry roots cross a GC boundary.
@@ -39,8 +43,7 @@ pub(super) fn prepare<'a>(
     count: usize,
     reads: &[u8],
 ) -> Result<Vec<i32>, Fault> {
-    const ROW: u32 = 14; // Ten TRS components, name, parent, primitive count and index.
-    const BATCH: usize = (Game::BASE_WORK / ROW) as usize;
+    const BATCH: usize = Game::BASE_WORK as usize / ROW_WORK;
     let mut tables = vec![];
     let mut translations = HashMap::new();
     let mut rotations = HashMap::new();
@@ -73,7 +76,7 @@ pub(super) fn prepare<'a>(
             .and_then(|_| rotations.try_reserve(len))
             .and_then(|_| scales.try_reserve(len))
             .map_err(|_| "insufficient host memory for model vectors")?;
-        vm.run("load", ROW * len as u32, |l| unsafe {
+        vm.run("load", 0, |l| unsafe {
             ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
             for (at, (full, size, index, name, parent, parts, local)) in
                 rows.by_ref().take(len).enumerate()

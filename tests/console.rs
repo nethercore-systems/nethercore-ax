@@ -368,14 +368,14 @@ fn winch_keeps_model_bytes_charged_through_arena_restore() {
         text.replace("[meshes]", &format!("{declarations}\n[meshes]")),
     )
     .unwrap();
-    // AX installs each declaration and its four clip slots. Its 18
-    // hierarchy rows are metered separately before the module runs.
+    // Each declaration, its four clip slots and all 18 hierarchy rows
+    // are charged once, including rows left in the ROM.
     fs::remove_file(c.cwd.join("game.axrom")).unwrap();
     devkit(["export", "dock", "game.axrom"]);
     let catalog = &c.run("catalog", "1", "--neutral", 0)["limits"]["load"];
     assert_eq!(
         catalog["setup_work"],
-        original_load["setup_work"].as_u64().unwrap() + 39 * (3 + 4)
+        original_load["setup_work"].as_u64().unwrap() + 39 * (3 + 4 + 18 * 14)
     );
     for key in ["module_work", "init_work"] {
         assert!(original_load[key].as_u64().unwrap() > 0);
@@ -1194,6 +1194,7 @@ fn unarmed_window_fault_keeps_observed_capabilities_and_boundary() {
 #[test]
 fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
     let c = Case::new("records");
+    let plain = c.run("plain", "1", "--neutral", 0);
     let project = include_str!("../examples/pickup/records.toml");
     let entry = include_str!("../examples/pickup/records.luau");
     let edited = project
@@ -1284,7 +1285,7 @@ fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
         assert_eq!(crowded["limits"]["load"][key], first["limits"]["load"][key]);
     }
 
-    // Ordinary ROM size and valid data, but copying it alone would exceed setup work.
+    // The same valid scene used to exhaust the separate setup allowance.
     let mut heavy = format!("{PROJECT}\n[scene.fields]\n");
     let name = "x".repeat(255);
     let mut values = String::new();
@@ -1297,15 +1298,14 @@ fn moved_records_drive_pickups_without_changing_the_game_or_mesh() {
             "[scene.records.bay{id}]\nkind='marker'\n[scene.records.bay{id}.properties]\n{values}"
         ));
     }
-    c.export(&heavy, "error('guest executed')");
-    let r = c.run("heavy", "1", "--neutral", 4);
-    assert_eq!(r["phase"], "load");
-    assert_eq!(r["reason"], "work_budget");
-    let detail = r["detail"].as_str().unwrap();
-    assert!(detail.contains("before Game code"));
-    let work = &c.inspect()["scene"]["load_work"];
-    assert!(work.as_u64().unwrap() > 32_000);
-    assert!(detail.contains(&format!("{work} for scene records")));
+    c.export(&heavy, ENTRY);
+    let r = c.run("heavy", "1", "--neutral", 0);
+    let work = c.inspect()["scene"]["load_work"].as_u64().unwrap();
+    assert!(work > 32_000);
+    assert_eq!(setup_work(&r) - setup_work(&plain), work);
+    for key in ["module_work", "init_work"] {
+        assert_eq!(r["limits"]["load"][key], plain["limits"]["load"][key]);
+    }
     c.export(project, entry);
     assert_eq!(first, c.run("retry", "4", "--neutral", 0));
 }
@@ -2046,7 +2046,7 @@ fn collected_updates_or_terminal_fault() {
     let ok = c.run("at", "6", "--neutral", 0);
     assert_eq!(ok["result"], score(2, 7));
     assert_eq!(ok["limits"]["vm_heap_bytes"], 8 << 20);
-    assert_eq!(ok["limits"]["startup_work"], 32_000);
+    assert_eq!(ok["limits"]["startup_work"], 25_096_000);
     let load = &ok["limits"]["load"];
     let peak = load["init_heap_peak_bytes"].as_u64().unwrap();
     assert!((load["luau_bytes"].as_u64().unwrap()..=8 << 20).contains(&peak));
@@ -2074,6 +2074,8 @@ fn collected_updates_or_terminal_fault() {
                 .contains(&request.to_string())
     );
     assert!(load.get("luau_bytes").is_none());
+    assert!(load["module_work"].as_u64().unwrap() > 0);
+    assert!(load.get("init_work").is_none());
     for (reason, body) in [
         ("memory_budget", "x=x..x"),
         ("work_budget", "for i=1,25000 do end"),

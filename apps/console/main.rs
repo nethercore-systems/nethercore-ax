@@ -1480,7 +1480,9 @@ fn main() -> ExitCode {
                         | "local_capacity"
                         | "unsafe_path"
                 ) || launch::replay_diagnostic(e.reason)
-                    || (e.reason == "watchdog" || e.reason == "memory_budget" && e.phase == "load")
+                    || (e.reason == "watchdog"
+                        || e.reason == "memory_budget" && e.phase == "load"
+                        || e.reason == "work_budget" && matches!(e.phase, "load" | "init"))
                         && matches!(args.as_slice(), [.., flag, _] if flag == "--out")
                     || e.reason == "work_budget" && matches!(e.phase, "draw" | "update"))
             {

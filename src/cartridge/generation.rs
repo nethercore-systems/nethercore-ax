@@ -253,7 +253,7 @@ pub struct Limits {
 pub(crate) const LAUNCH_TEMPORARY: usize = 64 << 20;
 pub(super) const LAUNCH: Limits = Limits {
     records: usize::MAX,
-    work: 25_000_000,
+    work: Game::STARTUP_WORK,
     heap: 32 << 20,
     watchdog: Game::WATCHDOG,
 };
@@ -263,7 +263,7 @@ const VM_START: usize = 8_192;
 // This stamp covers the qualified compiler, VM, grants and meter. It is
 // checked by the existing inventory, not derived from an executable hash.
 pub(crate) const QUALIFICATION: &str =
-    "1f3e7331c2373494b84ab4a8396d4d8dc15ccbaa12e8c42860a96dbd10c995a5";
+    "41ac1edc88b15520db46b07650d1873a695500120d9b5f1efee66b2ef8e0a3f7";
 #[cfg(test)]
 pub(crate) const POLICY: [usize; 6] = [
     2, // Advance for changes to Texture behavior or charging semantics.

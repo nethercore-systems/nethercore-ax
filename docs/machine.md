@@ -16,7 +16,9 @@ For [structural checks without Luau](adr/0004-cartridge-budget-and-export.md#str
 
 ## Asset Generator Budget
 
-One cartridge load shares **25,000,000 work units** and **64 MiB peak temporary memory**, including up to **32 MiB for the generator VM**. Count planning, compiler setup, VM startup, execution and output transfer. Jobs, aliases and different authors all draw from the same allowance. The isolated compiler keeps its own process safeguard. AX charges declared output pixels to resident memory. Buffer headers and guest scratch count against the VM limit. Reserve space in resident memory for one extra copy of the largest distinct job during transfer. Planned graphics counts each distinct output once. The [launch allowance](https://github.com/nethercore-systems/nethercore-ax/issues/354#issuecomment-8179517337) includes any host scratch still live during generation. Ordinary Console scratch stays at 32 MiB. Offline baking uses its own host safeguards.
+Generation, native setup, linked Game modules and `init` share **25,096,000 work units per cartridge load**. Generation pays for planning, compiler setup, VM startup, execution and output transfer. A shared job costs the same on a cache hit as on first use. [Check the whole load](console.md#load-cost) with the intended roster and starting saves.
+
+Generation has **64 MiB peak temporary memory**, including up to **32 MiB for the generator VM**. The isolated compiler keeps its own process safeguard. AX charges declared output pixels to resident memory. Buffer headers and guest scratch count against the VM limit. Reserve space in resident memory for one extra copy of the largest distinct job during transfer. Planned graphics counts each distinct output once. The [launch allowance](https://github.com/nethercore-systems/nethercore-ax/issues/354#issuecomment-8179517337) includes any host scratch still live during generation. Ordinary Console scratch stays at 32 MiB. Offline baking uses its own host safeguards.
 
 ## Provisional machine targets
 
@@ -25,7 +27,7 @@ The [development profile](https://github.com/nethercore-systems/nethercore-ax/is
 | Resource | Target |
 |---|---|
 | Mutable Game memory | 8 MiB per Luau VM |
-| Native setup, linked module execution and init | 32,000 work units each |
+| Generation, native setup, linked Game modules and `init` | 25,096,000 work units in total |
 | Observation | 10,000 work units |
 | Update | 25,000 work units per tick, including each resimulated tick |
 | Draw | 40,000 work units per view |

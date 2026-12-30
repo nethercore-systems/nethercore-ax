@@ -321,10 +321,10 @@ impl Vm {
         rom: Option<&crate::cartridge::Rom<'_>>,
         diagnostics: Option<Diagnostics>,
         starts: &[Option<(u32, &[u8])>],
+        generation_work: u32,
     ) -> Result<Self, Fault> {
         let assets = || rom.into_iter().flat_map(|r| r.declarations());
-        // The module installs declarations and clip keys. Hierarchy rows
-        // and name lookups are already charged in models::prepare.
+        // Count each logical declaration, including any shared rig, once.
         let mut nodes = 0;
         let mut catalog_work = rom.map_or(0, |r| {
             r.samples().len()
@@ -359,22 +359,20 @@ impl Vm {
             guest,
             reads,
         } = super::compile::compile(source)?;
-        // Prepare immutable presentation metadata outside the guest. The
-        // catalog grant bounds total clip keys before allocation. Scans
-        // of admitted nodes and channels are bounded by resident bytes.
+        // Reserve the full setup before allocating hierarchies or starting
+        // Game code. Protected batches below share the prepaid balance.
+        catalog_work += nodes * models::ROW_WORK;
         let scene_work = scene.map_or(0, |s| s.work as usize);
         let setup_work =
             context.teams.len() * 2 + context.params.len() + scene_work + catalog_work + 1;
-        let report_load = |fault: &Fault, heap| {
+        let available = Game::STARTUP_WORK - generation_work;
+        if setup_work > available as usize {
             if let Some(capture) = &diagnostics {
-                capture.load_failure(fault, setup_work, catalog_work, nodes, scene_work, heap);
+                capture.setup_refused(available, setup_work, catalog_work, scene_work);
             }
-        };
-        if setup_work > Game::STARTUP_WORK as usize {
-            let fault = Fault::Guest("load", Some(Stop::Work));
-            report_load(&fault, None);
-            return Err(fault);
+            return Err(Fault::Guest("load", Some(Stop::Work)));
         }
+        let meter = Box::new(Meter::budget(available - setup_work as u32));
         let skins = || assets().filter_map(|(_, mesh, _)| mesh.skin.map(|skin| (mesh.id, skin)));
         let motions: Vec<_> = skins()
             .map(|(_, skin)| {
@@ -393,10 +391,15 @@ impl Vm {
         };
         let bindings: Vec<_> = groups().map(|(_, m)| m.bindings()).collect();
         let arena = Rc::new(Arena::new(Game::HEAP_BYTES));
-        if diagnostics.is_some() {
+        if let Some(capture) = &diagnostics {
+            capture.setup(&meter, setup_work);
             arena.loading.set(Some(Default::default()));
         }
-        let report_load = |fault: &Fault| report_load(fault, arena.loading.take());
+        let report_load = |fault: &Fault| {
+            if let Some(capture) = &diagnostics {
+                capture.load_failure(fault, nodes, arena.loading.take());
+            }
+        };
         let l = unsafe { ffi::lua_newstate(allocator, Rc::as_ptr(&arena).cast_mut().cast()) };
         if l.is_null() {
             let fault = Fault::Guest("load", Some(Stop::Memory));
@@ -406,7 +409,7 @@ impl Vm {
         let mut vm = Self {
             l,
             arena: arena.clone(),
-            meter: Box::default(),
+            meter,
             paint: Box::new(Paint {
                 shaders: rom.and_then(|r| r.shaders.clone()),
                 hud: hud::List::new(rom.and_then(|r| r.fonts.clone())),
@@ -435,9 +438,7 @@ impl Vm {
         let hierarchies =
             models::prepare(&mut vm, groups(), skins(), nodes, &reads).inspect_err(report_load)?;
         let mut missing = None;
-        // The native setup charge was checked before constructing the VM.
-        // A larger catalog must not consume the linked module's allowance.
-        vm.run("load", 0, |l| unsafe {
+        let module = vm.run("load", 0, |l| unsafe {
             ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
             diagnostic::install(l);
             for open in [
@@ -596,18 +597,20 @@ impl Vm {
                 }
                 ffi::lua_rawsetfield(l, ffi::LUA_REGISTRYINDEX, key.as_ptr());
             }
-        })
-        .inspect_err(report_load)?;
-        if let Some(name) = missing {
-            return Err(Fault::Callback(name));
-        }
+        });
         if let Some(capture) = &diagnostics {
             let mut heap = arena.loading.get().unwrap();
-            unsafe { capture.loaded(l, setup_work, nodes, &vm.meter, heap) };
+            unsafe { capture.loaded(l, module.is_ok(), nodes, &vm.meter, heap) };
             // The init peak includes every block kept by the module.
-            heap.heap_peak_bytes = heap.live;
-            heap.refusal = None;
-            arena.loading.set(Some(heap));
+            if module.is_ok() {
+                heap.heap_peak_bytes = heap.live;
+                heap.refusal = None;
+                arena.loading.set(Some(heap));
+            }
+        }
+        module.inspect_err(report_load)?;
+        if let Some(name) = missing {
+            return Err(Fault::Callback(name));
         }
         let init = vm.run("init", 1, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.init".as_ptr());
@@ -653,7 +656,7 @@ impl Vm {
             0
         }
         let allowance = match phase {
-            "load" | "init" => Game::STARTUP_WORK,
+            "load" | "init" => self.meter.remaining(),
             "update" => Game::UPDATE_WORK,
             "draw" => Game::DRAW_WORK,
             _ => Game::BASE_WORK,
@@ -663,6 +666,11 @@ impl Vm {
         self.meter.charge(self.spent).unwrap();
         if self.meter.charge(native_units).is_err() {
             self.meter.end();
+            if phase == "init"
+                && let Some(capture) = &self.diagnostics
+            {
+                capture.work_stop(phase, None, &self.meter);
+            }
             return Err(Fault::Guest(phase, self.meter.take_stop()));
         }
         // cpcall protects even the initial closure/stack allocation, unlike pushing
@@ -1544,8 +1552,16 @@ return {
     end
 }"#;
         let diagnostics = Diagnostics::default();
-        let mut local = Vm::new(source, &context, None, None, Some(diagnostics.clone()), &[])?;
-        let mut ordinary = Vm::new(source, &context, None, None, None, &[])?;
+        let mut local = Vm::new(
+            source,
+            &context,
+            None,
+            None,
+            Some(diagnostics.clone()),
+            &[],
+            0,
+        )?;
+        let mut ordinary = Vm::new(source, &context, None, None, None, &[], 0)?;
         let initial = local.save();
         for vm in [&mut local, &mut ordinary] {
             vm.draw(None, &[], Screen::HEADLESS, &[])?;
@@ -1576,6 +1592,87 @@ return {
     }
 
     #[test]
+    fn startup_carries_the_installed_charge_through_each_boundary() {
+        crate::ax_compile_worker();
+        let context = Context {
+            version: 1,
+            mode: "test".into(),
+            teams: vec![None],
+            seed: 0,
+            params: BTreeMap::new(),
+        };
+        // Inject just the debit at the VM boundary, without generating millions
+        // of units of artwork to leave a small known balance.
+        let launch = |source: &str, available: u32| {
+            let capture = Diagnostics::default();
+            let result = Vm::new(
+                source,
+                &context,
+                None,
+                None,
+                Some(capture.clone()),
+                &[],
+                Game::STARTUP_WORK - available,
+            );
+            let load = serde_json::to_value(capture.load_usage().unwrap()).unwrap();
+            let cause = capture.take().map(|(_, detail)| detail).unwrap_or_default();
+            assert!(cause.len() <= 252 && !cause.chars().any(char::is_control));
+            (result, load, cause)
+        };
+        let (result, load, cause) = launch("error('guest executed')", 2);
+        assert!(matches!(
+            result,
+            Err(Fault::Guest("load", Some(Stop::Work)))
+        ));
+        assert!(cause.contains("before Game code") && cause.contains("0 for scene records"));
+        assert_eq!(load["setup_required"], 3);
+        assert_eq!(load["setup_work"], 0);
+        assert_eq!(load["remaining_work"], 2);
+        assert!(load.get("module_work").is_none() && load.get("heap_peak_bytes").is_none());
+
+        let source = "for i=1,8 do end; local function f() end; return {
+            init=function() for i=1,12 do end end, update=f, draw=f}";
+        let (baseline, load, _) = launch(source, Game::STARTUP_WORK);
+        drop(baseline.unwrap());
+        let units = |key: &str| load[key].as_u64().unwrap() as u32;
+        let (setup, module, init) = (
+            units("setup_work"),
+            units("module_work"),
+            units("init_work"),
+        );
+        let total = setup + module + init;
+        assert_eq!(total, units("total_work"));
+        for (available, phase) in [
+            (setup + module - 1, "load"),
+            (setup + module, "init"), // Not even the native reservation fits.
+            (setup + module + 1, "init"),
+            (total - 1, "init"),
+            (total, "ok"),
+        ] {
+            let (result, load, cause) = launch(source, available);
+            assert_eq!(load["total_work"], Game::STARTUP_WORK);
+            assert_eq!(load["remaining_work"], 0);
+            assert_eq!(load["module_work"], (available - setup).min(module));
+            if phase == "load" {
+                assert!(load.get("init_work").is_none() && load.get("luau_bytes").is_none());
+            } else {
+                assert_eq!(load["init_work"], available - setup - module);
+            }
+            if phase == "ok" {
+                assert_eq!(result.unwrap().meter.remaining(), 0);
+                assert!(cause.is_empty());
+            } else {
+                assert!(matches!(result, Err(Fault::Guest(at, Some(Stop::Work))) if at == phase));
+                assert!(cause.contains(&Game::STARTUP_WORK.to_string()));
+                assert!(cause.contains(&format!("Generation {}", Game::STARTUP_WORK - available)));
+                if available == setup + module {
+                    assert!(cause.contains("init needs 1"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_reservation_can_stop_before_guest_work() -> Result<(), String> {
         crate::ax_compile_worker();
         let context = Context {
@@ -1592,10 +1689,19 @@ return {
             None,
             None,
             &[],
+            0,
         )?;
+        let balance = vm.meter.remaining();
+        vm.protected("load", balance - 1, |_| {})?;
+        vm.protected("init", 1, |_| {})?;
+        assert_eq!(vm.meter.remaining(), 0);
+        for phase in ["load", "init"] {
+            assert!(matches!(
+                vm.protected(phase, 1, |_| panic!("entered an exhausted dispatch")),
+                Err(Fault::Guest(_, Some(Stop::Work)))
+            ));
+        }
         for (phase, units) in [
-            ("load", 32_000),
-            ("init", 32_000),
             ("observe", 10_000),
             ("update", Game::UPDATE_WORK),
             ("draw", Game::DRAW_WORK),
