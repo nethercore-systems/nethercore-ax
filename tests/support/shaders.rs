@@ -270,6 +270,9 @@ fn attach_typed_changes_to_ordered_hud_ranges() {
         stamp(a)
         ax.canvas(320,180)
         m.set(gain, 0.75)
+        -- Neither failed label may leave its first glyph in the next shader run.
+        assert(not pcall(ax.text, 2, "Z"..string.char(255), 0, 0, 0xffffffff))
+        assert(not pcall(ax.text, 2, "ZY", 2147483647, 0, 0xffffffff))
         ax.text(2, "AB", 0,0,0xffffffff,nil,"left",a)
         ax.text(2, "", 0,0,0xffffffff,nil,nil,m)
         a.set(lit, nil)

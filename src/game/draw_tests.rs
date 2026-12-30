@@ -366,6 +366,8 @@ fn standard_material_copies_and_rejects_overrides() {
             ax.mesh(0,0,0,{base=0, emission=rgb, blend="additive", vertex_color=true},
                 {cast_shadow=ax.view().slot==2})
             rgb[1] = 0
+            -- A rejected spot must neither select explicit lighting nor consume a shadow.
+            assert(not pcall(ax.light, "spot", {position={1,2,3},direction={1,0,0},range=0,shadows=true}))
             if ax.view().slot == 1 then
                 local t = {3e150,0,4e150}
                 ax.light("directional",{toward=t, intensity=3.5, shadows=true})

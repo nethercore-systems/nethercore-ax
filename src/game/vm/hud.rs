@@ -219,7 +219,8 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
             ));
             return 0;
         }
-        let mut count = list.quads.borrow().len();
+        let first = list.quads.borrow().len();
+        let mut count = first;
         if kind == "canvas" {
             // Text may emit several quads. Mark the actual boundary in this list.
             return canvas_transform(l, list, count as u32);
@@ -297,6 +298,12 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
             let valid = std::str::from_utf8(bytes);
             let text =
                 valid.unwrap_or_else(|e| std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap());
+            // On a caught error Luau still has the old HUD count. Drop only
+            // this label's rows and keep the charge for its valid prefix.
+            let reject = |reason: &std::ffi::CStr| -> ! {
+                list.quads.borrow_mut().truncate(first);
+                ffi::luaL_error(l, reason.as_ptr())
+            };
             let mut widest = 0;
             let mut lines = 0;
             // The bounded scalar count times any i32 advance or offset fits i64.
@@ -325,9 +332,7 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
                         Align::Right => line.chars().map(advance).sum(),
                     };
                 let coord = |v| {
-                    i32::try_from(v).unwrap_or_else(|_| {
-                        ffi::luaL_error(l, c"text exceeds coordinate range".as_ptr())
-                    })
+                    i32::try_from(v).unwrap_or_else(|_| reject(c"text exceeds coordinate range"))
                 };
                 for ch in line.chars() {
                     if let Some(face) = &face {
@@ -356,7 +361,7 @@ pub(super) unsafe fn record(l: State, list: &List, meter: &Meter, kind: &'static
                 }
             }
             if valid.is_err() {
-                ffi::luaL_error(l, c"invalid UTF-8 code".as_ptr());
+                reject(c"invalid UTF-8 code");
             }
             if measure {
                 ffi::lua_pushnumber(l, widest as f64);

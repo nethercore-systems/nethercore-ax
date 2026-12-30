@@ -937,20 +937,19 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
             local cast
             if options.shadows ~= nil then
                 assert(type(options.shadows) == "boolean", "expected a boolean shadows option")
-                if options.shadows then
-                    shadows += 1
-                    cast = shadows
-                end
+                if options.shadows then cast = shadows + 1 end
             end
-            if not lights then lights = {[0]=0} end
+            -- Commit the light counts only if both validation and recording succeed.
+            local batch = lights or {[0]=0}
+            local row = #batch + 1
             if kind == "sky" then
-                assert(not lights.sky, "set one sky per view")
+                assert(not batch.sky, "set one sky per view")
                 local index = skies and skies[options.id]
                 assert(index, "unknown sky, check [skies] in ax.toml")
                 local yaw = if options.yaw == nil then 0 else options.yaw
                 assert(position(yaw), "expected sky yaw in radians")
-                record("light", #lights + 1, suns)
-                lights.sky = {index, yaw, color, intensity}
+                record("light", row, suns)
+                batch.sky = {index, yaw, color, intensity}
             elseif spatial then
                 local p, range = options.position, options.range
                 assert(type(p) == "table", "supply position = {x,y,z} for the light")
@@ -966,14 +965,17 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
                         "expected spot angles 0 <= inner < outer <= pi/2 radians")
                     assert(not cast or outer < math.pi/2, "shadowed spot requires outer < pi/2")
                 end
-                lights[0] += 1
-                record("local_light", #lights + 1, lights[0], cast)
-                lights[#lights + 1] = {x,y,z,color,intensity,px,py,pz,range,inner,outer,cast}
+                record("local_light", row, batch[0] + 1, cast)
+                batch[0] += 1
+                batch[row] = {x,y,z,color,intensity,px,py,pz,range,inner,outer,cast}
             else
-                if kind == "directional" then suns += 1 end
-                record("light", #lights + 1, suns, cast)
-                lights[#lights + 1] = {x,y,z,color,intensity,cast}
+                local count = if kind == "directional" then suns + 1 else suns
+                record("light", row, count, cast)
+                suns = count
+                batch[row] = {x,y,z,color,intensity,cast}
             end
+            lights = batch
+            if cast then shadows = cast end
         end,
         project = function(at)
             assert(view, "project requires draw")
