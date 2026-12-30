@@ -5,7 +5,7 @@ mod hull;
 mod solids;
 use super::{flush_tiny, parry_boxes::BoxRay};
 use crate::host::Meter;
-use balls::{Ball, Op};
+use balls::Ball;
 use hull::Hull;
 use mlua::ffi;
 use parry3d::math::Vector;
@@ -75,6 +75,21 @@ impl Hit {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Overlap,
+    Contact,
+    Sweep,
+    Distance,
+    Closest,
+}
+
+impl Op {
+    fn separation(self) -> bool {
+        matches!(self, Self::Closest | Self::Distance)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Query {
     Ray {
@@ -104,12 +119,12 @@ enum Kind {
 }
 
 impl Kind {
-    fn read(name: &[u8], dim: usize) -> Option<Self> {
+    fn read(name: &[u8]) -> Option<Self> {
         match name {
             b"box" => Some(Self::Box),
             b"ball" => Some(Self::Ball),
             b"capsule" => Some(Self::Capsule),
-            b"hull" if dim == 3 => Some(Self::Hull),
+            b"hull" => Some(Self::Hull),
             _ => None,
         }
     }
@@ -126,13 +141,23 @@ impl<'a> Target<'a> {
         budget: &mut Budget,
     ) -> Result<Self> {
         unsafe {
-            let kind = tag(l, 1, |name| Kind::read(name, dim))?;
+            let kind = tag(l, 1, Kind::read)?;
             let p = vector(l, 4, dim)?;
             if let Kind::Hull = kind {
-                let q = if fields == 6 {
-                    quaternion(l, 6)?
+                let pose = if dim == 2 {
+                    let angle = if fields == 6 {
+                        component(number(l, 6)?)?
+                    } else {
+                        0.0
+                    };
+                    hull::Placement::D2(solids::pose2(p, angle))
                 } else {
-                    [0.0, 0.0, 0.0, 1.0]
+                    let q = if fields == 6 {
+                        quaternion(l, 6)?
+                    } else {
+                        [0.0, 0.0, 0.0, 1.0]
+                    };
+                    hull::Placement::D3(solids::pose3(p, q)?)
                 };
                 ffi::lua_rawgeti(l, -1, 5);
                 // Bound the dense length scan by remaining decode work before
@@ -143,7 +168,7 @@ impl<'a> Target<'a> {
                     budget.charge(8 * (max + 1))?;
                 }
                 let n = count?;
-                if n < 4 {
+                if n <= dim {
                     return Err(INVALID);
                 }
                 // Every scan reuses one vector, including single requests.
@@ -153,10 +178,10 @@ impl<'a> Target<'a> {
                 points.clear();
                 points.reserve_exact(n);
                 for i in 1..=n {
-                    points.push(Vector::from_array(vector(l, i, 3)?));
+                    points.push(Vector::from_array(vector(l, i, dim)?));
                 }
                 ffi::lua_pop(l, 1);
-                return Ok(Target::Hull(Hull::new(p, q, cloud)?));
+                return Ok(Target::Hull(Hull::new(pose, cloud)?));
             }
             if let Kind::Ball = kind {
                 if fields != 5 {
@@ -242,10 +267,12 @@ impl Query {
                     Target::Hull(hull) => return hull.hit(*op, *source, *motion, hit),
                     Target::Bounds(..) => return Err(INVALID),
                 };
-                if let (Body::Ball(a), Body::Ball(b)) = (*source, other) {
+                if let (Body::Ball(a), Body::Ball(b)) = (*source, other)
+                    && !op.separation()
+                {
                     balls::hit(dim, *op, a, *motion, b, hit)
                 } else {
-                    solids::hit(*op, *source, *motion, other, hit, scratch)
+                    solids::hit(dim, *op, *source, *motion, other, hit, scratch)
                 }
             }
         }
@@ -283,7 +310,7 @@ unsafe fn source(l: State, index: Key, dim: usize, center: [f32; 3]) -> Result<B
             if sequence(l, 3, INVALID)? != 3 {
                 return Err(INVALID);
             }
-            let kind = tag(l, 1, |name| Kind::read(name, dim))?;
+            let kind = tag(l, 1, Kind::read)?;
             let shape = posed(l, kind, center, 2, dim)?;
             ffi::lua_pop(l, 1);
             Ok(shape)
@@ -514,6 +541,8 @@ unsafe fn request(l: State, header: &mut Budget<'_>, format: Format) -> Result<R
                     b"ray" => Some(None),
                     b"overlap" => Some(Some(Op::Overlap)),
                     b"contact" => Some(Some(Op::Contact)),
+                    b"distance" => Some(Some(Op::Distance)),
+                    b"closest" => Some(Some(Op::Closest)),
                     b"sweep" => Some(Some(Op::Sweep)),
                     _ => None,
                 }),
@@ -919,8 +948,14 @@ unsafe fn scan<const N: usize, const K: usize>(
                         scratch.budget.charge(cast)?;
                     }
                     if let Target::Hull(hull) = &mut target {
-                        let sweep = matches!(row.req.query, Query::Volume { op: Op::Sweep, .. });
-                        hull.prepare(sweep, scratch.budget)?;
+                        let two_tests = matches!(
+                            row.req.query,
+                            Query::Volume {
+                                op: Op::Sweep | Op::Closest | Op::Distance,
+                                ..
+                            }
+                        );
+                        hull.prepare(two_tests, scratch.budget)?;
                     }
                     let shape = match row.req.query {
                         Query::Volume { .. } => converted.as_ref().unwrap_or(&target),

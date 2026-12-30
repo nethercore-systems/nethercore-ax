@@ -20,7 +20,7 @@ local hits, why = ax.query({"ray", 2, {0,0}, {4,3}, 5, {wall}, 1, {}, 1, "normal
 
 ## Move a body
 
-For `overlap`, `contact` and `sweep`, slots 3–5 are world centre, shape and displacement. Use a positive radius for a ball, `{"box", halfExtents, rotation}` for a box, or `{"capsule", halfAxis, radius}` for a capsule. Half extents are the positive distances from the centre to each face, along the box's own axes. Hold orientation fixed over the displacement. A new call can use a new pose. There is no angular cast. Use zero displacement except for sweeps.
+For `overlap`, `contact`, `distance`, `closest` and `sweep`, slots 3–5 are world centre, shape and displacement. Use a positive radius for a ball, `{"box", halfExtents, rotation}` for a box, or `{"capsule", halfAxis, radius}` for a capsule. Half extents are the positive distances from the centre to each face, along the box's own axes. Hold orientation fixed over the displacement. A new call can use a new pose. There is no angular cast. Use zero displacement except for sweeps.
 
 The same moving body can test a mix of stationary targets.
 
@@ -29,7 +29,7 @@ The same moving body can test a mix of stationary targets.
 - `{"box", id, category, worldMin, worldMax}`
 - `{"box", id, category, worldCentre, halfExtents, rotation}`
 
-For boxes in 2D give the angle in radians. In 3D use a nonzero quaternion in [x, y, z, w order](adr/0017-spatial-conventions.md). AX normalizes it. Negating all four components gives the same pose. Both box target forms also work with rays. In 3D, rays, overlaps and sweeps can also select [convex hulls](#place-a-tapered-crossing).
+For boxes in 2D give the angle in radians. In 3D use a nonzero quaternion in [x, y, z, w order](adr/0017-spatial-conventions.md). AX normalizes it. Negating all four components gives the same pose. Both box target forms also work with rays. In both dimensions, rays, overlaps, sweeps and gap queries also accept [convex hulls](#place-a-tapered-crossing) as targets.
 
 ```luau
 local target = {"ball", 7, 1, {6,2}, 1}
@@ -50,6 +50,25 @@ local x = -3 + (if hit then hit[1] else 1)
 ```
 
 Try `body[3] = {0,0.38268343,0,0.92387953}` for 45° of yaw. Against `{"box",4,1,{-0.1,0,-0.6},{0.1,2,0.6}}` a 1.65 m move now hits the wall end at about 0.69 of the step. Straight ahead it clears. Check `hit` and `hit[3]` before using a normal. A volume moving right into the wall gets roughly +X. A body coming down onto a horizontal deck gets −Y. Move the source opposite this normal to separate. Ray normals point out of the target.
+
+## Check reach
+
+Use `distance` for the gap between two bodies. With `closest`, a positive gap also gives the direction toward the target and a point on each surface. For example, a pilot can use the gap to choose a crate and the two points to draw a tether.
+
+```luau
+-- In update(). The pilot is at (0,0). The crate starts at x = 3.
+local crate = {"box", 8, 1, {3,-1}, {5,1}}
+local pilot = {"capsule", {0,0.5}, 0.5}
+local hits, why = ax.query({"closest", 2, {0,0}, pilot, {0,0}, {crate}, 1, {}, 1})
+assert(hits, why)
+local hit = hits[1]
+if hit and hit[1] <= 3 then
+    local id, normal, from, to = hit[2], hit[3], hit[4], hit[5]
+    -- In reach. Use from and to for the tether only when present.
+end
+```
+
+Here the gap is about 2.5 m. Replacing `"closest"` with `"distance"` keeps the same gap and ID and skips the vectors. Both take zero motion. Each selected target contributes a result, including separated targets. Touching or overlapping bodies give `{0,id}`. Use `contact` for penetration where supported. Choose a reach threshold in Game. The hit limit counts targets.
 
 ## Move a character
 
@@ -170,7 +189,7 @@ Expect ID 6 after about 7.923 m, with normal (−0.371, 0.929, 0). Starting at x
 
 ## Place a tapered crossing
 
-Use the same convex solid for shots and moving bodies. A hull target takes `{"hull", id, category, centre, points}`. For a rotated placement append its XYZW quaternion. Supply dense local XYZ positions in metres. AX takes their convex hull, so an indentation will be filled. Use separate targets for separate solids. The points must span a volume after conversion to binary32. Repeated and interior points count toward the budget. Input order does not break ties.
+Use the same convex solid for shots and moving bodies. A hull target takes `{"hull", id, category, centre, points}`. Supply dense local points in metres. In 2D use XY pairs and optionally append the rotation angle in radians to the target. In 3D use XYZ triples and optionally append an XYZW quaternion. AX takes their convex hull, so an indentation will be filled. Use separate targets for separate solids. After conversion to binary32, a polygon needs at least three noncollinear points and a polyhedron at least four noncoplanar points. Repeated and interior points count toward the budget. Input order does not break ties.
 
 For example, put this region in a copy of Queries. The wide foot and narrow crown are independent of the visible mesh.
 
@@ -231,9 +250,10 @@ Use two components in 2D, three in 3D. Use dense sequences for vectors, targets 
 | Dimension | Operation | Target | Result |
 |---|---|---|---|
 | 2 / 3 | ray, any direction | circle / sphere, rectangle / box, capsule | `{distance,id}` or `{distance,id,normal}` |
-| 3 | ray, any direction | solid convex hull | `{distance,id}` or `{distance,id,normal}` |
-| 3 | ball, box or capsule overlap / linear sweep | solid convex hull | `{0,id}` / `{fraction,id,normal,A,B}` |
+| 2 / 3 | ray, any direction | solid convex hull | `{distance,id}` or `{distance,id,normal}` |
+| 2 / 3 | ball, box or capsule overlap / linear sweep | solid convex hull | `{0,id}` / `{fraction,id,normal,A,B}` |
 | 2 / 3 | ball, box or capsule overlap | ball, box or capsule | `{0,id}` by ID |
+| 2 / 3 | ball, box or capsule distance / closest | ball, box, capsule or solid convex hull | `{gap,id}` / `{gap,id,normal,A,B}` nearest first |
 | 2 / 3 | ball or box contact | ball or box | `{depth,id,normal,A,B}` deepest first |
 | 2 / 3 | capsule contact | ball or capsule, either order | `{depth,id,normal,A,B}` deepest first |
 | 2 / 3 | linear ball, box or capsule sweep | stationary ball, box or capsule | `{fraction,id,normal,A,B}` earliest first |
@@ -247,9 +267,9 @@ For `ax.query`, success returns a fresh list and nil. No hit is an empty list. R
 - `unsupported` for mixed dimensions, unsupported group operations or shapes or a group hit limit other than 1
 - `budget` for insufficient query scratch this update
 
-Hull sources, hull contact depth, capsule–box contact depth, distance, closest points, other shapes and cooked assets remain unavailable. AX validates every target record and ID, then requires pair support only for selected targets. For example, give a wall category 1 and a ground hull category 2. With mask 1 a box can query contact depth against the wall using the same list it uses to sweep against both. Fatal Game work, memory and watchdog stops discard the tick.
+Hull sources, hull contact depth, capsule–box contact depth, other shapes and cooked assets remain unavailable. AX validates every target record and ID, then requires pair support only for selected targets. For example, give a wall category 1 and a ground hull category 2. With mask 1 a box can query contact depth against the wall using the same list it uses to sweep against both. Fatal Game work, memory and watchdog stops discard the tick.
 
-Use [world metres](adr/0017-spatial-conventions.md). AX converts Luau geometry once to scalar binary32, rounds to nearest with ties to even and makes signed zero positive. It rejects nonfinite values and magnitudes above 1,048,576 after conversion. Coordinates, angles, rotations, ray directions and sweep displacements can settle to zero. AX rounds components below the normal binary32 range to positive zero and validates the resulting shape. Ray distance caps and the required zero motion for contacts and overlaps still reject underflow and subnormals. Bounds must increase on every axis. Volume queries convert bounds to centre and half extents in binary32. Half extents must remain normal. A capsule needs a positive normal radius and at least one nonzero component in its half-axis after conversion. Use a ball for a segment of zero length.
+Use [world metres](adr/0017-spatial-conventions.md). AX converts Luau geometry once to scalar binary32, rounds to nearest with ties to even and makes signed zero positive. It rejects nonfinite values and magnitudes above 1,048,576 after conversion. Coordinates, angles, rotations, ray directions and sweep displacements can settle to zero. AX rounds components below the normal binary32 range to positive zero and validates the resulting shape. Ray distance caps and the required zero motion for contacts, overlaps and gap queries still reject underflow and subnormals. Bounds must increase on every axis. Volume queries convert bounds to centre and half extents in binary32. Half extents must remain normal. A capsule needs a positive normal radius and at least one nonzero component in its half-axis after conversion. Use a ball for a segment of zero length.
 
 Ray distances must be nonnegative. A ray needs a nonzero direction after conversion. AX computes the Euclidean length and divides the converted components in binary64, rounds each unit component to binary32 and again makes subnormal components positive zero. For example, both `{1e-40,0,1}` and `{2e-38,0,4}` point exactly along +Z. A zero displacement is valid for a sweep and checks for overlap at the start.
 
@@ -267,7 +287,7 @@ For box and capsule sweeps against boxes, capsules or convex hulls, Parry compar
 
 Parry starts the detailed test with inclusive intersection. A zero-motion sweep tests only the start. Initial intersection returns fraction +0 even moving away. Contact depth is nonnegative, zero at touch. Two boxes or two capsules use the deepest point of Parry's fresh contact manifold. For boxes, if face clipping gives no points, AX asks Parry for a single box contact. An initial intersection always counts. When neither method returns a point, report zero depth or fraction and omit the vectors. For ball contacts against a ball, box or capsule, AX requests predicted contact only after intersection because zero prediction can omit a touching pair. A capsule and a box that start intersecting return zero sweep fraction without vectors. For separated sweeps, two balls use Parry's ball cast. All other pairs use its linear support-map cast. Fractions lie in `[0,1]`.
 
-For volumes the normal points from source A toward target B. Move A opposite it to separate. A and B are approximate world points on their respective shapes. Omit all three vectors for undefined direction (coincident centres at start, zero squared separation for balls, coincident capsule spines or a ball centred on a spine, zero cast normal or a zero-time support-map cast without witnesses). Overlap sets and nine-field rays have no vectors. AX returns binary32 results as Luau numbers with positive zero. In returned normals and contact points, AX rounds subnormal components to positive zero. If the entire normal vanishes, it omits the vectors. Nonfinite results and subnormal distances, fractions and depths are invalid. Depth and points can exceed the input bound.
+For volumes the normal points from source A toward target B. Move A opposite it to separate. A and B are approximate world points on their respective shapes. Omit all three vectors for undefined direction (coincident centres at start, zero squared separation for balls, coincident capsule spines or a ball centred on a spine, zero cast normal or a zero-time support-map cast without witnesses). Overlap sets, distance queries and nine-field rays have no vectors. AX returns binary32 results as Luau numbers with positive zero. In returned normals and contact points, AX rounds subnormal components to positive zero. If the entire normal vanishes, it omits the vectors. Nonfinite results and subnormal distances, fractions and depths are invalid. Depth and points can exceed the input bound.
 
 **Precision ([ADR 0007](adr/0007-deterministic-collision.md), 15 December 2026).** Pinned scalar f32 Parry defines the geometry. For unit balls, sweeping from the origin by `(8192,0)` toward `(4096,2.125)` reports a hit at 0.5 with normal `(0,1.0625)` despite 0.125 m clearance. At `(2,1/4096)` a stationary pair counts as touching. Near-ties can collapse to identical fractions: use the lower ID, not an epsilon or a higher-precision reconstruction. With identical 3D boxes of half extent 1/8192 m offset by that distance along X, clipping yields no points and the single contact reports zero depth. Overlap and the initial sweep still hit. The [characterization cases](../tests/fixtures/ball_queries.luau) record these effects in both dimensions, including translated points. Reproducibility does not imply ideal accuracy or unit-length normals.
 
@@ -310,7 +330,7 @@ A `work_budget` report names the request and target counts when known. “Needs 
 
 Each hull costs 8 work units per point at decode, including points on excluded targets. Each scan reuses one point buffer and stops checking the list when another point would exceed the remaining decode work. The first ray, overlap, box sweep or capsule sweep that selects a hull pays 1 unit per point to compute its world bounds. All such requests in the scan share that result. Disjoint pairs skip the detailed operation and its per-point charge.
 
-Each ray or overlap reaching the detailed test adds 2 work units per point. A sweep reaching the detailed test adds 4 for the initial intersection and possible cast. Count all submitted points, including duplicates. AX validates the volume before filtering and sorts the vertices for the first detailed test. It removes exact duplicates in that temporary copy. For larger hulls it can skip a block of sorted points when the block’s best possible projection cannot win. Ties still select the first sorted point. No persistent shape or triangulation is built. Time and iteration count do not determine admission.
+Each ray or overlap reaching the detailed test adds 2 work units per point. A sweep or gap query adds 4 for the initial intersection and possible cast or closest points. Gap queries skip the bounds check and always reach the detailed test. Count all submitted points, including duplicates. AX validates the hull dimension before filtering and sorts the vertices for the first detailed test. It removes exact duplicates in that temporary copy. For larger hulls it can skip a block of sorted points when the block’s best possible projection cannot win. Ties still select the first sorted point. No persistent shape or triangulation is built. Time and iteration count do not determine admission.
 
 **Example with 16 rays.** Against 32 unrotated eight-point hulls, building all the bounds costs 256 units. If every ray misses the bounds, AX skips 512 detailed tests worth 18 units each. If every ray intersects the bounds, all 512 tests run and the same 256 units still apply.
 
@@ -330,6 +350,8 @@ Repeat the same lane with session parameter `crates = 1` for `box-sweep-v1`. Uni
 
 Set `capsules = 1` in place of `crates` for `capsule-sweep-v1` and `capsule-group-v1`. The segment runs along the lane so both round ends keep the original gates’ positions. The ray fixture with `capsules = 1` uses upright capsules in `capsule-ray-v1` and checks a tangent at the top of the cap.
 
-For native build evidence run the [Check workflow's Game step](../.github/workflows/check.yml) with a fresh release target directory. It checks exact locked Parry 0.31.1, target-specific normal/build features (including enhanced determinism and scalar math), and actual release compiler arguments. `--check-cfg` lists possible names, not enabled features. Inspect `query-profile.json` in each copy-floor artifact for rustc, native target defaults and path-redacted arguments, and `axis-box.trace` in each tick-trace artifact for all eight profiles' ROM/input identities and observations. Both host oracles and byte comparison must pass on the same candidate. Never upload raw verbose logs.
+[reach.luau](../examples/queries/reach.luau) uses the same gate and score for `hull-reach-v1`. A unit ball approaches a diamond in 2D and an octahedron in 3D. The two rows show gaps in metres, a width of 2 within reach or 1 beyond reach, and the source and target points before any movement.
+
+For native build evidence run the [Check workflow's Game step](../.github/workflows/check.yml) with a fresh release target directory. It checks exact locked Parry 0.31.1, target-specific normal/build features (including enhanced determinism and scalar math), and actual release compiler arguments. `--check-cfg` lists possible names, not enabled features. Inspect `query-profile.json` in each copy-floor artifact for rustc, native target defaults and path-redacted arguments, and `axis-box.trace` in each tick-trace artifact for all profiles' ROM/input identities and observations. Both host oracles and byte comparison must pass on the same candidate. Never upload raw verbose logs.
 
 Only the baseline x86-64 Windows MSVC and Linux GNU builds are candidates. Requalify changed flags, versions or numerics; [ADR 0007](adr/0007-deterministic-collision.md) governs. This does not qualify #17's wider matrix, #55's packaged range, a hardware floor or an owner compatibility freeze.

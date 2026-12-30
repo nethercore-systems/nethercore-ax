@@ -1,14 +1,17 @@
-//! Immediate 3D hulls need only support points. Keep Parry's exact
-//! ConvexPolyhedron support lookup without building its face graph.
-use super::{Body, BoxRay, Budget, Hit, INVALID, Op, Query, Result, UNSUPPORTED, solids};
+//! Immediate convex targets use Parry support points without a face graph.
+use super::{
+    Body, BoxRay, Budget, Hit, INVALID, Op, Query, Result, UNSUPPORTED,
+    solids::{self, BoxBounds},
+};
+use parry2d::query::RayCast as _;
 use parry3d::{
     bounding_volume::{
-        Aabb, BoundingVolume,
+        Aabb,
         details::{local_point_cloud_aabb_ref, point_cloud_aabb_ref},
     },
-    math::{Pose, Vector},
-    query::{RayCast, details, gjk::VoronoiSimplex},
-    shape::{Ball, Shape, SupportMap},
+    math::Vector,
+    query::RayCast as _,
+    shape::SupportMap,
     utils::point_cloud_support_point,
 };
 use robust::{Coord, Coord3D, orient2d, orient3d};
@@ -78,17 +81,30 @@ impl SupportMap for Cloud {
     }
 }
 
+impl parry2d::shape::SupportMap for Cloud {
+    fn local_support_point(&self, dir: parry2d::math::Vector) -> parry2d::math::Vector {
+        // Planar points and directions have z = 0. Share only storage and
+        // the sorted support lookup. Every geometric query uses Parry2D.
+        SupportMap::local_support_point(self, dir.extend(0.0)).truncate()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Placement {
+    D2(parry2d::math::Pose),
+    D3(parry3d::math::Pose),
+}
+
 pub(super) struct Hull<'a> {
-    pose: Pose,
+    pose: Placement,
     cloud: &'a mut Cloud,
     submitted: u32,
     prepared: bool,
 }
 
 impl<'a> Hull<'a> {
-    pub fn new(center: [f32; 3], q: [f32; 4], cloud: &'a mut Cloud) -> Result<Self> {
-        let pose = solids::pose3(center, q)?;
-        if !spans_volume(&cloud.points) {
+    pub fn new(pose: Placement, cloud: &'a mut Cloud) -> Result<Self> {
+        if !spans_space(&cloud.points, matches!(pose, Placement::D2(_))) {
             return Err(INVALID);
         }
         Ok(Self {
@@ -99,60 +115,77 @@ impl<'a> Hull<'a> {
         })
     }
 
-    // Rays, overlaps and sweeps of boxes and capsules use the same world
-    // bounds for a selected hull. Ball sweeps keep their direct cast.
+    fn bounds(&self) -> BoxBounds {
+        let points = self.cloud.points.iter();
+        match &self.pose {
+            Placement::D2(p) => BoxBounds::D2(parry2d::bounding_volume::details::point_cloud_aabb(
+                p,
+                points.map(|v| v.truncate()),
+            )),
+            Placement::D3(p) => BoxBounds::D3(point_cloud_aabb_ref(p, points)),
+        }
+    }
+
     pub fn candidate(
         &self,
         query: &Query,
-        cached: &mut Option<Aabb>,
+        cached: &mut Option<BoxBounds>,
         budget: &mut Budget,
     ) -> Result<bool> {
-        let mut bounds = || -> Result<Aabb> {
+        let mut bounds = || -> Result<BoxBounds> {
             if let Some(b) = *cached {
                 return Ok(b);
             }
             budget.charge(self.submitted)?;
-            let b = point_cloud_aabb_ref(&self.pose, self.cloud.points.iter());
+            let b = self.bounds();
             *cached = Some(b);
             Ok(b)
         };
         Ok(match query {
-            Query::Ray {
-                ray: BoxRay::D3(ray),
-                limit,
-                ..
-            } => bounds()?.cast_local_ray(ray, *limit, true).is_some(),
+            Query::Ray { ray, limit, .. } => match (bounds()?, ray) {
+                (BoxBounds::D2(b), BoxRay::D2(r)) => b.cast_local_ray(r, *limit, true).is_some(),
+                (BoxBounds::D3(b), BoxRay::D3(r)) => b.cast_local_ray(r, *limit, true).is_some(),
+                _ => return Err(UNSUPPORTED),
+            },
             Query::Volume {
                 op: Op::Overlap,
                 source,
                 ..
             } => {
-                let other = match source {
-                    Body::Box(p, shape) => shape.compute_aabb(p),
-                    Body::Capsule3(c, shape) => shape.compute_aabb(&Pose::from_translation(*c)),
-                    Body::Ball(b) => Ball::new(b.radius)
-                        .compute_aabb(&Pose::from_translation(Vector::from_array(b.center))),
-                    Body::Rect(..) | Body::Capsule2(..) => return Err(UNSUPPORTED),
+                let other = match self.pose {
+                    Placement::D2(_) => {
+                        let mut ball = None;
+                        let (p, shape) = source.parts2(&mut ball)?;
+                        BoxBounds::D2(shape.compute_aabb(&p))
+                    }
+                    Placement::D3(_) => {
+                        let mut ball = None;
+                        let (p, shape) = source.parts3(&mut ball)?;
+                        BoxBounds::D3(shape.compute_aabb(&p))
+                    }
                 };
-                bounds()?.intersects(&other)
+                bounds()?.intersects(other)
             }
             Query::Volume {
                 op: Op::Sweep,
-                path: Some(solids::BoxBounds::D3(path)),
+                path: Some(path),
                 ..
-            } => bounds()?.intersects(path),
+            } => bounds()?.intersects(*path),
+            // Ball casts have no path bounds. Separated targets must
+            // participate in every distance ranking.
             Query::Volume {
-                op: Op::Sweep,
-                source: Body::Ball(_),
+                op: Op::Sweep | Op::Closest | Op::Distance,
                 ..
             } => true,
-            _ => return Err(UNSUPPORTED),
+            Query::Volume {
+                op: Op::Contact, ..
+            } => return Err(UNSUPPORTED),
         })
     }
 
-    pub fn prepare(&mut self, sweep: bool, budget: &mut Budget) -> Result<()> {
+    pub fn prepare(&mut self, two_tests: bool, budget: &mut Budget) -> Result<()> {
         // Keep the charge tied to submitted points, even for identical vertices.
-        budget.charge(self.submitted * if sweep { 4 } else { 2 })?;
+        budget.charge(self.submitted * if two_tests { 4 } else { 2 })?;
         if !self.prepared {
             self.cloud.prepare();
             self.prepared = true;
@@ -161,62 +194,69 @@ impl<'a> Hull<'a> {
     }
 
     pub fn ray(&self, ray: &BoxRay, limit: f32) -> Result<Option<(f32, [f32; 3])>> {
-        let BoxRay::D3(ray) = ray else {
-            return Err(UNSUPPORTED);
-        };
-        Ok(
-            details::local_ray_intersection_with_support_map_with_params(
-                self.cloud,
-                &mut VoronoiSimplex::new(),
-                &ray.inverse_transform_by(&self.pose),
-                limit,
-                true,
-            )
-            .map(|entry| {
-                let t = entry.time_of_impact;
-                let normal = if t == 0.0 {
-                    Vector::ZERO
-                } else {
-                    self.pose.rotation * entry.normal
-                };
-                (t, normal.to_array())
-            }),
-        )
+        macro_rules! cast {
+            ($backend:ident, $pose:ident, $ray:ident) => {{
+                use $backend::query::{details, gjk::VoronoiSimplex};
+                details::local_ray_intersection_with_support_map_with_params(
+                    self.cloud,
+                    &mut VoronoiSimplex::new(),
+                    &$ray.inverse_transform_by($pose),
+                    limit,
+                    true,
+                )
+                .map(|entry| {
+                    let t = entry.time_of_impact;
+                    let mut normal = [0.0; 3];
+                    if t > 0.0 {
+                        let n = ($pose.rotation * entry.normal).to_array();
+                        normal[..n.len()].copy_from_slice(&n);
+                    }
+                    (t, normal)
+                })
+            }};
+        }
+        Ok(match (&self.pose, ray) {
+            (Placement::D2(p), BoxRay::D2(r)) => cast!(parry2d, p, r),
+            (Placement::D3(p), BoxRay::D3(r)) => cast!(parry3d, p, r),
+            _ => return Err(UNSUPPORTED),
+        })
     }
 
     pub fn hit(&self, op: Op, source: Body, motion: [f32; 3], hit: Hit) -> Result<Option<Hit>> {
-        let ball;
-        let (pose, shape): (Pose, &dyn SupportMap) = match &source {
-            Body::Box(p, b) => (*p, b),
-            Body::Capsule3(c, b) => (Pose::from_translation(*c), b),
-            Body::Ball(b) => {
-                ball = Ball::new(b.radius);
-                (Pose::from_translation(Vector::from_array(b.center)), &ball)
-            }
-            _ => return Err(UNSUPPORTED),
-        };
-        let relative = pose.inv_mul(&self.pose);
-        if details::intersection_test_support_map_support_map(&relative, shape, self.cloud) {
-            // No EPA or fabricated witnesses on an initial intersection.
-            return Ok(Some(hit));
+        macro_rules! pair {
+            ($backend:ident, $target:ident, $parts:ident, $gap:ident, $sweep:ident, $($i:literal),+) => {{
+                use $backend::query::details;
+                let mut ball = None;
+                let (pose, shape) = source.$parts(&mut ball)?;
+                let first = shape.as_support_map().ok_or(UNSUPPORTED)?;
+                let relative = pose.inv_mul(&$target);
+                if details::intersection_test_support_map_support_map(&relative, first, self.cloud) {
+                    // No EPA or fabricated witnesses on an initial intersection.
+                    return Ok(Some(hit));
+                }
+                if op.separation() {
+                    let points = details::closest_points_support_map_support_map(
+                        &relative, first, self.cloud, f32::MAX,
+                    );
+                    return solids::$gap(op, pose, $target, &relative, points, hit);
+                }
+                if op != Op::Sweep || motion == [0.0; 3] {
+                    return Ok(None);
+                }
+                solids::$sweep(pose, &relative, first, self.cloud,
+                    $backend::math::Vector::new($(motion[$i]),+), hit)
+            }};
         }
-        if op != Op::Sweep || motion == [0.0; 3] {
-            return Ok(None);
+        match self.pose {
+            Placement::D2(p) => pair!(parry2d, p, parts2, gap2, sweep2, 0, 1),
+            Placement::D3(p) => pair!(parry3d, p, parts3, gap3, sweep3, 0, 1, 2),
         }
-        solids::sweep3(
-            pose,
-            &relative,
-            shape,
-            self.cloud,
-            Vector::from_array(motion),
-            hit,
-        )
     }
 }
 
-// Require four affinely independent converted points. Exact predicates
-// only validate the dimension. Parry owns every query and returned metric.
-fn spans_volume(points: &[Vector]) -> bool {
+// Require three noncollinear points in the plane or four noncoplanar points
+// in space. Exact predicates only validate the dimension.
+fn spans_space(points: &[Vector], planar: bool) -> bool {
     // Validation precedes filtering, so choose a basis in input order.
     let Some((a, rest)) = points.split_first() else {
         return false;
@@ -233,6 +273,9 @@ fn spans_volume(points: &[Vector]) -> bool {
     }) else {
         return false;
     };
+    if planar {
+        return true; // All z components are zero.
+    }
     let xyz = |p: &Vector| Coord3D {
         x: p.x,
         y: p.y,
@@ -265,7 +308,7 @@ fn support_preserves_sorted_ties_and_submitted_work() {
         let meter = crate::host::Meter::budget(10_000);
         let mut budget = Budget::new(&meter);
         let mut input = Cloud::new(points.clone());
-        let mut hull = Hull::new([0.0; 3], [0.0, 0.0, 0.0, 1.0], &mut input).unwrap();
+        let mut hull = Hull::new(Placement::D3(parry3d::math::Pose::IDENTITY), &mut input).unwrap();
         assert_eq!(hull.cloud.points, points);
         hull.prepare(false, &mut budget).unwrap();
         assert_eq!(hull.cloud.points.len(), grid.len());

@@ -1,8 +1,8 @@
 -- Each batch gets a fresh update. Exercise Z in 3D, not just a padded XY plane.
 local tick = 0
 local function update()
-    local dim = if tick < 16 then 2 else 3
-    local batch = tick % 16
+    local dim = if tick < 17 then 2 else 3
+    local batch = tick % 17
     local function v(x,y) return if dim == 2 then {x,y} else {0,y,x} end
     local function ball(id,x,y) return {"ball",id,1,v(x,y),1} end
     local zero = v(-0,0)
@@ -136,6 +136,47 @@ local function update()
         q[3],q[4] = v("0",0),1; reject("invalid")
         q[3] = v(0/0,0); reject("invalid")
         q[3] = zero; assert(check("contact")[3] == nil)
+    elseif batch == 16 then
+        -- Compare both gap operations on the same selected targets.
+        local half = if dim == 2 then {1,1} else {1,1,1}
+        local rotation = if dim == 2 then 0 else {0,0,0,1}
+        local points = {v(-1,0),v(0,1),v(0,-1),v(1,0)}
+        if dim == 3 then points[5],points[6] = {1,0,0},{-1,0,0} end
+        local place = v(5,0)
+        local hill = {"hull",4,1,place,points}
+        q[6] = {hill,{"box",3,1,place,half,rotation},
+            {"capsule",2,1,place,v(0.5,0),0.5},ball(1,5,0)}
+        q[9] = 4
+        for _, body in ipairs({1,{"box",half,rotation},{"capsule",v(0.5,0),0.5}}) do
+            q[4],q[1] = body,"closest"
+            local hits = assert(ax.query(q))
+            q[1] = "distance"
+            local gaps = assert(ax.query(q))
+            assert(#hits == 4 and #gaps == 4)
+            for i,h in ipairs(hits) do
+                assert(h[1] > 2 and h[1] < 4 and h[3][axis] > 0)
+                assert(h[4][axis] < h[5][axis])
+                assert(h[1] == gaps[i][1] and h[2] == gaps[i][2] and gaps[i][3] == nil)
+            end
+        end
+        q[3] = place
+        local inside = check("closest")
+        assert(inside[1] == 0 and inside[2] == 1 and inside[3] == nil)
+        q[5] = v(0,1); reject("invalid")
+        q[3],q[4],q[5],q[6] = zero,1,zero,{hill}
+        hill[3],hill[5] = 0,{v(0,0),v(1,0),v(2,0),v(0,0)}
+        reject("invalid")
+        hill[3],hill[5] = 1,points
+        assert(check("distance")[2] == 4)
+        if dim == 2 then
+            hill[5],hill[6] = {{-1,0},{1,0},{0,2}},math.pi/2
+            local ray = {origin=zero,direction={1,0},distance=8,normal=true,mask=1,exclude={},limit=1}
+            local move = {origin=zero,body={"box",half,0},motion={6,0},mask=1,exclude={},limit=1}
+            local both = assert(ax.query_group({dimension=2,targets={hill},rows={ray,move}}))
+            assert(both[1].id==4 and both[2].id==4)
+            assert(both[1].distance<4 and both[2].fraction<0.5)
+            q[3]=place; assert(check("overlap")[2]==4)
+        end
     elseif batch == 14 then
         -- Radius and half-axis are independent. Reject even a masked bad target.
         local body = {"capsule",v(0,0.5),0.5}
@@ -299,6 +340,6 @@ local function update()
         end
     end
     tick += 1
-    if tick == 32 then ax.finish_match({draw=true}) end
+    if tick == 34 then ax.finish_match({draw=true}) end
 end
 return {init=function() end,update=update,draw=function() end}

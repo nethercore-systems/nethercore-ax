@@ -29,6 +29,9 @@ local function update()
     end
     local hits, err = ray(targets,3,{},3,6)
     assert(err == nil and hits[4] == nil)
+    -- The pilot's hull is half a metre closer than its centre.
+    local gap = ax.query({"distance",dim,point(0,3),0.5,point(0,0),targets,3,{},1})[1]
+    assert(gap[2] == hits[1][2] and gap[1] == hits[1][1]-0.5)
     -- A 3-4-5 sightline reaches the same face after travelling 5/4 as far.
     local slope = ax.query({"ray",dim,point(0,0),point(4,3),8,{c,b,a},3,{},1,"normal"})
     local first = slope[1]
@@ -51,7 +54,7 @@ local function update()
     local miss, ok = ray(targets,3,{},1,1)
     assert(ok == nil and miss[1] == nil)
     local bad, invalid = ax.query(false)
-    local absent, unsupported = ax.query({"distance",dim,point(0,0),point(1,0),1,{},3,{},1})
+    local absent, unsupported = ax.query({"unknown",dim,point(0,0),point(1,0),1,{},3,{},1})
     assert(bad == nil and invalid == "invalid" and absent == nil and unsupported == "unsupported")
     local pair = ray({c,b,a},3,{},2,6)
     for i=1,2 do assert(pair[i][1] == hits[i][1] and pair[i][2] == hits[i][2]) end

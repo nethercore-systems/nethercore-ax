@@ -36,6 +36,10 @@ impl BoxBounds {
     }
 }
 
+pub(super) fn pose2(center: [f32; 3], angle: f32) -> Pose2 {
+    Pose2::new(Vec2::new(center[0], center[1]), angle)
+}
+
 pub(super) fn pose3(center: [f32; 3], q: [f32; 4]) -> Result<Pose3> {
     // q and -q must produce the same witnesses. Divide by the signed
     // largest component before normalizing, even for very small rotations.
@@ -89,10 +93,7 @@ impl Body {
     }
 
     pub fn rect(center: [f32; 3], half: [f32; 3], angle: f32) -> Self {
-        Self::Rect(
-            Pose2::new(Vec2::new(center[0], center[1]), angle),
-            Rect::new(Vec2::new(half[0], half[1])),
-        )
+        Self::Rect(pose2(center, angle), Rect::new(Vec2::new(half[0], half[1])))
     }
 
     pub fn cuboid(center: [f32; 3], half: [f32; 3], q: [f32; 4]) -> Result<Self> {
@@ -188,10 +189,53 @@ const MAX_POINTS: usize = 4 + 4 + 4 * 4;
 pub(super) const SCRATCH_BYTES: usize =
     MAX_POINTS * size_of::<parry3d::query::TrackedContact<()>>();
 
-// A fresh Parry simplex for every separated pair, including convex terrain.
-macro_rules! linear_cast {
-    ($backend:ident, $name:ident) => {
-        pub(super) fn $name<
+// Share the dimension-specific poses and witness conversions between
+// primitive pairs and convex terrain. No state survives a pair.
+macro_rules! geometry {
+    ($backend:ident, $parts:ident, $rigid:ident, $gap:ident, $sweep:ident, $($i:literal),+) => {
+        impl Body {
+            pub(super) fn $parts<'a>(
+                &'a self,
+                ball: &'a mut Option<$backend::shape::Ball>,
+            ) -> Result<($backend::math::Pose, &'a dyn $backend::shape::Shape)> {
+                use $backend::{math::{Pose, Vector}, shape::Ball};
+                match self {
+                    Self::Ball(b) => Ok((Pose::from_translation(Vector::new($(b.center[$i]),+)),
+                        ball.insert(Ball::new(b.radius)))),
+                    _ => self.$rigid().ok_or(UNSUPPORTED),
+                }
+            }
+        }
+
+        pub(super) fn $gap(
+            op: Op,
+            a: $backend::math::Pose,
+            b: $backend::math::Pose,
+            relative: &$backend::math::Pose,
+            points: $backend::query::ClosestPoints,
+            mut hit: Hit,
+        ) -> Result<Option<Hit>> {
+            use $backend::query::ClosestPoints;
+            match points {
+                ClosestPoints::Intersecting => (),
+                // No cutoff was requested. Never turn a failed calculation
+                // into a missing target or a zero gap.
+                ClosestPoints::Disjoint => return Err(INVALID),
+                ClosestPoints::WithinMargin(pa, pb) => {
+                    // Each witness is local to its shape. Measure in A's
+                    // frame before rounding both positions into world space.
+                    let delta = *relative * pb - pa;
+                    hit.metric = delta.length();
+                    if op == Op::Closest && hit.metric > 0.0 {
+                        let normal = a.rotation * (delta / hit.metric);
+                        hit.contact([normal, a * pa, b * pb].map(|v| v.to_array()));
+                    }
+                }
+            }
+            Ok(Some(hit))
+        }
+
+        pub(super) fn $sweep<
             A: ?Sized + $backend::shape::SupportMap,
             B: ?Sized + $backend::shape::SupportMap,
         >(
@@ -229,10 +273,11 @@ macro_rules! linear_cast {
         }
     };
 }
-linear_cast!(parry2d, sweep2);
-linear_cast!(parry3d, sweep3);
+geometry!(parry2d, parts2, rigid2, gap2, sweep2, 0, 1);
+geometry!(parry3d, parts3, rigid3, gap3, sweep3, 0, 1, 2);
 
 pub(super) fn hit(
+    dim: usize,
     op: Op,
     source: Body,
     motion: [f32; 3],
@@ -243,19 +288,12 @@ pub(super) fn hit(
     // Use Parry's bounded manifolds at the start and its linear GJK cast
     // for separated pairs. No heap-backed EPA or warm-started simplex.
     macro_rules! pair {
-        ($backend:ident, $rigid:ident, $sweep:ident, $manifold:expr, $($i:literal),+) => {{
-            use $backend::{math::{Pose, Vector}, query::{self, DefaultQueryDispatcher, PointQuery as _, QueryDispatcher as _, details}, shape::{Ball, Shape}};
+        ($backend:ident, $parts:ident, $gap:ident, $sweep:ident, $manifold:expr, $($i:literal),+) => {{
+            use $backend::{math::Vector, query::{self, DefaultQueryDispatcher, PointQuery as _, QueryDispatcher as _, details}};
             let v = |p: [f32; 3]| Vector::new($(p[$i]),+);
-            fn parts<'a>(body: &'a Body, ball: &'a mut Option<Ball>) -> Result<(Pose, &'a dyn Shape)> {
-                match body {
-                    Body::Ball(b) => Ok((Pose::from_translation(Vector::new($(b.center[$i]),+)),
-                        ball.insert(Ball::new(b.radius)))),
-                    _ => body.$rigid().ok_or(UNSUPPORTED),
-                }
-            }
             let (mut a_ball, mut b_ball) = (None, None);
-            let (a, first) = parts(&source, &mut a_ball)?;
-            let (b, second) = parts(&target, &mut b_ball)?;
+            let (a, first) = source.$parts(&mut a_ball)?;
+            let (b, second) = target.$parts(&mut b_ball)?;
             let relative = a.inv_mul(&b);
             // Keep concrete cuboids through Parry's intersection test and GJK
             // support calls. The dispatcher uses this same test for two boxes.
@@ -276,7 +314,7 @@ pub(super) fn hit(
                     .map_err(|_| UNSUPPORTED)?.intersecting
             };
             let (normal, wa, wb) = if intersecting {
-                if op == Op::Overlap || capsule_box {
+                if op == Op::Overlap || op.separation() || capsule_box {
                     return Ok(Some(hit));
                 }
                 // Reserve the manifold or contact query before entering Parry.
@@ -324,6 +362,11 @@ pub(super) fn hit(
                 }
                 (n, pa, pb)
             } else {
+                if op.separation() {
+                    let points = DefaultQueryDispatcher.closest_points(&relative, first, second, f32::MAX)
+                        .map_err(|_| UNSUPPORTED)?;
+                    return $gap(op, a, b, &relative, points, hit);
+                }
                 if op != Op::Sweep || motion == [0.0; 3] {
                     return Ok(None);
                 }
@@ -335,12 +378,12 @@ pub(super) fn hit(
             hit.contact([normal, wa, wb].map(|v| v.to_array()));
         }};
     }
-    match (source, target) {
-        (Body::Ball(_), Body::Ball(_)) => return Err(UNSUPPORTED),
-        (Body::Rect(..) | Body::Capsule2(..), _) | (_, Body::Rect(..) | Body::Capsule2(..)) => {
+    match dim {
+        2 => {
             pair!(
                 parry2d,
-                rigid2,
+                parts2,
+                gap2,
                 sweep2,
                 &mut query::ContactManifold::new(),
                 0,
@@ -349,7 +392,8 @@ pub(super) fn hit(
         }
         _ => pair!(
             parry3d,
-            rigid3,
+            parts3,
+            gap3,
             sweep3,
             {
                 if scratch.manifold.points.capacity() == 0 {

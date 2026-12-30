@@ -1,12 +1,5 @@
 //! Matching circles/spheres. Both Parry crates use B relative to A.
-use super::{BoxRay, Hit, INVALID, Result};
-
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Op {
-    Overlap,
-    Contact,
-    Sweep,
-}
+use super::{BoxRay, Hit, INVALID, Op, Result};
 
 #[derive(Clone, Copy)]
 pub(super) struct Ball {
