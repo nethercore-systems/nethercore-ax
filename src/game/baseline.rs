@@ -215,6 +215,13 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
                                     | b"char"
                                     | b"rep"
                                     | b"find"
+                                    | b"match"
+                                    | b"gmatch"
+                                    | b"gsub"
+                                    | b"split"
+                                    | b"pack"
+                                    | b"packsize"
+                                    | b"unpack"
                                     | b"format"
                                     | b"lower"
                                     | b"upper"
@@ -232,7 +239,9 @@ unsafe fn mismatch(l: State, extra: Option<&'static CStr>) -> Option<&'static CS
                 if !(guarded || library == c"math" && lua_type(l, -1) == LUA_TNUMBER) {
                     lua_pushvalue(l, -2);
                     lua_rawget(l, -5);
-                    same &= lua_iscfunction(l, -1) != 0 && lua_rawequal(l, -1, -2) != 0;
+                    let pattern = library == c"utf8" && lua_type(l, -1) == LUA_TSTRING;
+                    same &=
+                        (pattern || lua_iscfunction(l, -1) != 0) && lua_rawequal(l, -1, -2) != 0;
                     lua_pop(l, 1);
                 }
                 lua_pop(l, 1);
@@ -332,18 +341,20 @@ fn restore_replays_game_rng_not_document_state() {
     let mut game = draw_tests::start(
         r#"
         assert(not editor_clock and not project and not math.randomseed)
-        assert(not string.gsub and not ("").gsub and not table.clear)
+        assert(string.gsub and string.gsub == ("").gsub and not table.clear)
         local clone, len, fmt, label = table.clone, string.len, ("").format, tostring
         local count, at = utf8.len, utf8.offset
         local advance, name, cursor = utf8.codes("A💎")
         cursor = advance(name, cursor)
+        local token = name:gmatch(utf8.charpattern)
+        assert(token() == "A")
         local noise, split, scale = math.noise, math.frexp, math.ldexp
         assert(random_u16 == ax.random_u16)
         return {init=function() end, draw=function() end, update=function()
             assert(not project and not editor_clock)
             local code
             cursor, code = advance(name, cursor)
-            assert(cursor == 2 and code == 0x1f48e)
+            assert(cursor == 2 and code == 0x1f48e and token() == "💎" and not token())
             assert(noise == math.noise and noise(0.1, -2.3, 4.7) == -0.2979402542114258)
             assert(split == math.frexp and scale == math.ldexp and 1/scale(split(-0.0)) == -math.huge)
             local x='x'
@@ -463,6 +474,25 @@ fn text_expansion_and_search_pay_before_native_work() {
     let find = |needle| draw(&format!("text:find('{needle}', 1, true)"), true);
     assert_eq!(find("xy"), find("y") + 64);
     assert!(draw("utf8.codes(text)", true) >= 64);
+    assert!(draw("text:split('x')", true) >= 1024);
+    assert!(draw("('c4096'):pack('')", true) >= 64);
+    assert!(draw("text:match('^x+$')", true) >= 2 * 320);
+    assert!(draw("text:gsub('^x', text)", true) >= 3 * 64);
+    assert!(draw("text:gsub('x', text, 2)", true) >= 4 * 64);
+
+    // With 63 bytes, every attempt costs pattern length + 1. A greedy
+    // miss retries the suffix 64 times, including the empty prefix.
+    let miss = |p| draw(&format!("unit:rep(63):match('{p}')"), false);
+    assert_eq!(miss("^x*y") - miss("^y"), 65 * 5 - 3);
+    let replace = |edges, value| {
+        draw(
+            &format!("text:gsub('^x', function() for i=1,{edges} do end; return {value} end)"),
+            true,
+        )
+    };
+    let base = replace(1, "text");
+    assert_eq!(replace(101, "text") - base, 100);
+    assert_eq!(base - replace(1, "unit"), 63);
 }
 
 #[test]
@@ -621,6 +651,13 @@ fn document_native_work_shares_the_callback_budget() {
         check(&project, 10000 - cost, &expr, Some(subject));
         check(&project, 10001 - cost, &expr, None);
     }
+    // Unmodified native packing does not interrupt even once for padding.
+    check(
+        &project,
+        9998,
+        "string.pack('c4096', '')",
+        Some(&"\0".repeat(4096)),
+    );
 
     let read = "project.read('ax.toml').source";
     let source = fs::read_to_string("examples/pickup/ax.toml").unwrap();
@@ -1237,6 +1274,44 @@ fn glyphs_and_literal_fields_match_the_linked_interpreter() {
         local find = string.find
         assert(find("a.b", ".", 1, true) == 2 and find(123,23) == 2)
         assert(find("ab", "", 3) == 3 and find("ab", "a", 4) == nil)
+    "#,
+    );
+}
+
+#[test]
+fn pattern_captures_and_binary_fields_match_the_linked_interpreter() {
+    check_native(
+        r#"
+        local row = "hp||42\0HP"
+        local words = row:split("|")
+        assert(#words == 3 and words[2] == "" and words[3] == "42\0HP")
+        assert(("a,b,"):split()[3] == "" and ("é"):split("")[2] == "\169")
+        assert(("a\0b\0"):split("\0b")[2] == "\0")
+        local start, stop, n = string.find(row, "(%d+)%z", -5)
+        assert(start == 5 and stop == 7 and n == "42")
+        assert(("a\0b"):find("a\0.*") == 1 and ("Aa"):find("%a") == 1)
+        assert(("one (two (3))"):match("%b()") == "(two (3))")
+        assert(string.match("one one", "(%a+) %1") == "one")
+        local next_field = ("ab"):gmatch("()")
+        assert(next_field() == 1 and next_field() == 2 and next_field() == 3 and not next_field())
+        local text, total = ("hi=7!"):gsub("(%a+)=(%d+)", "%%[%2:%1]%0")
+        assert(text == "%[7:hi]hi=7!" and total == 1)
+        assert(("ABCD"):gsub(".", {A="a", B=0, C=false}) == "a0CD")
+        assert(("xy"):gsub("()", function(i) return i end) == "1x2y3")
+        assert(("axb"):gsub(".", function(c)
+            if c == "x" then return false end
+            return c:gsub("%a", string.upper)
+        end, "2") == "Axb")
+        local a = string.pack("<!4BXhH", 1, 0x0203)
+        assert(a == "\1\0\3\2" and #a == ("<!4BXhH"):packsize())
+        local bytes = (">i2I3c3s2z"):pack(-2, 0x345678, "g", "a\0b", "!")
+        assert(bytes == "\255\254\052\086\120g\0\0\0\3a\0b!\0")
+        local i,j,k,l,m,at = string.unpack(">i2I3c3s2z", bytes, -#bytes)
+        assert(i == -2 and j == 0x345678 and k == "g\0\0" and l == "a\0b" and m == "!" and at == #bytes+1)
+        assert(string.packsize("lLjJTifdn") == 52 and string.packsize("B\0I") == 1)
+        assert(("I16"):unpack(("I16"):pack("17.9")) == 17)
+        local x,y,pos = ("<fd"):unpack("_"..string.pack("<fd", 1.25, -0.0), 2)
+        assert(x == 1.25 and 1/y == -math.huge and pos == 14)
     "#,
     );
 }

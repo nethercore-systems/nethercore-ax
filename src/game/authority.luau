@@ -288,7 +288,7 @@ local function copy_outcome(payload, players, team_ids, team_count)
     return {kind = kind, teams = teams, values = values}
 end
 
-return function(ctx, records, assets, assetCount, bank, tracks, skies, query, read_input, freeze_tree, charge_scan, env, guestChunk)
+return function(ctx, records, assets, assetCount, bank, tracks, skies, query, read_input, freeze_tree, charge_scan, pattern_call, env, guestChunk)
     local defaultID, default = next(assets)
     default = default or {0, 0}
     local camera, lights
@@ -1079,16 +1079,109 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
         return string.rep(s, n)
     end
 
+    -- Between two native matcher interrupts a repeated byte class can
+    -- inspect the whole subject against the whole class. Empty patterns
+    -- and empty subjects still pay for the other operand.
+    local function attempt(s, pattern)
+        return (string.len(s) + 1) * (string.len(pattern) + 1)
+    end
+
     local function find(s, needle, first, plain)
         charge_scan(0, needle, first)
         local start = if first == nil then 1 else signed(first)
-        -- Use the native literal path only. The byte set is SPECIALS in lstrlib.
+        -- SPECIALS in lstrlib. Keep literal search on its prepaid path.
         if not plain and string.find(needle, "[-^$*+?.([%%]") then
-            error("Game supports literal search. Use string.find(text, needle, start, true)")
+            return pattern_call(attempt(s, needle), string.find, s, needle, start)
         end
         local size, width = string.len(s), string.len(needle)
         if width <= size then charge_scan((size - width + 1) * width) end
         return string.find(s, needle, start, true)
+    end
+
+    local function match(s, pattern, first)
+        if first ~= nil then
+            charge_scan(0, first)
+            first = signed(first)
+        end
+        return pattern_call(attempt(s, pattern), string.match, s, pattern, first)
+    end
+
+    local function gmatch(s, pattern)
+        local next_match = string.gmatch(s, pattern)
+        local cost = attempt(s, pattern)
+        return function() return pattern_call(cost, next_match) end
+    end
+
+    local function gsub(s, pattern, replacement, limit)
+        local n = string.len(s)
+        charge_scan(n, limit, replacement)
+        if limit ~= nil then limit = signed(limit) end
+        local cost = attempt(s, pattern)
+        local kind = type(replacement)
+        if kind == "function" or kind == "table" then
+            local fn = if kind == "function" then replacement else function(key) return replacement[key] end
+            local function checked(...)
+                local value = pattern_call(0, fn, ...)
+                charge_scan(0, value)
+                return value
+            end
+            return pattern_call(cost, string.gsub, s, pattern, checked, limit)
+        end
+        -- Matches are disjoint. Each capture reference can copy at most n
+        -- bytes in total, or a position of at most seven digits per match.
+        local maximum = if string.byte(pattern) == 94 then 1 else n + 1 -- leading ^
+        local count = math.clamp(limit or maximum, 0, maximum)
+        local width = string.len(replacement)
+        if count > 0 and string.find(replacement, "%", 1, true) then
+            charge_scan((n + 7 * count) * width)
+        else
+            charge_scan(count * width)
+        end
+        return pattern_call(cost, string.gsub, s, pattern, replacement, limit)
+    end
+
+    local function split(s, separator)
+        local n = string.len(s)
+        local width = if separator == nil then 1 else string.len(separator)
+        local comparisons = math.max(0, n - width + 1) * width
+        -- The native splitter copies the text and writes one slot per field.
+        local fields = if width == 0 then n else math.floor(n / width) + 1
+        charge_scan(n + comparisons + 16 * fields)
+        return string.split(s, separator)
+    end
+
+    local function pack(fmt, ...)
+        charge_scan(0, fmt, ...)
+        -- The native format ends at NUL. X consumes the following field
+        -- only for alignment. Leave layout, widths and byte order to Luau.
+        local prefix = string.match(fmt, "^[^%z]*")
+        local values, i, extra = {...}, 0, 0
+        for align, code, width in string.gmatch(prefix, "(X?)(%a)(%d*)") do
+            if align ~= "" or code == "x" then continue end
+            i += 1
+            if code == "c" then
+                extra += tonumber(width) or 0
+            elseif code == "s" or code == "z" then
+                if type(values[i]) == "number" then extra += 48 end
+            elseif code == "d" or code == "n" or code == "f" then
+                local v = tonumber(values[i])
+                assert(v and math.abs(v) < math.huge and (code ~= "f" or math.abs(v) <= 3.4028234663852886e38),
+                    "string.pack expects a finite value in range for this float")
+            else
+                -- Luau 748 casts through long long even for unsigned fields.
+                word(tonumber(values[i]), "string.pack expects a number in the signed 64-bit range")
+            end
+        end
+        -- At most 16 bytes of scalar or length and 15 bytes of alignment.
+        -- String arguments were charged above. Fixed padding is additional.
+        charge_scan(32 * #prefix + extra)
+        return string.pack(fmt, ...)
+    end
+
+    local function unpack(fmt, bytes, first)
+        charge_scan(16 * string.len(fmt), fmt, bytes, first)
+        if first ~= nil then first = signed(first) end
+        return string.unpack(fmt, bytes, first)
     end
 
     local function codepoint(s, i, j)
@@ -1128,7 +1221,12 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
     env.string = table.freeze({
         len = string.len, byte = slice(string.byte), sub = slice(string.sub), format = format,
         char = function(...) return characters(string.char, ...) end,
-        rep = rep, find = find,
+        rep = rep, find = find, match = match, gmatch = gmatch, gsub = gsub, split = split,
+        pack = pack, unpack = unpack,
+        packsize = function(fmt)
+            charge_scan(0, fmt)
+            return string.packsize(fmt)
+        end,
         lower = function(...) return transform(string.lower, ...) end,
         upper = function(...) return transform(string.upper, ...) end,
         reverse = function(...) return transform(string.reverse, ...) end,
@@ -1136,7 +1234,7 @@ return function(ctx, records, assets, assetCount, bank, tracks, skies, query, re
     env.utf8 = table.freeze({
         len = slice(decode, charge_scan), offset = slice(utf8.offset, charge_scan),
         char = function(...) return characters(utf8.char, ...) end,
-        codepoint = codepoint, codes = codes,
+        codepoint = codepoint, codes = codes, charpattern = utf8.charpattern,
     })
     -- Primitive method lookup must use exactly the same grants as string.*.
     local methods = getmetatable("")
