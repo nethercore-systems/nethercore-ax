@@ -377,13 +377,31 @@ def capture(root, console, exporter, profile='software-vulkan', *, linux=None):
     evidence['case'] = 'Pickup late'
     subprocess.run([exporter, 'copy', 'pickup', 'duel'], cwd=root, check=True, timeout=30)
     sequence = [dict(at=f'confirmed:{t}', pixels=[]) for t in range(171,183)]
-    (root/'duel/frames.json').write_text(json.dumps(dict(
+    duel = root/'duel'
+    (duel/'frames.json').write_text(json.dumps(dict(
         version=1, profile=profile, view='spectator', size=[960,540], frames=sequence)))
-    subprocess.run([exporter, 'test', 'duel', '--scenario', 'late', '--capture'],
-                   cwd=root, env=env, timeout=150, check=True)
+    # A five-read Screen pass exceeds the frame budget only when submitted.
+    # Score frames 179 and 180 fall back, then the last two frames have no pass.
+    with (duel/'ax.toml').open('a') as config:
+        config.write('\n[shaders.lift]\nfile = "lift.toml"\n')
+    reads = ' + '.join(['ax_input(v.uv)'] * 5)
+    (duel/'lift.toml').write_text('version = 1\ndomain = "screen"\n'
+                                 f'source = "fn screen(v: Screen) -> vec4f {{ return ({reads}) / 5.0; }}"\n')
+    main = duel/'main.luau'
+    marker = 'local s = view.sample'
+    lift = 'if s.score[2] > 0 then ax.shader("lift").screen("hdr") end'
+    main.write_text(main.read_text().replace(marker, f'{marker}\n        {lift}'))
+    output = subprocess.check_output([exporter, 'test', 'duel', '--scenario', 'late', '--capture'],
+                                     cwd=root, env=env, timeout=150)
+    assert output.count(b'warning late confirmed:179 spectator') == 1, output
+    assert b'screen hdr shader lift' in output and b'reduce frame operations' in output
     receipt, = root.glob('ax-test-*/case-*/report.json')
     checks = json.loads(receipt.read_bytes())
     assert checks['capture']['completed'] == len(sequence) and checks['resimulated'] > 0
+    first = checks['capture']['first_shader_refusal']
+    assert first['tick'] == 179 and first['shader'] == 'lift'
+    assert first['limit']['requested'] > first['limit']['allowed']
+    assert 'screen' not in checks['graphics']['last_frame']
     evidence['pickup_late'] = checks['capture']['completed']
     sizes = checks['limits']['frames']
     assert sizes['output_bound'] == len(sequence)*sizes['png_bytes_each']

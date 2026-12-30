@@ -911,6 +911,11 @@ fn first_screen(limits: &Value, slots: usize) -> Option<(usize, usize)> {
     Some((total, groups.len()))
 }
 
+// Console messages appear in the terminal and Workshop's bounded summary.
+fn report_line(text: &str) -> bool {
+    text.len() <= 3072 && text.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+}
+
 pub fn execute(
     run: &mut Run,
     tests: &Tests,
@@ -1014,6 +1019,7 @@ pub fn execute(
     let session = serde_json::from_slice::<Object<launch::Session>>(&tests.session)
         .ok()
         .map(|Object(s)| (s.seed, u64::from(s.player_count), s.teams));
+    let mut warned_shader = false;
     for (index, Object(case)) in suite.scenarios.iter().enumerate() {
         let output = |e| Error::Output(case.name.clone(), e);
         if selected.is_some_and(|s| s != case.name) {
@@ -1369,6 +1375,15 @@ pub fn execute(
             if completed && (!complete || status.success() && !passed) {
                 return Err(invalid());
             }
+            if completed
+                && !warned_shader
+                && let Some(detail) = media.and_then(|p| p.shader_warning(&report))
+            {
+                let warning = format!("warning {} {detail}\n", case.name);
+                write!(out, "{warning}").map_err(output)?;
+                run.summary.insert_str(0, &warning);
+                warned_shader = true;
+            }
             if !passed {
                 let at = report["failed_tick"].as_i64().map_or_else(
                     || report["phase"].as_str().unwrap_or("receipt").to_owned(),
@@ -1407,8 +1422,7 @@ pub fn execute(
                         || (report["reason"] == "gpu_wait" && media.is_some()));
                 if (replay_error || capture_error)
                     && let Some(message) = report["detail"].as_str()
-                    && message.len() <= 3072
-                    && message.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+                    && report_line(message)
                 {
                     diagnostic.push_str(&format!("\n{message}"));
                 }
