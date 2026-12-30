@@ -153,7 +153,7 @@ fn explain_stopped_pickup_and_play_again() {
     let gpu = Generation::default();
     gpu.failure_callback()("GPU validation error");
     let adapter = serde_json::json!({"adapter":"PRIVATE", "backend":"Dx12"});
-    for (submitted, step) in [(None, "loading the scene"), (Some(1), "presentation")] {
+    for (submitted, step) in [(None, "loading the scene"), (Some(1), "displaying a frame")] {
         let err = gpu.check_device(&adapter, submitted).unwrap_err();
         assert!(err.detail.as_deref().unwrap().contains("PRIVATE"));
         menu.select(rom.clone()).unwrap();

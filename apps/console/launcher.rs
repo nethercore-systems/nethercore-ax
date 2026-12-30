@@ -1433,7 +1433,7 @@ fn play_message(e: &super::Failure) -> &'static str {
         "adapter" | "software_adapter" => "No compatible graphics adapter was available.",
         "device" => "Console could not open the graphics device.",
         "device_error" if e.installing_scene => "The GPU failed while loading the scene.",
-        "device_error" => "The GPU failed during presentation.",
+        "device_error" => "The GPU failed while displaying a frame.",
         "gpu_wait" => "Console failed while waiting for the GPU.",
         "presentation_timeout" => "The display took too long to show a frame.",
         "surface" | "surface_validation" | "surface_lost" => {
