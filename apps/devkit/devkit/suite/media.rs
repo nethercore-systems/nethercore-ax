@@ -149,6 +149,24 @@ pub(super) struct Pictures {
 }
 
 impl Pictures {
+    pub(super) fn shader_warning(&self, report: &Value) -> Option<String> {
+        let issue = &report["capture"]["first_shader_refusal"];
+        let tick = i32::try_from(issue["tick"].as_i64()?).ok()?;
+        let index = self.ticks.binary_search(&tick).ok()?;
+        let at = &self.request.frames[index].0.at;
+        let view = &self.request.view;
+        let domain = issue["domain"].as_str()?;
+        let stage = issue["stage"]
+            .as_str()
+            .map_or(String::new(), |s| format!(" {s}"));
+        let name = issue["shader"]
+            .as_str()
+            .map_or(String::new(), |s| format!(" {s}"));
+        let reason = issue["reason"].as_str()?;
+        let text = format!("{at} {view} | {domain}{stage} shader{name} fell back | {reason}");
+        report_line(&text).then_some(text)
+    }
+
     pub(super) fn parse(file: &str, bytes: Vec<u8>, case: &Case) -> Result<Self, Error> {
         let Object(request): Object<Request> =
             serde_json::from_slice(&bytes).map_err(|e| Error::Stage(format!("{file}: {e}")))?;

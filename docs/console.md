@@ -648,6 +648,8 @@ Omit `pixels` or use an empty list to inspect a frame before choosing landmarks.
 
 With **Frames on** or `--capture`, the suite runs every scenario and checks pictures wherever a scenario declares them. For example, `ax-devkit test studio --capture` on a Room copy runs `tie` and `second` without images, then checks `finish` with images. **View** or **Compare** selects the scenario that produced the picture. Capture fails if none of the selected scenarios declare pictures. Missing files, unavailable adapters, invalid or incomplete results and unsupported checks still fail. Use **Reload** after edits.
 
+If a requested frame hits a shader limit, the test summary warns once about the first fallback. A line such as `warning late confirmed:179 spectator | screen hdr shader lift fell back | reduce frame operations (129024000 requested, 117964800 allowed)` identifies the scenario, picture, view and reason. The test can still pass. Check `capture.first_shader_refusal` in that case’s `report.json` even if `graphics.last_frame` is clean. Only requested pictures are rendered. To make a missing effect fail the test, check pixels that depend on it.
+
 ### Reproduce a late Pickup release
 
 From a fresh writable directory with the matching pair on PATH:

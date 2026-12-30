@@ -182,6 +182,24 @@ impl<'a> Capture<'a> {
                 .map_err(|e| failure(e, frame.tick, &resources))?;
             receipt["effective"] = receipt["required"].clone();
             receipt["completed"] = json!(scene.submissions);
+            // Keep one refusal in admission order before the next capture
+            // replaces last_frame. The renderer owns the reason and charge.
+            if receipt.get("first_shader_refusal").is_none() {
+                let last = &scene.report["last_frame"];
+                for (domain, stats) in [
+                    ("canvas", &last["hud"]["effects"]),
+                    ("screen", &last["screen"]),
+                    ("surface", &last["surface"]),
+                ] {
+                    if let Some(issue) = stats["first_refusal"].as_object() {
+                        let mut first = Value::Object(issue.clone());
+                        first["tick"] = json!(frame.tick);
+                        first["domain"] = json!(domain);
+                        receipt["first_shader_refusal"] = first;
+                        break;
+                    }
+                }
+            }
             if let Some(diff) = scene.report.get("first_difference") {
                 let tick = diff["tick"].as_i64().unwrap() as i32;
                 crate::note_difference(&mut run.first_difference, tick, || diff.clone());
