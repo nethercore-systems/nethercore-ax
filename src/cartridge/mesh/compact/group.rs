@@ -200,7 +200,8 @@ fn original(bytes: &[u8]) -> Option<Record<'_>> {
     Record::parse(bytes.get(..bytes.len().checked_sub(CHECKSUM)?)?).ok()
 }
 
-pub(in crate::cartridge) fn optimize(mut sections: &mut [Vec<u8>]) -> Savings {
+pub(in crate::cartridge) fn optimize(mut sections: &mut [Vec<u8>], workspace: usize) -> Savings {
+    let limit = LIMIT.min(workspace);
     let mut result = Savings::default();
     while !sections.is_empty() {
         // Cap bookkeeping as well as the uncompressed payload. A single
@@ -209,7 +210,7 @@ pub(in crate::cartridge) fn optimize(mut sections: &mut [Vec<u8>]) -> Savings {
         let mut n = 0;
         for section in sections.iter().take(BATCH) {
             let Some(r) = original(section) else { break };
-            if r.expanded > LIMIT - size {
+            if r.expanded > limit - size {
                 break;
             }
             size += r.expanded;
@@ -412,7 +413,7 @@ mod tests {
         let original = installed(&read(&rows).unwrap());
         let total = |v: &[Vec<u8>]| v.iter().map(Vec::len).sum::<usize>();
         let before = total(&rows);
-        let savings = optimize(&mut rows);
+        let savings = optimize(&mut rows, LIMIT);
         assert_eq!((savings.groups, savings.aliases), (1, 2));
         assert!(savings.saved > 0);
         assert_eq!(total(&rows) + savings.saved, before);
@@ -460,7 +461,14 @@ mod tests {
         }
         let row = compact::compress(&header, 6, false, &geometry, &[], &[], false).unwrap();
         let mut rows = vec![row; 7];
-        let saved = optimize(&mut rows);
+        // Even a very small compressed frame must fit beside the live
+        // directory for the rest of the cartridge.
+        let original = rows.clone();
+        let room = crate::cartridge::reader::group_workspace(90_000);
+        assert!(room > 0 && room < geometry.len());
+        assert_eq!(optimize(&mut rows, room).groups, 0);
+        assert!(rows == original);
+        let saved = optimize(&mut rows, crate::cartridge::reader::group_workspace(7));
         assert_eq!((saved.groups, saved.predicted, saved.aliases), (1, 1, 6));
         let parts = read(&rows).unwrap();
         {

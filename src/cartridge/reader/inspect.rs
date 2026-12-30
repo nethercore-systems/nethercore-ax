@@ -2,10 +2,9 @@
 use super::{
     Budgets, CartridgeSlot, Pool, Read, Recipes, Rom, RomError, opus, resident_error, tracker,
 };
+use crate::cartridge::budget::READER_TEMPORARY;
 use crate::game::{Game, View};
 use serde_json::{Value, json};
-
-const READER_TEMPORARY: usize = 32 << 20;
 
 /// Native evidence only. Planned costs include the declared generated outputs,
 /// even though this check never runs a generator or creates a graphics device.

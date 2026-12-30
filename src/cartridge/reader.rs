@@ -31,6 +31,21 @@ type Hints<'a> = [(ButtonDefaults, &'a str); ActionSchema::MAX_ACTIONS];
 // Validated UTF-8 offsets into the resident manifest. No action text in input sessions.
 type Descriptions = [std::ops::Range<u32>; ActionSchema::MAX_ACTIONS];
 type Prefix = (u16, u16, u8, u16, u16);
+
+const MESH_WORK: usize = mesh::SCRATCH + mesh::compact::SCRATCH;
+
+fn mesh_directory_work(count: usize) -> usize {
+    count * (size_of::<mesh::compact::group::Part>() + size_of::<&str>())
+}
+
+// A fresh reader keeps the complete directory live, even while expanding
+// the first asset. Share the actual reservation sizes with the writer.
+pub(super) fn group_workspace(count: usize) -> usize {
+    super::budget::READER_TEMPORARY.saturating_sub(
+        ACQUISITION + scratch() + mesh_directory_work(count) + codec::SCRATCH + MESH_WORK,
+    )
+}
+
 // One mode view, the session's three slot arrays and the largest singleton decoder.
 // No collection decoder, set, or scratch proportional to a wire count.
 fn scratch() -> usize {
@@ -1073,10 +1088,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             };
             use mesh::compact::group::{Group, Part};
             let _directory = budgets
-                .reserve(
-                    Pool::Temporary,
-                    count * (size_of::<Part>() + size_of::<&str>()),
-                )
+                .reserve(Pool::Temporary, mesh_directory_work(count))
                 .map_err(temporary)?;
             let mut parts = Vec::new();
             let mut ids = Vec::new();
@@ -1106,7 +1118,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     std::mem::take(&mut tail)
                 };
                 let _work = budgets
-                    .reserve(Pool::Temporary, mesh::SCRATCH + mesh::compact::SCRATCH)
+                    .reserve(Pool::Temporary, MESH_WORK)
                     .map_err(temporary)?;
                 let part = Part::read(section, &mut prior, at).map_err(|e| invalid(at, e))?;
                 let record = &part.record;
@@ -1422,10 +1434,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             while let Some(lead) = pending.first() {
                 let group = Group::read(pending).map_err(|e| invalid(lead.at, e))?;
                 let _work = budgets
-                    .reserve(
-                        Pool::Temporary,
-                        mesh::SCRATCH + mesh::compact::SCRATCH + group.scratch,
-                    )
+                    .reserve(Pool::Temporary, MESH_WORK + group.scratch)
                     .map_err(temporary)?;
                 let data = group.inflate().map_err(|e| e.in_rom(lead.at))?;
                 for (i, part) in group.parts.iter().enumerate() {

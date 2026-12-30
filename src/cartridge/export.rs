@@ -1170,6 +1170,19 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
         meshes.push(report);
     }
 
+    // Choose groups only after the last asset has contributed its parts.
+    let group_workspace = super::reader::group_workspace(primitives.len());
+    let mut parts = primitives.as_mut_slice();
+    for report in &mut meshes {
+        let n = report.model.as_ref().map_or(1, |model| model.primitives);
+        let (asset, rest) = parts.split_at_mut(n);
+        report.groups = mesh::compact::group::optimize(asset, group_workspace);
+        report.stored -= report.groups.saved;
+        report.packed = report.packed + report.groups.metadata() - report.groups.omitted;
+        parts = rest;
+    }
+    debug_assert!(parts.is_empty());
+
     let finishes = materials.pack(products, &generated?, primitives.len(), &mut images)?;
     let mut material_index = 0;
     let mut generated_bytes = 0;
@@ -1580,7 +1593,6 @@ impl MeshInput {
             images: Default::default(),
             model: model_report,
         };
-        let first = sections.len();
         for geometry in input.parts {
             let (bytes, cost) =
                 mesh::encode(&self.id, geometry, sections.len(), images).map_err(error)?;
@@ -1598,9 +1610,6 @@ impl MeshInput {
             report.animation += cost.animation;
             sections.push(bytes);
         }
-        report.groups = mesh::compact::group::optimize(&mut sections[first..]);
-        report.stored -= report.groups.saved;
-        report.packed = report.packed + report.groups.metadata() - report.groups.omitted;
         report.images = std::mem::take(&mut images.costs);
         Ok(report)
     }
