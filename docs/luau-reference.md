@@ -158,6 +158,34 @@ Use `bit32.lshift(1, seat - 1)` for a flag per seat. The first three seats give 
 
 Use `bit32` for 32-bit masks, shifts, rotations, field operations, bit counts and byte swaps. For example, `bit32.btest(ax.input(slot).buttons.held[1], 0x05)` in `update()` checks whether button 1 or 3 is down. Pass numbers, including signed values. Word arguments must lie in [−2⁶³, 2⁶³), shifts and rotations strictly between −2³¹ and 2³¹. Fractions truncate toward zero. A field starts at bit 0–31 with positive width and must fit in the word. Invalid arguments stop the call. [Numeric checks and build scope](core-vm.md#game-numeric-libraries) apply to this development build.
 
+### Packed Game state
+
+A skill book with 432 flags fits in 54 bytes. Keep it packed and read just the flag you need. This example uses one-based skill IDs from 1 through 432.
+
+```luau
+local book
+
+local function init()
+    local saved = ax.session().starting_saves[1]
+    book = if saved and #saved == 54 then buffer.fromstring(saved) else buffer.create(54)
+end
+
+local function learn(id) -- call from update
+    if buffer.readbits(book, id - 1, 1) == 0 then
+        buffer.writebits(book, id - 1, 1, 1)
+        ax.save(1, buffer.tostring(book))
+    end
+end
+```
+
+`buffer.create(n)` starts with zeroes. Use `buffer.len(book)` for the byte count. Assignment shares the same bytes. Converting to or from a string makes an independent copy, including embedded zeroes. [Saves](#save-progress-in-update) take strings. The VM restores buffers with the rest of the game after a correction or draw. A frozen sample table protects the reference. Changes to the bytes during draw last only for that view.
+
+- Byte and bit offsets start at zero. Bit fields start at the low bit of the first byte, span 0–32 bits and can cross bytes. The entire range must fit. A zero-length range can start at the end.
+- Use `readu8`, `readi16`, `writeu32` and their signed or unsigned counterparts for 8, 16 and 32-bit fields. Multi-byte values are little-endian and allow unaligned access. Integer writes accept values in [−2⁶³, 2⁶³), truncate toward zero and keep the low bits. Use finite values in range for `writef32` and `writef64`. Reading raw bits as floats can produce infinities or NaNs.
+- `buffer.copy(dst, offset, src, first, count)` handles overlap. The source starts at zero by default. Omit the count to copy the rest. `buffer.fill(dst, offset, byte, count)` repeats the low byte, by default through the end. `buffer.readstring(src, first, count)` reads a byte range and `buffer.writestring(dst, offset, text, count)` writes a prefix or the entire string.
+
+Allocate reusable storage during startup. Large transfers consume [Game work and heap space](core-vm.md#game-buffers).
+
 ## Game
 
 For a solo game put `entry = "main.luau"` in `ax.toml` and return the three functions below from `main.luau`. Add `actions = [["jump", "button"]]` for a jump button. Read it with `ax.pressed(1, 1)` in `update()`. Neither a session file nor a result call is required.

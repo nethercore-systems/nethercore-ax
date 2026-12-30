@@ -527,6 +527,7 @@ impl Vm {
             for open in [
                 ffi::luaopen_base as ffi::lua_CFunction,
                 ffi::luaopen_bit32,
+                ffi::luaopen_buffer,
                 ffi::luaopen_math,
                 ffi::luaopen_string,
                 ffi::luaopen_table,
