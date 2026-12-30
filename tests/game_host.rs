@@ -1,13 +1,13 @@
 #[path = "support/input.rs"]
 mod input;
 use ax_core::{
-    Sample, Step,
+    InputSession, Sample, Step,
     cartridge::{Layout, Manifest, Mode},
     game::{Checkpoint, Context, Delivery, Game, OutcomeKind},
     input::DigitalSample,
 };
 use ggrs::{Frame, GameStateCell, GgrsRequest, InputStatus};
-use std::{collections::BTreeMap, time::Duration};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Duration};
 
 #[test]
 fn ax_compile_worker() {
@@ -754,7 +754,6 @@ fn guest_fault_stops_catch_up_and_a_fresh_game_can_start() -> Result<(), String>
 
 #[test]
 fn paused_clock_drains_real_input_session_without_skipping_a_tick() -> Result<(), String> {
-    use ax_core::InputSession;
     use ggrs::{GgrsError, PlayerType};
     let schema = input::schema();
     let mut session = InputSession::new(
@@ -817,6 +816,16 @@ fn foreign_and_mistagged_checkpoints_are_refused() -> Result<(), String> {
     let cell = GameStateCell::default();
     let mut owner = start()?;
     let mut results = vec![];
+    let mut missing = start()?;
+    missing.set_checkpoint_policy(ax_core::game::CheckpointPolicy::RollbackOnly);
+    let load = GgrsRequest::LoadGameState {
+        cell: cell.clone(),
+        frame: 0,
+    };
+    assert_eq!(
+        run(&mut missing, (vec![load], -1), &mut results),
+        Err("missing checkpoint".into())
+    );
     run(
         &mut owner,
         (
@@ -929,28 +938,28 @@ fn first_outcome_is_copied_at_call_and_can_use_team_ids() -> Result<(), String> 
     Ok(())
 }
 
-#[test]
-fn real_session_releases_wrong_prediction_at_the_window() -> Result<(), String> {
-    use ax_core::InputSession;
+fn connected_sessions(
+    wire: Rc<RefCell<link::Link>>,
+    schema: &ax_core::input::ActionSchema,
+    window: usize,
+) -> (InputSession<Checkpoint>, InputSession<Checkpoint>) {
     use ggrs::{
         PlayerType::{Local, Remote},
         SessionState,
     };
-    use std::{cell::RefCell, rc::Rc, time::Instant};
-    let wire = Rc::<RefCell<link::Link>>::default();
-    let schema = input::schema();
+    use std::time::Instant;
     let mut receiver = InputSession::new(
         &[Remote(1), Local],
-        3,
+        window,
         schema.clone(),
         link::Port(0, wire.clone()),
     )
     .unwrap();
     let mut sender = InputSession::new(
         &[Local, Remote(0)],
-        3,
+        window,
         schema.clone(),
-        link::Port(1, wire.clone()),
+        link::Port(1, wire),
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -959,6 +968,90 @@ fn real_session_releases_wrong_prediction_at_the_window() -> Result<(), String> 
     {
         assert!(Instant::now() < deadline);
     }
+    (receiver, sender)
+}
+
+#[test]
+fn confirmed_saves_are_optional_but_partial_corrections_keep_the_tail() -> Result<(), String> {
+    use ax_core::{cartridge::budget::Budgets, game::Screen};
+    let schema = input::schema();
+    let entry = "local sum=0; return {init=function() end, update=function() sum+=ax.input(1).axis end, draw=function() ax.rect(sum,0,1,1,0) end}";
+    let mut digest = None;
+    for partial in [false, true] {
+        for redraw in [true, false] {
+            let (mut receiver, mut sender) = connected_sessions(Default::default(), &schema, 18);
+            let mut game = Game::start(&MANIFEST, context(7), entry, Delivery::Live)?;
+            let mut other = Game::start(&MANIFEST, context(7), entry, Delivery::Live)?;
+            if !redraw {
+                game.set_checkpoint_policy(ax_core::game::CheckpointPolicy::RollbackOnly);
+            }
+            game.trace_inputs().unwrap();
+            // Send nothing for twelve ticks. In the split case only ticks 0..=5
+            // arrive first. The next packet changes the prediction at tick 6.
+            let mut emitted = Vec::new();
+            for tick in 0..14 {
+                let end = match tick {
+                    12 if partial => 6,
+                    12 | 13 => tick + 1,
+                    _ => 0,
+                };
+                for f in sender.tick()..end {
+                    let mut sample = Sample::default();
+                    sample.vectors[0][0] = if f < 6 { 1 } else { 2 };
+                    let next = sender.step(f, &schema, &[sample]).unwrap();
+                    run(&mut other, next, &mut emitted)?;
+                }
+                let step = receiver.step(tick, &schema, &[Sample::default()]).unwrap();
+                let cells = step
+                    .0
+                    .iter()
+                    .filter_map(|request| match request {
+                        GgrsRequest::SaveGameState { frame, cell } => Some((*frame, cell.clone())),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                run(&mut game, step, &mut emitted)?;
+                if tick == 12 {
+                    let confirmed = if partial { 5 } else { 12 };
+                    assert_eq!(game.last_confirmed(), Some(confirmed));
+                    assert_eq!(game.work().max_depth, 12);
+                    assert_eq!(cells.len(), 12);
+                    for (frame, cell) in cells {
+                        let image = cell.data();
+                        assert_eq!(
+                            image.is_some(),
+                            redraw || frame > confirmed,
+                            "frame {frame}"
+                        );
+                        if redraw && frame == 5 {
+                            let (views, _charge) = game
+                                .record_confirmed_at(
+                                    4,
+                                    &image.unwrap(),
+                                    &[None],
+                                    Screen::HEADLESS,
+                                    &Budgets::new(32 << 20),
+                                )
+                                .unwrap();
+                            assert_eq!(views[0].rects[0][0], 5);
+                        }
+                    }
+                }
+            }
+            assert_eq!(game.work().restores, if partial { 2 } else { 1 });
+            assert_eq!(game.draw(&[None]).unwrap()[0].rects[0][0], 22);
+            let inputs = game.confirmed_inputs_sha256().unwrap();
+            assert_eq!(*digest.get_or_insert(inputs), inputs);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn real_session_releases_wrong_prediction_at_the_window() -> Result<(), String> {
+    let wire = Rc::<RefCell<link::Link>>::default();
+    let schema = input::schema();
+    let (mut receiver, mut sender) = connected_sessions(wire.clone(), &schema, 3);
     let entry = "local n,s=0,0; return {init=function() end, draw=function() end, update=function() n+=1; s+=ax.input(1).axis; if n==2 and s==2 then ax.finish_match({draw=true}) end; if n==4 then ax.finish_match({scores={s}}) end end}";
     let mut receiving = Game::start(&MANIFEST, context(7), entry, Delivery::Live)?;
     let mut sending = Game::start(&MANIFEST, context(7), entry, Delivery::OfflineReplay)?;

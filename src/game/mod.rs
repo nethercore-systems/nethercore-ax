@@ -101,6 +101,24 @@ pub struct Checkpoint {
     candidate: Option<MatchResult>,
 }
 
+/// Local consumers of the images GGRS asks us to save before each tick.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CheckpointPolicy {
+    /// Keep corrected images for callers of `Game::record_confirmed_at`.
+    #[default]
+    Redraw,
+    /// Only the current image and future rollback targets are needed.
+    RollbackOnly,
+}
+
+impl CheckpointPolicy {
+    /// `confirmed` is the final tick confirmed by this input batch. Its
+    /// post-update image (frame confirmed + 1) can still be a rollback target.
+    pub fn retains(self, frame: Frame, confirmed: Frame) -> bool {
+        self == Self::Redraw || frame > confirmed
+    }
+}
+
 /// Presentation input for a single draw. Never part of a session or checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Screen {
@@ -465,6 +483,7 @@ struct Authority {
     slots: usize,
     frame: Frame,
     confirmed: Frame,
+    checkpoints: CheckpointPolicy,
     work: Work,
     // Input receipts follow the same checkpoints as the updates. Restoring one
     // discards all subsequently predicted samples without a second input ring.
@@ -619,6 +638,7 @@ impl Game {
                 slots: context.teams.len(),
                 frame: 0,
                 confirmed: -1,
+                checkpoints: CheckpointPolicy::default(),
                 work: Work::default(),
                 inputs: None,
                 candidate: None,
@@ -653,6 +673,11 @@ impl Game {
         self.state.rows.push(vm.observe(&names)?);
         self.state.watches = names;
         Ok(())
+    }
+
+    /// Select before dispatch. Switching back cannot recover discarded images.
+    pub fn set_checkpoint_policy(&mut self, policy: CheckpointPolicy) {
+        self.state.checkpoints = policy;
     }
 
     /// Start a host-side input receipt before the first update.
@@ -921,16 +946,19 @@ impl Authority {
                     if frame != self.frame {
                         return Err("save frame mismatch".into());
                     }
-                    cell.save(
-                        frame,
-                        Some(Checkpoint {
+                    // GGRS loads before replaying. Use the new frontier only to
+                    // decide which copies survive this batch, never for loading
+                    // or publishing. Clear a superseded prediction even on a skip.
+                    let snapshot = self
+                        .checkpoints
+                        .retains(frame, confirmed)
+                        .then(|| Checkpoint {
                             frame,
                             image: vm.save(),
                             inputs: self.inputs.clone(),
                             candidate: self.candidate.clone(),
-                        }),
-                        None,
-                    );
+                        });
+                    cell.save(frame, snapshot, None);
                 }
                 GgrsRequest::LoadGameState { cell, frame } => {
                     if frame <= self.confirmed || frame > self.frame {

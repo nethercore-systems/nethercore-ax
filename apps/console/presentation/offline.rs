@@ -1,7 +1,7 @@
 //! One desktop installation per play. Return to the same System event loop.
 use super::{Artwork, Budgets, EventLoop, Failure, Generation, Host, Instant, Path, Proof, Result};
 use crate::{
-    ActionSchema, Checkpoint, Game, InputSession, MAX_STALLS, WINDOW,
+    ActionSchema, Checkpoint, CheckpointPolicy, Game, InputSession, MAX_STALLS, WINDOW,
     direct::{Inspection, PeerFrame},
     local::Seats,
     local_history,
@@ -132,6 +132,9 @@ pub fn play(
     let seats = Seats::live(&schema, &players, player.controls, true)?;
     let (audio, mut art) = media;
     let mut offline = Offline::new(game, schema, slots)?;
+    offline
+        .game
+        .set_checkpoint_policy(CheckpointPolicy::RollbackOnly);
     offline.progress = player.progress;
     offline.game.set_binding_labels(seats.labels(&players));
     offline.sound = crate::audio::Output::new(

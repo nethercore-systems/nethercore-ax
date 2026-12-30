@@ -1100,6 +1100,9 @@ fn play<'a>(
                 Fault::Host(_) => Failure::host("peer_start", "game"),
                 other => Failure::from(other),
             })?;
+        if sink == Sink::Disabled {
+            game.set_checkpoint_policy(CheckpointPolicy::RollbackOnly);
+        }
         run.initialized = true;
         let (bank, mut art) = peers.take_media().expect("sole agreed installation");
         let mut display = Some(&mut art);
