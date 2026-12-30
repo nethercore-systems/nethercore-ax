@@ -277,7 +277,7 @@ return {init=function() end,update=update,draw=function() end}
 
 Run `ax-devkit check bridge result` with a fresh output name. The shots hit ID 6 at about 7.923 m and 0.923 m. The higher shot clears. The box lands on the crown after 0.225 of its move.
 
-Use the original `record.shape` in a 3D `targets` list, including in `ax.query_group`. You can mix shapes and ordinary target rows. Each target ID must be unique in the list. Use ordinary rows for moving shapes and 2D queries. To open a gate, leave its shape out of the next list. Game controls which targets are active.
+Use the original `record.shape` in a 3D `targets` list, including in `ax.query_group`. You can mix shapes and ordinary target rows. In a strict editor, use `local targets: {AXTarget} = {}` to start a mixed list. Each target ID must be unique in the list. Use ordinary rows for moving shapes and 2D queries. To open a gate, leave its shape out of the next list. Game controls which targets are active.
 
 A marker or region accepts one optional `shape` table. Set `id` to a positive 32-bit unsigned integer unique among scene shapes, and `category` to a 32-bit unsigned mask. Set `kind` and the matching fields below.
 

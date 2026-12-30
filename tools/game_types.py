@@ -27,6 +27,14 @@ local pose = ax.sample_pose("pilot")
 local lamp: AXPoint = {position={0,3,0}, range=8}
 local boxes: {{any}} = {{"box",1,1,{0,0},{1,1}}}
 local walls: {{any}} = {{"box",1,1,{0,0,0},{1,1,1}}}
+local post = ax.record("post")
+if post and post.shape then
+    local sight: {AXRay} = {{origin={0,0,0}, direction={1,0,0}, distance=6,
+        mask=1, exclude={}, limit=1, normal=true}}
+    local scene: {AXShape} = {post.shape}
+    ax.query_group({dimension=3, targets=scene, rays=sight})
+    ax.query_group({dimension=3, targets={post.shape, {"ball",2,1,{0,0,0},1}}, rays=sight})
+end
 local hits = ax.query_group({dimension=2, targets=boxes, rays=rays})
 if hits then
     local ray = hits[1]
@@ -49,6 +57,7 @@ local casts: {AXRay | AXSweep} = {{origin={0,0,0}, direction={1,0,0}, distance=6
 
         errors = [
             "ax.inpt(1)",
+            "local _targets: AXTargets = {dimension=3,targets={1,2}}",
             'ax.input("slot")',
             "local _held: boolean = ax.input(1).buttons.held[1]",
             "local _seed: string = ax.session().seed",
