@@ -137,8 +137,9 @@ stage, next step and short fingerprints for Console and the cartridge.
 Ticks start at zero. **Initial frame** means the game was drawing before its
 first update. **Linked Game line** counts lines in the cartridge's combined
 Luau entry. DevKit can map that line to the original project file and line
-when reproducing the fault with matching sources. Host failures such as
-a GPU error show the affected operation without a script location.
+when reproducing the fault with matching sources. In local and peer play,
+failures such as a GPU error or a memory limit while preparing the audio
+mixer or tracker music show the affected operation without a script location.
 
 Choose **Copy details** or press **F4** to pass the displayed report to the
 author. It omits project filenames, guest messages and local device names.

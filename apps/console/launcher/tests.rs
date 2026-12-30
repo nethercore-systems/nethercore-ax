@@ -1931,6 +1931,26 @@ fn graphics_errors_on_return_to_library() {
 }
 
 #[test]
+fn audio_stops_name_the_operation_without_private_detail() {
+    let budgets = Budgets::new(32 << 20);
+    let mut menu = Launcher::new(&budgets).unwrap();
+    for (fault, operation) in [
+        (crate::Failure::host("audio_memory", "audio"), "mixer"),
+        (crate::Failure::host("audio_memory", "trackers"), "tracker"),
+        (crate::Failure::rom("tracker_decode", "trackers"), "decode"),
+    ] {
+        assert!(peer_stop(&fault));
+        let reason = fault.reason;
+        menu.finish_play(Err(fault.detail("PRIVATE track".into()).into()));
+        let rows = menu.report.join("\n");
+        assert!(rows.contains(operation) && rows.contains(reason), "{rows}");
+        assert!(rows.contains("author") && !rows.contains("PRIVATE") && !rows.contains("Linked"));
+        assert!(menu.report.iter().all(|s| s.len() <= 56));
+    }
+    assert!(!peer_stop(&crate::Failure::host("peer_io", "peer")));
+}
+
+#[test]
 fn peer_schema_message() {
     let budgets = Budgets::new(32 << 20);
     let mut menu = Launcher::new(&budgets).unwrap();

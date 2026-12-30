@@ -1141,21 +1141,7 @@ impl<'a> Launcher<'a> {
         );
         let (message, lines) = match result {
             Ok(lines) => ("", lines),
-            Err(e)
-                if e.status == "guest_fault"
-                    || e.field == "graphics"
-                    || matches!(
-                        e.reason,
-                        "watchdog"
-                            | "missing_callback"
-                            | "invalid_source"
-                            | "compiler_stopped"
-                            | "peer_start"
-                            | "session_failed"
-                    ) =>
-            {
-                ("", stop_report(&e, &digest, &self.diagnostics))
-            }
+            Err(e) if peer_stop(&e) => ("", stop_report(&e, &digest, &self.diagnostics)),
             Err(e) => {
                 retry =
                     !private && matches!(e.reason, "incompatible_setup" | "incompatible_context");
@@ -1355,6 +1341,25 @@ pub(crate) fn identity(digest: Option<&[u8; 32]>) -> String {
     )
 }
 
+// Setup and connection errors keep their room-specific recovery actions.
+// Failures while preparing or running the game use the local play report.
+#[cfg(windows)]
+fn peer_stop(e: &super::Failure) -> bool {
+    e.status == "guest_fault"
+        || matches!(e.field.as_str(), "graphics" | "audio" | "trackers")
+        || matches!(
+            e.reason,
+            "watchdog"
+                | "missing_callback"
+                | "invalid_source"
+                | "compiler_stopped"
+                | "peer_start"
+                | "session_failed"
+                | "event_limit"
+                | "binding_failed"
+        )
+}
+
 // The same rows go to the clipboard. Only the local player capture supplies
 // detail. Failure.detail can contain OS messages or connection information.
 fn stop_report(e: &super::Failure, digest: &[u8; 32], capture: &Diagnostics) -> Vec<String> {
@@ -1398,10 +1403,14 @@ fn stop_report(e: &super::Failure, digest: &[u8; 32], capture: &Diagnostics) -> 
         }
         "window" | "event_loop" | "no_window" => "Close other windows and reopen Console.",
         "watchdog" | "stall_limit" => "Close busy apps and retry. Report repeated stops.",
-        "adapter" | "software_adapter" | "device" | "device_error" | "gpu_wait" => {
-            "Try another GPU in Graphics or update its driver."
+        "adapter" | "software_adapter" | "device" | "device_error" | "gpu_wait"
+        | "output_format" | "depth_format" | "hdr_format" | "sky_dimensions"
+        | "atlas_dimensions" => "Try another GPU in Graphics or update its driver.",
+        "audio_memory" => "Ask the author to reduce the game's audio memory use.",
+        "tracker_decode" | "music_decode" => "Ask the author to check the game's music.",
+        "frame_memory" | "pose_range" | "camera_range" | "rig_placement" => {
+            "Share these details with the game author."
         }
-        "frame_memory" => "Share these details with the game author.",
         _ if e.status == "invalid_input" => "Return to My games and check your choices.",
         _ if matches!(e.status, "host_fault" | "unsupported") => {
             "Restart Console. Share details if it stops again."
@@ -1428,6 +1437,12 @@ fn play_message(e: &super::Failure) -> &'static str {
         "compiler_stopped" => "The Game compiler stopped before play.",
         "session_failed" | "peer_start" => "Console could not run this Game session.",
         "recording_memory" => "Console ran out of room to prepare the frame.",
+        "audio_memory" if e.field == "trackers" => {
+            "Not enough memory to prepare the tracker music."
+        }
+        "audio_memory" => "Not enough memory to start the audio mixer.",
+        "tracker_decode" => "Console could not decode the tracker music.",
+        "music_decode" => "Console could not play the game's music.",
         "local_input" | "binding_failed" => "Console could not read the local controls.",
         "event_limit" => "Console received too many input events.",
         "adapter" | "software_adapter" => "No compatible graphics adapter was available.",
@@ -1438,6 +1453,14 @@ fn play_message(e: &super::Failure) -> &'static str {
         "presentation_timeout" => "The display took too long to show a frame.",
         "surface" | "surface_validation" | "surface_lost" => {
             "Console could not draw to the game window."
+        }
+        "pose_range" | "rig_placement" => "Console could not pose a 3D model.",
+        "camera_range" => "Console could not position the camera.",
+        "frame_staging" => "Not enough memory to prepare the display frame.",
+        "bitmap_resident" => "Not enough memory to load the game images.",
+        "sky_dimensions" | "atlas_dimensions" => "A game image is too large for this GPU.",
+        "output_format" | "depth_format" | "hdr_format" => {
+            "This GPU cannot use the required display format."
         }
         "mesh_staging" | "mesh_resident" => "Not enough memory to load the 3D models.",
         "sky_staging" | "sky_resident" => "Not enough memory to load the sky.",
