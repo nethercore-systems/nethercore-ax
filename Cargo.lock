@@ -274,7 +274,7 @@ dependencies = [
  "font8x8",
  "getrandom 0.2.17",
  "ggrs",
- "glam",
+ "glam 0.34.4",
  "gltf",
  "hmac",
  "if-addrs",
@@ -320,7 +320,7 @@ version = "0.0.0"
 dependencies = [
  "bytemuck",
  "font8x8",
- "glam",
+ "glam 0.34.4",
  "wgpu",
 ]
 
@@ -392,7 +392,7 @@ dependencies = [
  "arrayvec",
  "bitcode_derive",
  "bytemuck",
- "glam",
+ "glam 0.34.4",
  "serde",
 ]
 
@@ -1163,13 +1163,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "glam"
+version = "0.34.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b93da4f759d49f7398a60c73c09a2a417115ca8056950037a3a7a8fa236ae73c"
+
+[[package]]
 name = "glamx"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d74079318e3a077bd3d15faa90fde24fa37bb9f157f92f853e6019a15fd413"
 dependencies = [
  "approx",
- "glam",
+ "glam 0.33.12",
  "num-traits",
  "simba",
 ]
@@ -1706,7 +1712,7 @@ version = "0.0.0"
 dependencies = [
  "ax-graphics",
  "font8x8",
- "glam",
+ "glam 0.34.4",
  "mlua",
  "pollster",
  "wgpu",
