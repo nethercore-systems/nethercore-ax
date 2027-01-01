@@ -2053,6 +2053,8 @@ fn collected_updates_or_terminal_fault() {
     assert_eq!(ok["limits"]["base_work"], 10_000);
     assert_eq!(ok["limits"]["work_per_update"], 25_000);
     assert_eq!(ok["limits"]["work_per_view"], 40_000);
+    let peak = ok["limits"]["peak_update_luau_bytes"].as_u64().unwrap();
+    assert!(peak > 0 && peak <= 8 << 20);
     // The same pressure before init has no post-collection measurement.
     c.export(
         PROJECT,
@@ -2074,6 +2076,7 @@ fn collected_updates_or_terminal_fault() {
                 .contains(&request.to_string())
     );
     assert!(load.get("luau_bytes").is_none());
+    assert!(failed["limits"].get("peak_update_luau_bytes").is_none());
     assert!(load["module_work"].as_u64().unwrap() > 0);
     assert!(load.get("init_work").is_none());
     for (reason, body) in [
@@ -2094,8 +2097,19 @@ fn collected_updates_or_terminal_fault() {
         assert_eq!(r["failed_tick"], 1);
         assert_eq!(r["forward"], 1);
         assert_eq!(r["last_confirmed"], 0);
+        assert!(r["limits"]["peak_update_luau_bytes"].is_u64());
         assert_eq!(r, c.run(&format!("repeat-{reason}"), "6", "--neutral", 4));
     }
+    c.export(
+        PROJECT,
+        "return {init=function() end, draw=function() end, update=function() error('first update') end}",
+    );
+    let first = c.run("first-fault", "6", "--neutral", 4);
+    assert_eq!(first["phase"], "update");
+    assert_eq!(first["failed_tick"], 0);
+    assert_eq!(first["forward"], 0);
+    assert_eq!(first["last_confirmed"], Value::Null);
+    assert!(first["limits"].get("peak_update_luau_bytes").is_none());
     c.export(PROJECT, entry);
     assert_eq!(ok, c.run("fresh", "6", "--neutral", 0));
 }

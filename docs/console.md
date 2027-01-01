@@ -389,6 +389,8 @@ Edits cannot redefine the scene or generator schemas, module IDs, Game contract 
 
 For a completed or failed update, `report.json` shows the highest work charged in `limits.peak_update_work` and the highest [query reservation](collision-queries.md#development-admission) in `limits.query_scratch.peak`. Compare them with `limits.work_per_update` (25,000) and `limits.query_scratch.budget` (1 MiB native). Result tables use the Game heap. `limits.base_work` is the separate 10,000-unit allowance for observation. Each maximum includes attempted predictions and corrections. The two peaks may occur on different ticks.
 
+`limits.peak_update_luau_bytes` is the largest post-collection Luau byte count after completed updates, including repeats and corrections. It is omitted when no update completed, including a first-update fault. For one binary and workload history the figure is deterministic. Another binary or history can produce a different count. Use `limits.load.luau_bytes` for module load and keep whole-arena or host-memory high-water marks separate. See [core VM collection](core-vm.md) for update pacing and the 16 KiB minimum step.
+
 In the full [Pickup test folder](#try-the-pickup-duel), run the second scenario with `draw` to record a frame after the final confirmed update, once per local slot in order.
 
 ```sh
