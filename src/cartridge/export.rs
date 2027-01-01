@@ -491,12 +491,15 @@ impl Report {
             packed = packed - self.skies.stored + 4 + self.skies.directory + self.skies.pixels + 32;
         }
         if self.streams.stored != 0 {
-            packed = packed - self.streams.stored + self.streams.resident + 32;
+            packed = packed - self.streams.stored
+                + self.streams.resident
+                + 32
+                + self.streams.index_tag();
         }
         for m in &self.trackers.assets {
             packed = packed - m.stored + m.compiled;
         }
-        packed - self.samples.payload_bytes
+        packed + self.trackers.grouped_headers - self.samples.payload_bytes
             + self
                 .samples
                 .assets
@@ -601,7 +604,7 @@ impl Report {
             )?;
         } else if size > MAX_PACKAGED_BYTES
             && self.trackers.stored == largest
-            && let Some(m) = self.trackers.assets.iter().max_by_key(|m| m.stored)
+            && let Some(m) = self.trackers.assets.iter().max_by_key(|m| m.compiled)
         {
             write!(f, "\n{}: trim unused module samples", m.name)?;
         } else if size > MAX_PACKAGED_BYTES

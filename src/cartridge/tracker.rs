@@ -115,6 +115,75 @@ pub(super) const SCRATCH: usize = size_of::<Sha256>() + 64 + size_of::<Payloads>
 // the same temporary reservation. The directory stays live across both.
 const _: () = assert!(size_of::<Sections>() + 2 * 64 + ax_tracker::IT_SCRATCH <= codec::SCRATCH);
 
+// A zero native size cannot denote an independent module. AXT1 groups
+// inflate into the same length + cost + format + native slots as before.
+pub(super) const GROUP: &[u8; 4] = b"AXT1";
+pub(super) const GROUP_LIMIT: usize = 8 << 20;
+pub(super) const BAND: usize = 128 << 10;
+const _: () = assert!(BAND <= codec::SCRATCH);
+const INVALID: &str = "invalid packed tracker group";
+
+pub(super) struct Group<'a> {
+    pub count: usize,
+    expanded: usize,
+    frame: &'a [u8],
+    predicted: bool,
+}
+
+impl<'a> Group<'a> {
+    pub fn read(input: &'a [u8]) -> Check<Self> {
+        let mut frame = input.strip_prefix(GROUP).ok_or(INVALID)?;
+        let count = usize::from(byte(&mut frame)?);
+        let predicted = match byte(&mut frame)? {
+            0 if count > 1 => false,
+            1 if count > 0 => true,
+            _ => return Err(INVALID),
+        };
+        let expanded = codec::expanded(frame)?;
+        if !(count * (HEADER + 1)..=GROUP_LIMIT).contains(&expanded) {
+            return Err(INVALID);
+        }
+        Ok(Self {
+            count,
+            expanded,
+            frame,
+            predicted,
+        })
+    }
+
+    // The decoder, inverse and native format checks borrow the same
+    // scratch allowance in sequence. No second module bank is needed.
+    pub fn decode(&self, mut out: &mut [u8]) -> codec::Decoded<()> {
+        codec::decode(self.frame, out)?;
+        let mut scratch = Vec::new();
+        if self.predicted {
+            let n = BAND.min(out.len());
+            scratch.try_reserve_exact(n)?;
+            scratch.resize(n, 0);
+        }
+        for i in 0..self.count {
+            let header = out.split_off_mut(..HEADER).ok_or(INVALID)?;
+            let n = long(header, 0);
+            if n == 0 || header[4..] != [0; 5] {
+                return Err(INVALID.into());
+            }
+            if i == 0 {
+                header[4..8].copy_from_slice(&(self.frame.len() as u32).to_le_bytes());
+            }
+            let data = out.split_off_mut(..n).ok_or(INVALID)?;
+            if self.predicted {
+                for band in data.chunks_mut(BAND) {
+                    let even = band.len() & !1;
+                    scratch[..even].copy_from_slice(&band[..even]);
+                    codec::delta::restore(&scratch[..even], 2, &mut band[..even]);
+                }
+            }
+        }
+        end(out)?;
+        Ok(())
+    }
+}
+
 /// First pass checks all framing without expansion. Second pass writes directly
 /// into the reserved installation and checks each native slice independently.
 pub(super) fn scan(
@@ -143,24 +212,41 @@ pub(super) fn scan(
     }
     let mut payloads: Payloads = [&[]; u8::MAX as usize];
     let payloads = &mut payloads[..usize::from(count)];
-    for payload in &mut *payloads {
+    let mut todo = &mut payloads[..];
+    while !todo.is_empty() {
         let h = take(&mut data, 8)?;
         let n = long(h, 0);
         let input = take(&mut data, long(h, 4))?;
-        if n == 0 || input.is_empty() {
+        if input.is_empty() {
             return Err("empty tracker stream".into());
         }
-        total = total
-            .checked_add(HEADER)
-            .and_then(|v| v.checked_add(n))
-            .ok_or("tracker size overflow")?;
+        let group = if n == 0 {
+            Some(Group::read(input)?)
+        } else {
+            None
+        };
+        let count = group.as_ref().map_or(1, |g| g.count);
+        let size = match &group {
+            Some(g) => g.expanded,
+            None => n.checked_add(HEADER).ok_or("tracker size overflow")?,
+        };
+        let slots = todo.split_off_mut(..count).ok_or(INVALID)?;
+        total = total.checked_add(size).ok_or("tracker size overflow")?;
         if let Some(out) = &mut output {
-            let header = out.split_off_mut(..HEADER).unwrap();
-            header[..8].copy_from_slice(h);
-            let native = out.split_off_mut(..n).unwrap();
-            codec::decode(input, native)?;
-            header[8] = identify(native)? as u8;
-            *payload = native;
+            let mut block = out.split_off_mut(..size).ok_or(INVALID)?;
+            if let Some(g) = group {
+                g.decode(block)?;
+            } else {
+                block[..8].copy_from_slice(h);
+                codec::decode(input, &mut block[HEADER..])?;
+            }
+            for payload in slots {
+                let header = block.split_off_mut(..HEADER).ok_or(INVALID)?;
+                let native = block.split_off_mut(..long(header, 0)).ok_or(INVALID)?;
+                header[8] = identify(native)? as u8;
+                *payload = native;
+            }
+            end(block)?;
         }
     }
     end(data)?;

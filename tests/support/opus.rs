@@ -67,6 +67,77 @@ fn identity(s: &Stream, expected: &str, sizes: &[usize]) {
 }
 
 #[test]
+fn delta_indexes_preserve_packets_and_alias_loops() {
+    let c = Case::empty("opus-delta");
+    let dir = &c.root;
+    project(
+        dir,
+        &format!("{VOICE}repeat={{source='tone.opus',usage='ambience',loop=[100,11111]}}\n{MUSIC}"),
+    );
+    let parts = packets(TONE);
+    let audio = parts[2..]
+        .iter()
+        .map(Vec::as_slice)
+        .cycle()
+        .take(1201)
+        .collect::<Vec<_>>();
+    fs::write(
+        dir.join("tone.opus"),
+        wrap(&parts[0], &parts[1], &audio, audio.len() as u64 * 960),
+    )
+    .unwrap();
+    fs::write(dir.join("pair.ogg"), PAIR).unwrap();
+    let candidate = build(dir).unwrap();
+    let good = candidate.bytes();
+    let start = frame::script_end(good) + 4;
+    assert_eq!(&good[start..start + 4], b"AXO1");
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(good, None).unwrap();
+    let rom = slot.installed().unwrap();
+    let exact = rom.stream("voice").unwrap();
+    let alias = rom.stream("repeat").unwrap();
+    assert_eq!(exact.loop_frames, None);
+    assert_eq!(alias.loop_frames, Some(100..11111));
+    for (i, &packet) in audio.iter().enumerate() {
+        assert_eq!(exact.packet(i), Some(packet));
+        assert!(std::ptr::eq(
+            exact.packet(i).unwrap(),
+            alias.packet(i).unwrap()
+        ));
+    }
+    assert_eq!(exact.packet_count(), audio.len());
+    let end = good.len() - 8 - 32;
+    let mut raw = zstd::stream::decode_all(&good[start + 4..end]).unwrap();
+    // First payload, just after the three named rows, its size and stream header.
+    let first = 1 + 3 * 11 + "pairrepeatvoice".len() + 4 + 11;
+    raw[first + 4..first + 8].fill(255);
+    let mut payload = b"AXO1".to_vec();
+    payload.extend(frame::encode(&raw, 1));
+    let mut bad = good[..start - 4].to_vec();
+    bad.extend((payload.len() as u32 + 32).to_le_bytes());
+    bad.extend(&payload);
+    bad.extend(Sha256::digest(&payload));
+    bad.extend(&good[end + 32..]);
+    let err = slot.read_rom(bad.as_slice(), None).unwrap_err();
+    assert!(err.to_string().contains("Opus"), "{err}");
+    assert_eq!(
+        slot.installed()
+            .unwrap()
+            .stream("voice")
+            .unwrap()
+            .packet(1200),
+        Some(audio[1200])
+    );
+    assert_eq!(
+        b.usage(Pool::Resident).live,
+        candidate.report().resident_bytes()
+    );
+    assert_eq!(b.usage(Pool::Temporary).live, 0);
+    slot.read_rom(good, None).unwrap();
+}
+
+#[test]
 fn moved_recordings() {
     let case = Case::with_project("opus", CONFIG, ENTRY);
     assert_eq!(case.run("plain", "4", BOTH, 0)["result"], score(1, 0));

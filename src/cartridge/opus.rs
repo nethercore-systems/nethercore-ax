@@ -129,6 +129,51 @@ pub(super) fn directory<'a>(
     Ok(())
 }
 
+pub(super) const DELTA: &[u8; 4] = b"AXO1";
+
+pub(super) enum Index {
+    Lengths,
+    Offsets,
+}
+
+// Walk only physical payloads. Directory aliases keep their own usage
+// and loop bounds. The normal admission checks run on cumulative offsets.
+pub(super) fn convert(bank: &mut [u8], to: Index) -> Check<()> {
+    let mut tail = &bank[..];
+    let mut owners = 0;
+    directory(&mut tail, |_, idx, _, _, _| {
+        owners += usize::from(idx == owners)
+    })?;
+    let mut at = bank.len() - tail.len();
+    for _ in 0..owners {
+        let mut tail = &bank[at..];
+        let stream = view(payload(&mut tail)?, Usage::Music, 0..0)?;
+        at = bank.len() - tail.len();
+        let end = at - stream.data.len();
+        let start = end - stream.offsets.len();
+        let mut previous = 0u32;
+        for item in bank[start..end].chunks_exact_mut(4) {
+            let value = word(item);
+            let (out, next) = match to {
+                Index::Lengths => (
+                    value.checked_sub(previous).ok_or("invalid Opus offset")?,
+                    value,
+                ),
+                Index::Offsets => {
+                    let sum = previous.checked_add(value).ok_or("Opus index overflow")?;
+                    (sum, sum)
+                }
+            };
+            item.copy_from_slice(&out.to_le_bytes());
+            previous = next;
+        }
+    }
+    if at != bank.len() {
+        return Err("trailing Opus bytes");
+    }
+    Ok(())
+}
+
 pub(super) struct Entry<'a> {
     pub id: &'a str,
     pub stream: Stream<'a>,

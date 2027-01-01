@@ -1216,11 +1216,16 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 if Sha256::digest(frame)[..] != *digest {
                     return Err(stream_error("Opus checksum mismatch"));
                 }
+                let delta = frame.strip_prefix(opus::DELTA);
+                let frame = delta.unwrap_or(frame);
                 let len = section_size(frame, stream_at)?;
                 let charge = budgets
                     .reserve(Pool::Resident, len)
                     .map_err(resident_error)?;
-                let data = decode_section(frame, len, stream_at)?;
+                let mut data = decode_section(frame, len, stream_at)?;
+                if delta.is_some() {
+                    opus::convert(&mut data, opus::Index::Offsets).map_err(stream_error)?;
+                }
                 opus::validate(&data, mesh_id, trackers).map_err(stream_error)?;
                 (data, charge)
             };
