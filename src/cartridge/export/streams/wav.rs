@@ -18,12 +18,251 @@ use wav_io::{
 const FORMAT: &str = "expected 8/16/24/32-bit integer or 32-bit float WAV, mono/stereo at 8000–48000 Hz with one whole-frame data chunk";
 const ENCODE: &str = "cannot encode recording with pinned Opus settings";
 const SKIP: u16 = 120; // Restricted low delay at 48 kHz; verify against the live encoder.
+pub(super) const TOO_LONG: &str = "recording too long at the requested sample rate";
 
 pub(super) struct Wave {
     samples: Samples,
     rate: u32,
     pub(super) stereo: bool,
     frames: u32,
+}
+
+pub(super) struct Streamed {
+    pub(super) recording: Recording,
+    pub(super) stereo: bool,
+    pub(super) pcm_bytes: usize,
+}
+
+pub(super) struct Plan {
+    pub(super) channels: u8,
+    pub(super) frames: u32,
+    pub(super) count: u32,
+}
+
+fn scale_frames(frames: u32, from: u32, to: u32) -> Result<u32, &'static str> {
+    (u64::from(frames) * u64::from(to))
+        .div_ceil(u64::from(from))
+        .try_into()
+        .map_err(|_| TOO_LONG)
+}
+
+fn opus_channels(stereo: bool, mono: bool) -> Channels {
+    if stereo && !mono {
+        Channels::Stereo
+    } else {
+        Channels::Mono
+    }
+}
+
+fn downmix(l: i32, r: i32, stereo: bool, mono: bool) -> [i32; 2] {
+    let r = if stereo { r } else { l };
+    [if mono { (l + r) / 2 } else { l }, r]
+}
+
+fn opus_encoder(channels: Channels, kbps: i32) -> Result<Encoder, &'static str> {
+    let mut enc = Encoder::new(48000, channels, Application::LowDelay).map_err(|_| ENCODE)?;
+    enc.set_force_channels(Some(channels)).map_err(|_| ENCODE)?;
+    enc.set_complexity(10).map_err(|_| ENCODE)?;
+    enc.set_vbr(true).map_err(|_| ENCODE)?;
+    enc.set_bitrate(Bitrate::Bits(kbps * 1000))
+        .map_err(|_| ENCODE)?;
+    if enc.get_lookahead().map_err(|_| ENCODE)? != i32::from(SKIP) {
+        return Err(ENCODE);
+    }
+    Ok(enc)
+}
+
+pub(super) fn plan(
+    rate: u32,
+    stereo: bool,
+    mono: bool,
+    input_frames: u32,
+) -> Result<Plan, &'static str> {
+    let channels = opus_channels(stereo, mono);
+    let frames = scale_frames(input_frames, rate, 48000)?;
+    let count = frames
+        .checked_add(u32::from(SKIP))
+        .ok_or("recording too long for Opus pre-skip")?
+        .div_ceil(STEP);
+    Ok(Plan {
+        channels: channels as u8,
+        frames,
+        count,
+    })
+}
+
+pub(super) fn catalog(plan: Plan) -> Recording {
+    Recording {
+        channels: plan.channels,
+        skip: SKIP,
+        frames: plan.frames,
+        ..Recording::default()
+    }
+}
+
+pub(super) struct Converter {
+    rate: u32,
+    stereo: bool,
+    mono: bool,
+    out_channels: usize,
+    encoder: Encoder,
+    recording: Recording,
+    available: usize,
+    bounded: bool,
+    a: [i32; 2],
+    b: [i32; 2],
+    started: bool,
+    phase: i32,
+    packet: [i16; 2 * STEP as usize],
+    fill: usize,
+}
+
+impl Converter {
+    pub(super) fn new(
+        rate: u32,
+        stereo: bool,
+        mono: bool,
+        kbps: i32,
+        available: usize,
+    ) -> Result<Self, &'static str> {
+        Self::with_bound(rate, stereo, mono, kbps, available, false)
+    }
+
+    pub(super) fn bounded(
+        rate: u32,
+        stereo: bool,
+        mono: bool,
+        kbps: i32,
+        available: usize,
+    ) -> Result<Self, &'static str> {
+        Self::with_bound(rate, stereo, mono, kbps, available, true)
+    }
+
+    fn with_bound(
+        rate: u32,
+        stereo: bool,
+        mono: bool,
+        kbps: i32,
+        available: usize,
+        bounded: bool,
+    ) -> Result<Self, &'static str> {
+        let channels = opus_channels(stereo, mono);
+        let encoder = opus_encoder(channels, kbps)?;
+        Ok(Self {
+            rate,
+            stereo,
+            mono,
+            out_channels: usize::from(stereo && !mono) + 1,
+            encoder,
+            recording: Recording {
+                channels: channels as u8,
+                skip: SKIP,
+                frames: 0,
+                ..Recording::default()
+            },
+            available,
+            bounded,
+            a: [0; 2],
+            b: [0; 2],
+            started: false,
+            phase: 0,
+            packet: [0; 2 * STEP as usize],
+            fill: 0,
+        })
+    }
+
+    pub(super) fn set_available(&mut self, available: usize) {
+        self.available = available;
+    }
+
+    pub(super) fn storage(&self) -> usize {
+        self.recording.storage()
+    }
+
+    pub(super) fn push_block(&mut self, samples: &[i16]) -> Result<(), &'static str> {
+        let input = if self.stereo { 2 } else { 1 };
+        for frame in samples.chunks_exact(input) {
+            let l = i32::from(frame[0]);
+            let r = if self.stereo { i32::from(frame[1]) } else { l };
+            self.push_raw(downmix(l, r, self.stereo, self.mono))?;
+        }
+        Ok(())
+    }
+
+    fn push_raw(&mut self, sample: [i32; 2]) -> Result<(), &'static str> {
+        if !self.started {
+            self.a = sample;
+            self.started = true;
+            return Ok(());
+        }
+        self.b = sample;
+        loop {
+            self.emit()?;
+            self.phase += self.rate as i32;
+            if self.phase >= 48000 {
+                self.phase -= 48000;
+                self.a = self.b;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn emitted(&self) -> usize {
+        (self.recording.offsets.len() / 4) * STEP as usize + self.fill
+    }
+
+    fn emit(&mut self) -> Result<(), &'static str> {
+        let at = self.fill * self.out_channels;
+        for c in 0..self.out_channels {
+            self.packet[at + c] =
+                ((self.a[c] * (48000 - self.phase) + self.b[c] * self.phase) / 48000) as i16;
+        }
+        self.fill += 1;
+        if self.fill == STEP as usize {
+            self.flush_packet()?;
+        }
+        Ok(())
+    }
+
+    fn flush_packet(&mut self) -> Result<(), &'static str> {
+        let mut packet = [0; 1276];
+        let pcm = &self.packet[..STEP as usize * self.out_channels];
+        let len = self.encoder.encode(pcm, &mut packet).map_err(|_| ENCODE)?;
+        opus::packet(&packet[..len], self.recording.channels)?;
+        if self.bounded {
+            self.recording
+                .push_bounded(&packet[..len], self.available)?;
+        } else {
+            self.recording.push(&packet[..len], self.available)?;
+        }
+        self.fill = 0;
+        self.packet.fill(0);
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self, plan: Plan) -> Result<Recording, &'static str> {
+        debug_assert_eq!(self.recording.channels, plan.channels);
+        debug_assert!(self.emitted() <= plan.frames as usize);
+        // Hold the final endpoint through the remaining output frames.
+        self.b = self.a;
+        while self.emitted() < plan.frames as usize {
+            self.emit()?;
+        }
+        if self.fill > 0 {
+            self.flush_packet()?;
+        }
+        while self.recording.offsets.len() / 4 < plan.count as usize {
+            self.flush_packet()?;
+        }
+        debug_assert_eq!(self.recording.offsets.len() / 4, plan.count as usize);
+        debug_assert!(self.recording.offsets.capacity() >= self.recording.offsets.len() + 4);
+        self.recording
+            .offsets
+            .extend((self.recording.packets.len() as u32).to_le_bytes());
+        self.recording.frames = plan.frames;
+        Ok(self.recording)
+    }
 }
 
 enum Samples {
@@ -206,9 +445,9 @@ impl Wave {
         }
     }
 
-    pub(super) fn decoded(samples: Box<[i16]>, rate: u32, channels: usize) -> Self {
+    pub(super) fn decoded(samples: Box<[i16]>, rate: u32, channels: usize, frames: u32) -> Self {
         Self {
-            frames: (samples.len() / channels) as u32,
+            frames,
             samples: Samples::Decoded(samples),
             rate,
             stereo: channels == 2,
@@ -312,15 +551,12 @@ impl Wave {
         Ok(move || {
             let l = sample()?;
             let r = if stereo { sample()? } else { l };
-            Ok([if mono { (l + r) / 2 } else { l }, r])
+            Ok(downmix(l, r, stereo, mono))
         })
     }
 
     fn frames_at(&self, rate: u32) -> Result<u32, &'static str> {
-        (u64::from(self.frames) * u64::from(rate))
-            .div_ceil(u64::from(self.rate))
-            .try_into()
-            .map_err(|_| "recording too long at the requested sample rate")
+        scale_frames(self.frames, self.rate, rate)
     }
 
     pub(super) fn format(
@@ -363,70 +599,19 @@ impl Wave {
         mono: bool,
         available: Option<usize>,
     ) -> Result<Recording, &'static str> {
-        let (input_frames, rate) = (self.frames, self.rate);
-        let channels = if self.stereo && !mono {
-            Channels::Stereo
-        } else {
-            Channels::Mono
-        };
-        let frames = self.frames_at(48000)?;
-        let count = frames
-            .checked_add(u32::from(SKIP))
-            .ok_or("recording too long for Opus pre-skip")?
-            .div_ceil(STEP);
-        let mut out = Recording {
-            channels: channels as u8,
-            skip: SKIP,
-            frames,
-            ..Recording::default()
-        };
+        let input_frames = self.frames;
+        let plan = plan(self.rate, self.stereo, mono, input_frames)?;
         let Some(available) = available else {
-            return Ok(out); // Catalog checks the plan, never runs the codec.
+            return Ok(catalog(plan)); // Catalog checks the plan, never runs the codec.
         };
-        let mut enc = Encoder::new(48000, channels, Application::LowDelay).map_err(|_| ENCODE)?;
-        enc.set_force_channels(Some(channels)).map_err(|_| ENCODE)?;
-        enc.set_complexity(10).map_err(|_| ENCODE)?;
-        enc.set_vbr(true).map_err(|_| ENCODE)?;
-        enc.set_bitrate(Bitrate::Bits(kbps * 1000))
-            .map_err(|_| ENCODE)?;
-        if enc.get_lookahead().map_err(|_| ENCODE)? != i32::from(SKIP) {
-            return Err(ENCODE);
-        }
-
+        let mut converter = Converter::new(self.rate, self.stereo, mono, kbps, available)?;
         // Integer phase across packets. Hold the final endpoint, then zero-fill
         // through lookahead; the existing packet index carries the audible end.
         let mut next = self.reader(mono)?;
-        let mut a = next()?;
-        let mut b = if input_frames > 1 { next()? } else { a };
-        let mut phase = 0;
-        let mut index = 0;
-        let mut packet = [0; 1276];
-        for n in 0..count {
-            let mut buffer = [0i16; 2 * STEP as usize];
-            let pcm = &mut buffer[..STEP as usize * channels as usize];
-            for (i, frame) in pcm.chunks_exact_mut(channels as usize).enumerate() {
-                if n * STEP + i as u32 >= frames {
-                    break;
-                }
-                for (c, value) in frame.iter_mut().enumerate() {
-                    *value = ((a[c] * (48000 - phase) + b[c] * phase) / 48000) as i16;
-                }
-                phase += rate as i32;
-                if phase >= 48000 {
-                    phase -= 48000;
-                    index += 1;
-                    a = b;
-                    if index + 1 < input_frames {
-                        b = next()?;
-                    }
-                }
-            }
-            let len = enc.encode(pcm, &mut packet).map_err(|_| ENCODE)?;
-            opus::packet(&packet[..len], out.channels)?;
-            out.push(&packet[..len], available)?;
+        for _ in 0..input_frames {
+            converter.push_raw(next()?)?;
         }
-        out.offsets.extend((out.packets.len() as u32).to_le_bytes());
-        Ok(out)
+        converter.finish(plan)
     }
 }
 

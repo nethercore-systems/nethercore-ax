@@ -227,6 +227,48 @@ fn tagged_master() {
 }
 
 #[test]
+fn explicit_recording_grants() {
+    use ax_core::cartridge::export::{SourceLimits, document::Inputs};
+    let c = Case::empty("explicit-recording-grants");
+    let dir = &c.root.canonicalize().unwrap();
+    let flac = include_bytes!("../fixtures/opus/left.flac");
+    let wav = include_bytes!("../fixtures/media-kit/pickup.wav");
+    // Content selects the reader. Only RIFF/WAVE may rely on the PCM grant.
+    let reduced = SourceLimits {
+        pcm_bytes: flac.len().max(wav.len()),
+        ..4096.into()
+    };
+    let wide = SourceLimits {
+        extra_media: flac.len(),
+        ..reduced
+    };
+    let path = dir.join("theme.wav");
+    fs::write(&path, flac).unwrap();
+    project(dir, "theme={source='theme.wav',usage='music'}\n");
+    let (_, mut reads) = Inputs::compile(dir, wide).unwrap();
+    reads.verify_for_refresh(dir, wide, None).unwrap();
+    for error in [
+        reads.verify(dir, reduced).unwrap_err(),
+        reads.verify_for_refresh(dir, reduced, None).unwrap_err(),
+        reads.recheck_refresh(dir, reduced).unwrap_err(),
+    ] {
+        assert!(
+            error.contains("theme.wav") && error.contains("allowance"),
+            "{error}"
+        );
+    }
+    // A WAV named like a compressed source still receives the same PCM grant.
+    fs::remove_file(&path).unwrap();
+    let path = dir.join("theme.flac");
+    fs::write(&path, wav).unwrap();
+    project(dir, "theme={source='theme.flac',usage='music'}\n");
+    let (_, mut reads) = Inputs::compile(dir, reduced).unwrap();
+    reads.verify(dir, reduced).unwrap();
+    reads.verify_for_refresh(dir, reduced, None).unwrap();
+    reads.recheck_refresh(dir, reduced).unwrap();
+}
+
+#[test]
 fn catalog_and_export_share_a_recording_across_recipes() {
     let c = Case::empty("wav-work");
     let dir = &c.root;

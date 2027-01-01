@@ -240,9 +240,60 @@ struct Recording {
 
 const MEMORY: &str = "not enough import memory for recording";
 
+fn reserve_exact_to(bytes: &mut Vec<u8>, target: usize) -> Result<(), &'static str> {
+    if bytes.capacity() >= target {
+        return Ok(());
+    }
+    bytes
+        .try_reserve_exact(target - bytes.len())
+        .map_err(|_| MEMORY)?;
+    if bytes.capacity() > target {
+        return Err(MEMORY);
+    }
+    Ok(())
+}
+
+fn grow_target(capacity: usize, need: usize, limit: usize) -> usize {
+    let doubled = capacity.saturating_mul(2).max(need);
+    if doubled <= limit {
+        doubled
+    } else {
+        need + (limit - need) / 2
+    }
+}
+
+fn reclaim_spare(bytes: &mut Vec<u8>, min: usize, max: usize) -> Result<(), &'static str> {
+    if bytes.capacity() <= max {
+        return Ok(());
+    }
+    bytes.shrink_to(min);
+    if bytes.capacity() > max {
+        bytes.shrink_to_fit();
+        if bytes.capacity() < min {
+            bytes
+                .try_reserve_exact(min - bytes.len())
+                .map_err(|_| MEMORY)?;
+        }
+        if bytes.capacity() > max {
+            return Err(MEMORY);
+        }
+    }
+    Ok(())
+}
+
 impl Recording {
     fn storage(&self) -> usize {
         self.offsets.capacity() + self.packets.capacity()
+    }
+
+    fn length(&self) -> usize {
+        self.offsets.len() + self.packets.len()
+    }
+
+    fn append(&mut self, packet: &[u8]) {
+        self.offsets
+            .extend((self.packets.len() as u32).to_le_bytes());
+        self.packets.extend_from_slice(packet);
     }
 
     fn push(&mut self, packet: &[u8], available: usize) -> Result<(), &'static str> {
@@ -254,9 +305,52 @@ impl Recording {
         }
         self.offsets.try_reserve(8).map_err(|_| MEMORY)?;
         self.packets.try_reserve(packet.len()).map_err(|_| MEMORY)?;
-        self.offsets
-            .extend((self.packets.len() as u32).to_le_bytes());
-        self.packets.extend_from_slice(packet);
+        self.append(packet);
+        Ok(())
+    }
+
+    // Bound both capacities before allocating. Double while it fits, halve
+    // the remaining slack near the cap, and reclaim spare capacity only when
+    // a valid sum cannot otherwise grow.
+    fn push_bounded(&mut self, packet: &[u8], available: usize) -> Result<(), &'static str> {
+        let offsets_need = self.offsets.len().checked_add(8).ok_or(MEMORY)?;
+        let packets_need = self.packets.len().checked_add(packet.len()).ok_or(MEMORY)?;
+        let size = offsets_need.checked_add(packets_need).ok_or(MEMORY)?;
+        if size > available || size > u32::MAX as usize {
+            return Err(MEMORY);
+        }
+        let mut offsets_cap = self.offsets.capacity();
+        let mut packets_cap = self.packets.capacity();
+        if offsets_cap < offsets_need {
+            let mut reserve = packets_cap.max(packets_need);
+            if offsets_need.saturating_add(reserve) > available {
+                reclaim_spare(&mut self.packets, packets_need, available - offsets_need)?;
+                packets_cap = self.packets.capacity();
+                reserve = packets_cap.max(packets_need);
+                if offsets_need.saturating_add(reserve) > available {
+                    return Err(MEMORY);
+                }
+            }
+            let target = grow_target(offsets_cap, offsets_need, available - reserve);
+            reserve_exact_to(&mut self.offsets, target)?;
+            offsets_cap = self.offsets.capacity();
+        }
+        if packets_cap < packets_need {
+            if packets_need.saturating_add(offsets_cap) > available {
+                reclaim_spare(&mut self.offsets, offsets_need, available - packets_need)?;
+                offsets_cap = self.offsets.capacity();
+                if packets_need.saturating_add(offsets_cap) > available {
+                    return Err(MEMORY);
+                }
+            }
+            let target = grow_target(packets_cap, packets_need, available - offsets_cap);
+            reserve_exact_to(&mut self.packets, target)?;
+            packets_cap = self.packets.capacity();
+        }
+        if offsets_cap.saturating_add(packets_cap) > available {
+            return Err(MEMORY);
+        }
+        self.append(packet);
         Ok(())
     }
 
@@ -306,13 +400,19 @@ impl Recording {
         if pcm.len() != len {
             return Err("truncated Opus effect");
         }
-        Ok(wav::Wave::decoded(pcm.into_boxed_slice(), 48000, channels))
+        Ok(wav::Wave::decoded(
+            pcm.into_boxed_slice(),
+            48000,
+            channels,
+            self.frames,
+        ))
     }
 }
 
 enum Source {
     Passthrough(Recording),
     Wave(wav::Wave),
+    Streamed(wav::Streamed),
 }
 
 impl Source {
@@ -320,13 +420,23 @@ impl Source {
         match self {
             Source::Wave(w) => w.storage(),
             Source::Passthrough(rec) => rec.storage(),
+            Source::Streamed(s) => s.pcm_bytes,
         }
     }
 }
 
+#[cfg(test)]
+fn parse(bytes: &[u8], budget: &mut usize) -> Result<Source, &'static str> {
+    parse_with(bytes, budget, None)
+}
+
 // Feed exact pages to the upstream reader. No resynchronization, multiplexing,
 // partial packets or continuation chains in this development profile.
-fn parse(mut bytes: &[u8], budget: &mut usize) -> Result<Source, &'static str> {
+fn parse_with(
+    mut bytes: &[u8],
+    budget: &mut usize,
+    settings: Option<compressed::StreamSettings>,
+) -> Result<Source, &'static str> {
     let mut reader = BasePacketReader::new();
     let mut vorbis: Option<compressed::Vorbis> = None;
     let mut out = Recording::default();
@@ -367,7 +477,7 @@ fn parse(mut bytes: &[u8], budget: &mut usize) -> Result<Source, &'static str> {
                 if !bytes.is_empty() {
                     return Err("chained Vorbis stream");
                 }
-                return Ok(Source::Wave(v.finish()?));
+                return v.finish();
             }
             vorbis = Some(v);
             sequence += 1;
@@ -381,7 +491,7 @@ fn parse(mut bytes: &[u8], budget: &mut usize) -> Result<Source, &'static str> {
             match sequence {
                 0 => {
                     if b.starts_with(b"\x01vorbis") {
-                        vorbis = Some(compressed::Vorbis::new(b)?);
+                        vorbis = Some(compressed::Vorbis::new(b, settings)?);
                         continue;
                     }
                     if b.len() != 19
@@ -497,6 +607,24 @@ impl fmt::Display for StreamReport {
 
 // Select by bytes on the same regular file we consume. A PCM master may be
 // much larger than a source we must retain and decode in the editor.
+pub(super) fn classify(file: &mut std::fs::File) -> std::io::Result<(u64, bool)> {
+    let len = file.metadata()?.len();
+    let mut tag = [0; 4];
+    if len >= 4 {
+        file.read_exact(&mut tag)?;
+        file.rewind()?;
+    }
+    Ok((len, tag == *b"RIFF"))
+}
+
+pub(super) fn recording_limit(pcm: bool, limits: super::SourceLimits) -> usize {
+    if pcm {
+        limits.pcm_bytes.max(limits.media_bytes())
+    } else {
+        limits.media_bytes()
+    }
+}
+
 fn open_source(
     root: &Path,
     name: &str,
@@ -504,27 +632,26 @@ fn open_source(
 ) -> Result<(std::fs::File, usize, bool), Diagnostic> {
     let path = super::source_path(root, name)?;
     let (file, len, pcm) = super::with_input(&path, format_args!("{name}:1"), |mut file| {
-        let len = file.metadata()?.len();
-        let mut tag = [0; 4];
-        if len >= 4 {
-            file.read_exact(&mut tag)?;
-            file.rewind()?;
-        }
-        Ok((file, len, tag == *b"RIFF"))
+        let (len, pcm) = classify(&mut file)?;
+        Ok((file, len, pcm))
     })
     .map_err(|detail| Diagnostic::new("io", detail))?;
-    let limit = if pcm {
-        limits.pcm_bytes.max(limits.media_bytes())
-    } else {
-        limits.media_bytes()
-    };
-    if len > limit as u64 {
+    if len > recording_limit(pcm, limits) as u64 {
         return Err(Diagnostic::new(
             "limit",
             "recording exceeds input allowance; shorten audio",
         ));
     }
     Ok((file, len as usize, pcm))
+}
+
+pub(super) fn wav_header(
+    file: std::fs::File,
+    size: usize,
+    limits: super::SourceLimits,
+    meter: document::Work,
+) -> Result<[u8; 32], Diagnostic> {
+    Ok(wav::Wave::open(file, size, limits.input_bytes, true, meter)?.header_digest())
 }
 
 pub(super) fn wav_headers(
@@ -537,9 +664,7 @@ pub(super) fn wav_headers(
     if !pcm {
         return Ok(None);
     }
-    Ok(Some(
-        wav::Wave::open(file, size, limits.input_bytes, true, meter)?.header_digest(),
-    ))
+    Ok(Some(wav_header(file, size, limits, meter)?))
 }
 
 fn read_source(
@@ -548,6 +673,7 @@ fn read_source(
     limits: super::SourceLimits,
     decoded: &mut usize,
     catalog: bool,
+    single: bool,
     meter: document::Work,
 ) -> Result<(Source, usize), Diagnostic> {
     let name = &input.name;
@@ -566,10 +692,23 @@ fn read_source(
             return Err("recording changed during import; retry".into());
         }
         document::observe(root, name, &data)?;
-        let source = if data.starts_with(b"OggS") {
-            parse(&data, decoded)?
+        let settings = if single {
+            let Target::Stream(_, bitrate) = input.target else {
+                unreachable!()
+            };
+            Some(compressed::StreamSettings {
+                kbps: bitrate.unwrap_or(64),
+                mono: input.mono.unwrap_or(false),
+                encode: !catalog,
+                available: *decoded,
+            })
         } else {
-            Source::Wave(compressed::read(&data, decoded)?)
+            None
+        };
+        let source = if data.starts_with(b"OggS") {
+            parse_with(&data, decoded, settings)?
+        } else {
+            compressed::read_with(&data, decoded, settings)?
         };
         *decoded += size;
         source
@@ -622,6 +761,9 @@ pub(super) fn process(
         if let Entry::Occupied(cached) = &entry {
             retained -= cached.get().0.storage();
         }
+        let single = matches!(&entry, Entry::Vacant(_))
+            && last[name] == id
+            && matches!(input.target, Target::Stream(..));
         let packed = output.as_ref().map_or(0, |(v, s)| v.len() + s.len());
         let prior_decode = workspace
             .checked_sub(retained + packed)
@@ -631,15 +773,22 @@ pub(super) fn process(
         let (source, size) = match entry {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => {
-                let loaded =
-                    read_source(root, input, limits, &mut decoded, output.is_none(), meter)
-                        .map_err(|e| {
-                            let mut diagnostic = error(&e.detail);
-                            if e.code == "limit" {
-                                diagnostic.code = e.code;
-                            }
-                            diagnostic
-                        })?;
+                let loaded = read_source(
+                    root,
+                    input,
+                    limits,
+                    &mut decoded,
+                    output.is_none(),
+                    single,
+                    meter,
+                )
+                .map_err(|e| {
+                    let mut diagnostic = error(&e.detail);
+                    if e.code == "limit" {
+                        diagnostic.code = e.code;
+                    }
+                    diagnostic
+                })?;
                 original = loaded.1;
                 e.insert(loaded)
             }
@@ -809,6 +958,11 @@ impl<'a> OpusPack<'a> {
                 Some(bitrate.unwrap_or(64)),
                 input.mono.unwrap_or(false) && wave.stereo,
             ),
+            Source::Streamed(streamed) => (
+                name,
+                Some(bitrate.unwrap_or(64)),
+                input.mono.unwrap_or(false) && streamed.stereo,
+            ),
         };
         let (index, owner, frames) = *match self.recipes.entry(key) {
             Entry::Occupied(e) => e.into_mut(),
@@ -824,6 +978,15 @@ impl<'a> OpusPack<'a> {
                             fingerprint = wave.finish()?;
                         }
                         &converted
+                    }
+                    Source::Streamed(streamed) => {
+                        if let Some((_, available)) = &mut output {
+                            if streamed.recording.length() > *available {
+                                return Err(MEMORY);
+                            }
+                            *available = available.saturating_sub(streamed.recording.storage());
+                        }
+                        &streamed.recording
                     }
                 };
                 e.insert(if let Some((bytes, available)) = &mut output {

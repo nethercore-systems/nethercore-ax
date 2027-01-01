@@ -900,26 +900,28 @@ fn hash_file(
     }
 }
 
+fn input_error(label: &dyn fmt::Display, error: io::Error) -> String {
+    // Put the cause and next step first: Workshop may show only 36 characters.
+    let action = match error.kind() {
+        io::ErrorKind::NotFound => "missing; restore file or correct its path",
+        io::ErrorKind::PermissionDenied => "denied; check access",
+        #[cfg(windows)]
+        _ if error.raw_os_error()
+            == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32) =>
+        {
+            "locked; close file"
+        }
+        _ => "read failed; retry or check file access",
+    };
+    format!("{label}: {action} ({error})")
+}
+
 fn with_input<T>(
     path: &Path,
     label: impl fmt::Display,
     read: impl FnOnce(File) -> io::Result<T>,
 ) -> Result<T, String> {
-    let read_error = |error: io::Error| {
-        // Put the cause and next step first: Workshop may show only 36 characters.
-        let action = match error.kind() {
-            io::ErrorKind::NotFound => "missing; restore file or correct its path",
-            io::ErrorKind::PermissionDenied => "denied; check access",
-            #[cfg(windows)]
-            _ if error.raw_os_error()
-                == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32) =>
-            {
-                "locked; close file"
-            }
-            _ => "read failed; retry or check file access",
-        };
-        format!("{label}: {action} ({error})")
-    };
+    let read_error = |error: io::Error| input_error(&label, error);
     let meta = path.symlink_metadata().map_err(read_error)?;
     if !meta.is_file() || reparse(&meta) {
         let action = if meta.is_dir() {
