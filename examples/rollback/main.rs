@@ -21,6 +21,25 @@ fn input_schema() -> ActionSchema {
 const CAPACITY: usize = 2 << 20;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+#[derive(Debug)]
+struct ArenaRefusal;
+impl std::fmt::Display for ArenaRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("arena refused allocation")
+    }
+}
+impl std::error::Error for ArenaRefusal {}
+fn arena_refusal() -> Box<dyn std::error::Error> {
+    std::io::Error::new(std::io::ErrorKind::OutOfMemory, ArenaRefusal).into()
+}
+fn is_arena_refusal(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+        error.kind() == std::io::ErrorKind::OutOfMemory
+            && error
+                .get_ref()
+                .is_some_and(|inner| inner.downcast_ref::<ArenaRefusal>().is_some())
+    })
+}
 struct Snapshot {
     seed: u16,
     image: Image,
@@ -79,11 +98,18 @@ impl Game {
         Ok(game)
     }
     fn checked(&self, status: i32) -> Result<()> {
+        let refused = self.arena.refused.take();
         if status == 0 {
+            if refused {
+                return Err("checkpoint fixture: arena refused allocation".into());
+            }
             return Ok(());
         }
+        if status == ffi::LUA_ERRMEM && refused {
+            return Err(arena_refusal());
+        }
         if status == ffi::LUA_ERRMEM {
-            return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory).into());
+            return Err("checkpoint fixture: Luau memory error without arena refusal".into());
         }
         // Only read strings: coercing other error objects can allocate outside pcall.
         unsafe {
@@ -124,12 +150,19 @@ impl Game {
             Ok(result)
         }
     }
-    fn step(&mut self, input: i32) -> Result<[i32; 8]> {
+    fn update(&mut self, input: i32) -> Result<()> {
         self.call::<0>(c"update", Some(input))?;
         unsafe {
             ffi::lua_gc(self.l, ffi::LUA_GCCOLLECT, 0);
         }
+        Ok(())
+    }
+    fn observe(&mut self) -> Result<[i32; 8]> {
         self.call(c"observe", None)
+    }
+    fn step(&mut self, input: i32) -> Result<[i32; 8]> {
+        self.update(input)?;
+        self.observe()
     }
     fn save(&self) -> Snapshot {
         assert_eq!(unsafe { ffi::lua_gettop(self.l) }, 0);

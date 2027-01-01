@@ -39,22 +39,28 @@ fn percentile(values: &mut [u128], p: usize) -> u128 {
     values.sort_unstable();
     values[(values.len() * p).div_ceil(100) - 1]
 }
-fn cell(mib: usize, hz: usize, heavy: bool, samples: usize, paced: bool) -> Result<()> {
+fn unsupported_row(hz: usize, mib: usize, workload: &str, status: &str) -> String {
+    format!("{hz},{mib},{workload},{status},0,,,,,,,,,,,,")
+}
+fn start(capacity: usize, src: &str) -> Result<Option<Game>> {
+    match Game::fixture(2, capacity, src, Some((c"buffer", ffi::luaopen_buffer))) {
+        Ok(game) => Ok(Some(game)),
+        Err(e) if is_arena_refusal(&*e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+fn cell(mib: usize, hz: usize, heavy: bool, src: &str, samples: usize, paced: bool) -> Result<()> {
     let capacity = mib << 20;
-    let src = source(capacity, heavy);
     let workload = if heavy { "churn" } else { "sparse" };
-    let mut live = match Game::fixture(2, capacity, &src, Some((c"buffer", ffi::luaopen_buffer))) {
-        Ok(game) => game,
-        Err(e)
-            if e.downcast_ref::<std::io::Error>()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory) =>
-        {
-            println!("{hz},{mib},{workload},unsupported_at_init,0,,,,,,,,,,,,");
-            return Ok(());
-        }
-        Err(e) => return Err(e),
+    let Some(mut live) = start(capacity, src)? else {
+        println!(
+            "{}",
+            unsupported_row(hz, mib, workload, "unsupported_at_init")
+        );
+        return Ok(());
     };
-    let mut straight = Game::fixture(2, capacity, &src, Some((c"buffer", ffi::luaopen_buffer)))?;
+    // The first instance already started with identical inputs; a second failure is fatal.
+    let mut straight = Game::fixture(2, capacity, src, Some((c"buffer", ffi::luaopen_buffer)))?;
     let mut times: [Vec<u128>; 3] = Default::default();
     let mut requested = 0;
     let mut max_used = 0;
@@ -68,7 +74,21 @@ fn cell(mib: usize, hz: usize, heavy: bool, samples: usize, paced: bool) -> Resu
             );
         }
         let movement = if (i / 3) % 2 == 0 { 1 } else { 0 };
-        let want = straight.step(movement)?;
+        let want = if i == 0 {
+            match straight.update(movement) {
+                Ok(()) => straight.observe()?,
+                Err(e) if is_arena_refusal(&*e) => {
+                    println!(
+                        "{}",
+                        unsupported_row(hz, mib, workload, "unsupported_at_update")
+                    );
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            straight.step(movement)?
+        };
         let before = live.call::<1>(c"probe", None)?;
         let t = Instant::now();
         let snap = black_box(live.save());
@@ -115,7 +135,8 @@ pub(super) fn run() -> Result<()> {
     for hz in [60, 120] {
         for mib in [1, 2, 4, 8, 16] {
             for heavy in [false, true] {
-                cell(mib, hz, heavy, 2 * hz, true)?;
+                let src = source(mib << 20, heavy);
+                cell(mib, hz, heavy, &src, 2 * hz, true)?;
             }
         }
     }
@@ -124,7 +145,8 @@ pub(super) fn run() -> Result<()> {
 #[test]
 fn restores_duel_and_payload() {
     for heavy in [false, true] {
-        cell(2, 60, heavy, 3, false).unwrap();
+        let src = source(2 << 20, heavy);
+        cell(2, 60, heavy, &src, 3, false).unwrap();
     }
 }
 
@@ -175,4 +197,74 @@ fn agreed_loadouts_follow_the_slot() -> Result<()> {
         assert_eq!(scores()?, final_scores);
     }
     Ok(())
+}
+
+#[test]
+fn unsupported_rows_match_matrix_columns() {
+    for status in ["unsupported_at_init", "unsupported_at_update"] {
+        let row = unsupported_row(60, 1, "sparse", status);
+        let cells: Vec<_> = row.split(',').collect();
+        assert_eq!(cells.len(), 17);
+        assert_eq!(
+            (cells[0], cells[1], cells[2], cells[3], cells[4]),
+            ("60", "1", "sparse", status, "0")
+        );
+        assert!(cells[5..].iter().all(|cell| cell.is_empty()));
+    }
+}
+
+#[test]
+fn confirmed_refusals_are_distinct_from_other_failures() {
+    let capacity = 1 << 20;
+    let refuses = r#"
+function init(seed)
+    buffer.create(2097152)
+end
+function update(move) end
+function observe() return 0,0,0,0,0,0,0,0 end
+function probe() return 0 end
+"#;
+    assert!(start(capacity, refuses).unwrap().is_none());
+
+    let update = r#"
+function init(seed) end
+function update(move)
+    buffer.create(4194304)
+end
+"#;
+    let mut refused = start(2 << 20, update).unwrap().expect("init fits");
+    assert!(is_arena_refusal(&*refused.step(0).unwrap_err()));
+
+    let fault = r#"
+function init(seed) end
+function update(move)
+    error('boom')
+end
+"#;
+    let mut failed = start(2 << 20, fault).unwrap().expect("init fits");
+    assert!(!is_arena_refusal(&*failed.step(0).unwrap_err()));
+
+    let broken = "function init(seed) end\nfunction";
+    assert!(start(2 << 20, broken).is_err());
+
+    let plain = std::io::Error::from(std::io::ErrorKind::OutOfMemory);
+    assert!(!is_arena_refusal(&plain));
+}
+
+#[test]
+fn observer_refusal_propagates_in_cell() {
+    let src = source(2 << 20, false).replace(
+        "function observe()",
+        "function observe()\n    buffer.create(4194304)",
+    );
+    let error = cell(2, 60, false, &src, 1, false).unwrap_err();
+    assert!(is_arena_refusal(&*error), "{error}");
+}
+
+#[test]
+fn unsupported_workload_then_valid_cell() -> Result<()> {
+    let (mib, heavy) = (1, true);
+    cell(mib, 60, heavy, &source(mib << 20, heavy), 1, false)?;
+    let (mib, heavy) = (2, false);
+    cell(mib, 60, heavy, &source(mib << 20, heavy), 1, false)
 }
