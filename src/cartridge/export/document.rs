@@ -229,6 +229,37 @@ fn version(file: &std::fs::File) -> Option<FileVersion> {
     })
 }
 
+/// A single staged input between passes of one test run. Completion and
+/// replay always read the bytes again with [`super::hash_input`].
+#[derive(Clone, Default)]
+pub struct StagedHash(Option<(PathBuf, FileVersion, sha2::digest::Output<Sha256>)>);
+
+impl StagedHash {
+    /// Reuse only an unchanged version of the same opened, regular file.
+    pub fn hash(
+        &mut self,
+        path: &Path,
+        label: impl std::fmt::Display,
+        limit: usize,
+    ) -> Result<(u64, sha2::digest::Output<Sha256>), String> {
+        super::with_input(path, label, |file| {
+            let before = version(&file);
+            if let Some((known_path, known, digest)) = &self.0
+                && path == known_path
+                && before.as_ref() == Some(known)
+                && known.size <= limit as u64
+            {
+                return Ok((known.size, *digest));
+            }
+            let (len, digest) = super::hash_file(&file, limit, || false)?;
+            self.0 = before
+                .filter(|v| v.size == len && version(&file).as_ref() == Some(v))
+                .map(|v| (path.to_owned(), v, digest));
+            Ok((len, digest))
+        })
+    }
+}
+
 fn source_name(relative: &Path) -> Result<String, Diagnostic> {
     Ok(relative
         .to_str()
