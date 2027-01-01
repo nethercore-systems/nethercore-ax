@@ -478,7 +478,7 @@ enum Target {
     Live(crate::video::Live),
     CheckTexture,
     Display,
-    Capture(capture::Request),
+    Capture(capture::Sink),
 }
 
 impl Target {
@@ -892,7 +892,7 @@ pub(super) struct Scene<'a> {
     hdr_copy: bool,
     display_only: bool,
     scale: Scale,
-    capture: Option<capture::Request>,
+    capture: Option<capture::Sink>,
     report: Value,
     submissions: u64,
     resize_deferred: bool,
@@ -1030,17 +1030,17 @@ impl<'a> Scene<'a> {
                 instance,
                 surface.as_ref(),
                 check,
-                matches!(&target, Target::Capture(request) if request.software()),
+                matches!(&target, Target::Capture(sink) if sink.software()),
                 requested,
                 generation.failure_callback(),
             ),
         };
         let (adapter, device, queue) = selected.map_err(|reason| {
             let mut error = unsupported(reason);
-            if let Target::Capture(request) = &target
-                && let Some(hint) = request.adapter_help(reason)
+            if let Target::Capture(sink) = &target
+                && let Some(hint) = sink.adapter_help(reason)
             {
-                error.detail = Some(format!("{}. {hint}", request.resources(0)));
+                error.detail = Some(format!("{}. {hint}", sink.resources(0)));
             }
             error
         })?;
@@ -1156,7 +1156,7 @@ impl<'a> Scene<'a> {
             other => (None, other),
         };
         let capture = match target {
-            Target::Capture(request) => Some(request),
+            Target::Capture(sink) => Some(sink),
             _ => None,
         };
         let color_pipelines = uploads.pipelines.variant_count() * (1 + usize::from(samples > 1));
@@ -1905,10 +1905,7 @@ impl<'a> Scene<'a> {
             }
             let stride = (width * 4).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
             let padded = stride as usize * height as usize;
-            let packing = self
-                .capture
-                .as_ref()
-                .map_or(0, |request| output + capture::png_limit(request.size));
+            let packing = self.capture.as_ref().map_or(0, |sink| sink.packing());
             (frame.standard_draws(), stride, padded, packing)
         } else {
             (0, 0, 0, 0)
@@ -1924,7 +1921,7 @@ impl<'a> Scene<'a> {
                                 .iter()
                                 .any(|e| e.stage == ax_core::cartridge::shader::ScreenStage::Hdr)
                         })),
-                |r| r.texture.is_some(),
+                |sink| sink.texture(),
             ) {
             if !self.hdr_copy {
                 return Err(unsupported("hdr_copy"));
@@ -1951,7 +1948,7 @@ impl<'a> Scene<'a> {
         } else {
             (0, 0, 0)
         };
-        let indices = self.capture.as_ref().and_then(|r| r.buffer.as_ref());
+        let indices = self.capture.as_ref().and_then(|sink| sink.buffer());
         let staging =
             hdr_bytes + padded + query_bytes + indices.map_or(0, |(_, _, len)| *len as usize);
         if palette_bytes > self.device.limits().max_storage_buffer_binding_size as usize {
@@ -2435,8 +2432,8 @@ impl<'a> Scene<'a> {
                 .map_err(|_| fault("mapped_range"))?;
             let (hdr, display) = data.split_at(hdr_bytes);
             let (pixels, times) = display.split_at(padded);
-            if let Some(request) = &self.capture {
-                request.publish(
+            if let Some(sink) = &mut self.capture {
+                sink.publish(
                     proof,
                     (frame, self.submissions),
                     (hdr, pixels, times),

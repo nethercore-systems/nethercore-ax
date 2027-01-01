@@ -1075,6 +1075,26 @@ After a release build of both binaries, run `python tools/direct_check.py --fram
 
 The [headless Linux check](../CONTRIBUTING.md#headless-linux) uses `--linux-headless` to run the same comparison on Mesa Lavapipe alongside the sphere fixture, mapping and shader checks. For `slot:2`, see the initial image and confirmed ticks 0–3 under `frames.images` in `target/headless/report.json`. Paths are relative to the temporary corrected run. Each tick includes a 324×256 sRGB PNG, linear RGBA16F rows with a 2,816-byte stride and two little-endian indices at byte offset 4. On failure, look in `target/headless/failure/` for the first affected tick.
 
+## Export a synchronized MP4 clip
+
+`run --replay` with `--clip PLAN --ffmpeg ABSOLUTE_EXE` encodes a confirmed tick interval as an MP4 without a window, desktop recording or implicit tool lookup. Keep the original Console executable, matching ROM and `.axr`. Clip export is offline and always runs at full speed; `--paced`, `--listen`, `--mute`, `--frames`, `--check-draw` and `--record` are rejected. Existing CPU checks and `--frames` still need no encoder.
+
+A clip plan v1 uses the frame request profile, view and size rules: `vulkan` or `software-vulkan`, `spectator` or `slot:N` for an available seat, and 1–4096 pixels per axis. `start` and `end` are half-open confirmed ticks (`start < end <= replay ticks`). `fps` must divide 120 Hz and the interval duration must be a multiple of the frame period; frame `i` shows confirmed tick `start + i * (120 / fps)`. Omit `--audio` for a video-only MP4 with no audio track. To include game audio, pass `--audio START..END` or `--audio PLAN.toml` with an interval that exactly matches the clip; Console writes the existing `mix.wav` and `cues.tsv` artifacts and encodes that WAV as AAC. A numeric range has a null `plan_sha256`; a plan file reports its SHA-256.
+
+For a valid matching recording, run `ax-devkit copy pulse duel`, then `ax-devkit test duel --scenario bank`, and enter the printed `ax-test-...` folder containing `game.axrom` and `case-2.axr`. Save this as `clip.json` and run:
+
+```json
+{"version":1,"profile":"vulkan","view":"slot:1","size":[320,256],"start":0,"end":12,"fps":30}
+```
+
+```sh
+ax-console run game.axrom --replay case-2.axr --clip clip.json --ffmpeg /absolute/path/to/ffmpeg --audio 0..12 --out clip
+```
+
+This example produces 3 frames over 0.1 s. With a 240-tick recording, a plan ending at 240 and `--audio 0..240` produces 60 frames over 2 s and 96,000 stereo samples in `mix.wav`. `--ffmpeg` must name an absolute executable (`.exe` on Windows); Console checks it before ROM admission or Game initialization and runs it directly without a shell. Raw RGBA frames go to stdin with padded readback rows stripped, and a matching `mix.wav` is read by absolute path. The selected FFmpeg must support its `fd:` output protocol for writing MP4 to a seekable stdout fd; FFmpeg 7.0.2 and 8.1.2 are tested. A build without `fd:`, or an interrupted or stalled encoder (10 seconds without progress), fails with `encoder_failed` or `encoder_timeout`, leaves no partial `clip.mp4`, keeps any completed `mix.wav`/`cues.tsv`, and writes an incomplete partial receipt.
+
+H.264 output is `yuv420p` when both dimensions are even and `yuv444p` for odd width or height because `yuv420p` needs even dimensions. Even sizes give the broadest playback compatibility; odd-size clips need a player or decoder that accepts H.264 4:4:4 (`yuv444p`). `clip.mp4` is published only after the encoder exits successfully with non-empty output, and existing files are never replaced. `report.json` keeps the CPU `identity` and `replay_sha256` and adds `clip` with the request hash, start/end, fps, view, size, total/completed frames, `complete`, `elapsed_seconds`, audio details and capability/shader diagnostics, plus a `video` artifact with bytes and SHA-256. On failure, the partial receipt keeps elapsed time and completed audio artifacts without a video artifact.
+
 ## Inputs and receipt v1
 
 Start with the command and ROM. Put named options in any order, then finish with `--out NEW_DIR`. For [window playback](#watch-a-recording) use `--replay FILE` alone as the input source or add `--record PLAN` to a script. For a scripted session, choose either `--neutral` or both `--input-schema` and `--inputs`. Only `window` on Windows also accepts `--split-kbm` for live input. It is already paced. Use regular files in the working directory and a new output directory name. Start each name with an ASCII letter or digit. The rest may include ASCII letters, digits, dots, underscores, hyphens and interior spaces. Quote names with spaces, as in `ax-console run "Dusk ROAD.axrom" --session session.json --ticks 14 --neutral --out first`. Use at most 128 bytes and avoid device names, trailing spaces and trailing dots. No symlinks, reparse points, path components or concurrent changes to the directory. Windows inherits its permissions. Linux needs `/proc/self/exe` to identify the running binary.
