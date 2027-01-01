@@ -20,6 +20,19 @@ Players open cartridges in **Nethercore AX Console** (`ax-console`). Authors add
 - **Optimize from evidence.** Start with the conventional implementation. Compare alternatives under the same game workload and image, audio or gameplay expectations. Name the hardware, tail cost and memory tradeoff. A fast microbenchmark is not proof that a whole rollback correction meets its deadline.
 - **Prioritize shipping games.** Ask which game gets easier to make, what it can now do, or which measured bottleneck this removes. If the answer is unclear, keep the question in the backlog rather than the feature in the runtime.
 
+## Keep procedural tools interchangeable
+
+Give authors small, composable operations and a clear contract for the finished asset. A painter can import an image, edit a sample recipe or write pixels directly. All three should reach the same material system. Keep conventional tools such as Blender, image editors, DAWs and trackers useful on their own.
+
+Put creative choices in project code, optional editable Luau libraries or external tools. For example, if AX gains load-time sound generation, an instrument designer and an engine-sound author could both produce bounded PCM buffers for ordinary playback. Neither should have to learn an AX synthesizer, patch graph or tracker. The same principle applies to mesh styles, material recipes and world layouts.
+
+Before adding a native generator helper, ask two questions.
+
+- Could unrelated games use the operation in substantially different ways? Give concrete examples.
+- What prevents ordinary Luau, the existing importer or a maintained library from doing the job well? Show the cost in a real game or identify a specific host responsibility such as safe buffer ownership.
+
+Start with the smallest operation that addresses the gap. AX owns validation, resource accounting and safe handoff to the existing consumer. For cartridge generation at load, charge native work alongside Luau work under the [shared generation budget](machine.md#asset-generator-budget). Keep examples replaceable and use the same documented capabilities available to every author.
+
 ## Build tools that other authors could build
 
 First-party DevKit tools must use the same documented services as authorized Luau project tools. Rust enforces validation, resource limits and platform access and handles justified heavy work such as mesh conversion. Opening a project runs no extensions. [Explicit consent](adr/0025-editor-tool-consent.md) covers an exact tool and scoped operations; neither editor code nor extra privileges travel in the cartridge.
