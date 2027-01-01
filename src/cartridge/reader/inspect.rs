@@ -336,8 +336,10 @@ pub fn inspect_mesh(
                 })
             })
             .collect();
+        let plans = size_of_val(rom.canvas_admissions.as_slice());
         report["shader_block"] = json!({
             "stored": rom.shader_stored, "decoded": shaders.bytes.len(),
+            "canvas_admission_bytes": plans, "resident": shaders.bytes.len() + plans,
             "compression": "zstd", "assets": assets
         });
     }

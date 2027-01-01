@@ -202,6 +202,7 @@ pub struct Report {
     materials: costs::Group,
     fonts: costs::Group,
     pub shader_bytes: usize,
+    pub canvas_admission_bytes: usize,
     pub shader_stored: usize,
     pub material_bytes: usize,
     pub material_stored: usize,
@@ -290,6 +291,7 @@ impl Report {
             + self.atlas_bytes
             + self.font_bytes
             + self.shader_bytes
+            + self.canvas_admission_bytes
             + self.material_bytes
             + self.material_index
             + self.generated_bytes
@@ -374,8 +376,10 @@ impl Report {
         if self.shader_bytes != 0 {
             writeln!(
                 f,
-                "shaders (source, interface, defaults and metadata) stored={} resident={}",
-                self.shader_stored, self.shader_bytes
+                "shaders (source, interface, defaults and metadata) stored={} resident={} canvas_admission_bytes={}",
+                self.shader_stored,
+                self.shader_bytes + self.canvas_admission_bytes,
+                self.canvas_admission_bytes
             )?;
             self.shaders.write(f, self.shader_bytes)?;
         }
@@ -999,6 +1003,7 @@ struct Sheet {
 #[derive(Default)]
 struct ShaderBlock {
     bytes: Vec<u8>,
+    canvas_count: usize,
     costs: costs::Group,
 }
 
@@ -1013,7 +1018,7 @@ fn pack_shaders(
         return Ok((ShaderBlock::default(), false));
     }
     let mut sizes = Vec::new();
-    let bytes = super::shader::encode(
+    let (bytes, canvas_count) = super::shader::encode(
         files,
         |path| {
             let text = limited_input(project, path, limit).map_err(|e| e.detail)?;
@@ -1024,8 +1029,8 @@ fn pack_shaders(
         workspace().min(RESIDENT_BYTES),
     )
     .map_err(|e| Diagnostic::new("shaders", format!("ax.toml [shaders]: {e}")))?;
-    let surface = super::shader::admit(&bytes, manifest, &Budgets::new(workspace())).map_err(
-        |mut error| {
+    let surface = super::shader::admit(&bytes, manifest, &Budgets::new(workspace()), None)
+        .map_err(|mut error| {
             if error.phase != "workspace"
                 && let Ok(file) = limited_input(project, &error.file, limit)
             {
@@ -1035,10 +1040,16 @@ fn pack_shaders(
                 shader: Some(error.clone()),
                 ..Diagnostic::located("shaders", Some(&error.shader), "source", error.to_string())
             }
-        },
-    )?;
+        })?;
     let costs = costs::shaders(files, sizes, &bytes);
-    Ok((ShaderBlock { bytes, costs }, surface))
+    Ok((
+        ShaderBlock {
+            bytes,
+            costs,
+            canvas_count,
+        },
+        surface,
+    ))
 }
 
 fn pack_atlases(
@@ -1323,6 +1334,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
     let (
         ShaderBlock {
             bytes: shader_data,
+            canvas_count,
             costs: shader_costs,
         },
         _,
@@ -1441,6 +1453,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
         fonts: costs::fonts(&fonts),
         shader_stored,
         shader_bytes: shader_data.len(),
+        canvas_admission_bytes: canvas_count * size_of::<super::shader::CanvasAdmission>(),
         material_stored,
         material_bytes: finishes.len(),
         material_index,

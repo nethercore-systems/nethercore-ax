@@ -55,6 +55,46 @@ pub(super) fn check_linkage(source: &Source<'_>, m: &n::Module) -> Result<()> {
     Ok(())
 }
 
+// Only module-scope names can change resolution in the fixed stages.
+// Naga can erase aliases and unused abstract constants. For declarations
+// other than functions, even a possible keyword takes the full linked path.
+// Comments and longer identifiers may cost a second parse but stay valid.
+pub(super) fn canvas_bindings(
+    source: &Source<'_>,
+    m: &n::Module,
+    info: &n::valid::ModuleInfo,
+    suffix: &str,
+) -> Option<u16> {
+    if ["alias", "const", "struct"]
+        .into_iter()
+        .any(|keyword| source.shader.source.contains(keyword))
+    {
+        return None;
+    }
+    let mut mask = 0;
+    for (h, f) in m.functions.iter() {
+        let name = f.name.as_deref()?;
+        if !matches!(name, "canvas_vertex" | "canvas_fragment") {
+            if source.owned(m.functions.get_span(h)) && suffix.contains(name) {
+                return None;
+            }
+            continue;
+        }
+        // Naga includes transitive calls. Neither default hook reads a texture.
+        for (key, var) in m.global_variables.iter() {
+            if let Some(binding) = var.binding
+                && binding.group == 2
+                && !info[h][key].is_empty()
+            {
+                mask |= 1 << binding.binding;
+            }
+        }
+    }
+    // The parameter accessors are in the original module too.
+    check_linkage(source, m).ok()?;
+    Some(mask)
+}
+
 pub(super) fn check(
     source: &mut Source<'_>,
     m: &n::Module,
@@ -69,6 +109,7 @@ pub(super) fn check(
             "remove the entry point and target attributes; AX supplies the stages",
         ));
     }
+    source.table_bytes = m.functions.len().saturating_mul(size_of::<Work>());
     let problem = |span, name, why| source.issue("admission", span, name, why);
     for (h, _) in m.global_variables.iter() {
         let span = m.global_variables.get_span(h);
@@ -110,10 +151,9 @@ pub(super) fn check(
     }
     // Validated Naga functions precede their callers. Charge the table
     // once and never recurse down the call graph or expand a loop.
-    let table_bytes = m.functions.len().saturating_mul(size_of::<Work>());
     let _table = source
         .budgets
-        .hold_temporary(table_bytes)
+        .hold_temporary(source.table_bytes)
         .map_err(|_| source.memory_error())?;
     let mut costs = Vec::new();
     costs

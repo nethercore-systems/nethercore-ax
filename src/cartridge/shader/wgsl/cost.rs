@@ -80,6 +80,10 @@ pub(super) struct Stages {
 }
 
 impl Stages {
+    pub fn active(self) -> bool {
+        self.vertex.ops != 0 || self.fragment.ops != 0 || self.light.ops != 0
+    }
+
     pub fn admit(
         &mut self,
         source: &Source<'_>,
@@ -369,7 +373,7 @@ mod tests {
 domain="canvas"
 source="fn canvas_fragment(v:Canvas)->vec4f{return v.color;}"
 "#;
-        let data = encode(
+        let (data, _) = encode(
             &[("pulse".into(), "pulse.toml".into())].into(),
             |_| Ok(definition.into()),
             std::iter::empty(),
@@ -377,7 +381,7 @@ source="fn canvas_fragment(v:Canvas)->vec4f{return v.color;}"
         )
         .unwrap();
         let src = Source::new(iter(&data).next().unwrap(), b"manifest", &b).unwrap();
-        let (mut accepted, _) = src.check().unwrap().unwrap();
+        let (mut accepted, _) = src.check().unwrap();
         // Only the host can add varyings. Validate a sixth one on the CPU
         // with the same generated stages and the same Naga path.
         accepted.text = accepted

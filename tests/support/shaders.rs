@@ -80,6 +80,9 @@ fn round_trip() {
     let block = &inspect["shader_block"];
     assert_eq!(block["stored"], report.shader_stored);
     assert_eq!(block["decoded"], report.shader_bytes);
+    let plan = block["canvas_admission_bytes"].as_u64().unwrap() as usize;
+    assert!((1..=128).contains(&plan));
+    assert_eq!(block["resident"], report.shader_bytes + plan);
     assert_eq!(block["assets"][0]["parameters"][2]["label"], "Intensity");
     assert!(report.to_string().contains("shaders (source"));
     assert!(report.to_string().contains(&format!(
@@ -88,7 +91,29 @@ fn round_trip() {
     )));
     let b = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&b);
+    let pressure = b
+        .reserve(
+            Pool::Resident,
+            b.remaining(Pool::Resident) - report.resident_bytes() + 1,
+        )
+        .unwrap();
+    assert!(
+        slot.read_rom(cart.bytes(), None)
+            .unwrap_err()
+            .to_string()
+            .contains("resident budget")
+    );
+    drop(pressure);
+    assert_eq!(b.usage(Pool::Resident).live, 0);
+    let fit = b
+        .reserve(
+            Pool::Resident,
+            b.remaining(Pool::Resident) - report.resident_bytes(),
+        )
+        .unwrap();
     slot.read_rom(cart.bytes(), None).unwrap();
+    assert_eq!(b.remaining(Pool::Resident), 0);
+    drop(fit);
     assert_eq!(report.resident_bytes(), b.usage(Pool::Resident).live);
     let rom = slot.installed().unwrap();
     assert_eq!(rom.envelope_version(), 13);
@@ -108,6 +133,13 @@ fn round_trip() {
         game.draw(&[Some(1)]).unwrap();
     }
     drop(game);
+    assert_eq!(b.usage(Pool::Resident).live, 0);
+    slot.read_rom(cart.bytes(), None).unwrap();
+    let (bank, mut art) = slot.take_media().unwrap();
+    drop(bank);
+    art.finish_upload();
+    assert_eq!(b.usage(Pool::Resident).live, report.shader_bytes);
+    drop(art);
     assert_eq!(b.usage(Pool::Resident).live, 0);
 }
 
@@ -598,6 +630,26 @@ fn validate_at_export_and_untrusted_load() {
         ),
         (
             "parse",
+            "fn canvas_fragment(v:Canvas)->vec4f{return textureLoad(ax_atlas, vec2u(0), 0);}",
+        ),
+        (
+            "parse",
+            "alias AxVaryings = f32; fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
+        ),
+        (
+            "parse",
+            "const ax_atlas = 1; fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
+        ),
+        (
+            "parse",
+            "struct AxVaryings { value:f32 } fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
+        ),
+        (
+            "admission",
+            "fn ax_texel(){ loop {} } fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
+        ),
+        (
+            "parse",
             "fn fragment() {} fn canvas_fragment(v: Canvas) -> vec4f { return v.color; }",
         ),
         (
@@ -725,6 +777,10 @@ fn validate_at_export_and_untrusted_load() {
         };
         assert_eq!(location.line, Some(4 + line), "{source}");
         assert_eq!(location.shader, "canvas_vertex");
+        if source.starts_with("const ax_atlas") {
+            assert_eq!(location.column, Some(7));
+            assert!(location.reason.contains("rename"));
+        }
         if source.contains("mix")
             || source.contains("clamp")
             || source.starts_with("fn fragment(")

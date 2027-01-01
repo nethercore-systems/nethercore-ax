@@ -123,16 +123,71 @@ impl fmt::Display for ShaderIssue {
 
 type Result<T> = std::result::Result<T, Box<ShaderIssue>>;
 
+// Only the current Artwork keeps these results. The digest includes the
+// length-prefixed ID and the entire validated record, including defaults.
+// It never substitutes for checking untrusted ROM or project bytes.
+pub(in crate::cartridge) struct CanvasAdmission {
+    ordinal: usize,
+    digest: [u8; 32],
+    stages: cost::Stages,
+    table_bytes: usize,
+    textures: u16,
+}
+
+const _: () = assert!(cost::TEXTURES <= u16::BITS as u64);
+
+impl CanvasAdmission {
+    fn digest(shader: Shader<'_>) -> [u8; 32] {
+        Sha256::new()
+            .chain_update((shader.id.len() as u32).to_le_bytes())
+            .chain_update(shader.id)
+            .chain_update(shader.record)
+            .finalize()
+            .into()
+    }
+
+    fn find<'a>(entries: &'a [Self], ordinal: usize, shader: Shader<'_>) -> Option<&'a Self> {
+        if shader.domain != Domain::Canvas {
+            return None;
+        }
+        let i = entries
+            .binary_search_by_key(&ordinal, |entry| entry.ordinal)
+            .ok()?;
+        let entry = &entries[i];
+        (entry.digest == Self::digest(shader)).then_some(entry)
+    }
+}
+
 /// Report whether draw can select a Surface function that consumes mesh attributes.
 pub(in crate::cartridge) fn admit(
     bytes: &[u8],
     manifest: &[u8],
     budgets: &Budgets,
+    mut canvas: Option<&mut Vec<CanvasAdmission>>,
 ) -> Result<bool> {
     let mut surface = false;
-    for shader in super::iter(bytes) {
-        if let Some((source, work)) = Source::new(shader, manifest, budgets)?.check()? {
-            surface |= source.shader.domain == Domain::Surface && work.fragment.ops != 0;
+    for (ordinal, shader) in super::iter(bytes).enumerate() {
+        let (source, work) = Source::new(shader, manifest, budgets)?.check()?;
+        surface |= shader.domain == Domain::Surface && work.fragment.ops != 0;
+        if shader.domain == Domain::Canvas
+            && let Some(entries) = &mut canvas
+        {
+            // Helper-only declarations can exceed the active texture limit.
+            let textures = if work.active() {
+                source
+                    .bindings
+                    .iter()
+                    .fold(0, |mask, &(slot, _)| mask | (1 << slot))
+            } else {
+                0
+            };
+            entries.push(CanvasAdmission {
+                ordinal,
+                digest: CanvasAdmission::digest(shader),
+                stages: work,
+                table_bytes: source.table_bytes,
+                textures,
+            });
         }
     }
     Ok(surface)
@@ -181,6 +236,7 @@ struct Source<'a> {
     offsets: Vec<u32>,
     bindings: Vec<(u32, u32)>,
     depth_textures: usize,
+    table_bytes: usize,
 }
 
 fn bounded(text: &str, limit: usize) -> String {
@@ -199,6 +255,7 @@ impl<'a> Source<'a> {
             offsets: Vec::new(),
             bindings: Vec::new(),
             depth_textures: 0,
+            table_bytes: 0,
             charge: budgets.hold_temporary(0).expect("empty reservation"),
         };
         // Use canonical types throughout the host code. WGSL shorthand
@@ -517,28 +574,65 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
         issue
     }
 
-    fn check(mut self) -> Result<Option<(Self, cost::Stages)>> {
+    fn canvas_stages(&mut self, work: cost::Stages) -> Result<()> {
+        let mut stages = String::new();
+        ax_graphics::canvas::append_stages(
+            &mut stages,
+            work.vertex.ops != 0,
+            work.fragment.ops != 0,
+        );
+        self.extend(&stages, self.bindings.len())
+    }
+
+    fn prepare(self, prior: Option<&CanvasAdmission>) -> Result<(Self, cost::Stages)> {
+        let Some(entry) = prior else {
+            return self.check();
+        };
+        let mut source = self;
+        // The policy table and the host suffix never coexist. Replay both
+        // reservations in order, including on a hit or a helper-only file.
+        drop(
+            source
+                .budgets
+                .hold_temporary(entry.table_bytes)
+                .map_err(|_| source.memory_error())?,
+        );
+        if entry.stages.active() {
+            source.canvas_stages(entry.stages)?;
+            source
+                .bindings
+                .retain(|&(slot, _)| entry.textures & (1 << slot) != 0);
+        }
+        Ok((source, entry.stages))
+    }
+
+    fn check(mut self) -> Result<(Self, cost::Stages)> {
         let (module, info) = self.parse().map_err(|issue| self.explain(issue))?;
         let work = policy::check(&mut self, &module, &info)?;
-        let (vertex, fragment) = (work.vertex.ops != 0, work.fragment.ops != 0);
-        let light = work.light.ops != 0;
-        if !vertex && !fragment && !light {
-            return Ok(None);
+        if !work.active() {
+            return Ok((self, work));
         }
         policy::check_types(&mut self, &module)?;
-        // Do not put host entry points or internal sampling helpers in
-        // scope until all guest expressions and calls have been checked.
+        // The author never sees the fixed entry points or sampling helpers.
+        if self.shader.domain == Domain::Canvas {
+            let end = self.text.len();
+            self.canvas_stages(work)?;
+            if let Some(mask) = policy::canvas_bindings(&self, &module, &info, &self.text[end..]) {
+                self.bindings.retain(|&(slot, _)| mask & (1 << slot) != 0);
+                return Ok((self, work));
+            }
+        }
         drop((module, info));
         if self.shader.domain == Domain::Surface {
             use ax_graphics::surface;
             self.extend("\n", 0)?;
-            if !fragment {
+            if work.fragment.ops == 0 {
                 self.extend("fn surface(v: Surface) -> Surface { return v; }\n", 0)?;
             }
             self.extend(surface::MESH, self.bindings.len())?;
             self.extend(surface::STAGES, 0)?;
             self.extend(
-                if light {
+                if work.light.ops != 0 {
                     surface::LIGHT
                 } else {
                     surface::STANDARD
@@ -547,14 +641,15 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
             )?;
         } else if self.shader.domain == Domain::Screen {
             self.extend(ax_graphics::screen::STAGES, self.bindings.len())?;
-        } else {
-            let mut stages = String::new();
-            ax_graphics::canvas::append_stages(&mut stages, vertex, fragment);
-            self.extend(&stages, self.bindings.len())?;
         }
+        self.link()?;
+        Ok((self, work))
+    }
+
+    fn link(&mut self) -> Result<()> {
         let (linked, info) = self.parse().map_err(|issue| self.explain(issue))?;
-        policy::check_linkage(&self, &linked)?;
-        cost::varyings(&self, &linked)?;
+        policy::check_linkage(self, &linked)?;
+        cost::varyings(self, &linked)?;
         // wgpu infers the layout from resources actually used by either stage.
         // Match by binding number, even when an earlier texture is unused.
         let caster = linked
@@ -582,6 +677,102 @@ fn ax_param_{name}(uv: vec2<f32>) -> vec4<f32> {{
                 .sort_unstable_by_key(|&(slot, _)| depth & (1 << slot) == 0);
             self.depth_textures = depth.count_ones() as usize;
         }
-        Ok(Some((self, work)))
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cartridge::{
+        budget::Pool,
+        shader::{encode, iter},
+    };
+
+    fn asset(body: &str, texture: u32) -> Vec<u8> {
+        let text = format!(
+            r#"version=1
+domain="canvas"
+source="""
+{body}
+"""
+[parameters]
+skip={{default={{texture2d=17}}}}
+x={{default={{texture2d={texture}}}}}
+y={{default={{texture2d=17}}}}
+"#
+        );
+        encode(
+            &[("hud".into(), "hud.toml".into())].into(),
+            |_| Ok(text.clone()),
+            [17, 18].into_iter(),
+            1 << 20,
+        )
+        .unwrap()
+        .0
+    }
+
+    #[test]
+    fn canvas_hooks_match_the_full_link() {
+        let read = "fn paint(p:vec2f)->vec4f{return ax_param_x(p);}";
+        let vs = "fn canvas_vertex(v:Canvas)->Canvas{return Canvas(v.position,v.uv,paint(v.uv));}";
+        let fs = "fn canvas_fragment(v:Canvas)->vec4f{return ax_param_y(v.uv);}";
+        for (body, mask) in [
+            (vs.to_string(), 2),
+            (fs.to_string(), 4),
+            (format!("{vs}\n{fs}"), 6),
+        ] {
+            let bytes = asset(&format!("{read}\n{body}"), 18);
+            let b = Budgets::new(1 << 20);
+            let shader = iter(&bytes).next().unwrap();
+            let (src, work) = Source::new(shader, b"", &b).unwrap().check().unwrap();
+            let mut reference = Source::new(shader, b"", &b).unwrap();
+            let (module, info) = reference.parse().unwrap();
+            let end = reference.text.len();
+            reference.canvas_stages(work).unwrap();
+            assert_eq!(
+                policy::canvas_bindings(&reference, &module, &info, &reference.text[end..]),
+                Some(mask)
+            );
+            reference.link().unwrap();
+            assert_eq!(src.bindings, reference.bindings);
+        }
+    }
+
+    #[test]
+    fn canvas_reuse_requires_the_same_record_and_scratch() {
+        let read = "fn canvas_fragment(v:Canvas)->vec4f{return ax_param_x(v.uv);}";
+        let functions = (0..256)
+            .map(|i| format!("fn extra{i}() {{}}\n"))
+            .collect::<String>();
+        for body in ["fn helper(){}", read, &format!("{functions}{read}")] {
+            let bytes = asset(body, 18);
+            let shader = iter(&bytes).next().unwrap();
+            let b = Budgets::new(1 << 20);
+            let mut entries = Vec::new();
+            admit(&bytes, b"", &b, Some(&mut entries)).unwrap();
+            let entry = CanvasAdmission::find(&entries, 0, shader).unwrap();
+            let peak = b.usage(Pool::Temporary).peak;
+            assert_eq!(b.usage(Pool::Temporary).live, 0);
+            for changed in [asset(body, 17), asset(&format!("{body}\n// edit"), 18)] {
+                assert!(
+                    CanvasAdmission::find(&entries, 0, iter(&changed).next().unwrap()).is_none()
+                );
+            }
+            assert!(CanvasAdmission::find(&entries, 1, shader).is_none());
+            for prior in [None, Some(entry)] {
+                let b = Budgets::new(peak);
+                let run = || Source::new(shader, b"", &b)?.prepare(prior);
+                let held = b.hold_temporary(1).unwrap();
+                assert_eq!(run().err().unwrap().phase, "workspace");
+                assert_eq!(b.usage(Pool::Temporary).live, 1);
+                drop(held);
+                let (src, work) = run().unwrap();
+                assert_eq!(b.usage(Pool::Temporary).peak, peak);
+                if work.active() {
+                    assert_eq!(src.bindings, [(1, 18)]);
+                }
+            }
+        }
     }
 }

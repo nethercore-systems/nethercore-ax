@@ -210,6 +210,7 @@ pub struct Artwork {
     // slot is consumed. Keep the single validated manifest with the display.
     manifest: Vec<u8>,
     pub(crate) shaders: Option<std::rc::Rc<AssetBytes>>,
+    pub(super) canvas_admissions: Vec<super::shader::CanvasAdmission>,
     descriptions: Descriptions,
     uploaded: bool,
     first: mesh::Entry,
@@ -483,6 +484,7 @@ impl Artwork {
         }
         self.uploaded = true;
         self.materials = None;
+        self.canvas_admissions = Vec::new();
         self.sky_pixels = Vec::new();
         self.atlases = Vec::new();
         self.atlas_count = 0;
@@ -1342,7 +1344,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let tracker_charge = budgets
                 .reserve(Pool::Resident, tracker_len)
                 .map_err(resident_error)?;
-            let art_charge = budgets
+            let mut art_charge = budgets
                 .hold_resident(art_len + manifest.len())
                 .map_err(resident_error)?;
             let resident = budgets
@@ -1366,6 +1368,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 atlas_count += 1;
                 material_upload += image.pixels.len();
             }
+            let mut canvas_admissions = Vec::new();
             let (fonts, shaders) = if fonts.is_empty() && shaders.is_empty() {
                 (None, None)
             } else {
@@ -1388,10 +1391,22 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 } else {
                     let _resident = budgets.hold_resident(shader_len).map_err(resident_error)?;
                     let bytes = decode_section(shaders, shader_len, shader_at)?;
-                    super::shader::validate(&bytes, sizes.iter().map(|s| s[0])).map_err(|e| {
-                        RomError(shader_at, e.into(), "re-export shaders", Cause::Rom)
-                    })?;
-                    super::shader::admit(&bytes, manifest, budgets).map_err(|issue| {
+                    let count = super::shader::validate(&bytes, sizes.iter().map(|s| s[0]))
+                        .map_err(|e| {
+                            RomError(shader_at, e.into(), "re-export shaders", Cause::Rom)
+                        })?;
+                    let index = count * size_of::<super::shader::CanvasAdmission>();
+                    art_charge.absorb(budgets.hold_resident(index).map_err(resident_error)?);
+                    canvas_admissions
+                        .try_reserve_exact(count)
+                        .map_err(|_| ALLOCATION)?;
+                    let admission = super::shader::admit(
+                        &bytes,
+                        manifest,
+                        budgets,
+                        Some(&mut canvas_admissions),
+                    );
+                    admission.map_err(|issue| {
                         RomError(
                             shader_at,
                             issue.to_string().into(),
@@ -1631,6 +1646,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     + models.as_ref().map_or(0, |m| m.bytes.capacity())
                     + atlases.capacity()
                     + shaders.as_ref().map_or(0, |s| s.bytes.capacity())
+                    + canvas_admissions.capacity() * size_of::<super::shader::CanvasAdmission>()
                     + materials.as_ref().map_or(0, |m| m.data.bytes.capacity())
                     + fonts.as_ref().map_or(0, |f| f.bytes.capacity())
                     + sky_directory.capacity()
@@ -1640,7 +1656,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     + streams.capacity()
                     + bank.pcm_bytes()
                     + modules.bytes.capacity(),
-                total
+                total + size_of_val(canvas_admissions.as_slice())
             );
             let mut rom = Rom {
                 envelope,
@@ -1684,6 +1700,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 art: Artwork {
                     manifest: declarations,
                     shaders,
+                    canvas_admissions,
                     descriptions,
                     uploaded: false,
                     first,
