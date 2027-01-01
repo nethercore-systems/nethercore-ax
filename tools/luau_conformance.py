@@ -466,10 +466,27 @@ def check_compiler_configuration(mod_source, compile_source, baseline_source, ho
           == "mlua::chunk::Compiler::new().set_optimization_level(0).set_debug_level(1)",
           "Game compiler constructor must be exactly "
           "Compiler::new().set_optimization_level(0).set_debug_level(1)")
-    compile_source = compact_rust(compile_source)
-    check(compile_source.count("letcompiler=compiler();") == 1
-          and len(re.findall(r"(?<![A-Za-z0-9_])compiler\(\)", compile_source)) == 1,
-          "Game compile caller must be exactly let compiler = compiler();")
+    chunks = re.search(r"\bfn\s+chunks\s*\(", compile_source)
+    check(chunks is not None, "Game compile chunks function missing")
+    end = compile_source.find("\n}", chunks.end())
+    check(end != -1, "Game compile chunks function end missing")
+    body = re.sub(r"//[^\n]*", "", compile_source[chunks.start():end + 2])
+    tight = compact_rust(body)
+    # Check who compiles each chunk without coupling the profile to diagnostics.
+    # The Rust test compares the bytes that actually leave this function.
+    uses = (
+        "let compiler = compiler();",
+        "probe(source, &compiler);",
+        "let wrapper = compiler.compile(wrapper).map_err(",
+        "let guest = compiler.compile(adjusted.as_bytes()).map_err(",
+    )
+    for use in uses:
+        _, found, tight = tight.partition(compact_rust(use))
+        check(found, f"Game compile chunks expected compiler use: {use}")
+    check(len(re.findall(r"\bcompiler\b", body)) == len(re.findall(r"\bcompiler\b", " ".join(uses))),
+          "Game compile chunks has extra or missing compiler uses")
+    check(len(re.findall(r"mlua\s*::\s*chunk\s*::\s*Compiler", body)) == 1,
+          "Game compile chunks substitutes a compiler")
     baseline_source = compact_rust(baseline_source)
     check(baseline_source.count("letcode=compiler().compile(source).unwrap();") == 1
           and len(re.findall(r"(?<![A-Za-z0-9_])compiler\(\)", baseline_source)) == 1,

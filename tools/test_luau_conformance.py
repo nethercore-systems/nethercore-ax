@@ -303,7 +303,7 @@ class ProvenanceControls(unittest.TestCase):
         lc.check_compiler_configuration(**spaced)
         messages = {
             "mod_source": "Game compiler constructor",
-            "compile_source": "Game compile caller",
+            "compile_source": "Game compile chunks",
             "baseline_source": "raw baseline caller",
             "host_source": "Editor compiler",
         }
@@ -318,6 +318,29 @@ class ProvenanceControls(unittest.TestCase):
                             ".set_optimization_level(2)"),
             "compile caller": ("compile_source", "let compiler = compiler();",
                                "let compiler = compiler().set_type_info_level(1);"),
+            "substitute": ("compile_source", "let compiler = compiler();",
+                           "let compiler = mlua::chunk::Compiler::new();"),
+            "guest O2": ("compile_source", "let guest = compiler\n",
+                         "let guest = compiler.set_optimization_level(2)\n"),
+            "guest type info": ("compile_source", "let guest = compiler\n",
+                                "let guest = compiler.set_type_info_level(1)\n"),
+            "guest coverage": ("compile_source", "let guest = compiler\n",
+                               "let guest = compiler.set_coverage_level(1)\n"),
+            "double option": ("compile_source", "let guest = compiler\n",
+                              "let guest = compiler.set_optimization_level(2)"
+                              ".set_optimization_level(0)\n"),
+            "wrapper clone": ("compile_source", "let wrapper = compiler.compile(wrapper)",
+                              "let wrapper = compiler.clone().set_optimization_level(2)"
+                              ".compile(wrapper)"),
+            "shadow debug": ("compile_source", "    probe(source, &compiler);\n",
+                             "    probe(source, &compiler);\n"
+                             "    let compiler = compiler.set_debug_level(2);\n"),
+            "shadow new": ("compile_source", "    probe(source, &compiler);\n",
+                           "    probe(source, &compiler);\n"
+                           "    let compiler = mlua::chunk::Compiler::new();\n"),
+            "extra binding": ("compile_source", "    probe(source, &compiler);\n",
+                              "    probe(source, &compiler);\n"
+                              "    let spare = compiler.clone();\n"),
             "baseline caller": ("baseline_source", "compiler().compile(source).unwrap()",
                                 "compiler().set_coverage_level(1).compile(source).unwrap()"),
             "editor Compiler": ("host_source", ".set_environment(env)",

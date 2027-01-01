@@ -210,6 +210,7 @@ Run these from the repository root with the [build prerequisites](../CONTRIBUTIN
 python tools/luau_conformance.py manifest
 cargo test --locked -p ax-core --lib game::source::corpus::shared_fragment
 cargo test --locked -p ax-core --lib game::vm::baseline::shared_fragment
+cargo test --locked --offline -p ax-core --lib game::compile::compiled_chunks_match_independent_compiler -- --exact
 cargo test --locked -p ax-core --test console luau_conformance_shared_fragment -- --exact
 python -m unittest discover -s tools -p test_luau_conformance.py
 ```
@@ -247,7 +248,7 @@ python tools/luau_conformance.py scripts
 python tools/luau_conformance.py reference --jobs 2
 ```
 
-- **Verify** resolves the locked host dependencies with offline Cargo metadata. It checks the selected `mlua`, `mlua-sys`, `luau0-src` and `libm` features and paths against [the inventory](luau-filter.json), the crate archive, the build sources and the AX compiler call sites. The Rust inventory test also checks the linked build JSON. Changing vector width, code generation, compiler settings, reference configuration, case IDs, test associations or fixture slices requires explicit review.
+- **Verify** resolves the locked host dependencies with offline Cargo metadata. It checks the selected `mlua`, `mlua-sys`, `luau0-src` and `libm` features and paths against [the inventory](luau-filter.json), the crate archive and the build sources. It checks how Game constructs the compiler and uses it for the probe, wrapper and guest. The Rust inventory test also checks the linked build JSON. Changes to vector width, code generation, compiler settings, reference configuration, case IDs, test associations or fixture slices require explicit review.
 - **Scripts** uses the sibling release binaries in `target/release` or under `CARGO_TARGET_DIR`. Pass both `--devkit` and `--console` for another build. Each script runs inside a local function called from Game initialization. The script body stays intact. The two positives must return `"OK"` before the first update finishes the match as a draw.
 - **Reference** builds the unmodified `Luau.Conformance` target in a temporary directory with `-DCMAKE_BUILD_TYPE=Debug -DLUAU_BUILD_CLI=OFF -DLUAU_BUILD_TESTS=ON`. It sets `LUAU_CONFORMANCE_SOURCE_DIR` to the extracted `tests/conformance` directory and checks exact totals for the current host. It removes both temporary trees on exit.
 
@@ -278,6 +279,8 @@ The harness registers `collectgarbage` and `loadstring`, silences `print` unless
 **Cargo** pins `luau0-src 0.24.1+luau748` at package revision `b1d1c809b3d6e0f27e37b9adf9bd46215677294f`. Its 243 common files match upstream byte for byte. The crate adds `Custom/src/lextra.cpp` and `Custom/src/lflags.cpp`. Verification also compares the resolved builder (`src/lib.rs`) with the archived copy. Retain both upstream licenses and the crate license with the cache. The kit includes the [Luau](luau-LICENSE.txt) and [luau-src](luau-src-LICENSE.txt) notices.
 
 The crate uses C++17 with warnings off, `LUAI_MAXCSTACK=1000000`, `LUA_VECTOR_SIZE=3`, `LUA_API=extern "C"`, C++ exceptions and no code generation. Debug builds define `LUAU_ENABLE_ASSERT`. Other builds request `-fno-math-errno` where supported. Game and the raw probe use the same `compiler()` constructor. Editor and document use mlua defaults.
+
+The arithmetic fixture needs no length rewriting. That lets `compiled_chunks_match_independent_compiler` compare the actual guest and wrapper bytecode with the same sources compiled independently at optimization level 0 and debug level 1. The test also checks that level 2 produces different guest bytes, even when the arithmetic results agree.
 
 The raw VM opens the standard libraries with writable `_G` and no harness setup. Game freezes its environment. It rejects `loadstring` in source and denies `collectgarbage` and `print` at runtime. Keep those boundaries when upgrading. Check both baseline and candidate, triage every changed ID and review source hashes, notices, settings, expected results and counts together.
 
