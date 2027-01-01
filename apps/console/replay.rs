@@ -5,7 +5,7 @@ use ggrs::SessionState;
 use serde::Deserialize;
 use std::path::Path;
 
-use launch::{RECORDING_BYTES, RECORDING_HEADER as HEADER};
+use launch::{Predicate, Property, RECORDING_BYTES, RECORDING_HEADER as HEADER, Rule, watch_label};
 
 // Index the GGRS cells by post-update tick. A correction replaces each
 // affected save before we read it. These are handles, never extra VM copies.
@@ -120,6 +120,7 @@ pub struct Recording {
     // starts just after the header and can occupy nearly 44 MiB.
     pub inputs: Option<(Vec<u8>, usize)>,
     inspect: Option<(usize, usize)>,
+    columns: Vec<usize>,
 }
 
 fn valid_work(work: &Value, ticks: u16) -> bool {
@@ -168,9 +169,14 @@ impl Header {
             ))
     }
 
-    fn check_observations(&self) -> Result<()> {
-        launch::check_observations(&self.plan.watches, &self.plan.checks, self.ticks)
-            .map_err(|e| Failure::input("invalid_schedule", "schedule").detail(e))
+    fn check_observations(&self) -> Result<Vec<usize>> {
+        launch::check_observations(
+            &self.plan.watches,
+            &self.plan.checks,
+            &self.plan.properties,
+            self.ticks,
+        )
+        .map_err(|e| Failure::input("invalid_schedule", "schedule").detail(e))
     }
 }
 
@@ -216,7 +222,7 @@ impl Recording {
             }
             prev = (forward, confirmed);
         }
-        h.check_observations()?;
+        let columns = h.check_observations()?;
         let inspect = match options {
             None => None,
             Some((at, name)) => {
@@ -225,7 +231,7 @@ impl Recording {
                     .plan
                     .watches
                     .iter()
-                    .map(|(key, i)| label(key, *i))
+                    .map(|(key, i)| watch_label(key, *i))
                     .collect();
                 let column = names.iter().position(|s| s == name).ok_or_else(|| {
                     Failure::input("unknown_watch", "watch").detail(format!(
@@ -238,6 +244,7 @@ impl Recording {
         };
         Ok(Self {
             header: h,
+            columns,
             inputs: Some((bytes, end + 1)),
             inspect,
         })
@@ -270,9 +277,10 @@ impl Recording {
             work: Value::Null,
             result: Value::Null,
         };
-        header.check_observations()?;
+        let columns = header.check_observations()?;
         Ok(Self {
             header,
+            columns,
             inputs: None,
             inspect: None,
         })
@@ -397,7 +405,13 @@ impl Recording {
         let boundaries = run.boundaries.take().ok_or_else(invalid)?;
         let mut rows = Vec::with_capacity(game.confirmed_rows().len());
         let mut checks = h.plan.checks.iter().peekable();
+        if !h.plan.watches.is_empty() && game.confirmed_rows().len() != usize::from(h.ticks) + 1 {
+            return Err(Failure::host("incomplete_observations", "watch").phase("observe"));
+        }
         for (i, row) in game.confirmed_rows().iter().enumerate() {
+            if row.len() != h.plan.watches.len() {
+                return Err(Failure::host("incomplete_observations", "watch").phase("observe"));
+            }
             let row = row
                 .iter()
                 .copied()
@@ -413,11 +427,25 @@ impl Recording {
                     note_difference(
                         &mut run.first_difference,
                         i as Frame - 1,
-                        || json!({"watch":label(key,*index),"expected":wanted[j],"actual":row[j]}),
+                        || json!({"watch":watch_label(key,*index),"expected":wanted[j],"actual":row[j]}),
                     );
                 }
             }
             rows.push(row);
+        }
+        // Correction replaces provisional rows. Check this final sequence once
+        // and keep the earliest mismatch across watches and exact checks.
+        for (j, (launch::Object(p), column)) in
+            h.plan.properties.iter().zip(self.columns).enumerate()
+        {
+            if let Some((tick, actual)) = violation(p, &rows, column) {
+                note_difference(&mut run.first_difference, Frame::from(tick), || {
+                    json!({
+                        "watch": p.watch, "property": j, "actual": actual,
+                        "expected": {"from": p.from, "through": p.through, "rule": p.rule, "value": p.value}
+                    })
+                });
+            }
         }
         if !rows.is_empty() {
             run.trace_sha256 = Some(files::hash(&serde_json::to_vec(&rows).unwrap()));
@@ -425,7 +453,7 @@ impl Recording {
         if let Some((i, j)) = self.inspect {
             let (key, index) = &h.plan.watches[j];
             run.inspection = Some(
-                json!({"tick":i as Frame-1,"watch":label(key,*index),"value":rows[i][j],"result":run.result.as_ref().filter(|r| r.tick < i as Frame)}),
+                json!({"tick":i as Frame-1,"watch":watch_label(key,*index),"value":rows[i][j],"result":run.result.as_ref().filter(|r| r.tick < i as Frame)}),
             );
         }
         let mut difference = |tick: Frame, expected: Value, actual: Value| {
@@ -522,6 +550,50 @@ fn identity_error(reason: &'static str, current: &Value, recorded: &Value) -> Fa
     ))
 }
 
-fn label(key: &str, index: Option<u8>) -> String {
-    index.map_or_else(|| key.to_owned(), |i| format!("{key}.{i}"))
+// Row zero is the observation after init. Each later row follows its
+// confirmed tick, so even a window starting at zero has a predecessor.
+fn violation(p: &Property, rows: &[Vec<i32>], column: usize) -> Option<(u16, i32)> {
+    let is_match = |v: i32| match p.value {
+        Predicate::Equal(expected) => v == expected,
+        Predicate::Range([lo, hi]) => lo <= v && v <= hi,
+    };
+
+    match p.rule {
+        Rule::Always | Rule::Never => {
+            let wanted = matches!(p.rule, Rule::Always);
+            for t in p.from..=p.through {
+                let value = rows[usize::from(t) + 1][column];
+                if is_match(value) != wanted {
+                    return Some((t, value));
+                }
+            }
+            None
+        }
+        Rule::Eventually => {
+            for t in p.from..=p.through {
+                let idx = usize::from(t) + 1;
+                let value = rows[idx][column];
+                if is_match(value) {
+                    return None;
+                }
+            }
+            Some((p.through, rows[usize::from(p.through) + 1][column]))
+        }
+        Rule::Enter(n) => {
+            let target = i32::from(n);
+            let mut count = 0i32;
+            for t in p.from..=p.through {
+                let idx = usize::from(t) + 1;
+                let previous = rows[idx - 1][column];
+                let current = rows[idx][column];
+                if !is_match(previous) && is_match(current) {
+                    count += 1;
+                    if count > target {
+                        return Some((t, count));
+                    }
+                }
+            }
+            (count != target).then_some((p.through, count))
+        }
+    }
 }
