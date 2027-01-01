@@ -69,7 +69,7 @@
       "collectgarbage registered",
       "loadstring registered",
       "print silenced unless --verbose",
-      "limitedstack under _DEBUG",
+      "limitedstack under LUAU_ENABLE_ASAN, _NOOPT, _DEBUG or __ANDROID__",
       "luaL_sandbox and luaL_sandboxthread",
       "_G added to writable thread globals"
     ],
@@ -591,7 +591,7 @@
         "bytes": 5726,
         "lines": 169,
         "class": "expected_ax_rejection",
-        "reason": "uses print, pairs and writable globals; Game denies print, withholds unordered iteration and freezes globals",
+        "reason": "uses pairs over local a and calls print; Game source policy rejects pairs loops and Game denies print",
         "upstream_test": "Move",
         "upstream_setup": [],
         "prepared": "export_refused"

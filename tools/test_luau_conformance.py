@@ -227,6 +227,7 @@ class CorpusControls(unittest.TestCase):
 class ProvenanceControls(unittest.TestCase):
     def test_crate_provenance_and_extra_files(self):
         license_bytes = b"MIT license text\n"
+        builder = b"pub fn build() {}\n"
         sha = "b1d1c809b3d6e0f27e37b9adf9bd46215677294f"
         manifest = {"crate": {
             "name": "luau0-src", "version": "0.24.1+luau748", "package_vcs_sha1": sha,
@@ -238,6 +239,7 @@ class ProvenanceControls(unittest.TestCase):
         files = {
             base + ".cargo_vcs_info.json": json.dumps({"git": {"sha1": sha}}).encode(),
             base + "LICENSE": license_bytes,
+            base + "src/lib.rs": builder,
             base + "luau/Custom/src/lextra.cpp": b"extra1",
             base + "luau/Custom/src/lflags.cpp": b"extra2",
             base + "luau/VM/src/x.cpp": b"common",
@@ -247,6 +249,7 @@ class ProvenanceControls(unittest.TestCase):
         for name, change, message in [
             ("vcs", lambda f: f.__setitem__(base + ".cargo_vcs_info.json", b'{"git":{"sha1":"x"}}'), "provenance"),
             ("license", lambda f: f.__setitem__(base + "LICENSE", b"other"), "license"),
+            ("builder", lambda f: f.pop(base + "src/lib.rs"), "builder source missing"),
             ("count", lambda f: f.pop(base + "luau/VM/src/x.cpp"), "source count"),
             ("extra", lambda f: f.__setitem__(
                 base + "luau/Custom/src/other.cpp", f.pop(base + "luau/Custom/src/lflags.cpp")),
@@ -257,6 +260,79 @@ class ProvenanceControls(unittest.TestCase):
                 change(changed)
                 with self.assertRaisesRegex(lc.ConformanceError, message):
                     lc.verify_crate(manifest, changed)
+        with tempfile.TemporaryDirectory() as tmp:
+            source_dir = Path(tmp) / "luau0-src"
+            (source_dir / "src").mkdir(parents=True)
+            (source_dir / ".cargo_vcs_info.json").write_bytes(files[base + ".cargo_vcs_info.json"])
+            (source_dir / "src/lib.rs").write_bytes(builder)
+            for name, data in luau.items():
+                path = source_dir / "luau" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            lc.verify_crate(manifest, files, source_dir)
+            (source_dir / "src/lib.rs").write_bytes(builder + b"// drift\n")
+            with self.assertRaisesRegex(lc.ConformanceError, "registry builder source differs"):
+                lc.verify_crate(manifest, files, source_dir)
+            (source_dir / "src/lib.rs").write_bytes(builder)
+            changed = dict(files)
+            changed[base + "src/lib.rs"] = builder + b"// archive drift\n"
+            with self.assertRaisesRegex(lc.ConformanceError, "registry builder source differs"):
+                lc.verify_crate(manifest, changed, source_dir)
+
+    def test_compiler_configuration_controls(self):
+        paths = {
+            "mod_source": "src/game/mod.rs",
+            "compile_source": "src/game/compile.rs",
+            "baseline_source": "src/game/baseline.rs",
+            "host_source": "src/host.rs",
+        }
+        sources = {
+            key: (Path(lc.ROOT) / path).read_text(encoding="utf-8")
+            for key, path in paths.items()
+        }
+        lc.check_compiler_configuration(**sources)
+        spaced = dict(sources)
+        spaced["mod_source"] = spaced["mod_source"].replace(
+            "    mlua::chunk::Compiler::new()\n"
+            "        .set_optimization_level(0)\n"
+            "        .set_debug_level(1)\n",
+            "\tmlua :: chunk :: Compiler :: new ( )\n"
+            "        . set_optimization_level ( 0 )\n"
+            "\t.set_debug_level( 1 )\n",
+        )
+        lc.check_compiler_configuration(**spaced)
+        messages = {
+            "mod_source": "Game compiler constructor",
+            "compile_source": "Game compile caller",
+            "baseline_source": "raw baseline caller",
+            "host_source": "Editor compiler",
+        }
+        for name, (key, old, new) in {
+            "type info": ("mod_source", ".set_debug_level(1)\n",
+                          ".set_debug_level(1)\n        .set_type_info_level(1)\n"),
+            "coverage": ("mod_source", ".set_debug_level(1)\n",
+                         ".set_debug_level(1)\n        .set_coverage_level(1)\n"),
+            "vector": ("mod_source", ".set_debug_level(1)\n",
+                       ".set_debug_level(1)\n        .set_vector_type(\"vector\")\n"),
+            "wrong level": ("mod_source", ".set_optimization_level(0)",
+                            ".set_optimization_level(2)"),
+            "compile caller": ("compile_source", "let compiler = compiler();",
+                               "let compiler = compiler().set_type_info_level(1);"),
+            "baseline caller": ("baseline_source", "compiler().compile(source).unwrap()",
+                                "compiler().set_coverage_level(1).compile(source).unwrap()"),
+            "editor Compiler": ("host_source", ".set_environment(env)",
+                                ".set_environment(Compiler::default())"),
+            "editor set_compiler": ("host_source", ".set_environment(env)",
+                                    ".set_environment(env).set_compiler(Default::default())"),
+            "editor direct override": ("host_source", ".set_environment(env)",
+                                       ".set_environment(env).set_type_info_level(1)"),
+        }.items():
+            changed = dict(sources)
+            changed[key] = changed[key].replace(old, new)
+            with self.subTest(name=name):
+                self.assertNotEqual(changed[key], sources[key], "control did not mutate source")
+                with self.assertRaisesRegex(lc.ConformanceError, messages[key]):
+                    lc.check_compiler_configuration(**changed)
 
     def test_upstream_source_differences_are_exact(self):
         common = b"same bytes\n"

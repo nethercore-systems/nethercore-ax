@@ -353,6 +353,8 @@ def verify_crate(manifest, crate_files, source_dir=None):
     vcs = json.loads(relative[vcs_path])
     check(vcs.get("git", {}).get("sha1") == crate["package_vcs_sha1"], "crate package provenance mismatch")
     check(sha256(relative["LICENSE"]) == crate["license"]["sha256"], "crate license mismatch")
+    builder = "src/lib.rs"
+    check(builder in relative, "crate builder source missing")
     luau = {name[len("luau/"):]: data for name, data in relative.items() if name.startswith("luau/")}
     check(len(luau) == crate["files"], f"crate source count changed: {len(luau)}")
     extra = sorted(name for name in luau if name.startswith("Custom/"))
@@ -367,6 +369,9 @@ def verify_crate(manifest, crate_files, source_dir=None):
         src = source_dir / "luau"
         found = {p.relative_to(src).as_posix(): p.read_bytes() for p in src.rglob("*") if p.is_file()}
         check(found == luau, "registry source tree differs from the verified crate archive")
+        check((source_dir / builder).is_file(), "registry builder source missing")
+        check((source_dir / builder).read_bytes() == relative[builder],
+              "registry builder source differs from the verified crate archive")
     return luau
 
 
@@ -448,6 +453,38 @@ def verify_reference_config(manifest, files):
         check(snippet in conformance, f"reference harness setup missing: {snippet}")
 
 
+def compact_rust(text):
+    return re.sub(r"\s+", "", text)
+
+
+def check_compiler_configuration(mod_source, compile_source, baseline_source, host_source):
+    constructors = list(re.finditer(
+        r"fn\s+compiler\s*\(\s*\)\s*->\s*mlua\s*::\s*chunk\s*::\s*Compiler\s*\{(?P<body>[^{}]*)\}",
+        mod_source))
+    check(len(constructors) == 1, "Game compiler constructor missing or duplicated")
+    check(compact_rust(constructors[0].group("body"))
+          == "mlua::chunk::Compiler::new().set_optimization_level(0).set_debug_level(1)",
+          "Game compiler constructor must be exactly "
+          "Compiler::new().set_optimization_level(0).set_debug_level(1)")
+    compile_source = compact_rust(compile_source)
+    check(compile_source.count("letcompiler=compiler();") == 1
+          and len(re.findall(r"(?<![A-Za-z0-9_])compiler\(\)", compile_source)) == 1,
+          "Game compile caller must be exactly let compiler = compiler();")
+    baseline_source = compact_rust(baseline_source)
+    check(baseline_source.count("letcode=compiler().compile(source).unwrap();") == 1
+          and len(re.findall(r"(?<![A-Za-z0-9_])compiler\(\)", baseline_source)) == 1,
+          "raw baseline caller must be exactly compiler().compile(source).unwrap()")
+    check("Compiler" not in host_source and "set_compiler" not in host_source,
+          "unexpected Editor compiler override")
+    host_source = compact_rust(host_source)
+    for call in (
+        "lua.load(source).set_mode(ChunkMode::Text).set_environment(env).eval()",
+        'lua.load(source).set_name("trusted-editor").set_mode(ChunkMode::Text)'
+        ".set_environment(env).eval::<Function>()",
+    ):
+        check(host_source.count(call) == 1, "Editor compiler setup changed")
+
+
 def verify_linked_config(manifest, crate_files, chain, root=ROOT):
     crate = manifest["crate"]
     prefix = f"{crate['name']}-{crate['version']}/"
@@ -490,16 +527,15 @@ def verify_linked_config(manifest, crate_files, chain, root=ROOT):
         "type_info_level": unique(r"type_info_level: (\d+)", body, int, "mlua type info"),
         "coverage_level": unique(r"coverage_level: (\d+)", body, int, "mlua coverage"),
     }
-    game_source = (Path(root) / "src/game/mod.rs").read_text(encoding="utf-8")
-    game = {
-        "optimization_level": unique(r"\.set_optimization_level\((\d+)\)", game_source, int, "Game optimization"),
-        "debug_level": unique(r"\.set_debug_level\((\d+)\)", game_source, int, "Game debug level"),
-    }
-    host = (Path(root) / "src/host.rs").read_text(encoding="utf-8")
-    for setter in ("set_optimization_level", "set_debug_level", "set_type_info_level", "set_coverage_level"):
-        check(setter not in host, f"unexpected Editor compiler override: {setter}")
+    root = Path(root)
+    check_compiler_configuration(
+        (root / "src/game/mod.rs").read_text(encoding="utf-8"),
+        (root / "src/game/compile.rs").read_text(encoding="utf-8"),
+        (root / "src/game/baseline.rs").read_text(encoding="utf-8"),
+        (root / "src/host.rs").read_text(encoding="utf-8"),
+    )
     actual["compiler"] = {
-        "Game_and_probe": {**defaults, **game},
+        "Game_and_probe": {**defaults, "optimization_level": 0, "debug_level": 1},
         "Editor_and_document": dict(defaults),
     }
     actual["assertions"] = "debug_only"
