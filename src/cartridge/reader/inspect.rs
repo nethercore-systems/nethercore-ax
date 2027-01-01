@@ -312,11 +312,15 @@ pub fn inspect_mesh(
     }
     if rom.sky_stored != 0 {
         let assets: Vec<_> = rom
-            .skies()
-            .map(|(id, side, bytes)| {
-                json!({
+            .sky_layers()
+            .map(|(id, side, bytes, owner)| {
+                let mut info = json!({
                     "id": id, "size": side, "levels": side.ilog2()-1, "rgba_bytes": bytes.len()
-                })
+                });
+                if let Some(i) = owner {
+                    info["source"] = json!(i + 1);
+                }
+                info
             })
             .collect();
         report["skies"] = json!({"stored":rom.sky_stored, "compression":"zstd",

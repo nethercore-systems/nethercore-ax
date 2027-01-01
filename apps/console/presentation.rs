@@ -609,7 +609,10 @@ fn upload_skies(
 ) -> Result<(usize, usize)> {
     let mut minimum = 0;
     let mut total = 0;
-    for (_, side) in art.sky_names() {
+    for (_, side, _, owner) in art.sky_layers() {
+        if owner.is_some() {
+            continue;
+        }
         if side > device.limits().max_texture_dimension_2d {
             return Err(unsupported("sky_dimensions"));
         }
@@ -625,7 +628,11 @@ fn upload_skies(
     let mut staging = surface::Staging::new(device, queue, budgets, minimum, total)
         .ok_or_else(|| unsupported("sky_staging"))?;
     let mut bytes = 0;
-    for (_, side, mut pixels) in art.skies() {
+    for (_, side, mut pixels, owner) in art.sky_layers() {
+        if let Some(earlier) = owner {
+            maps.push(maps[earlier].clone());
+            continue;
+        }
         let levels = side.ilog2() - 1;
         let image = surface::allocate(device, || sky::texture(device, side, levels))
             .map_err(unsupported)?;
@@ -1066,7 +1073,8 @@ impl<'a> Scene<'a> {
             return Err(unsupported("output_copy"));
         }
 
-        let sky_count = rom.sky_names().count();
+        let sky_names = rom.sky_names().count();
+        let sky_count = rom.sky_layers().filter(|row| row.3.is_none()).count();
         let before = if observe
             && info.backend == w::Backend::Vulkan
             && (rom.mesh().is_some() || sky_count != 0)
@@ -1085,12 +1093,12 @@ impl<'a> Scene<'a> {
                 Pool::Resident,
                 count * (size_of::<canvas::AtlasInfo>() + size_of::<w::BindGroup>())
                     + extra * size_of::<Retained>()
-                    + sky_count * size_of::<w::TextureView>(),
+                    + sky_names * size_of::<w::TextureView>(),
             )
             .map_err(|_| unsupported("bitmap_resident"))?;
         let mut skies = Vec::new();
         skies
-            .try_reserve_exact(sky_count)
+            .try_reserve_exact(sky_names)
             .map_err(|_| unsupported("sky_resident"))?;
         let (sky_bytes, sky_staging) = upload_skies(rom, &device, &queue, budgets, &mut skies)?;
         let mut assets: Vec<Retained<'_>> = Vec::new();
@@ -2621,7 +2629,10 @@ pub fn show(
         let sample = |scene: &Scene<'_>| {
             let images = scene.report["image_uploads"].as_u64()? as usize;
             let meshes = scene.report["mesh_uploads"].as_u64()? as usize;
-            mesh_allocations(&scene.device, meshes, images, scene.skies.len())
+            let skies = scene.report["skies"]["uploads"]
+                .as_u64()
+                .unwrap_or_default() as usize;
+            mesh_allocations(&scene.device, meshes, images, skies)
         };
         loop {
             if let Ok(active) = &mut scene {

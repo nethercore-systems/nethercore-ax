@@ -532,16 +532,21 @@ impl Artwork {
     pub fn sky_names(&self) -> impl Iterator<Item = (&str, u32)> {
         sky::entries(&self.sky_directory)
     }
-    pub fn skies(&self) -> impl Iterator<Item = (&str, u32, &[u8])> {
-        let mut pixels = self.sky_pixels.as_slice();
-        self.sky_names()
+    /// Logical names and their complete mip chains in Game order.
+    /// An alias borrows the earlier owner's pixels and gives its zero-based index.
+    pub fn sky_layers(&self) -> impl Iterator<Item = (&str, u32, &[u8], Option<usize>)> {
+        sky::rows(&self.sky_directory)
             .take_while(|_| !self.uploaded)
-            .map(move |(id, side)| {
-                let bytes = pixels
-                    .split_off(..sky::bytes(side).unwrap())
-                    .expect("admitted sky");
-                (id, side, bytes)
+            .map(|row| {
+                let count = sky::bytes(row.side).expect("admitted sky");
+                let bytes = &self.sky_pixels[row.offset..row.offset + count];
+                (row.id, row.side, bytes, row.owner)
             })
+    }
+
+    pub fn skies(&self) -> impl Iterator<Item = (&str, u32, &[u8])> {
+        self.sky_layers()
+            .map(|(id, side, pixels, _)| (id, side, pixels))
     }
 
     pub fn atlases(&self) -> impl ExactSizeIterator<Item = ax_graphics::canvas::Atlas<'_>> {

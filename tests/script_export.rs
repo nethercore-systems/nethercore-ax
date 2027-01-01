@@ -143,6 +143,65 @@ fn cli(dir: &Path, output: &Path, success: bool) -> String {
 }
 
 #[test]
+fn sky_names_share_only_identical_ordered_faces_and_mips() {
+    let dir = project("sky-shared");
+    let faces = ["px", "nx", "py", "ny", "pz", "nz"];
+    for (i, name) in faces.iter().enumerate() {
+        let mut png = oxiarc_png::Encoder::new(
+            File::create(dir.join(format!("{name}.png"))).unwrap(),
+            32,
+            32,
+        );
+        png.set_color(oxiarc_png::ColorType::Rgb);
+        let mut image = png.write_header().unwrap();
+        let codes = (0..32 * 32 * 3)
+            .map(|j| (j * 7 + j / 19 + i * 31) as u8)
+            .collect::<Vec<_>>();
+        image.write_image_data(&codes).unwrap();
+        image.finish().unwrap();
+    }
+    fs::copy(dir.join("px.png"), dir.join("copy.png")).unwrap();
+    let mut config = PROJECT.to_owned();
+    for (name, first, second) in [
+        ("a", "px", "nx"),
+        ("b", "copy", "nx"),
+        ("c", "nx", "px"),
+        ("d", "px", "nx"),
+    ] {
+        config.push_str(&format!("\n[skies.{name}]\npx='{first}.png'\nnx='{second}.png'\npy='py.png'\nny='ny.png'\npz='pz.png'\nnz='nz.png'\n"));
+    }
+    fs::write(dir.join("ax.toml"), config).unwrap();
+    let packed = build(&dir).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    let cost = packed.report();
+    let pixels = 6 * 4 * (32 * 32 + 16 * 16 + 8 * 8 + 4 * 4);
+    assert_eq!(cost.skies.pixels, 2 * pixels);
+    assert_eq!(cost.planned_graphics(), 2 * pixels);
+    assert_eq!(cost.to_string().matches(" alias=a").count(), 2);
+    let b = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&b);
+    slot.read_rom(packed.bytes(), None).unwrap();
+    assert_eq!(b.usage(Resident).live, cost.resident_bytes());
+    let (_, mut art) = slot.take_media().unwrap();
+    let rows = art.skies().collect::<Vec<_>>();
+    assert_eq!(rows.len(), 4);
+    for i in [1, 3] {
+        assert!(std::ptr::eq(rows[0].2, rows[i].2));
+    }
+    assert_eq!(rows[0].2.len(), pixels);
+    assert_eq!(rows[0].2[0], 0);
+    assert_eq!(rows[2].2[0], 31);
+    let names = [("a", 32), ("b", 32), ("c", 32), ("d", 32)];
+    assert!(art.sky_names().eq(names));
+    art.finish_upload();
+    assert!(art.skies().next().is_none());
+    assert!(art.sky_names().eq(names));
+    assert_eq!(b.usage(Resident).live, cost.skies.directory);
+    drop(art);
+    assert_eq!(b.usage(Resident).live + b.usage(PlannedGraphics).live, 0);
+}
+
+#[test]
 fn sky_only_cartridge_releases_pixels_after_upload_and_can_be_reloaded() {
     let dir = project("sky");
     let faces = ["px", "nx", "py", "ny", "pz", "nz"];
@@ -158,7 +217,7 @@ fn sky_only_cartridge_releases_pixels_after_upload_and_can_be_reloaded() {
     }
     let pixels = 6 * (8 * 8 + 4 * 4) * 4;
     // Reuse one face within a second sky. The first sky owns the source
-    // bytes, but every cube still needs its full set of compiled levels.
+    // bytes, but the changed cube needs its own full set of levels.
     let mut shared = format!("{config}\n[skies.noon]\n");
     let mut limits = ax_core::cartridge::export::SourceLimits::from(usize::MAX);
     limits.artwork_bytes = 0;
