@@ -1040,7 +1040,7 @@ impl<'a> Scene<'a> {
             if let Target::Capture(request) = &target
                 && let Some(hint) = request.adapter_help(reason)
             {
-                error.detail = Some(format!("{}. {hint}", request.resources()));
+                error.detail = Some(format!("{}. {hint}", request.resources(0)));
             }
             error
         })?;
@@ -4441,7 +4441,7 @@ fn retained_installation() {
             let request: capture::Request =
                 serde_json::from_str(include_str!("../../examples/frames/frames.json")).unwrap();
             let verify = |err: Failure, reason| {
-                let e = capture::failure(err, 1, &request.resources());
+                let e = capture::failure(err, 1, &request.resources(0));
                 assert_eq!(
                     (e.exit, e.phase, e.reason, e.failed_tick),
                     (5, "presentation", reason, Some(1))

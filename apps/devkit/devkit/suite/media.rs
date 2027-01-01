@@ -61,7 +61,7 @@ pub(super) fn remember_outputs(
     }
     if let Some(pictures) = pictures {
         let request = &pictures.request;
-        for i in 1..=pictures.ticks.len() {
+        for i in 1..=pictures.selected.len() {
             remember("frame", &format!("frame-{i}.png"), png_limit(request.size));
             if request.texture.is_some() {
                 remember(
@@ -145,16 +145,21 @@ pub struct Comparison {
 pub(super) struct Pictures {
     pub(super) bytes: Vec<u8>,
     pub(super) request: Request,
-    ticks: Vec<i32>,
+    selected: Vec<launch::frames::Selection>,
 }
 
 impl Pictures {
     pub(super) fn shader_warning(&self, report: &Value) -> Option<String> {
         let issue = &report["capture"]["first_shader_refusal"];
         let tick = i32::try_from(issue["tick"].as_i64()?).ok()?;
-        let index = self.ticks.binary_search(&tick).ok()?;
+        let index = usize::try_from(issue["picture"].as_u64()?)
+            .ok()?
+            .checked_sub(1)?;
+        if self.selected.get(index)?.tick != tick {
+            return None;
+        }
         let at = &self.request.frames[index].0.at;
-        let view = &self.request.view;
+        let view = self.request.view(index);
         let domain = issue["domain"].as_str()?;
         let stage = issue["stage"]
             .as_str()
@@ -170,13 +175,13 @@ impl Pictures {
     pub(super) fn parse(file: &str, bytes: Vec<u8>, case: &Case) -> Result<Self, Error> {
         let Object(request): Object<Request> =
             serde_json::from_slice(&bytes).map_err(|e| Error::Stage(format!("{file}: {e}")))?;
-        let (_, ticks, _) = request
+        let (selected, _) = request
             .selection(case.ticks, case.held.len())
             .map_err(|detail| Error::Stage(format!("{file}: {detail}")))?;
         Ok(Self {
             bytes,
             request,
-            ticks,
+            selected,
         })
     }
 
@@ -193,6 +198,18 @@ impl Pictures {
         let capture = &report["capture"];
         let graphics = &report["graphics"];
         let invalid = || Error::Stage(format!("{receipt}: invalid Console frame receipt"));
+        if let Some(index) = capture["completed"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            && index < self.selected.len()
+        {
+            return Err(Error::Stage(format!(
+                "{receipt}: incomplete capture, expected frame {} at {} for {}",
+                index + 1,
+                request.frames[index].0.at,
+                request.view(index)
+            )));
+        }
         let mut required = request.required();
         let renderer = capture["required"]
             .as_array()
@@ -205,11 +222,12 @@ impl Pictures {
             || capture["request"] != json!(request)
             || capture["required"] != json!(required)
             || capture["effective"] != capture["required"]
-            || capture["completed"] != self.ticks.len()
+            || capture["completed"] != self.selected.len()
+            || capture.get("first_missing").is_some()
             || graphics["backend"] != "Vulkan"
             || graphics["depth"] != "Depth24Plus"
-            || graphics["last_frame"]["submission"] != self.ticks.len()
-            || graphics["last_frame"]["tick"] != self.ticks[self.ticks.len() - 1]
+            || graphics["last_frame"]["submission"] != self.selected.len()
+            || graphics["last_frame"]["tick"] != self.selected[self.selected.len() - 1].tick
             || graphics["samples"] != 1
             || graphics["format"] != "Bgra8UnormSrgb"
             || graphics["hdr"] != "Rgba16Float"
@@ -224,18 +242,23 @@ impl Pictures {
         let stride = request.stride(4);
         let scene_stride = request.stride(8);
         let mut difference = None;
-        for (i, &tick) in self.ticks.iter().enumerate() {
-            let at = &request.frames[i].0.at;
+        for (i, selected) in self.selected.iter().enumerate() {
+            let tick = selected.tick;
+            let picture = &request.frames[i].0;
+            let at = &picture.at;
+            let view = request.view(i);
             let mut take = |role: &str, extension: &str, limit: usize| -> Result<_, Error> {
                 run.check_cancel()?;
                 let index = items
                     .iter()
-                    .position(|a| a["role"] == role && a["tick"] == tick)
-                    .ok_or_else(invalid)?;
+                    .position(|a| a["role"] == role && a["tick"] == tick && a["view"] == view)
+                    .ok_or_else(|| {
+                        Error::Stage(format!("{receipt}: missing {role} at {at} for {view}"))
+                    })?;
                 let item = items.swap_remove(index);
                 let name = format!("frame-{}.{extension}", i + 1);
                 if item["at"] != *at
-                    || item["view"] != request.view
+                    || item["marker"] != json!(picture.marker)
                     || item["complete"] != true
                     || item["path"] != name
                 {
@@ -285,14 +308,14 @@ impl Pictures {
             let rgba = decode(&png, request.size).ok_or_else(invalid)?;
             if difference.is_none() {
                 difference = request.difference(i, tick, &rgba);
-                let pixels = &request.frames[i].0.pixels;
+                let pixels = &picture.pixels;
                 if difference.is_some()
                     || run
                         .comparison
                         .as_ref()
                         .is_none_or(|image| image.samples.is_none() && !pixels.is_empty())
                 {
-                    let mut label = format!("{receipt} / {at} / {}", request.view);
+                    let mut label = format!("{receipt} / {at} / {view}");
                     let sample = difference
                         .as_ref()
                         .and_then(|d| {
@@ -322,8 +345,7 @@ impl Pictures {
                     .is_some_and(|a| a.contains(&frame))
             {
                 return Err(Error::Stage(format!(
-                    "{at} {}: straight frame differs from corrected frame",
-                    request.view
+                    "{at} {view}: straight frame differs from corrected frame"
                 )));
             }
         }

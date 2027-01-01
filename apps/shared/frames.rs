@@ -7,6 +7,10 @@ use serde_json::{Value, json};
 #[serde(deny_unknown_fields)]
 pub struct Picture {
     pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
     #[serde(default)]
     pub pixels: Vec<(u32, u32, [u8; 4], u8)>,
 }
@@ -21,6 +25,12 @@ pub struct Request {
     pub frames: Vec<Object<Picture>>,
     pub texture: Option<String>,
     pub buffer: Option<(String, u64, u64)>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Selection {
+    pub tick: i32,
+    pub slot: Option<u8>,
 }
 
 pub fn boundary(at: &str, ticks: u16) -> Option<i32> {
@@ -76,11 +86,11 @@ impl Request {
         (self.size[0] * bpp).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
     }
 
-    pub fn selection(
-        &self,
-        ticks: u16,
-        slots: usize,
-    ) -> Result<(Option<u8>, Vec<i32>, usize), String> {
+    pub fn view(&self, index: usize) -> &str {
+        self.frames[index].0.view.as_deref().unwrap_or(&self.view)
+    }
+
+    pub fn selection(&self, ticks: u16, slots: usize) -> Result<(Vec<Selection>, usize), String> {
         let [w, h] = self.size;
         let n = self.frames.len();
         if self.version != 1 {
@@ -95,17 +105,17 @@ impl Request {
         if !matches!(self.profile.as_str(), "software-vulkan" | "vulkan") {
             return Err("Set profile to vulkan or software-vulkan.".into());
         }
-        let slot = match self.view.as_str() {
-            "spectator" => None,
-            s => Some(
-                s.strip_prefix("slot:")
-                    .and_then(|s| s.parse::<u8>().ok())
-                    .filter(|&i| (1..=slots).contains(&usize::from(i)) && s == format!("slot:{i}"))
-                    .ok_or_else(|| {
-                        format!("Set view to spectator or slot:N with N from 1 to {slots}.")
-                    })?,
-            ),
+        let parse_view = |view: &str| {
+            if view == "spectator" {
+                return Ok(None);
+            }
+            view.strip_prefix("slot:")
+                .and_then(|s| s.parse::<u8>().ok())
+                .filter(|&i| (1..=slots).contains(&usize::from(i)) && view == format!("slot:{i}"))
+                .map(Some)
+                .ok_or_else(|| format!("Set view to spectator or slot:N with N from 1 to {slots}."))
         };
+        let default_slot = parse_view(&self.view)?;
         if w.min(h) == 0 || w.max(h) > 4096 {
             return Err(format!(
                 "Requested size {w}x{h}. Use 1 to 4096 pixels per axis."
@@ -128,7 +138,8 @@ impl Request {
                 ));
             }
         }
-        let mut selected = Vec::with_capacity(n);
+        let mut selected: Vec<Selection> = Vec::with_capacity(n);
+        let mut marker_bytes = 0;
         for (i, Object(picture)) in self.frames.iter().enumerate() {
             let frame = i + 1;
             let tick = boundary(&picture.at, ticks)
@@ -136,10 +147,33 @@ impl Request {
                 .ok_or_else(|| {
                     format!("Frame {frame} needs `at` set to initial or confirmed:T with an unpadded tick from 0 to {}.", ticks.saturating_sub(1))
                 })?;
-            if selected.last().is_some_and(|&t| t >= tick) {
+            let slot = match picture.view.as_deref() {
+                Some(view) => parse_view(view).map_err(|e| format!("Frame {frame}: {e}"))?,
+                None => default_slot,
+            };
+            if selected.last().is_some_and(|s| s.tick > tick) {
                 return Err(format!(
-                    "Frame {frame} must come after frame {i}. Select distinct frames in time order."
+                    "Frame {frame} must come after frame {i}. Select frames in time order."
                 ));
+            }
+            // Only the current moment can repeat, at most once per seat plus spectator.
+            if selected
+                .iter()
+                .rev()
+                .take_while(|s| s.tick == tick)
+                .any(|s| s.slot == slot)
+            {
+                return Err(format!(
+                    "Frame {frame} repeats {} at {}. Select each view once per moment.",
+                    self.view(i),
+                    picture.at
+                ));
+            }
+            if let Some(marker) = &picture.marker {
+                super::check_name(marker, true)
+                    .map_err(|e| format!("Frame {frame} marker: {e}"))?;
+                // Add ,"marker":"" to each artifact. Valid names need no escaping.
+                marker_bytes += 12 + marker.len();
             }
             for (j, &(x, y, _, _)) in picture.pixels.iter().enumerate() {
                 if x >= w || y >= h {
@@ -149,7 +183,7 @@ impl Request {
                     ));
                 }
             }
-            selected.push(tick);
+            selected.push(Selection { tick, slot });
         }
 
         // The report embeds the compact request. Allow 1 KiB per published
@@ -158,13 +192,13 @@ impl Request {
         let compact = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         let per_frame =
             1 + usize::from(self.texture.is_some()) + usize::from(self.buffer.is_some());
-        let report_bound = (32 << 10) + compact.len() + n * per_frame * 1024;
+        let report_bound = (32 << 10) + compact.len() + (n * 1024 + marker_bytes) * per_frame;
         if report_bound > REPORT_LIMIT {
             return Err(format!(
                 "{n} frames need up to {report_bound} bytes in the {REPORT_LIMIT}-byte report. Select fewer frames, readbacks or pixel checks."
             ));
         }
-        Ok((slot, selected, report_bound))
+        Ok((selected, report_bound))
     }
 
     pub fn difference(&self, index: usize, tick: i32, rgba: &[u8]) -> Option<Value> {
@@ -175,7 +209,7 @@ impl Request {
             let actual = &rgba[i..i + 4];
             let delta = std::array::from_fn::<_, 4, _>(|i| actual[i].abs_diff(expected[i]));
             if delta[3] != 0 || delta[..3].iter().any(|&d| d > tolerance) {
-                return Some(json!({"tick":tick,"at":picture.at,"view":self.view,
+                return Some(json!({"tick":tick,"at":picture.at,"view":self.view(index),
                     "xy":[x,y],"expected":expected,"actual":actual,"delta":delta,"tolerance":tolerance}));
             }
         }
