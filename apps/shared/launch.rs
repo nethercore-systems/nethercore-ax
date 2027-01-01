@@ -79,6 +79,10 @@ pub fn file_hash(file: impl io::Read) -> io::Result<sha2::digest::Output<Sha256>
     Ok(reader.1.finalize())
 }
 
+pub fn bytes_hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 pub fn current_hash() -> io::Result<sha2::digest::Output<Sha256>> {
     // Cache only the running image. Leave a failed read retryable.
     static HASH: std::sync::Mutex<Option<sha2::digest::Output<Sha256>>> =

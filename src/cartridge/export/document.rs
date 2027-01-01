@@ -1432,23 +1432,7 @@ impl Project {
     }
 
     pub fn open(root: &Path, limits: Limits) -> Result<Self, Diagnostic> {
-        Self::open_with_media(root, limits, 0)
-    }
-
-    pub fn open_with_media(
-        root: &Path,
-        limits: Limits,
-        extra_media: usize,
-    ) -> Result<Self, Diagnostic> {
-        Self::open_with_sources(
-            root,
-            SourceLimits {
-                extra_media,
-                artwork_bytes: limits.input_bytes.saturating_add(extra_media),
-                ..limits.input_bytes.into()
-            },
-            limits.history_bytes,
-        )
+        Self::open_with_sources(root, limits.input_bytes.into(), limits.history_bytes)
     }
 
     pub fn open_with_sources(

@@ -1,6 +1,5 @@
 //! A stable, caller-owned working directory is the only root. No paths from the cart.
 use super::{Failure, Result, launch};
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -8,6 +7,7 @@ use std::{
 };
 
 pub use launch::REPORT_LIMIT;
+pub use launch::bytes_hash as hash;
 
 fn leaf(name: &str, field: &'static str) -> Result<()> {
     launch::leaf(name).map_err(|rule| Failure::input("unsafe_path", field).detail(rule.into()))
@@ -94,10 +94,6 @@ pub fn publish_with(
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-pub fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
 }
 
 pub use ax_core::peer::Hashed;

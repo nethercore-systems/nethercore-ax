@@ -8,6 +8,7 @@ use ax_core::cartridge::{
     export::{Build, SourceLimits, SourceMap, build, build_with_limit, document::Inputs},
 };
 use ax_core::peer::Hashed;
+use launch::bytes_hash as hash;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -66,10 +67,6 @@ pub enum Error {
     Wait(PathBuf, io::Error),
     NoReceipt(ExitStatus, PathBuf),
     Child(ExitStatus, PathBuf, Option<String>),
-}
-
-fn hash(data: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(data))
 }
 
 // Resolve only against the exact linked source staged for this child. Neither
