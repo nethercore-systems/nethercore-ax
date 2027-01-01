@@ -1,5 +1,7 @@
 //! One bounded authoring path. Never give a document URI to the filesystem.
-use super::{Diagnostic, Imported, MeshTargets, artwork_file, mesh, mesh_json, read_sized};
+use super::{
+    Diagnostic, Imported, MeshInput, MeshTargets, artwork_file, mesh, mesh_json, read_sized,
+};
 use crate::cartridge::{model, skin};
 use glam::{DAffine3, DQuat, DVec3};
 use gltf::{
@@ -26,6 +28,17 @@ struct Document {
     inner: gltf::Document,
     // ADR 0004 bakes TRS in binary64; gltf's Node rounds to f32 on input.
     raw: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum VariantChoice {
+    Name(String),
+    Index(u32),
+}
+
+struct Variants {
+    materials: Vec<Vec<Option<usize>>>,
+    referenced: Vec<bool>,
 }
 
 impl std::ops::Deref for Document {
@@ -258,10 +271,12 @@ impl Document {
         data: &[u8],
         root: &Path,
         limit: usize,
-        retain: bool,
         targets: MeshTargets<'_>,
+        input: &MeshInput,
     ) -> Result<Imported, Diagnostic> {
         self.validate_buffers(data)?;
+        let variants = self.variants(input.variant.as_ref())?;
+        let retain = input.retain;
         let skin = !self.skins.is_empty()
             || self.nodes.iter().any(|n| n.skin.is_some())
             || self.meshes.iter().flat_map(|m| &m.primitives).any(|p| {
@@ -290,12 +305,14 @@ impl Document {
                 && weights.placements[0].len() == 1
                 && self.meshes[0].primitives.len() == 1;
             bindings = Some(weights);
-            // A lone unnamed finish is always slot 1. It needs no directory.
-            let named = self
-                .materials
-                .iter()
-                .any(|m| m.name.as_ref().is_some_and(|n| !n.is_empty()));
-            if single && !self.animations.is_empty() && !named {
+            // A lone unnamed finish is always slot 1 and needs no directory.
+            // Several material entries keep their table and slots even unnamed.
+            let directory = self.materials.len() > 1
+                || self
+                    .materials
+                    .iter()
+                    .any(|m| m.name.as_ref().is_some_and(|n| !n.is_empty()));
+            if single && !self.animations.is_empty() && !directory {
                 inline = Some(rig);
                 None
             } else {
@@ -333,6 +350,9 @@ impl Document {
         } else {
             (Vec::new(), Default::default())
         };
+        for (paint, &referenced) in paints.iter_mut().zip(&variants.referenced) {
+            paint.used |= referenced;
+        }
         if let Some(group) = &mut model {
             group.materials = self
                 .materials
@@ -381,11 +401,12 @@ impl Document {
                 }
             }
             for (index, (primitive, p)) in mesh.primitives().zip(&raw.primitives).enumerate() {
-                let slot = p
-                    .material
-                    .map_or(u32::from(self.materials.is_empty()), |m| {
-                        m.value() as u32 + 1
-                    });
+                let material_index = variants.materials[mesh.index()][index];
+                let slot = if model.is_some() {
+                    material_index.map_or(u32::from(self.materials.is_empty()), |m| m as u32 + 1)
+                } else {
+                    1
+                };
                 if let Some(group) = &mut model {
                     group.paints.push(0);
                     if !group.materials.is_empty() {
@@ -396,7 +417,7 @@ impl Document {
                 // A later placement may need a UV or tangent the original did not.
                 let maps = targets.slots.get(&slot).copied().unwrap_or_default();
                 let shaded = maps.0 != 0
-                    || p.material.is_some()
+                    || material_index.is_some()
                     || p.attributes
                         .keys()
                         .any(|k| matches!(k, Valid(Normals | Tangents | TexCoords(_) | Colors(_))));
@@ -446,13 +467,16 @@ impl Document {
                 if shaded {
                     let mut default = material::Paint::default();
                     let mut inherited = mesh::ImportedMaterial::THREE_MAPS;
-                    let (paint, material, uv_set) = if let Some(m) = p.material {
-                        let binding = paints
-                            .get_mut(m.value())
-                            .ok_or("invalid primitive material")?;
+                    let (paint, material, uv_set, opaque_material) = if let Some(m) = material_index
+                    {
+                        let binding = paints.get_mut(m).ok_or("invalid primitive material")?;
                         binding.used = true;
-                        let (id, material, uv_set) =
-                            (binding.layer_source, binding.defaults, binding.uv_set);
+                        let (id, material, uv_set, opaque_material) = (
+                            binding.layer_source,
+                            binding.defaults,
+                            binding.uv_set,
+                            binding.opaque,
+                        );
                         let paint = &mut paints[id];
                         if let Some(group) = &mut model
                             && paint.mapped()
@@ -466,16 +490,15 @@ impl Document {
                                 inherited = original;
                             }
                         }
-                        (paint, material, uv_set)
+                        (paint, material, uv_set, opaque_material)
                     } else {
                         let material = default.defaults;
-                        (&mut default, material, 0)
+                        let opaque_material = default.opaque;
+                        (&mut default, material, 0, opaque_material)
                     };
                     // Imported OPAQUE pixels have already dropped their alpha.
                     // A replacement image may serve several different modes.
-                    if maps.contains(crate::cartridge::generation::Slot::Base)
-                        && primitive.material().alpha_mode() == json::material::AlphaMode::Opaque
-                    {
+                    if maps.contains(crate::cartridge::generation::Slot::Base) && opaque_material {
                         opaque.insert(slot);
                     }
                     // A part with no normals needs its own unlit tag even
@@ -489,7 +512,14 @@ impl Document {
                         basis.matrix3,
                         data,
                         &mut source,
-                        (paint, &material, uv_set, maps, targets.surface),
+                        (
+                            paint,
+                            &material,
+                            uv_set,
+                            maps,
+                            opaque_material,
+                            targets.surface,
+                        ),
                         &mut remaining,
                     )
                     .map_err(locate)?;
@@ -516,6 +546,152 @@ impl Document {
             opaque,
             warnings,
             external,
+        })
+    }
+
+    // Resolve the one finish selected by ax.toml and validate every authored
+    // assignment, including variants and mappings that are not active.
+    fn variants(&self, choice: Option<&VariantChoice>) -> Result<Variants, String> {
+        let root = self
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.khr_materials_variants.as_ref());
+        let names: Vec<&str> = match root {
+            Some(root) => {
+                if root.variants.is_empty() {
+                    return Err(format!(
+                        "{VARIANTS} root extension requires a nonempty variants array"
+                    ));
+                }
+                root.variants
+                    .iter()
+                    .map(|variant| variant.name.as_str())
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        let selected = match choice {
+            None => None,
+            Some(VariantChoice::Name(name)) => {
+                let mut matches = names.iter().enumerate().filter(|(_, n)| **n == name);
+                match (matches.next(), matches.next()) {
+                    (None, _) => {
+                        return Err(format!("{VARIANTS} variant {} is unknown", label(name)));
+                    }
+                    (Some((index, _)), None) => Some(index),
+                    (Some((first, _)), Some((second, _))) => {
+                        return Err(format!(
+                            "{VARIANTS} variant {} is ambiguous: variants {} and {} share that name; choose a one-based number",
+                            label(name),
+                            first + 1,
+                            second + 1
+                        ));
+                    }
+                }
+            }
+            Some(VariantChoice::Index(number)) => {
+                let index = number
+                    .checked_sub(1)
+                    .map(|index| index as usize)
+                    .filter(|&index| index < names.len());
+                match index {
+                    Some(index) => Some(index),
+                    None if names.is_empty() => {
+                        return Err(format!(
+                            "{VARIANTS} variant {number} is unknown: the asset declares no variants"
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "{VARIANTS} variant {number} is out of range: choose 1-{}",
+                            names.len()
+                        ));
+                    }
+                }
+            }
+        };
+        let mut materials = Vec::with_capacity(self.meshes.len());
+        let mut referenced = vec![false; self.materials.len()];
+        for (mesh_index, mesh) in self.meshes.iter().enumerate() {
+            let name = name_suffix(mesh.name.as_deref());
+            let mut effective = Vec::with_capacity(mesh.primitives.len());
+            for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
+                let locate = |why: String| {
+                    format!("mesh {mesh_index}{name} primitive {primitive_index}: {why}")
+                };
+                let default = match primitive.material {
+                    Some(index) => {
+                        let index = index.value();
+                        if index >= self.materials.len() {
+                            return Err(locate(format!(
+                                "invalid primitive material index {index} (out of range; {} materials)",
+                                self.materials.len()
+                            )));
+                        }
+                        referenced[index] = true;
+                        Some(index)
+                    }
+                    None => None,
+                };
+                let extension = primitive
+                    .extensions
+                    .as_ref()
+                    .and_then(|extensions| extensions.khr_materials_variants.as_ref());
+                let chosen = match extension {
+                    None => default,
+                    Some(extension) => {
+                        let Some(root) = root else {
+                            return Err(locate(format!(
+                                "{VARIANTS} mappings require a root {VARIANTS} variants declaration"
+                            )));
+                        };
+                        if extension.mappings.is_empty() {
+                            return Err(locate(format!("{VARIANTS} mappings must not be empty")));
+                        }
+                        let mut used = std::collections::BTreeSet::new();
+                        let mut selected_material = None;
+                        for (mapping_index, mapping) in extension.mappings.iter().enumerate() {
+                            if mapping.variants.is_empty() {
+                                return Err(locate(format!(
+                                    "{VARIANTS} mapping {mapping_index}: variants must not be empty"
+                                )));
+                            }
+                            let material = mapping.material as usize;
+                            if material >= self.materials.len() {
+                                return Err(locate(format!(
+                                    "{VARIANTS} mapping {mapping_index}: material index {material} is out of range ({} materials)",
+                                    self.materials.len()
+                                )));
+                            }
+                            referenced[material] = true;
+                            for &variant in &mapping.variants {
+                                let variant = variant as usize;
+                                if variant >= root.variants.len() {
+                                    return Err(locate(format!(
+                                        "{VARIANTS} mapping {mapping_index}: variant index {variant} is out of range ({} variants)",
+                                        root.variants.len()
+                                    )));
+                                }
+                                if !used.insert(variant) {
+                                    return Err(locate(format!(
+                                        "{VARIANTS}: duplicate use of variant {variant} in mappings"
+                                    )));
+                                }
+                                if selected == Some(variant) {
+                                    selected_material = Some(material);
+                                }
+                            }
+                        }
+                        selected_material.or(default)
+                    }
+                };
+                effective.push(chosen);
+            }
+            materials.push(effective);
+        }
+        Ok(Variants {
+            materials,
+            referenced,
         })
     }
 
@@ -629,11 +805,11 @@ fn packed_source(bytes: &[u8]) -> Result<gltf::Glb<'_>, String> {
 
 pub(super) fn load(
     root: &Path,
-    name: &str,
+    input: &MeshInput,
     limit: usize,
-    retain: bool,
     targets: MeshTargets<'_>,
 ) -> Result<(Imported, usize), Diagnostic> {
+    let name = input.source;
     let invalid = |why: &str| Diagnostic::new("invalid", format!("{name}: {why}"));
     let packed;
     let glb;
@@ -716,7 +892,7 @@ pub(super) fn load(
         (sidecar.as_slice(), text.len() + length)
     };
     let source = doc
-        .prepare(text, data, root, limit - original, retain, targets)
+        .prepare(text, data, root, limit - original, targets, input)
         .map_err(|e| Diagnostic::new(e.code, format!("{name}: {}", e.detail)))?;
     Ok((source, original))
 }
@@ -802,12 +978,41 @@ const TRANSMISSION: &str = "KHR_materials_transmission";
 const IOR: &str = "KHR_materials_ior";
 const UNLIT: &str = "KHR_materials_unlit";
 const SPECULAR: &str = "KHR_materials_specular";
+const VARIANTS: &str = "KHR_materials_variants";
 const UV: &str = "KHR_texture_transform";
 
 fn declared(root: &Value, name: &str) -> bool {
     root["extensionsUsed"]
         .as_array()
         .is_some_and(|list| list.iter().any(|n| n == name))
+}
+
+// Only annotations on the variant and mapping schema objects are ignored.
+// Match Path structurally so keys containing dots cannot alias another field.
+fn annotation(path: &serde_ignored::Path<'_>) -> bool {
+    let serde_ignored::Path::Map { key, parent } = path else {
+        return false;
+    };
+    if key != "extras" {
+        return false;
+    }
+    let serde_ignored::Path::Seq { parent, .. } = *parent else {
+        return false;
+    };
+    let serde_ignored::Path::Map {
+        key: collection,
+        parent,
+    } = parent
+    else {
+        return false;
+    };
+    if collection != "variants" && collection != "mappings" {
+        return false;
+    }
+    let serde_ignored::Path::Some { parent } = parent else {
+        return false;
+    };
+    matches!(parent, serde_ignored::Path::Map { key, .. } if key == VARIANTS)
 }
 
 fn parse(text: &str) -> Result<Document, String> {
@@ -821,7 +1026,7 @@ fn parse(text: &str) -> Result<Document, String> {
             .ok_or("invalid glTF extension declaration")?;
         for (i, value) in names.iter().enumerate() {
             let name = match value.as_str() {
-                Some(name @ (STRENGTH | TRANSMISSION | UNLIT | SPECULAR | UV)) => name,
+                Some(name @ (STRENGTH | TRANSMISSION | UNLIT | SPECULAR | VARIANTS | UV)) => name,
                 // AX uses core glTF's fixed 1.5. Only optional IOR can fall back.
                 Some(IOR) if !required => IOR,
                 other => return Err(unsupported_extension(&raw, other, required)),
@@ -885,6 +1090,7 @@ fn parse(text: &str) -> Result<Document, String> {
                                     STRENGTH | TRANSMISSION | IOR | UNLIT | SPECULAR => {
                                         site == "materials"
                                     }
+                                    VARIANTS => matches!(site, "" | "primitives"),
                                     UV => matches!(
                                         site,
                                         "baseColorTexture"
@@ -900,7 +1106,20 @@ fn parse(text: &str) -> Result<Document, String> {
                                         return Err(unsupported_extension(root, Some(name), false));
                                     }
                                 };
-                                if !placement || !declared(root, name) || !value.is_object() {
+                                if name == VARIANTS {
+                                    if !placement {
+                                        return Err(format!(
+                                            "{name} is only allowed on the glTF root and mesh primitives"
+                                        ));
+                                    }
+                                    if !declared(root, name) {
+                                        return Err(format!("declare {name} in extensionsUsed"));
+                                    }
+                                    if !value.is_object() {
+                                        return Err(format!("{name} requires an extension object"));
+                                    }
+                                } else if !placement || !declared(root, name) || !value.is_object()
+                                {
                                     let target = if name == UV { "texture" } else { "material" };
                                     return Err(format!(
                                         "declare {name} in extensionsUsed and use a {target} extension object"
@@ -973,7 +1192,9 @@ fn parse(text: &str) -> Result<Document, String> {
     let mut ignored = None;
     let root: json::Root =
         serde_ignored::deserialize(&mut serde_json::Deserializer::from_str(text), |path| {
-            ignored = Some(path.to_string());
+            if !annotation(&path) {
+                ignored = Some(path.to_string());
+            }
         })
         .map_err(|e| e.to_string())?;
     if let Some(path) = ignored {

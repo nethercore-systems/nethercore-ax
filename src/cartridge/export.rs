@@ -1541,6 +1541,7 @@ struct MeshInput {
     id: String,
     folder: Option<String>,
     source: &'static str,
+    variant: Option<gltf::VariantChoice>,
 }
 
 #[derive(Clone, Copy)]
@@ -1611,7 +1612,7 @@ impl MeshInput {
         targets: MeshTargets<'_>,
     ) -> Result<(Imported, usize), Diagnostic> {
         if matches!(self.source, gltf::NAME | gltf::GLB) {
-            gltf::load(root, self.source, limit, self.retain, targets)
+            gltf::load(root, self, limit, targets)
         } else {
             let text = mesh_json(root, self.source, limit)?;
             let part = mesh::json(&text)?;
@@ -1879,6 +1880,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 | "fonts"
                 | "skies"
                 | "mesh_source"
+                | "material_variants"
                 | "trackers"
                 | "streams"
                 | "samples"
@@ -1937,6 +1939,7 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
             source,
             folder: None,
             retain: false,
+            variant: None,
         })
         .into_iter()
         .collect();
@@ -1979,10 +1982,63 @@ fn encode_manifest(text: &str) -> Result<Declarations, Diagnostic> {
                 folder: Some(folder.into()),
                 retain,
                 source,
+                variant: None,
             });
         }
     }
     mesh.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    if let Some(item) = root.get("material_variants") {
+        let table = item
+            .as_table_like()
+            .filter(|table| !table.is_empty())
+            .ok_or_else(|| {
+                field(
+                    "material_variants",
+                    "expected a nonempty [material_variants] table of mesh or model IDs",
+                )
+            })?;
+        for (id, value) in table.iter() {
+            let error = |why: String| {
+                Diagnostic::located(
+                    "material_variants",
+                    Some(id),
+                    "variant",
+                    detail(value.span(), &format!("material_variants.{id}: {why}")),
+                )
+            };
+            let input = mesh
+                .iter_mut()
+                .find(|mesh| mesh.id == id)
+                .ok_or_else(|| error(format!("unknown mesh or model ID {id:?}")))?;
+            if !matches!(input.source, gltf::NAME | gltf::GLB) {
+                return Err(error(format!(
+                    "{} is not a glTF or GLB source; material variants require mesh.gltf or mesh.glb",
+                    input.name()
+                )));
+            }
+            let choice = if let Some(name) = value.as_str() {
+                gltf::VariantChoice::Name(name.to_owned())
+            } else if let Some(number) = value.as_integer() {
+                if number <= 0 {
+                    return Err(error(format!(
+                        "variant number {number} must be a positive one-based integer"
+                    )));
+                }
+                let index = u32::try_from(number).map_err(|_| {
+                    error(format!(
+                        "variant number {number} is out of range; choose a positive one-based integer"
+                    ))
+                })?;
+                gltf::VariantChoice::Index(index)
+            } else {
+                return Err(error(
+                    "variant selector must be an exact variant name or a positive one-based integer"
+                        .into(),
+                ));
+            };
+            input.variant = Some(choice);
+        }
+    }
     let skies = root
         .get("skies")
         .map(skies::parse)
