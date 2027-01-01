@@ -54,11 +54,44 @@ struct Case {
     expect: Option<Expectation>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged, expecting = "a result object or the string 'observed'")]
 enum Expectation {
-    Exact(Object<launch::Expect>),
-    Mode(String),
+    Exact(launch::Expect),
+    Observed,
+}
+
+// Dispatch by JSON type. An untagged enum would discard field-specific
+// errors from the existing result parser, including duplicate scores.
+impl<'de> Deserialize<'de> for Expectation {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Expected;
+
+        impl<'de> serde::de::Visitor<'de> for Expected {
+            type Value = Expectation;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a result object or the string 'observed'")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, mode: &str) -> Result<Self::Value, E> {
+                if mode == "observed" {
+                    Ok(Expectation::Observed)
+                } else {
+                    Err(E::custom(
+                        "expect needs a result object, null or 'observed'",
+                    ))
+                }
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                launch::Expect::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(Expectation::Exact)
+            }
+        }
+        d.deserialize_any(Expected)
+    }
 }
 
 #[derive(Deserialize)]
@@ -106,7 +139,7 @@ impl Delay {
 impl Case {
     fn exact(&self) -> Option<&launch::Expect> {
         match &self.expect {
-            Some(Expectation::Exact(Object(e))) => Some(e),
+            Some(Expectation::Exact(e)) => Some(e),
             _ => None,
         }
     }
@@ -411,17 +444,13 @@ fn specification(
                 "changes need increasing ticks after 0 and before the end, with one mask per slot",
             ));
         }
-        if let Some(Expectation::Mode(mode)) = &case.expect {
-            if mode != "observed" {
-                return Err(invalid("expect needs a result object, null or 'observed'"));
-            }
-            if case
+        if matches!(case.expect, Some(Expectation::Observed))
+            && case
                 .replay
                 .as_ref()
                 .is_none_or(|Object(r)| r.properties.is_empty())
-            {
-                return Err(invalid("expect 'observed' needs replay.properties"));
-            }
+        {
+            return Err(invalid("expect 'observed' needs replay.properties"));
         }
         if case.expect.is_none() && case.replay.is_none() {
             return Err(invalid(
@@ -1070,7 +1099,7 @@ pub fn execute(
         // A staged null still asserts an unfinished match. Only an explicit
         // "observed" result lets the properties decide success without an
         // exact finish tick. The recording and comparison retain the outcome.
-        let observe = matches!(case.expect, Some(Expectation::Mode(_)));
+        let observe = matches!(case.expect, Some(Expectation::Observed));
         let expected = (!observe).then(|| serde_json::to_vec(&case.exact()).unwrap());
         let teams = session.as_ref().map(|(_, _, teams)| teams.as_slice());
         let result = json!(

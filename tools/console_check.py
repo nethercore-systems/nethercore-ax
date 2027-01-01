@@ -492,7 +492,7 @@ def check_properties(run, root, console, env):
     # Only an explicit string with properties may relax the exact result.
     case['expect'] = {'observed': None}
     spec.write_text(json.dumps(saved))
-    assert b'a result object' in run('test goals', 1).stderr
+    assert b'unknown field `observed`' in run('test goals', 1).stderr
     case['expect'] = 'observed'
     spec.write_text(json.dumps(saved))
     assert b'needs replay.properties' in run('test goals', 1).stderr
