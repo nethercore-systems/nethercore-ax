@@ -251,8 +251,8 @@ fn software_vulkan() -> std::result::Result<(), String> {
         statuses.push(material.status);
         assert_eq!(draw(Some(material), reduced, quad), base);
     }
-    // Installed code cannot bypass the current source and workspace
-    // checks. A denied hit must neither submit nor spend a compile.
+    // Matching admission data and a pipeline hit still require workspace.
+    // A denied hit must neither submit nor spend a compile.
     {
         let _full = b
             .reserve(Pool::Temporary, b.remaining(Pool::Temporary))

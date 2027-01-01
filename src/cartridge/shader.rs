@@ -1,11 +1,11 @@
 //! Immutable shader declarations. Both directories use section-relative offsets
 //! so name resolution borrows validated records without rebuilding a heap index.
 mod wgsl;
-pub(super) use wgsl::admit;
 pub use wgsl::{
     CacheStatus, CanvasRun, ScreenRun, ShaderCache, ShaderFrame, ShaderIssue, ShaderLimit,
     ShaderMaterial, SurfaceCache, SurfaceRun,
 };
+pub(super) use wgsl::{CanvasAdmission, admit};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -219,7 +219,7 @@ pub(super) fn encode(
     mut read: impl FnMut(&str) -> Result<String, String>,
     atlases: impl ExactSizeIterator<Item = u32> + Clone,
     limit: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, usize), String> {
     let mut bytes = Vec::new();
     reserve(&mut bytes, 4 + 4 * atlases.len(), limit)?;
     bytes.extend((atlases.len() as u32).to_le_bytes());
@@ -261,8 +261,8 @@ pub(super) fn encode(
             Ok(())
         })
     })?;
-    validate(&bytes, atlases)?;
-    Ok(bytes)
+    let canvas = validate(&bytes, atlases)?;
+    Ok((bytes, canvas))
 }
 
 type ResultStr<T> = Result<T, &'static str>;
@@ -346,6 +346,7 @@ pub struct Shader<'a> {
     pub file: &'a str,
     pub source: &'a str,
     parameters: Directory<'a>,
+    record: &'a [u8],
 }
 
 fn domain(row: &mut &[u8]) -> ResultStr<Domain> {
@@ -359,6 +360,7 @@ fn domain(row: &mut &[u8]) -> ResultStr<Domain> {
 
 impl<'a> Shader<'a> {
     fn read(id: &'a str, mut row: &'a [u8]) -> ResultStr<Self> {
+        let record = row;
         let version = word(&mut row)?;
         let domain = domain(&mut row)?;
         let file = text(&mut row)?;
@@ -370,6 +372,7 @@ impl<'a> Shader<'a> {
             file,
             source,
             parameters: Directory::read(row)?,
+            record,
         })
     }
     pub fn parameters(self) -> impl ExactSizeIterator<Item = Parameter<'a>> {
@@ -427,7 +430,9 @@ fn texture(ids: &[u8], id: u32) -> bool {
         .is_ok()
 }
 
-pub(super) fn validate(bytes: &[u8], atlases: impl Iterator<Item = u32>) -> Result<(), String> {
+// Count the Canvas slots while the directory is already open. The loader
+// can then reserve their exact resident cost before allocating the table.
+pub(super) fn validate(bytes: &[u8], atlases: impl Iterator<Item = u32>) -> Result<usize, String> {
     let (ids, dir) = section(bytes)?;
     if ids
         .as_chunks::<4>()
@@ -441,6 +446,7 @@ pub(super) fn validate(bytes: &[u8], atlases: impl Iterator<Item = u32>) -> Resu
     if dir.count == 0 {
         return Err("empty shader section".into());
     }
+    let mut canvas = 0;
     for item in dir.checked() {
         let (id, row) = item?;
         let shader = Shader::read(id, row).map_err(|e| format!("{id}: {e}"))?;
@@ -456,6 +462,7 @@ pub(super) fn validate(bytes: &[u8], atlases: impl Iterator<Item = u32>) -> Resu
                 shader.version
             ));
         }
+        canvas += usize::from(shader.domain == Domain::Canvas);
         for field in shader.parameters.checked() {
             let (name, row) = field.map_err(|e| format!("{id}: {e}"))?;
             let param = parameter(name, row, true).map_err(|e| format!("{id}.{name}: {e}"))?;
@@ -464,7 +471,7 @@ pub(super) fn validate(bytes: &[u8], atlases: impl Iterator<Item = u32>) -> Resu
                 .map_err(|e| format!("{id}.{name}: {e} ({:?})", param.default))?;
         }
     }
-    Ok(())
+    Ok(canvas)
 }
 
 // Reuse the validated directory for the shared cartridge asset namespace.
@@ -520,10 +527,10 @@ pub(crate) fn resolve<'a>(
 pub(crate) fn has_texture(bytes: &[u8], id: u32) -> bool {
     section(bytes).is_ok_and(|(ids, _)| texture(ids, id))
 }
-pub(super) fn lookup<'a>(bytes: &'a [u8], id: &str) -> Option<Shader<'a>> {
+pub(super) fn lookup<'a>(bytes: &'a [u8], id: &str) -> Option<(usize, Shader<'a>)> {
     let (_, dir) = section(bytes).ok()?;
-    let (_, name, row) = dir.find(id)?;
-    Shader::read(name, row).ok()
+    let (ordinal, name, row) = dir.find(id)?;
+    Some((ordinal, Shader::read(name, row).ok()?))
 }
 
 /// Encoded ID and body in the same sorted order as the input files.
@@ -562,6 +569,7 @@ power={default={scalar=1.0},label="Power"}"#
             std::iter::empty(),
             limit,
         )
+        .map(|(bytes, _)| bytes)
     };
     let full = build(super::budget::RESIDENT_BYTES).unwrap();
     assert_eq!(build(full.len()).unwrap(), full);
@@ -569,12 +577,12 @@ power={default={scalar=1.0},label="Power"}"#
     // same grant across assets, including after a failed replacement.
     use super::budget::{Budgets, Pool};
     let measure = Budgets::new(usize::MAX);
-    admit(&full, b"manifest", &measure).unwrap();
+    admit(&full, b"manifest", &measure, None).unwrap();
     let cost = measure.usage(Pool::Temporary).peak;
     assert_eq!(measure.usage(Pool::Temporary).live, 0);
     let exact = Budgets::new(cost);
     let held = exact.hold_temporary(1).unwrap();
-    let issue = admit(&full, b"manifest", &exact).unwrap_err();
+    let issue = admit(&full, b"manifest", &exact, None).unwrap_err();
     assert_eq!(issue.phase, "workspace");
     assert_eq!(issue.coordinate_space, "module");
     assert_eq!(issue.location(), "a.toml#module");
@@ -582,7 +590,7 @@ power={default={scalar=1.0},label="Power"}"#
     assert!(json.get("line").is_none() && json.get("column").is_none());
     assert_eq!(exact.usage(Pool::Temporary).live, 1);
     drop(held);
-    admit(&full, b"manifest", &exact).unwrap();
+    admit(&full, b"manifest", &exact, None).unwrap();
     assert_eq!(exact.usage(Pool::Temporary).live, 0);
     let error = build(full.len() - 1).unwrap_err();
     assert!(

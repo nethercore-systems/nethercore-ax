@@ -55,6 +55,51 @@ pub(super) fn check_linkage(source: &Source<'_>, m: &n::Module) -> Result<()> {
     Ok(())
 }
 
+// Canvas has fixed, separately checked entry points. With the hook signatures
+// and stage availability proven below, only a module-scope name can change
+// what the appended stages resolve. Keep the full link (and its diagnostics)
+// for any possible overlap. Naga may erase a type alias during lowering.
+pub(super) fn canvas_bindings(
+    source: &Source<'_>,
+    m: &n::Module,
+    info: &n::valid::ModuleInfo,
+    suffix: &str,
+) -> Option<u16> {
+    let overlaps = |name: &str| suffix.contains(name);
+    if source.shader.source.contains("alias")
+        || m.constants
+            .iter()
+            .any(|(_, c)| c.name.as_deref().is_some_and(overlaps))
+        || m.types.iter().any(|(h, t)| {
+            source.owned(m.types.get_span(h)) && t.name.as_deref().is_some_and(overlaps)
+        })
+    {
+        return None;
+    }
+    let mut mask = 0;
+    for (h, f) in m.functions.iter() {
+        let name = f.name.as_deref()?;
+        if !matches!(name, "canvas_vertex" | "canvas_fragment") {
+            if source.owned(m.functions.get_span(h)) && overlaps(name) {
+                return None;
+            }
+            continue;
+        }
+        // Naga includes transitive calls. Neither default hook reads a texture.
+        for (key, var) in m.global_variables.iter() {
+            if let Some(binding) = var.binding
+                && binding.group == 2
+                && !info[h][key].is_empty()
+            {
+                mask |= 1 << binding.binding;
+            }
+        }
+    }
+    // The parameter accessors are in the original module too.
+    check_linkage(source, m).ok()?;
+    Some(mask)
+}
+
 pub(super) fn check(
     source: &mut Source<'_>,
     m: &n::Module,
@@ -69,6 +114,7 @@ pub(super) fn check(
             "remove the entry point and target attributes; AX supplies the stages",
         ));
     }
+    source.table_bytes = m.functions.len().saturating_mul(size_of::<Work>());
     let problem = |span, name, why| source.issue("admission", span, name, why);
     for (h, _) in m.global_variables.iter() {
         let span = m.global_variables.get_span(h);
@@ -110,10 +156,9 @@ pub(super) fn check(
     }
     // Validated Naga functions precede their callers. Charge the table
     // once and never recurse down the call graph or expand a loop.
-    let table_bytes = m.functions.len().saturating_mul(size_of::<Work>());
     let _table = source
         .budgets
-        .hold_temporary(table_bytes)
+        .hold_temporary(source.table_bytes)
         .map_err(|_| source.memory_error())?;
     let mut costs = Vec::new();
     costs

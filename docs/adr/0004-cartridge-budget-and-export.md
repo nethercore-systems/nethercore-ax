@@ -398,6 +398,8 @@ Use little-endian words (`u32`), with byte lengths for UTF-8 strings. Start with
 
 A shader stores its interface version (1), one domain byte (0 Surface, 1 Canvas, 2 Screen), the project-relative TOML filename and WGSL source as length-prefixed strings, then a parameter directory. Each parameter stores minimum and maximum in order, each a presence byte (0 or 1) followed by a little-endian f64 if present. The default starts with a byte tag. Tags 0–4 encode scalar, vec2, vec3, vec4 and linear RGBA as little-endian f32 components. Tags 5–7 encode i32, boolean byte (0 or 1) and atlas ID. Remaining UTF-8 bytes are the optional label. Validate the complete declaration at export and load. WGSL compilation and execution are separate gates.
 
+Charge one resident record per Canvas declaration for the validated stage costs, texture use, policy workspace size, directory position and digest of the complete shader record. Include this in the export and inspection totals as `canvas_admission_bytes`. Release the table after upload or when the artwork is dropped. These checks add no cartridge bytes.
+
 ### Envelope 14 for placement materials
 
 For [saved finishes](../texture-generation.md#what-a-project-saves) with verified output, insert a positive little-endian `u32` length and one Zstd frame after the compressed entry. Follow with the envelope 13 shader length (zero if absent) and remaining sections. Without bindings retain the earlier framing. A recipe or last-bake ID alone cannot supply verified pixels.

@@ -152,7 +152,9 @@ Use `ax-devkit validate PROJECT --json` and inspect `errors[].shader`. For a ref
 | `workspace` | AX needs more temporary space for the generated source and typed material data. |
 | `module`, `pipeline`, `backend` | Host compilation. Check the format, layout and adapter in `graphics`. A generated location includes a short excerpt. |
 
-An unsupported interface version names the asset in the project error. A failed load keeps the installed cartridge. The host revalidates before considering a cached pipeline. Only the current device in the running process can reuse it. The generated source, contract version and target format must match. New values and atlas references come from the current asset. A failed compilation leaves the last good pipeline intact and submits no draw for the failed candidate. The cache never travels in the ROM.
+An unsupported interface version names the asset in the project error. A failed load keeps the installed cartridge. AX validates every shader at export and again when reading the cartridge. During installation it can reuse the Canvas checks for the same directory position and exact record, including the shader name, source, interface and defaults. A missing or changed record needs a fresh check. Each preparation still needs the same workspace and takes values and atlas references from the current asset.
+
+Only the current device in the running process can reuse a compiled pipeline. The generated source, contract version and target format must match. A failed compilation leaves the last good pipeline intact and submits no draw for the failed candidate. The cache never travels in the ROM.
 
 ## Renderer regression
 

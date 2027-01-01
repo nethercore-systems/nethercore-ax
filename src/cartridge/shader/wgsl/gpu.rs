@@ -1,7 +1,7 @@
 //! Host-only specialization. A cache belongs to one installation. No module,
 //! pipeline or driver identity is part of the cartridge.
 use super::{
-    Result, Source, Value, bounded,
+    CanvasAdmission, Result, Source, Value, bounded,
     cost::{self, FrameCost, ShaderLimit, Stages},
     n, pack,
 };
@@ -299,7 +299,7 @@ impl<'a> ShaderCache<'a> {
         adapter: &w::AdapterInfo,
         format: w::TextureFormat,
     ) -> Result<Option<ShaderMaterial>> {
-        let Some(shader) = self
+        let Some((ordinal, shader)) = self
             .art
             .shaders
             .as_ref()
@@ -307,13 +307,13 @@ impl<'a> ShaderCache<'a> {
         else {
             return Ok(None);
         };
-        // A hit skips backend compilation only. Recheck the current source,
-        // regenerate bindings and never cache the previous material's values.
-        let Some((source, stages)) =
-            Source::new(shader, self.art.shader_manifest(), self.budgets)?.check()?
-        else {
+        // Rebuild material data from this asset even on a pipeline hit.
+        let prior = CanvasAdmission::find(&self.art.canvas_admissions, ordinal, shader);
+        let (source, stages) =
+            Source::new(shader, self.art.shader_manifest(), self.budgets)?.prepare(prior)?;
+        if !stages.active() {
             return Ok(None);
-        };
+        }
         // Keep only the charged payload. Unused bindings and growth
         // capacity do not need to survive preparation.
         let charge = self
