@@ -395,7 +395,7 @@ fn encode_clip(
         "frame",
         frames,
         generation,
-        Sink::Clip(target),
+        Sink::Clip(Box::new(target)),
         rom,
         dir,
         run,
@@ -599,7 +599,7 @@ impl ClipTarget {
 
 pub(super) enum Sink {
     Pictures(Request),
-    Clip(ClipTarget),
+    Clip(Box<ClipTarget>),
 }
 
 impl Sink {
