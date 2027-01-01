@@ -7,6 +7,30 @@ use crate::cartridge::{
 };
 use std::fmt::{self, Write};
 
+/// Source accounting follows packing order and the exact validated project
+/// path. This never merges records, skips decoding or changes file limits.
+pub(super) fn png_owners<'a>(
+    skies: &'a super::SkyReport,
+    atlases: &'a mut [super::AtlasCost],
+) -> BTreeMap<&'a str, String> {
+    let mut owners = BTreeMap::new();
+    for sky in &skies.assets {
+        for face in &sky.faces {
+            owners
+                .entry(face.as_str())
+                .or_insert_with(|| format!("sky.{}", sky.id));
+        }
+    }
+    for atlas in atlases {
+        if let Some(owner) = owners.get(atlas.name.as_str()) {
+            atlas.source_alias = Some(owner.clone());
+        } else {
+            owners.insert(atlas.name.as_str(), format!("atlas.{}", atlas.id));
+        }
+    }
+    owners
+}
+
 #[derive(Debug)]
 struct Row {
     label: String,

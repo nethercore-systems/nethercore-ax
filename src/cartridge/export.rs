@@ -236,6 +236,7 @@ pub struct MeshReport {
     packed_geometry: usize,
     animation: usize,
     images: mesh::ImageCosts,
+    source_aliases: Vec<(String, String)>,
     model: Option<ModelReport>,
 }
 
@@ -437,6 +438,9 @@ impl Report {
                 "mesh {} id={} encoding={} original={} compiled={payload} stored={} resident={payload} planned_gpu={} packed={}",
                 m.source, m.id, m.encoding, m.original, m.stored, m.planned_graphics, m.packed
             )?;
+            for (name, owner) in &m.source_aliases {
+                writeln!(f, "  image {name} source_alias={owner} original=shared")?;
+            }
             let g = &m.groups;
             if g.groups != 0 {
                 writeln!(
@@ -698,17 +702,20 @@ impl Report {
 struct AtlasCost {
     id: u32,
     name: String,
+    source_alias: Option<String>,
     original: usize,
     compiled: usize,
 }
 
 impl fmt::Display for AtlasCost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "atlas {} id={} original={} compiled={} stored=shared",
-            self.name, self.id, self.original, self.compiled
-        )
+        write!(f, "atlas {} id={} ", self.name, self.id)?;
+        if let Some(owner) = &self.source_alias {
+            write!(f, "source_alias={owner} original=shared")?;
+        } else {
+            write!(f, "original={}", self.original)?;
+        }
+        write!(f, " compiled={} stored=shared", self.compiled)
     }
 }
 
@@ -1066,6 +1073,7 @@ fn pack_atlases(
         let compiled = pixels.as_flattened().len();
         let cost = AtlasCost {
             id: *id,
+            source_alias: None,
             name: name.clone(),
             original: bytes.len(),
             compiled,
@@ -1200,6 +1208,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
     let mut costs = Vec::new();
     let atlas_bytes = pack_atlases(project, &atlases, artwork, Some((&mut sheets, &mut costs)))
         .map_err(|e| e.detail)?;
+    let png_owners = costs::png_owners(&skies, &mut costs);
 
     let generated = materials.verified(project, config, limits);
     if let Err(reason) = &generated
@@ -1243,7 +1252,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
         if usage.is_some() {
             uniforms.resize(primitives.len(), false);
         }
-        let report = input
+        let (mut report, external) = input
             .export(
                 project,
                 artwork,
@@ -1253,6 +1262,19 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
                 (usage, &mut uniforms, surface),
             )
             .map_err(|e| e.detail)?;
+        // Mesh folders are unique. Only the atlas and sky sections can
+        // already own one of this glTF's external image files.
+        for (name, bytes) in external {
+            let path = input.relative(&name);
+            if let Some(owner) = png_owners.get(path.as_str()) {
+                report.source_aliases.push((path, owner.clone()));
+            } else {
+                report.original = report
+                    .original
+                    .checked_add(bytes)
+                    .ok_or("source size overflow")?;
+            }
+        }
         meshes.push(report);
     }
 
@@ -1459,7 +1481,10 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
     })
 }
 
+type ExternalImages = BTreeMap<String, usize>;
+
 struct Imported {
+    external: ExternalImages,
     parts: Vec<mesh::Source>,
     model: Option<model::Source>,
     opaque: BTreeSet<u32>,
@@ -1517,9 +1542,13 @@ fn reparse(_meta: &fs::Metadata) -> bool {
 
 impl MeshInput {
     fn name(&self) -> String {
+        self.relative(self.source)
+    }
+
+    fn relative(&self, name: &str) -> String {
         match &self.folder {
-            Some(folder) => format!("{folder}/{}", self.source),
-            None => self.source.to_owned(),
+            Some(folder) => format!("{folder}/{name}"),
+            None => name.to_owned(),
         }
     }
     fn load(
@@ -1572,6 +1601,7 @@ impl MeshInput {
             }
             Ok((
                 Imported {
+                    external: ExternalImages::new(),
                     parts: vec![part],
                     model: None,
                     opaque: BTreeSet::new(),
@@ -1635,7 +1665,7 @@ impl MeshInput {
         directory: &mut Vec<u8>,
         images: &mut mesh::ImageBank,
         (usage, uniforms, surface): (Option<&mut materials::Usage>, &mut Vec<bool>, bool),
-    ) -> Result<MeshReport, Diagnostic> {
+    ) -> Result<(MeshReport, ExternalImages), Diagnostic> {
         let plain = materials::Targets::new();
         let slots = usage.as_ref().map_or(&plain, |u| &u.slots);
         let (input, original) = self.load(root, limit, MeshTargets { slots, surface })?;
@@ -1701,6 +1731,7 @@ impl MeshInput {
             packed_geometry: 0,
             animation: 0,
             images: Default::default(),
+            source_aliases: Vec::new(),
             model: model_report,
         };
         for geometry in input.parts {
@@ -1721,7 +1752,7 @@ impl MeshInput {
             sections.push(bytes);
         }
         report.images = std::mem::take(&mut images.costs);
-        Ok(report)
+        Ok((report, input.external))
     }
 }
 

@@ -260,7 +260,7 @@ impl Document {
         limit: usize,
         retain: bool,
         targets: MeshTargets<'_>,
-    ) -> Result<(Imported, usize), Diagnostic> {
+    ) -> Result<Imported, Diagnostic> {
         self.validate_buffers(data)?;
         let skin = !self.skins.is_empty()
             || self.nodes.iter().any(|n| n.skin.is_some())
@@ -331,7 +331,7 @@ impl Document {
         let (mut paints, external) = if painted {
             self.paints(text, data, root, limit, &mut warnings)?
         } else {
-            (Vec::new(), 0)
+            (Vec::new(), Default::default())
         };
         if let Some(group) = &mut model {
             group.materials = self
@@ -510,15 +510,13 @@ impl Document {
         if paints.iter().any(|paint| !paint.used) {
             return Err("remove unreferenced materials".into());
         }
-        Ok((
-            Imported {
-                parts,
-                model,
-                opaque,
-                warnings,
-            },
+        Ok(Imported {
+            parts,
+            model,
+            opaque,
+            warnings,
             external,
-        ))
+        })
     }
 
     fn geometry(
@@ -682,7 +680,7 @@ pub(super) fn load(
     }
     let length = length as usize;
     let sidecar;
-    let (data, mut original) = if let Some(bin) = embedded {
+    let (data, original) = if let Some(bin) = embedded {
         if buffer.uri.is_some() {
             return Err(invalid("remove buffer URI; use the packed BIN chunk"));
         }
@@ -717,12 +715,9 @@ pub(super) fn load(
         )?;
         (sidecar.as_slice(), text.len() + length)
     };
-    let (source, external) = doc
+    let source = doc
         .prepare(text, data, root, limit - original, retain, targets)
         .map_err(|e| Diagnostic::new(e.code, format!("{name}: {}", e.detail)))?;
-    original = original
-        .checked_add(external)
-        .ok_or("source size overflow")?;
     Ok((source, original))
 }
 
