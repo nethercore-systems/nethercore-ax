@@ -16,6 +16,14 @@ Follow [ADR 0008](docs/adr/0008-luau-first-applications.md) and [ADR 0029](docs/
 
 Keep authoring responsive. Use shared host safeguards for files and memory. Isolate expensive work so it can fail or be cancelled without losing the last good project. Avoid feature-specific quotas on source files, tools and scripts. Playable previews and finished cartridges must obey the same Console rules.
 
+## Assign and review work
+
+Astra is the technical lead and owns scope, architecture, difficult escalations, integration, verification and release. Default to DeepSeek V4.1 Flash MAX for complete, bounded implementation work. Give the engineer the relevant callers, allowed files, constraints and independent acceptance check. The same engineer checks for reuse, implements, compiles, runs affected tests and handles repairs. Keep active assignments intact. Use only approved subscriptions and inputs. Keep restricted work with the lead.
+
+Use one fresh independent Flash MAX reviewer for routine features, fixes, cleanup, documentation and tests. Use Astra High for major or high-risk changes including architecture, security, data integrity, compatibility, rollback semantics, release qualification and specific escalations. Choose by risk before review. No automatic second review. Check existing functions and maintained libraries. Flag duplication, missing coverage and unnecessary complexity. Rely on existing CI for unchanged behavior. Preserve publication and human gates.
+
+Record implementation and review outcomes separately in the private project benchmark. Include elapsed time, lead effort, uncovered waits, repairs, takeovers and escalations. Verify findings and flag false positives and later misses. Compare actual attributable allowance usage only across comparable work. Label estimates and leave confounded savings unknown. Summarize results after 20 reviews, then continue tracking. Never duplicate work to measure it.
+
 ## Prove it and ship it
 
 Rely on AX's deterministic simulation for routine work. Writers and reviewers test the changed behavior and reuse established platform evidence. Add a focused replay or host comparison only for a concrete risk to confirmed state, an observed divergence or an explicit acceptance requirement. Follow the [periodic pacing checks](CONTRIBUTING.md#publication-and-main-ci) for longer runs.
