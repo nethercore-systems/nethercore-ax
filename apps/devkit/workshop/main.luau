@@ -128,8 +128,12 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         end
         if event == 'down' or event == 'Enter' or event == 'text' or event == 'Escape' or event == 'Backspace' then s.confirm = nil end
         if event == 'close' then
-            s.close = not (s.dirty or s.typing) or s.confirm ~= nil
-            if not s.close then s.confirm = 'Unsaved. Close again to discard.' end
+            s.close = not (s.dirty or s.typing or s.playtesting) or s.confirm ~= nil
+            if not s.close then
+                s.confirm = if not s.playtesting then 'Unsaved. Close again to discard.'
+                    elseif s.dirty or s.typing then 'Close again to discard and end test.'
+                    else 'Close again to end playtest.'
+            end
         end
         if event == 'checked' or event == 'cancelled' then
             s.saving,s.capture = nil,nil
@@ -278,15 +282,20 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
             return rows
         end
         if doc then row('scene','New scene',8,8,98,32) end
-        row('examples','Examples',8,height-34,80,28)
+        if not s.playtesting then row('examples','Examples',8,height-34,80,28) end
         if doc then
             row('source','Source',92,height-34,64,28)
-            row('run','Run saved',160,height-34,84,28)
+            if s.playtesting then
+                row('endTest','End test',8,height-34,80,28)
+                row(false,'Console',160,height-34,84,28)
+            else
+                row('run','Run saved',160,height-34,84,28)
+            end
             row('undo','Undo',110,8,54,32)
             row('redo','Redo',168,8,54,32)
             row(s.saving and 'cancelSave' or 'save',s.saving and 'Cancel' or s.dirty and 'Save *' or 'Save',226,8,68,32)
             row('assets','Assets',298,8,68,32)
-            row('test','Test',370,8,54,32)
+            if not s.playtesting then row('test','Test',370,8,54,32) end
             row('export','Export',428,8,72,32)
             row('orbit','Orbit',left+4,56,58,26)
             row('in','Zoom +',left+66,56,70,26)
@@ -532,6 +541,7 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
         elseif action == 'test' then
             s.panel,s.request,s.focus,s.message='test','reload','reload',''
         elseif action == 'source' then s.request,s.message='source',''
+        elseif action == 'endTest' then s.request='endTest'
         elseif action == 'run' then s.mode,s.request='run','run'
         elseif action == 'tree' then hidden = not hidden
         elseif action == 'high' then s.high = not s.high

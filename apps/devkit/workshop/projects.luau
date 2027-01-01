@@ -100,7 +100,11 @@ return function(ui,s,examples,refreshAssets)
                     elseif ledger[3] then 'Last import / Outdated sizes in bytes'
                     elseif ledger[6] then 'Export / '..ledger[6] else 'Saved project / Bytes'
                 row(false,heading,88,8,width-188,32)
-                if s.assets and (not ledger or ledger[3]) and not s.importing then row('refresh','Refresh',width-96,8,88,32) end
+                if s.assets and (not ledger or ledger[3]) and not s.importing then
+                    row('refresh','Refresh',width-96,8,88,32)
+                elseif ledger and ledger[6] and not ledger[3] and not s.importError and not s.importing then
+                    row(s.playtesting and 'endTest' or 'playtest',s.playtesting and 'End test' or 'Playtest',width-96,8,88,32)
+                end
                 if ledger and (streams or trackers or samples or s.importError) then
                     if streams then row('streams','Streams',8,48,84,28,s.section=='streams') end
                     if trackers then row('trackers','Trackers',96,48,88,28,s.section=='trackers') end
@@ -137,8 +141,12 @@ return function(ui,s,examples,refreshAssets)
                 end
                 top += 34
             else
-                row('run','Run saved',88,8,86,32)
-                row('check','Check',178,8,64,32)
+                if s.playtesting then
+                    row('endTest','End test',88,8,86,32)
+                else
+                    row('run','Run saved',88,8,86,32)
+                    row('check','Check',178,8,64,32)
+                end
                 row(false,'main.luau  /  Read only',250,8,width-258,32)
             end
         end
@@ -354,6 +362,7 @@ return function(ui,s,examples,refreshAssets)
         elseif a=='layer' then s.layer=(s.layer+1)%(s.layers+1)
         elseif a=='pose' then s.pose=(s.pose+1)%s.poses
         elseif a=='orbit' then s.orbit+=0.25
+        elseif a=='playtest' or a=='endTest' then s.request=a
         elseif a=='run' or a=='check' or a=='stop' or a=='restart' then
             if a~='restart' and a~='stop' then s.mode=if s.romName and a=='run' then 'console' else a end
             s.request=if a=='stop' then a else s.mode

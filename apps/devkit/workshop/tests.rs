@@ -1203,10 +1203,11 @@ fn moved_rom() -> Result<()> {
     let stage = projects::Scratch::new()?;
     let dest = stage.0.join("game.axrom");
     fs::write(&dest, b"occupied")?;
-    let error = crate::devkit::open_inspected(&stage.0, &path, &app.rom.as_ref().unwrap().hash)
-        .err()
-        .unwrap()
-        .to_string();
+    let error =
+        crate::devkit::open_inspected(&stage.0, &path, &app.rom.as_ref().unwrap().hash, None)
+            .err()
+            .unwrap()
+            .to_string();
     assert!(
         error.starts_with("cannot copy ROM to temporary file:") && error.contains("os error"),
         "{error}"
@@ -1617,6 +1618,10 @@ fn compare_cartridge_sizes_on_the_saved_copy() -> Result<()> {
     let build = ax_core::cartridge::export::build(&root)?;
     let first = build.bytes().len();
     app.click_at("ledger", narrow)?;
+    assert!(
+        app.point("playtest").is_err(),
+        "Refresh did not publish a ROM"
+    );
     app.click_at("budget", narrow)?;
     let before = app.labels(narrow)?;
     assert!(
@@ -2543,6 +2548,106 @@ fn wait_for_console(app: &mut App, seconds: u64) -> Result<String> {
     }
     assert!(!app.poll()?, "no idle redraw");
     Ok(app.state.get("message")?)
+}
+
+#[test]
+#[ignore = "stage beside matching Console and DevKit on a desktop"]
+fn paired_playtest() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = &scratch.0;
+    let room = root.join("room");
+    copy_room(&room)?;
+    let mut app = App::start(Some(&room))?;
+    let kit = std::env::current_exe()?
+        .with_file_name(format!("ax-devkit{}", std::env::consts::EXE_SUFFIX));
+    let output = root.join("round.axrom");
+    let narrow = [560, 540];
+    let run = |app: &mut App, export: bool| -> Result<()> {
+        let jobs = Budgets::new(import::JOB);
+        let budgets = Budgets::new(32 << 20);
+        let mut slot = None;
+        if export {
+            app.click_at("export", narrow)?;
+            app.dispatch("text", "round.axrom", [0.; 2], narrow)?;
+            app.dispatch("Enter", "", [0.; 2], narrow)?;
+        }
+        app.request_import(&mut slot, &jobs, &kit, root)?;
+        if app.state.get::<bool>("replacing")? {
+            app.click("replace")?;
+            app.request_import(&mut slot, &jobs, &kit, root)?;
+        }
+        assert!(slot.is_some(), "{}", app.labels(narrow)?);
+        let mut assets = Vec::new();
+        while !app.poll_import(&mut slot, &mut assets, &budgets, async |_| Ok(()))? {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!assets.is_empty(), "{}", app.labels(narrow)?);
+        Ok(())
+    };
+    run(&mut app, true)?;
+    let first = fs::read(&output)?;
+    app.click_at("playtest", narrow)?;
+    let mut changed = first.clone();
+    changed[0] ^= 1;
+    fs::write(&output, changed)?;
+    app.serve(root)?;
+    assert!(wait_for_console(&mut app, 10)?.contains("changed"));
+    app.highlighted("back", narrow)?;
+    fs::write(&output, &first)?;
+    app.click("playtest")?;
+    app.serve(root)?;
+    app.dispatch("Escape", "", [0.; 2], narrow)?;
+    app.serve(root)?;
+    assert_eq!(wait_for_console(&mut app, 10)?, "Cancelled");
+    app.click("playtest")?;
+    app.serve(root)?;
+    let start = Instant::now();
+    while app.worker.is_some() {
+        assert!(start.elapsed().as_secs() < 10);
+        app.poll()?;
+    }
+    let stage = app.play.as_ref().expect("Console started").1.0.clone();
+    let staged = stage.join("game.axrom");
+    assert_eq!(fs::read(&staged)?, first);
+    app.highlighted("back", narrow)?;
+    app.dispatch("Escape", "", [0.; 2], narrow)?;
+    app.check("not s.running and not s.panel and not s.request")?;
+    assert!(app.point("run").is_err() && app.point("test").is_err());
+    app.dispatch("close", "", [0.; 2], narrow)?;
+    app.check("not s.close and s.confirm")?;
+    app.click("source")?;
+    app.serve(root)?;
+    app.check("s.source and not s.confirm")?;
+    app.click("back")?;
+
+    // A refreshed manifest installs a new editor VM. The first child must survive it.
+    let manifest = room.join("ax.toml");
+    fs::write(
+        &manifest,
+        format!("title = \"Round B\"\n{}", fs::read_to_string(&manifest)?),
+    )?;
+    app.click("assets")?;
+    app.click("refresh")?;
+    run(&mut app, false)?;
+    app.click("ledger")?;
+    assert!(app.point("playtest").is_err());
+    app.click("back")?;
+    run(&mut app, true)?;
+    let second = fs::read(&output)?;
+    assert_ne!(second, first);
+    assert_eq!(fs::read(staged)?, first);
+    println!(
+        "Workshop kept {} bytes in Console through a {}-byte replacement",
+        first.len(),
+        second.len()
+    );
+    assert!(app.labels(narrow)?.contains("Open replacement"));
+    assert!(app.play.as_mut().unwrap().0.poll()?.is_none());
+    app.click("endTest")?;
+    app.serve(root)?;
+    assert!(!app.busy() && !stage.exists());
+    app.point("playtest")?;
+    Ok(())
 }
 
 #[cfg(windows)]

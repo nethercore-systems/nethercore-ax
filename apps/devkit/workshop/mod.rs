@@ -23,8 +23,12 @@ use ax_graphics::{
 };
 use glam::{Affine3A, Mat3, Mat4, Vec3, camera::rh::proj::directx::orthographic};
 use mlua::{ErrorContext, Function, LuaString, Table};
-use std::{path::Path, rc::Rc};
-use std::{sync::Arc, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Instant,
+};
 use wgpu as w;
 use winit::{
     application::ApplicationHandler,
@@ -39,6 +43,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 struct App {
     destination: Option<import::Destination>,
+    published: Option<(PathBuf, [u8; 32])>,
     rom: Option<rom::Inspection>,
     entry: Option<Rc<String>>,
     play: Option<projects::Preview>,
@@ -231,6 +236,7 @@ impl App {
             worker: None,
             tests: Default::default(),
             destination: None,
+            published: None,
             rom: None,
             entry: None,
             handler,
@@ -342,6 +348,15 @@ impl App {
             "message",
             "Editor restarted. Check your changes before saving.",
         )?;
+        self.replace_editor(fresh)
+    }
+
+    // A new editor VM for the same project must not close its live Console.
+    fn replace_editor(&mut self, mut fresh: Self) -> Result<()> {
+        if self.play.is_some() && self.state.get::<bool>("playtesting")? {
+            fresh.state.set("playtesting", true)?;
+            fresh.play = self.play.take();
+        }
         *self = fresh;
         Ok(())
     }

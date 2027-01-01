@@ -57,6 +57,7 @@ pub(super) struct Preview(pub Console, pub Scratch);
 enum PreviewSource {
     Example(&'static examples::Example),
     Project(PathBuf, super::SourceLimits),
+    Export(PathBuf, [u8; 32]),
 }
 
 impl PreviewSource {
@@ -68,6 +69,10 @@ impl PreviewSource {
     ) -> std::result::Result<Preview, Error> {
         let dir = stage.0.join("run");
         let job = match self {
+            Self::Export(path, digest) => {
+                let child = crate::devkit::open_inspected(&stage.0, &path, &digest, Some(&cancel))?;
+                return Ok(Preview(child, stage));
+            }
             Self::Example(example) => Job::example(example, &dir, super::INPUT_BYTES)?,
             Self::Project(root, limit) => {
                 Job::project(&root, &dir, window, Some((limit, cancel.clone())))?
@@ -333,7 +338,10 @@ impl App {
             focus: op.into(),
         });
         let state = &self.state;
-        state.set("preparing", matches!(op, "reload" | "run" | "check"))?;
+        state.set(
+            "preparing",
+            matches!(op, "reload" | "run" | "check" | "playtest"),
+        )?;
         state.set("running", true)?;
         state.set("focus", "stop")?;
         Ok(())
@@ -376,12 +384,26 @@ impl App {
         state.set("stopping", false)?;
         state.set(
             "focus",
-            if worker.focus == "replay" {
-                "reload"
-            } else {
-                &worker.focus
+            match worker.focus.as_str() {
+                "replay" => "reload",
+                "playtest" => "back",
+                other => other,
             },
         )?;
+        if worker.focus == "playtest" {
+            let message = match done {
+                Ok(Completed::Preview(Ok(child))) => {
+                    self.play = Some(child);
+                    state.set("playtesting", true)?;
+                    "In Console choose Play with friends. Keep it open while editing.".to_owned()
+                }
+                Ok(Completed::Preview(Err(e))) => e.to_string(),
+                Ok(Completed::Cancelled) => "Cancelled".into(),
+                _ => "Playtest worker stopped. Try again.".into(),
+            };
+            state.set("message", message)?;
+            return Ok(());
+        }
         let preview = matches!(worker.focus.as_str(), "run" | "check");
         let (mut run, result, checked) = match done {
             Ok(Completed::Cancelled) if preview => return self.finish("Cancelled"),
@@ -496,6 +518,24 @@ impl App {
 
     fn finish(&mut self, message: &str) -> Result<()> {
         self.play.take();
+        if self.state.get::<bool>("playtesting")? {
+            self.state.set("playtesting", false)?;
+            if self.state.get::<Option<String>>("focus")?.as_deref() == Some("endTest") {
+                self.state.set(
+                    "focus",
+                    if self.state.get::<bool>("panel")? {
+                        "back"
+                    } else {
+                        "export"
+                    },
+                )?;
+            }
+            // An independently closed Console must not interrupt an edit or export.
+            if !self.state.get::<bool>("typing")? && !self.state.get::<bool>("importing")? {
+                self.state.set("message", message)?;
+            }
+            return Ok(());
+        }
         self.state.set("running", false)?;
         self.state.set("capture", Nil)?;
         let check = self.state.get::<Option<String>>("mode")?.as_deref() == Some("check");
@@ -518,6 +558,16 @@ impl App {
             .and_then(|i| i.checked_sub(1))
             .and_then(|i| EXAMPLES.get(i));
         let project = self.project.clone().ok_or("Open a project first");
+        if self.play.is_some() && self.state.get::<bool>("playtesting")? {
+            match op.as_str() {
+                "endTest" => {
+                    self.finish("Playtest ended")?;
+                    return Ok(None);
+                }
+                "source" => (),
+                _ => return Err("End the current playtest first.".into()),
+            }
+        }
         match op.as_str() {
             "reload" | "suite" | "case" | "replay" => {
                 if let Err(e) = self.test_request(&op, base) {
@@ -530,9 +580,15 @@ impl App {
                 self.state.set("stopping", true)?;
             }
             "stop" => self.finish("Stopped")?,
-            "run" | "check" => {
+            "run" | "check" | "playtest" => {
                 self.finish("")?;
-                let source = if selected.is_some() {
+                let source = if op == "playtest" {
+                    let (path, digest) = self
+                        .published
+                        .clone()
+                        .ok_or("Export the saved project first.")?;
+                    PreviewSource::Export(path, digest)
+                } else if selected.is_some() {
                     PreviewSource::Example(example.ok_or("Select an example")?)
                 } else {
                     let (root, limit) = project?.preview_sources().map_err(|e| e.detail)?;
@@ -553,7 +609,7 @@ impl App {
                 self.finish("")?;
                 let stage = Scratch::new()?;
                 let rom = self.rom.as_ref().ok_or("Drop a ROM first")?;
-                let child = crate::devkit::open_inspected(&stage.0, &rom.path, &rom.hash)?;
+                let child = crate::devkit::open_inspected(&stage.0, &rom.path, &rom.hash, None)?;
                 self.show_preview(Preview(child, stage))?;
             }
             "copy" => {
