@@ -436,6 +436,70 @@ fn spawn(dir: &Path, args: &[&str], out: &str) -> Result<Console, Error> {
     Ok(console)
 }
 
+// A wake hint only. Both callers own the child, recheck their limits and
+// collect its status with try_wait. Fall back to a short sleep on older hosts.
+struct ExitWake {
+    #[cfg(target_os = "linux")]
+    pidfd: Option<std::os::fd::OwnedFd>,
+}
+
+impl ExitWake {
+    #[cfg(target_os = "linux")]
+    fn new(child: &Child) -> Self {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: pidfd_open takes no pointers; the caller hasn't reaped this child.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0_u32) };
+        let pidfd = if raw >= 0 {
+            // SAFETY: pidfd_open returned a fresh descriptor we now own.
+            Some(unsafe { OwnedFd::from_raw_fd(raw as libc::c_int) })
+        } else {
+            None
+        };
+        Self { pidfd }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn new(_: &Child) -> Self {
+        Self {}
+    }
+
+    #[cfg(windows)]
+    fn pause(&self, child: &Child) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::WAIT_FAILED;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let start = std::time::Instant::now();
+        // SAFETY: child remains alive and unreaped for this wait; no handle is retained.
+        if unsafe { WaitForSingleObject(child.as_raw_handle(), 10) } == WAIT_FAILED {
+            std::thread::sleep(std::time::Duration::from_millis(2).saturating_sub(start.elapsed()));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pause(&self, _: &Child) {
+        use std::os::fd::AsRawFd;
+        let start = std::time::Instant::now();
+        if let Some(fd) = &self.pidfd {
+            let mut p = libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: p is valid for one entry and poll only writes revents.
+            let result = unsafe { libc::poll(&mut p, 1, 10) };
+            if result == 0 || (result > 0 && p.revents & libc::POLLIN != 0) {
+                return;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2).saturating_sub(start.elapsed()));
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn pause(&self, _: &Child) {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 pub struct Console {
     child: Child,
     dir: PathBuf,

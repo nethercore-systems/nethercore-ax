@@ -9,7 +9,7 @@ use std::{
     io::Write,
     path::Path,
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -247,6 +247,7 @@ fn analyze(path: &Path, files: Vec<AnalysisFile>, report: &mut Report) -> Result
         .stderr(output.try_clone()?)
         .spawn()?;
     let started = Instant::now();
+    let wake = super::ExitWake::new(&child);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -254,7 +255,7 @@ fn analyze(path: &Path, files: Vec<AnalysisFile>, report: &mut Report) -> Result
                 if started.elapsed() < super::IMPORT_TIMEOUT
                     && output.metadata().is_ok_and(|m| m.len() <= budget as u64) =>
             {
-                std::thread::sleep(Duration::from_millis(10));
+                wake.pause(&child);
             }
             result => {
                 let _ = child.kill();

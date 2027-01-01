@@ -1,6 +1,6 @@
 //! Stage data only. The matching Console admits inputs and judges the result.
 use super::*;
-use ax_core::cartridge::export::document::Inputs;
+use ax_core::cartridge::export::document::{Inputs, StagedHash};
 use ax_core::{
     Sample,
     input::{ActionKind, ActionSchema, MAX_SLOTS},
@@ -342,10 +342,12 @@ pub struct Tests {
     suite_file: String,
     suite: Suite,
     schema: Vec<u8>,
+    schema_hash: String,
     spec: (usize, String),
     plans: BTreeMap<String, Result<String, String>>,
     session_file: Option<String>,
     session: Vec<u8>,
+    session_hash: String,
     build: Build,
     sources: Inputs,
     root: PathBuf,
@@ -613,13 +615,16 @@ pub fn open(
         Inputs::compile_with_cancel(project, limits, cancel).map_err(Error::Build)?;
     let schema = schema(file, &suite, build.actions())?;
     let roster = session_file(project, suite.session.as_deref());
+    let session = session(project, &build, limits.input_bytes, roster)?;
     Ok(Tests {
         suite_file: file.into(),
+        schema_hash: hash(&schema),
         schema,
         spec,
         plans,
         session_file: roster.map(str::to_owned),
-        session: session(project, &build, limits.input_bytes, roster)?,
+        session_hash: hash(&session),
+        session,
         suite,
         build,
         sources,
@@ -664,8 +669,8 @@ impl Tests {
             && report["identity"]["runtime"] == launch::RUNTIME
             && report["identity"]["prediction_window"] == window
             && report["identity"]["input_delay"] == launch::INPUT_DELAY
-            && report["identity"]["session_file_sha256"] == hash(&self.session)
-            && report["identity"]["schema_file_sha256"] == hash(&self.schema)
+            && report["identity"]["session_file_sha256"] == self.session_hash
+            && report["identity"]["schema_file_sha256"] == self.schema_hash
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
@@ -779,9 +784,10 @@ impl Run {
         Ok(())
     }
 
-    fn remember(&mut self, name: impl AsRef<Path>, data: &[u8]) {
+    fn remember(&mut self, name: impl AsRef<Path>, data: &[u8]) -> &str {
         self.files
             .push((name.as_ref().to_owned(), data.len(), hash(data)));
+        &self.files.last().unwrap().2
     }
 
     // A worker can finish between redraws. Check for later edits before displaying
@@ -832,7 +838,7 @@ impl Run {
     }
 
     fn verify(&self) -> Result<(), Error> {
-        self.verify_files(0..0)
+        self.verify_files(&mut [], 0)
     }
 
     fn check_folder(&self, name: &Path) -> Result<(), Error> {
@@ -843,16 +849,20 @@ impl Run {
         Ok(())
     }
 
-    fn verify_files(&self, skip: std::ops::Range<usize>) -> Result<(), Error> {
-        for (name, len, digest) in self.files[..skip.start]
+    fn verify_files(&self, shared: &mut [StagedHash], start_case: usize) -> Result<(), Error> {
+        for (i, (name, len, digest)) in self.files[..shared.len()]
             .iter()
-            .chain(&self.files[skip.end..])
+            .chain(&self.files[start_case..])
+            .enumerate()
         {
             self.check_cancel()?;
             self.check_folder(name)?;
-            let (size, actual) =
-                cartridge::export::hash_input(&self.dir.join(name), name.display(), *len)
-                    .map_err(Error::Stage)?;
+            let path = self.dir.join(name);
+            let (size, actual) = match shared.get_mut(i) {
+                Some(staged) => staged.hash(&path, name.display(), *len),
+                None => cartridge::export::hash_input(&path, name.display(), *len),
+            }
+            .map_err(Error::Stage)?;
             if size != *len as u64 || format!("{actual:x}") != *digest {
                 return Err(Error::Stage(format!(
                     "{} changed. Run tests again.",
@@ -866,6 +876,7 @@ impl Run {
     fn collect(&self, child: &mut Console, case: &Case) -> Result<(ExitStatus, Vec<u8>), Error> {
         let start = Instant::now();
         let timeout = launch::timed_run_timeout(case.ticks) + Duration::from_secs(15);
+        let wake = ExitWake::new(&child.child);
         loop {
             self.check_cancel()?;
             if let Some(status) = child.try_wait()? {
@@ -884,13 +895,47 @@ impl Run {
                     if self.paced { "paced" } else { "fast" }
                 )));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            wake.pause(&child.child);
         }
     }
 
     fn check_cancel(&self) -> Result<(), Error> {
         check_cancel(Some(&self.cancel))
     }
+}
+
+#[test]
+fn changes_between_passes() -> Result<(), Box<dyn std::error::Error>> {
+    let stage = tempfile::tempdir()?;
+    let mut run = Run {
+        dir: stage.path().canonicalize()?,
+        ..Run::default()
+    };
+    let path = run.dir.join("game.axrom");
+    fs::write(&path, b"good")?;
+    run.remember("game.axrom", b"good");
+    let mut shared = [StagedHash::default()];
+    run.verify_files(&mut shared, 1)?;
+    let modified = path.metadata()?.modified()?;
+    // A different payload with the same size, identity and mtime must
+    // still invalidate the next pass, completion and replay.
+    {
+        let mut file = fs::OpenOptions::new().write(true).open(&path)?;
+        file.write_all(b"edit")?;
+        file.set_modified(modified)?;
+    }
+    for result in [run.verify_files(&mut shared, 1), run.verify()] {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("game.axrom changed")
+        );
+    }
+    fs::write(path, b"good")?;
+    run.verify_files(&mut shared, 1)?;
+    run.verify()?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1051,17 +1096,26 @@ pub fn execute(
         .map_err(|e| Error::Stage(format!("Cannot locate test folder: {e}")))?;
     run.summary.push_str(&format!("Folder: {folder}\n"));
     let dir = run.dir.clone();
-    let rom = hash(tests.build.bytes());
     tests
         .build
         .publish(&dir.join("game.axrom"))
         .map_err(Error::Publish)?;
-    run.remember("game.axrom", tests.build.bytes());
-    run.remember("session.json", &tests.session);
+    let rom = run.remember("game.axrom", tests.build.bytes()).to_owned();
+    run.files.push((
+        "session.json".into(),
+        tests.session.len(),
+        tests.session_hash.clone(),
+    ));
     let write = |name: &str, bytes: &[u8]| examples::write(&dir, name, bytes).map_err(Error::Stage);
     write("schema.json", schema)?;
-    run.remember("schema.json", schema);
-    let shared = run.files.len();
+    run.files.push((
+        "schema.json".into(),
+        schema.len(),
+        tests.schema_hash.clone(),
+    ));
+    // Only this shared prefix can reuse hashes between Console launches.
+    // Inputs, artifacts and reports for the current case are always read.
+    let mut shared = vec![StagedHash::default(); run.files.len()];
 
     writeln!(out, "Test folder: {folder}").map_err(|e| Error::Output(folder.clone(), e))?;
     let identity = format!("Suite {file:?}, session {roster:?}, ROM {rom}\n");
@@ -1100,7 +1154,6 @@ pub fn execute(
         // "observed" result lets the properties decide success without an
         // exact finish tick. The recording and comparison retain the outcome.
         let observe = matches!(case.expect, Some(Expectation::Observed));
-        let expected = (!observe).then(|| serde_json::to_vec(&case.exact()).unwrap());
         let teams = session.as_ref().map(|(_, _, teams)| teams.as_slice());
         let result = json!(
             case.exact()
@@ -1112,11 +1165,14 @@ pub fn execute(
         let expect = format!("expect-{index}.json");
 
         write(&inputs, bytes)?;
-        run.remember(&inputs, bytes);
-        if let Some(data) = &expected {
-            write(&expect, data)?;
-            run.remember(&expect, data);
-        }
+        let inputs_hash = run.remember(&inputs, bytes).to_owned();
+        let expected = if observe {
+            None
+        } else {
+            let data = serde_json::to_vec(&case.exact()).unwrap();
+            write(&expect, &data)?;
+            Some(run.remember(&expect, &data).to_owned())
+        };
         let audio = format!("audio-{index}.toml");
         let mix = case
             .audio
@@ -1240,8 +1296,7 @@ pub fn execute(
                     )));
                 }
                 write(&plan_file, &data)?;
-                run.remember(&plan_file, &data);
-                schedule = Some(hash(&data));
+                schedule = Some(run.remember(&plan_file, &data).to_owned());
                 args.extend(["--record", &plan_file]);
             }
             // Compare corrected and straight pictures. Replaying the trace
@@ -1269,7 +1324,7 @@ pub fn execute(
             .map_err(output)?;
             run.check_cancel()?;
             // Recheck shared inputs and this case before Console opens them.
-            run.verify_files(shared..start_case)?;
+            run.verify_files(&mut shared, start_case)?;
             run.check_cancel()?;
             let stage = dir.join(&receipt);
             if stage
@@ -1329,9 +1384,9 @@ pub fn execute(
                 && report["last_confirmed"] == case.ticks - 1
                 && id["rom_sha256"] == rom
                 && id["player_sha256"] == console
-                && id["inputs_sha256"] == hash(bytes)
+                && id["inputs_sha256"] == inputs_hash
                 && match &expected {
-                    Some(bytes) => id["expect_sha256"] == hash(bytes),
+                    Some(digest) => id["expect_sha256"] == *digest,
                     None => id.get("expect_sha256").is_none(),
                 }
                 && session
