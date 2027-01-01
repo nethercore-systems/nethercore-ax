@@ -2,7 +2,19 @@
 //! compound assignment, attributes, classes) and conformance/{literals,ifelseexpr}.
 use super::parse;
 use crate::cartridge::{Layout, Manifest, Mode};
-use crate::game::{Context, Delivery, Game, compiler};
+use crate::game::{Context, Delivery, Game, compiler, conformance};
+
+#[test]
+fn shared_fragment_is_admitted_without_rewriting() {
+    crate::ax_compile_worker();
+    let fragment = conformance::load_fragment();
+    let raw = conformance::raw_source(&fragment.fixture);
+    assert!(parse(&raw, &mut []).is_ok());
+    assert!(compiler().compile(&raw).is_ok());
+    let source = conformance::game_source(&fragment.fixture, &fragment.expected);
+    assert!(parse(&source, &mut []).is_ok());
+    assert!(compiler().compile(&source).is_ok());
+}
 
 #[test]
 fn grammar() {

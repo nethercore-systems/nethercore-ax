@@ -2,6 +2,10 @@
 //! The caller owns input history, presentation cadence and output devices.
 mod audio;
 mod compile;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../tests/support/conformance.rs"]
+pub(crate) mod conformance;
 mod contract;
 #[cfg(test)]
 mod draw_tests;
