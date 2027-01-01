@@ -320,6 +320,63 @@ fn rejection_and_retry() {
 }
 
 #[test]
+fn single_use_parity() {
+    let c = Case::empty("compressed-single");
+    let dir = &c.root;
+    let rows = |second: bool| {
+        format!(
+            "one={{source='track.ogg',usage='music'}}\n{}",
+            if second {
+                "two={source='track.ogg',usage='dialogue'}\n"
+            } else {
+                ""
+            }
+        )
+    };
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    for data in [FLAC, MP3, VORBIS] {
+        fs::write(dir.join("track.ogg"), data).unwrap();
+        project(dir, &rows(false));
+        let single = build(dir).unwrap();
+        let report = single.report().streams.to_string();
+        let decode = single.report().streams.decode_work_bytes;
+        slot.read_rom(single.bytes(), None).unwrap();
+        let one = slot.installed().unwrap().stream("one").unwrap();
+        let shape = (one.channels, one.frames, one.pre_skip);
+        let digest = wav::digest(&one);
+        slot.unload();
+        project(dir, &rows(true));
+        let multi = build(dir).unwrap();
+        assert_eq!(multi.report().streams.decode_work_bytes, decode);
+        let line = |text: &str| {
+            text.lines()
+                .find(|line| line.starts_with("opus track.ogg id=one "))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(line(&multi.report().streams.to_string()), line(&report));
+        slot.read_rom(multi.bytes(), None).unwrap();
+        let one = slot.installed().unwrap().stream("one").unwrap();
+        assert_eq!((one.channels, one.frames, one.pre_skip), shape);
+        assert_eq!(wav::digest(&one), digest);
+        let assets = &multi.report().streams.assets;
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[1].alias.as_deref(), Some("one"));
+        slot.unload();
+    }
+    let bad = rewrap_vorbis(&packets(VORBIS), u64::MAX);
+    fs::write(dir.join("track.ogg"), bad).unwrap();
+    project(dir, &rows(false));
+    assert!(
+        build(dir)
+            .err()
+            .unwrap()
+            .contains("invalid Vorbis granule or end trim")
+    );
+}
+
+#[test]
 fn shared_decode_distinct_recipes() {
     let c = Case::empty("compressed-recipes");
     pack(&c.root, MP3);

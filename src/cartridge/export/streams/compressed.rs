@@ -1,5 +1,8 @@
 //! Export-only readers. Never reserve from the recording's claimed total duration.
-use super::{comments, take, wav::Wave};
+use super::{
+    Source, comments, take,
+    wav::{self, Converter, Wave},
+};
 use crate::cartridge::qoa;
 use ogg::reading::BasePacketReader;
 use sha2::{Digest, Sha256};
@@ -26,26 +29,169 @@ const FLAC: &str = "expected 8/16/24-bit FLAC with STREAMINFO, optional comments
 const MP3: &str = "expected MPEG-1 Layer III with Xing/Info length and gapless encoder tag";
 const VORBIS: &str = "expected Ogg Vorbis with libvorbis quality 3, 4 or 5 setup";
 
+#[derive(Clone, Copy)]
+pub(super) struct StreamSettings {
+    pub(super) kbps: i32,
+    pub(super) mono: bool,
+    pub(super) encode: bool,
+    pub(super) available: usize,
+}
+
 struct Pcm {
-    samples: Vec<i16>,
     rate: u32,
     channels: usize,
+    frames: usize,
+    mode: Mode,
+}
+
+enum Mode {
+    Buffered(Vec<i16>),
+    Streamed(Box<Streaming>),
+}
+
+enum StreamState {
+    Catalog,
+    Active(Box<Converter>),
+    Failed(&'static str),
+}
+
+struct Streaming {
+    settings: StreamSettings,
+    block: Vec<i16>,
+    state: StreamState,
+}
+
+impl Streaming {
+    fn flush(&mut self) {
+        if self.block.is_empty() {
+            return;
+        }
+        let cap = self.block.capacity().saturating_mul(size_of::<i16>());
+        let available = self.settings.available.saturating_sub(cap);
+        let StreamState::Active(converter) = &mut self.state else {
+            self.block.clear();
+            return;
+        };
+        converter.set_available(available);
+        let failed = match converter.push_block(&self.block) {
+            Ok(()) => {
+                debug_assert!(converter.storage() <= available);
+                None
+            }
+            Err(error) => Some(error),
+        };
+        if let Some(error) = failed {
+            self.fail(error);
+        } else {
+            self.block.clear();
+        }
+    }
+
+    fn fail(&mut self, error: &'static str) {
+        self.state = StreamState::Failed(error);
+        self.block = Vec::new();
+    }
+
+    fn prepare(&mut self, count: usize) -> Result<Option<&mut [i16]>, &'static str> {
+        if matches!(self.state, StreamState::Active(_)) {
+            self.flush();
+        }
+        let storage = match &self.state {
+            StreamState::Active(converter) => converter.storage(),
+            _ => return Ok(None),
+        };
+        if self.block.capacity() < count {
+            let want = count.checked_mul(size_of::<i16>()).ok_or(LIMIT)?;
+            if want.saturating_add(storage) > self.settings.available {
+                self.fail(super::MEMORY);
+                return Ok(None);
+            }
+            self.block.clear();
+            self.block.try_reserve_exact(count).map_err(|_| LIMIT)?;
+        }
+        let cap = self.block.capacity().saturating_mul(size_of::<i16>());
+        if cap.saturating_add(storage) > self.settings.available {
+            self.fail(super::MEMORY);
+            return Ok(None);
+        }
+        self.block.clear();
+        self.block.resize(count, 0);
+        Ok(Some(&mut self.block))
+    }
+
+    fn finish(
+        mut self,
+        stereo: bool,
+        plan: wav::Plan,
+        pcm_bytes: usize,
+    ) -> Result<Source, &'static str> {
+        if matches!(self.state, StreamState::Active(_)) {
+            self.flush();
+        }
+        match self.state {
+            StreamState::Failed(error) => Err(error),
+            StreamState::Catalog => Ok(Source::Streamed(wav::Streamed {
+                recording: wav::catalog(plan),
+                stereo,
+                pcm_bytes,
+            })),
+            StreamState::Active(mut converter) => {
+                self.block = Vec::new();
+                converter.set_available(self.settings.available);
+                let recording = converter.finish(plan)?;
+                if recording.storage() > self.settings.available {
+                    return Err(super::MEMORY);
+                }
+                Ok(Source::Streamed(wav::Streamed {
+                    recording,
+                    stereo,
+                    pcm_bytes,
+                }))
+            }
+        }
+    }
 }
 
 impl Pcm {
-    fn new(rate: u32, channels: usize) -> Result<Self, &'static str> {
+    fn new(
+        rate: u32,
+        channels: usize,
+        stream: Option<StreamSettings>,
+    ) -> Result<Self, &'static str> {
         if !qoa::supported_rate(rate) || !matches!(channels, 1 | 2) {
             return Err(SPEC);
         }
+        let mode = match stream {
+            None => Mode::Buffered(Vec::new()),
+            Some(settings) => {
+                let stereo = channels == 2;
+                let mono = settings.mono && stereo;
+                let state = if settings.encode {
+                    match Converter::bounded(rate, stereo, mono, settings.kbps, settings.available)
+                    {
+                        Ok(converter) => StreamState::Active(Box::new(converter)),
+                        Err(error) => StreamState::Failed(error),
+                    }
+                } else {
+                    StreamState::Catalog
+                };
+                Mode::Streamed(Box::new(Streaming {
+                    settings,
+                    block: Vec::new(),
+                    state,
+                }))
+            }
+        };
         Ok(Self {
-            samples: Vec::new(),
             rate,
             channels,
+            frames: 0,
+            mode,
         })
     }
 
     fn frames(&self) -> usize {
-        self.samples.len() / self.channels
+        self.frames
     }
 
     fn decode(
@@ -67,28 +213,65 @@ impl Pcm {
         {
             return Err(SPEC);
         }
-        let start = self.samples.len();
         let count = n * self.channels;
-        // Amortize growth, but never request capacity beyond the remaining
-        // allowance. Only the actual samples survive this source's decode.
-        if start + count > self.samples.capacity() {
-            let grow = start.max(count).min(count + *budget / 2);
-            self.samples.try_reserve_exact(grow).map_err(|_| LIMIT)?;
+        match &mut self.mode {
+            Mode::Buffered(samples) => {
+                let start = samples.len();
+                // Amortize growth, but never request capacity beyond the remaining
+                // allowance. Only the actual samples survive this source's decode.
+                if start + count > samples.capacity() {
+                    let grow = start.max(count).min(count + *budget / 2);
+                    samples.try_reserve_exact(grow).map_err(|_| LIMIT)?;
+                }
+                samples.resize(start + count, 0);
+                block.copy_to_slice_interleaved(&mut samples[start..]);
+            }
+            Mode::Streamed(stream) => {
+                if let Some(samples) = stream.prepare(count)? {
+                    block.copy_to_slice_interleaved(samples);
+                }
+            }
         }
-        self.samples.resize(start + count, 0);
-        block.copy_to_slice_interleaved(&mut self.samples[start..]);
+        self.frames += n;
         Ok(n)
     }
 
-    fn finish(self) -> Result<Wave, &'static str> {
-        if self.samples.is_empty() {
+    fn truncate(&mut self, frames: usize) {
+        let frames = frames.min(self.frames);
+        if frames == self.frames {
+            return;
+        }
+        match &mut self.mode {
+            Mode::Buffered(samples) => samples.truncate(frames * self.channels),
+            Mode::Streamed(stream) => {
+                if matches!(stream.state, StreamState::Active(_)) {
+                    let pending = stream.block.len() / self.channels;
+                    let keep = frames.saturating_sub(self.frames - pending).min(pending);
+                    stream.block.truncate(keep * self.channels);
+                }
+            }
+        }
+        self.frames = frames;
+    }
+
+    fn finish(self) -> Result<Source, &'static str> {
+        if self.frames == 0 {
             return Err("empty recording");
         }
-        Ok(Wave::decoded(
-            self.samples.into_boxed_slice(),
-            self.rate,
-            self.channels,
-        ))
+        let pcm_bytes = self.frames.saturating_mul(self.channels).saturating_mul(2);
+        match self.mode {
+            Mode::Buffered(samples) => Ok(Source::Wave(Wave::decoded(
+                samples.into_boxed_slice(),
+                self.rate,
+                self.channels,
+            ))),
+            Mode::Streamed(stream) => {
+                let stereo = self.channels == 2;
+                let mono = stream.settings.mono && stereo;
+                let plan = wav::plan(self.rate, stereo, mono, self.frames as u32)?;
+                (*stream).finish(stereo, plan, pcm_bytes)
+            }
+        }
     }
 }
 
@@ -124,7 +307,16 @@ fn flac_start(data: &[u8]) -> Result<usize, &'static str> {
     Ok(data.len() - bytes.len())
 }
 
-pub(super) fn read(mut data: &[u8], budget: &mut usize) -> Result<Wave, &'static str> {
+#[cfg(test)]
+pub(super) fn read(data: &[u8], budget: &mut usize) -> Result<Source, &'static str> {
+    read_with(data, budget, None)
+}
+
+pub(super) fn read_with(
+    mut data: &[u8],
+    budget: &mut usize,
+    settings: Option<StreamSettings>,
+) -> Result<Source, &'static str> {
     let flac = data.starts_with(b"fLaC");
     // Skip one bounded, opaque ID3v2 prefix. No embedded files or tag decoding.
     if data.starts_with(b"ID3") {
@@ -184,6 +376,7 @@ pub(super) fn read(mut data: &[u8], budget: &mut usize) -> Result<Wave, &'static
     let mut pcm = Pcm::new(
         params.sample_rate.ok_or(SPEC)?,
         params.channels.as_ref().ok_or(SPEC)?.count(),
+        settings,
     )?;
     let frames = track.num_frames.ok_or("missing recording duration")?;
     let mut raw = frames;
@@ -246,7 +439,7 @@ pub(super) struct Vorbis {
 }
 
 impl Vorbis {
-    pub(super) fn new(id: &[u8]) -> Result<Self, &'static str> {
+    pub(super) fn new(id: &[u8], stream: Option<StreamSettings>) -> Result<Self, &'static str> {
         if id.len() != 30 || id[28..] != [0xb8, 1] {
             return Err(VORBIS);
         }
@@ -255,7 +448,7 @@ impl Vorbis {
             return Err(SPEC);
         }
         Ok(Self {
-            pcm: Pcm::new(rate, id[11] as usize)?,
+            pcm: Pcm::new(rate, id[11] as usize, stream)?,
             ident: id.to_vec(),
             decoder: None,
         })
@@ -337,13 +530,11 @@ impl Vorbis {
         {
             return Err("invalid Vorbis granule or end trim");
         }
-        self.pcm
-            .samples
-            .truncate(granule as usize * self.pcm.channels);
+        self.pcm.truncate(granule as usize);
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Result<Wave, &'static str> {
+    pub(super) fn finish(self) -> Result<Source, &'static str> {
         self.pcm.finish()
     }
 }
@@ -362,4 +553,204 @@ fn compressed_work() {
     assert_eq!(super::parse(vorbis, &mut remaining).err(), Some(LIMIT));
     assert_eq!(remaining, 0);
     assert!(super::parse(vorbis, &mut 300000).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn compressed_stream() {
+    use ogg::{
+        PacketReader,
+        PacketWriteEndInfo::{EndPage, EndStream, NormalPacket},
+        PacketWriter,
+    };
+    use std::io::Cursor;
+
+    let settings = |mono: bool, available: usize| StreamSettings {
+        kbps: 64,
+        mono,
+        encode: true,
+        available,
+    };
+    let flac = include_bytes!("../../../../tests/fixtures/opus/left.flac");
+    let mp3 = include_bytes!("../../../../tests/fixtures/opus/left.mp3");
+    let ogg = include_bytes!("../../../../tests/fixtures/opus/left.ogg");
+    let silence = include_bytes!("../../../../tests/fixtures/opus/silence.flac");
+    let mono_flac = include_bytes!("../../../../tests/fixtures/opus/mono.flac");
+    let mono_mp3 = include_bytes!("../../../../tests/fixtures/opus/mono.mp3");
+    let mono_ogg = include_bytes!("../../../../tests/fixtures/opus/vorbis.ogg");
+    let mono48 = include_bytes!("../../../../tests/fixtures/opus/mono48.ogg");
+    let stereo48 = include_bytes!("../../../../tests/fixtures/opus/stereo48.ogg");
+
+    let buffered = |data: &[u8], ogg: bool, mono: bool, kbps: i32| {
+        let mut budget = 16 << 20;
+        let source = if ogg {
+            super::parse(data, &mut budget)
+        } else {
+            read(data, &mut budget)
+        }
+        .unwrap();
+        let Source::Wave(mut wave) = source else {
+            panic!("expected buffered PCM");
+        };
+        let pcm = wave.storage();
+        let stereo = wave.stereo;
+        let recording = wave.convert(kbps, mono, Some(16 << 20)).unwrap();
+        (pcm, stereo, recording)
+    };
+    let streamed = |data: &[u8], ogg: bool, config: StreamSettings| {
+        let mut budget = 16 << 20;
+        let source = if ogg {
+            super::parse_with(data, &mut budget, Some(config))
+        } else {
+            read_with(data, &mut budget, Some(config))
+        }
+        .unwrap();
+        let Source::Streamed(streamed) = source else {
+            panic!("expected streamed result");
+        };
+        streamed
+    };
+    let same = |left: &super::Recording, right: &super::Recording| {
+        left.channels == right.channels
+            && left.skip == right.skip
+            && left.frames == right.frames
+            && left.offsets == right.offsets
+            && left.packets == right.packets
+    };
+    for (data, ogg, mono) in [
+        (flac as &[u8], false, false),
+        (mp3, false, false),
+        (ogg, true, false),
+        (silence, false, false),
+        (mono_flac, false, false),
+        (mono_mp3, false, false),
+        (mono_ogg, true, false),
+        (mono48, true, false),
+        (stereo48, true, false),
+        (ogg, true, true),
+        (flac, false, true),
+        (mp3, false, true),
+    ] {
+        let (pcm, stereo, recording) = buffered(data, ogg, mono, 64);
+        let result = streamed(data, ogg, settings(mono, 1 << 20));
+        assert_eq!(result.pcm_bytes, pcm);
+        assert_eq!(result.stereo, stereo);
+        assert!(same(&result.recording, &recording));
+    }
+
+    // Exact decode allowance and one-short for the single-use path.
+    let mut budget = 192000;
+    let source = read_with(silence, &mut budget, Some(settings(false, 1 << 20))).unwrap();
+    assert!(matches!(source, Source::Streamed(_)));
+    assert_eq!(budget, 0);
+    let mut budget = 192000 - 1;
+    assert_eq!(
+        read_with(silence, &mut budget, Some(settings(false, 1 << 20))).err(),
+        Some(LIMIT)
+    );
+    let mut probe = 16 << 20;
+    let start = probe;
+    let source = super::parse_with(ogg, &mut probe, Some(settings(false, 1 << 20))).unwrap();
+    assert!(matches!(source, Source::Streamed(_)));
+    let cost = start - probe;
+    let mut exact = cost;
+    assert!(super::parse_with(ogg, &mut exact, Some(settings(false, 1 << 20))).is_ok());
+    assert_eq!(exact, 0);
+    let mut short = cost - 1;
+    assert_eq!(
+        super::parse_with(ogg, &mut short, Some(settings(false, 1 << 20))).err(),
+        Some(LIMIT)
+    );
+
+    // Full decoded PCM is far larger than the retained streaming budget.
+    let bounded = 65536;
+    let result = streamed(flac, false, settings(false, bounded));
+    assert_eq!(result.pcm_bytes, 220500);
+    assert!(result.pcm_bytes > bounded);
+    let (_, _, recording) = buffered(flac, false, false, 64);
+    assert!(same(&result.recording, &recording));
+
+    // Growth stays within a tight physical limit, including the final offset.
+    let packets = [60usize, 1, 1, 55, 1];
+    let limit = 4 * (packets.len() + 1) + packets.iter().sum::<usize>();
+    assert_eq!(limit, 142);
+    let mut recording = super::Recording::default();
+    for len in packets {
+        recording.push_bounded(&vec![0x5a; len], limit).unwrap();
+        assert!(recording.storage() <= limit);
+    }
+    recording
+        .offsets
+        .extend((recording.packets.len() as u32).to_le_bytes());
+    assert_eq!(recording.offsets.len(), 4 * (packets.len() + 1));
+    assert_eq!(recording.packets.len(), packets.iter().sum::<usize>());
+    assert_eq!(recording.storage(), limit);
+
+    let mut short = super::Recording::default();
+    let mut refused = false;
+    for len in packets {
+        if short.push_bounded(&vec![0x5a; len], limit - 1).is_err() {
+            refused = true;
+            break;
+        }
+        assert!(short.storage() < limit);
+    }
+    assert!(refused && short.storage() < limit);
+
+    let count = 50_000;
+    let long_limit = 4 * (count + 1) + 73 * count;
+    let packet = vec![0x5a; 73];
+    let mut long = super::Recording::default();
+    for _ in 0..count {
+        long.push_bounded(&packet, long_limit).unwrap();
+        assert!(long.storage() <= long_limit);
+    }
+    long.offsets
+        .extend((long.packets.len() as u32).to_le_bytes());
+    assert_eq!(long.storage(), long_limit);
+
+    // Decode failures drain past a failed encoder and keep their precedence.
+    let mut budget = 16 << 20;
+    let expected = read(&silence[..silence.len() - 1], &mut budget).err();
+    let mut budget = 16 << 20;
+    let got = read_with(
+        &silence[..silence.len() - 1],
+        &mut budget,
+        Some(settings(false, 0)),
+    )
+    .err();
+    assert_eq!(got, expected);
+    assert_ne!(got, Some(super::MEMORY));
+
+    let packets = |source: &[u8]| {
+        let mut reader = PacketReader::new(Cursor::new(source));
+        let mut all = Vec::new();
+        while let Some(packet) = reader.read_packet().unwrap() {
+            all.push(packet.data);
+        }
+        all
+    };
+    let rewrap = |p: &[Vec<u8>], end: u64| {
+        let mut writer = PacketWriter::new(Vec::new());
+        writer.write_packet(&p[0][..], 1, EndPage, 0).unwrap();
+        writer.write_packet(&p[1][..], 1, NormalPacket, 0).unwrap();
+        writer.write_packet(&p[2][..], 1, EndPage, 0).unwrap();
+        for packet in &p[3..p.len() - 1] {
+            writer
+                .write_packet(&packet[..], 1, NormalPacket, 0)
+                .unwrap();
+        }
+        writer
+            .write_packet(&p.last().unwrap()[..], 1, EndStream, end)
+            .unwrap();
+        writer.into_inner()
+    };
+    let bad = rewrap(&packets(ogg), u64::MAX);
+    let mut budget = 16 << 20;
+    let expected = super::parse(&bad, &mut budget).err();
+    assert!(expected.is_some());
+    let mut budget = 16 << 20;
+    let got = super::parse_with(&bad, &mut budget, Some(settings(false, 0))).err();
+    assert_eq!(got, expected);
+    assert_ne!(got, Some(super::MEMORY));
 }

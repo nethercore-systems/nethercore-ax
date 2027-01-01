@@ -308,6 +308,19 @@ fn source_version(root: &Path, name: &str) -> Result<Option<FileVersion>, Diagno
         .map_err(|e| Diagnostic::new("io", e))
 }
 
+fn check_digest(
+    name: &str,
+    size: usize,
+    expected: &[u8; 32],
+    length: u64,
+    digest: &[u8],
+) -> Result<(), Diagnostic> {
+    if length != size as u64 || digest != expected.as_slice() {
+        return Err(format!("{name} changed").into());
+    }
+    Ok(())
+}
+
 pub(super) fn verify_content(
     path: &Path,
     name: &str,
@@ -317,10 +330,20 @@ pub(super) fn verify_content(
 ) -> Result<(), Diagnostic> {
     let actual = super::hash_until(path, format_args!("{name}:1"), size, || work.cancelled())
         .map_err(|detail| Diagnostic::new("io", detail))?;
-    if actual.0 != size as u64 || actual.1[..] != expected[..] {
-        return Err(format!("{name} changed").into());
-    }
-    Ok(())
+    check_digest(name, size, expected, actual.0, &actual.1[..])
+}
+
+fn verify_handle(
+    file: &std::fs::File,
+    name: &str,
+    size: usize,
+    expected: &[u8; 32],
+    work: Work,
+) -> Result<(), Diagnostic> {
+    let actual = super::hash_file(file, size, || work.cancelled()).map_err(|error| {
+        Diagnostic::new("io", super::input_error(&format_args!("{name}:1"), error))
+    })?;
+    check_digest(name, size, expected, actual.0, &actual.1[..])
 }
 
 impl Inputs {
@@ -475,6 +498,9 @@ impl Inputs {
                 ));
             }
             // Recheck exactly the observed length within the original grant.
+            let limit_error =
+                || Diagnostic::new("limit", format!("{name} exceeds the import allowance"));
+            let mut classified = None;
             let limit = if parent == root && relative.extension().is_some_and(|ext| ext == "luau") {
                 limits.code_bytes
             } else if relative == Path::new(NAME) {
@@ -484,15 +510,30 @@ impl Inputs {
                 // become a prerequisite for editing or saving the recipe.
                 limits.artwork_bytes
             } else if super::streams::source_name(&name) {
-                limits.media_bytes().max(limits.pcm_bytes)
+                let media = limits.media_bytes();
+                let pcm = limits.pcm_bytes.max(media);
+                if *size > pcm {
+                    return Err(limit_error());
+                }
+                if *size > media && limits.pcm_bytes > media {
+                    // Only RIFF/WAVE relies on the extra PCM grant. Classify
+                    // the handle we will hash, never the suffix or a hint.
+                    let (limit, handle) =
+                        super::with_input(&file, format_args!("{name}:1"), |mut handle| {
+                            let (_, wave) = super::streams::classify(&mut handle)?;
+                            Ok((super::streams::recording_limit(wave, limits), handle))
+                        })
+                        .map_err(|detail| Diagnostic::new("io", detail))?;
+                    classified = Some(handle);
+                    limit
+                } else {
+                    media
+                }
             } else {
                 limits.media_bytes()
             };
             if *size > limit {
-                return Err(Diagnostic::new(
-                    "limit",
-                    format!("{name} exceeds the import allowance"),
-                ));
+                return Err(limit_error());
             }
             if let Some(check) = recheck.as_mut() {
                 let current = observe_file(root, &name, true)?;
@@ -514,7 +555,11 @@ impl Inputs {
             {
                 observe_headers(&name, headers);
             }
-            verify_content(&file, &name, *size, expected, work)?;
+            if let Some(handle) = classified {
+                verify_handle(&handle, &name, *size, expected, work)?;
+            } else {
+                verify_content(&file, &name, *size, expected, work)?;
+            }
         }
         Ok(())
     }
