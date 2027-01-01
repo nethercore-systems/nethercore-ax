@@ -95,6 +95,110 @@ pub(super) fn export(dir: &Path, ok: bool) -> String {
 }
 
 #[test]
+fn shared_module_frames_keep_each_native_song_and_reject_bad_boundaries() {
+    let c = Case::empty("tracker-shared");
+    let dir = &c.root;
+    fs::write(dir.join("main.luau"), ENTRY).unwrap();
+    fs::write(
+        dir.join("ax.toml"),
+        format!("{CONFIG}[trackers]\na='a.it'\nb='b.it'\nc='a.it'\n"),
+    )
+    .unwrap();
+
+    // A related pair, distinct titles and odd lengths, crossing a prediction band.
+    let mut sample = fixtures()[3].1.clone();
+    sample.truncate(358);
+    let n = 131_117u32;
+    sample[250..254].copy_from_slice(&n.to_le_bytes());
+    let mut seed = 42u32;
+    for _ in 0..n {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        sample.push((seed >> 24) as u8);
+    }
+    let mut other = sample.clone();
+    other[4] = b'B';
+    *other.last_mut().unwrap() ^= 31;
+    fs::write(dir.join("a.it"), &sample).unwrap();
+    fs::write(dir.join("b.it"), &other).unwrap();
+    let packed = build(dir).unwrap();
+    let bytes = packed.bytes();
+    let start = frame::script_end(bytes) + 4;
+    let data = start + 10;
+    assert_eq!(&bytes[data + 8..data + 12], b"AXT1");
+    assert!(packed.report().trackers.stored < sample.len() + 4096);
+    assert!(packed.to_string().contains("frame_source=a"));
+    let budgets = Budgets::new(32 << 20);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_rom(bytes, None).unwrap();
+    let live = budgets.usage(Pool::Resident).live;
+    assert_eq!(live, packed.report().resident_bytes());
+    assert_eq!(
+        slot.installed().unwrap().tracker("b"),
+        Some(other.as_slice())
+    );
+    let a = slot.installed().unwrap().tracker("a").unwrap();
+    assert!(std::ptr::eq(
+        a,
+        slot.installed().unwrap().tracker("c").unwrap()
+    ));
+    assert_eq!(a, sample);
+    // Reseal after lying about the member count, transform and inner lengths.
+    let end = bytes.len() - 4 - 32;
+    let original = zstd::stream::decode_all(&bytes[data + 14..end]).unwrap();
+    for (count, mode, len) in [(0, 0, 0), (3, 0, 0), (2, 2, 0), (2, 0, u32::MAX), (2, 0, 9)] {
+        let mut raw = original.clone();
+        if len != 0 {
+            raw[..4].copy_from_slice(&len.to_le_bytes());
+        }
+        let frame = frame::encode(&raw, 9);
+        let mut block = bytes[start..data + 4].to_vec();
+        block.extend((frame.len() as u32 + 6).to_le_bytes());
+        block.extend(b"AXT1");
+        block.extend([count, mode]);
+        block.extend(frame);
+        let mut bad = bytes[..start - 4].to_vec();
+        bad.extend((block.len() as u32 + 32).to_le_bytes());
+        bad.extend(&block);
+        bad.extend(Sha256::digest(&block));
+        bad.extend([0; 4]);
+        assert!(slot.read_rom(bad.as_slice(), None).is_err());
+        assert_eq!(
+            slot.installed().unwrap().tracker("b"),
+            Some(other.as_slice())
+        );
+        assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+        assert_eq!(budgets.usage(Pool::Resident).live, live);
+    }
+    slot.read_rom(bytes, None).unwrap();
+
+    // A single slowly varying signal wins with word prediction alone.
+    // Cross the reset boundary and retain an unmatched last byte.
+    let mut word = 0u16;
+    for pair in sample[358..].chunks_exact_mut(2) {
+        word = word.wrapping_add(u16::from(pair[0] & 15)).wrapping_sub(8);
+        pair.copy_from_slice(&word.to_le_bytes());
+    }
+    *sample.last_mut().unwrap() = 0xeb;
+    fs::write(
+        dir.join("ax.toml"),
+        format!("{CONFIG}[trackers]\na='a.it'\n"),
+    )
+    .unwrap();
+    fs::write(dir.join("a.it"), &sample).unwrap();
+    let solo = build(dir).unwrap();
+    let bytes = solo.bytes();
+    let tag = frame::script_end(bytes) + 4 + 4 + 8;
+    assert_eq!(&bytes[tag..tag + 6], b"AXT1\x01\x01");
+    slot.read_rom(bytes, None).unwrap();
+    assert_eq!(
+        slot.installed().unwrap().tracker("a"),
+        Some(sample.as_slice())
+    );
+    slot.unload();
+    assert_eq!(budgets.usage(Pool::Resident).live, 0);
+}
+
+#[test]
 fn native_trackers() {
     // Check both the original module and the complete exported ROM on each host.
     let expected = [

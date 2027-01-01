@@ -1,5 +1,6 @@
 use super::{Diagnostic, document};
 use crate::cartridge::{
+    codec,
     opus::{self, STEP, Usage},
     qoa, samples,
 };
@@ -428,6 +429,7 @@ fn parse(mut bytes: &[u8], budget: &mut usize) -> Result<Source, &'static str> {
 #[derive(Debug, Default)]
 pub struct StreamReport {
     pub assets: Vec<RecordingCost>,
+    pub index_saved: usize,
     pub stored: usize,
     pub resident: usize,
     pub decode_work_bytes: usize,
@@ -477,11 +479,14 @@ impl fmt::Display for StreamReport {
             writeln!(
                 f,
                 "streams original={original} packets={packets} index={index} loops={loops} metadata={} stored={} resident={} admission_scratch={}",
-                self.resident + 32 - packets - index - loops,
+                self.resident + 32 + self.index_tag() - packets - index - loops,
                 self.stored,
                 self.resident,
                 opus::SCRATCH
             )?;
+            if self.index_saved != 0 {
+                writeln!(f, "opus indexes saved={}", self.index_saved)?;
+            }
             if self.decode_work_bytes != 0 {
                 writeln!(f, "source_decode_pcm16_bound={}", self.decode_work_bytes)?;
             }
@@ -697,16 +702,57 @@ pub(super) fn process(
             v[5..5 + directory].copy_from_slice(&music.directory);
         }
         if !v.is_empty() {
-            let packed = std::mem::take(v);
+            let mut packed = std::mem::take(v);
             report.resident = packed.len() - 4;
             v.extend([0; 4]);
-            super::super::codec::encode(v, &[&packed[4..]])?;
+            codec::encode(v, &[&packed[4..]])?;
+            if report.assets.iter().map(|a| a.index).sum::<usize>() >= 2048
+                && let Some(trial) = shorter_index(&v[4..], &mut packed[4..])
+            {
+                report.index_saved = v.len() - 4 - opus::DELTA.len() - trial.len();
+                v.truncate(4);
+                v.extend(opus::DELTA);
+                v.extend(trial);
+            }
             report.stored = seal(v);
         }
         samples.stored = seal(s);
         samples.resident = samples::directory_bytes(samples.assets.len()) + samples.pcm_bytes;
     }
     Ok((report, samples))
+}
+
+impl StreamReport {
+    pub(super) fn index_tag(&self) -> usize {
+        usize::from(self.index_saved != 0) * opus::DELTA.len()
+    }
+}
+
+// The original checked frame is already a lossless reference. Reuse
+// the packed bank as the decode destination and compare the inverse
+// against that reference in bands, without retaining a second bank.
+fn shorter_index(ordinary: &[u8], bank: &mut [u8]) -> Option<Vec<u8>> {
+    let limit = ordinary
+        .len()
+        .checked_sub(1 + opus::DELTA.len())?
+        .min(crate::cartridge::MAX_PACKAGED_BYTES);
+    opus::convert(bank, opus::Index::Lengths).ok()?;
+    let trial = codec::bounded(&[bank], limit, false).ok()??;
+    codec::decode(&trial, bank).ok()?;
+    opus::convert(bank, opus::Index::Offsets).ok()?;
+    let mut reference = codec::stream(ordinary).ok()?;
+    let mut temp = Vec::new();
+    let n = bank.len().min(codec::SCRATCH);
+    temp.try_reserve_exact(n).ok()?;
+    temp.resize(n, 0);
+    for part in bank.chunks(n) {
+        let buf = &mut temp[..part.len()];
+        reference.read_exact(buf).ok()?;
+        if part != buf {
+            return None;
+        }
+    }
+    (reference.read(&mut [0]).ok()? == 0).then_some(trial)
 }
 
 fn seal(bytes: &mut Vec<u8>) -> usize {

@@ -383,12 +383,19 @@ pub fn inspect_mesh(
 fn trackers(rom: &Rom<'_>) -> Value {
     let mut assets = json!({});
     let mut owners = Vec::new();
+    let mut leader = None;
     for t in tracker::entries(&rom.audio.trackers) {
         assets[t.id] = if let Some(owner) = owners.get(t.index) {
             json!({"format":t.format, "alias":owner})
         } else {
             owners.push(t.id);
-            json!({"format":t.format, "stored":t.stored, "decoded":t.bytes.len()})
+            let mut info = json!({"format":t.format, "stored":t.stored, "decoded":t.bytes.len()});
+            if t.stored == 0 {
+                info["frame_source"] = json!(leader);
+            } else {
+                leader = Some(t.id);
+            }
+            info
         };
     }
     json!({"stored":rom.tracker_stored, "resident":rom.audio.trackers.len(), "compression":"zstd", "assets":assets})
