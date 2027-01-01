@@ -392,7 +392,7 @@ impl<'a, T> Import<'a, T> {
 
     fn poll(
         &mut self,
-        app: &App,
+        app: &mut App,
         budgets: &Budgets,
         place: impl AsyncFnMut(ax_core::cartridge::MeshAsset<'_>) -> std::result::Result<T, String> + 'a,
     ) -> Result<Option<(Option<App>, Vec<T>)>>
@@ -468,8 +468,10 @@ impl<'a, T> Import<'a, T> {
                     unreachable!()
                 };
                 let checked = task.join().map_err(|_| "Source check stopped.")??;
-                let app = app.adopt(self.output.as_ref(), &self.revision, checked)?;
-                return Ok(Some((app, assets)));
+                let digest = checked.ledger.digest;
+                let replacement = app.adopt(self.output.as_ref(), &self.revision, checked)?;
+                app.published = self.output.as_ref().map(|d| (d.path.clone(), digest));
+                return Ok(Some((replacement, assets)));
             }
         }
         Ok(None)
@@ -1391,11 +1393,14 @@ impl App {
                 let pressed = self.state.get::<Option<String>>("capture")?;
                 let message = match pressed.as_deref() {
                     Some("cancelImport" | "cancelExport") => "Already committed.",
+                    _ if job.output.is_some() && self.state.get::<bool>("playtesting")? => {
+                        "Export complete. In Console, use Open replacement between rounds."
+                    }
                     _ if job.output.is_some() => "Export complete.",
                     _ => "Assets refreshed.",
                 };
                 if let Some(app) = replacement {
-                    *self = app;
+                    self.replace_editor(app)?;
                 }
                 *current = assets;
                 if job.output.is_some() {

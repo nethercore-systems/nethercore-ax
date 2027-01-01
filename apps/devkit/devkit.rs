@@ -160,7 +160,7 @@ pub fn inspect(
 }
 
 fn changed_rom() -> Error {
-    Error::Stage("ROM changed. Drop it again to inspect the new file.".into())
+    Error::Stage("ROM changed. Export or inspect it again.".into())
 }
 
 /// Reopen only on selection. Check the exact stream admitted, before any upload.
@@ -190,10 +190,18 @@ pub fn preview_mesh(
     Ok(())
 }
 
-pub fn open_inspected(dir: &Path, path: &Path, digest: &[u8; 32]) -> Result<Console, Error> {
+pub fn open_inspected(
+    dir: &Path,
+    path: &Path,
+    digest: &[u8; 32],
+    cancel: Option<&AtomicBool>,
+) -> Result<Console, Error> {
     let input = open_rom(path)?;
     let copy = fs::File::create_new(dir.join("game.axrom")).map_err(copy_error)?;
     copy_inspected(input, copy, digest)?;
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(Error::Stage("Cancelled".into()));
+    }
     console(dir, &["open", "game.axrom"])
 }
 
