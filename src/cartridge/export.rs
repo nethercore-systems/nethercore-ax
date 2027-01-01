@@ -566,7 +566,7 @@ impl Report {
 
     fn chart(&self, f: &mut impl fmt::Write, totals: bool) -> fmt::Result {
         fn bar(bytes: usize, scale: usize) -> String {
-            let cells = bytes.min(scale) * 16 / scale;
+            let cells = (bytes.min(scale) * 16 + scale / 2) / scale;
             format!("[{}{}]", "#".repeat(cells), ".".repeat(16 - cells))
         }
         let size = self.final_bytes;

@@ -216,16 +216,19 @@ return function(ui,s,examples,refreshAssets)
                         eol=pos+#label-1
                     else more=true end
                 end
-                -- Keep the exporter's text and proportions on the same page.
-                local title,used,unused,cost
+                -- The CLI bar is rounded to whole characters. Scale its exact
+                -- byte counts to the pixels available in this window.
+                local title,bytes,unit
                 if measured then
-                    title,used,unused,cost = label:match('^([%a ]+) %[(#*)(%.*)%] (.+)$')
+                    title,bytes,unit = label:match('^([%a ]+) %[[#.]+%] (%d+) (.+)$')
                 end
-                if title then
+                local scale = unit and (unit=='B' and measured or unit:match('^/ ([1-9]%d*) B$'))
+                if scale then
                     local n = rows.n
-                    row(false,title..'  '..cost,8,top,width-16,23)
-                    if event=='paint' and rows.n>n then
-                        local fill = if #used==0 then 1 else (width-32)*#used//(#used+#unused)
+                    row(false,title..'  '..bytes..' '..unit,8,top,width-16,23)
+                    if event=='paint' and rows.n>n and width>32 then
+                        local fill = (width-32)*bytes//scale
+                        if fill<1 then fill=1 elseif fill>width-32 then fill=width-32 end
                         local color = if s.section=='failure' then 0xff975fff else 0x28c6a3ff
                         rows[rows.n].parts = {
                             {8,top,width-16,23,0x0b1524ff},

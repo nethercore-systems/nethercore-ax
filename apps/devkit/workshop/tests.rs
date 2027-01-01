@@ -1614,7 +1614,8 @@ fn compare_cartridge_sizes_on_the_saved_copy() -> Result<()> {
     app.click_at("assets", narrow)?;
     app.state.set("request", mlua::Nil)?;
     stage_assets(&app, &root)?;
-    let first = ax_core::cartridge::export::build(&root)?.bytes().len();
+    let build = ax_core::cartridge::export::build(&root)?;
+    let first = build.bytes().len();
     app.click_at("ledger", narrow)?;
     app.click_at("budget", narrow)?;
     let before = app.labels(narrow)?;
@@ -1623,10 +1624,18 @@ fn compare_cartridge_sizes_on_the_saved_copy() -> Result<()> {
         "{before}"
     );
     assert!(before.contains("Meshes") && before.contains("Container"));
+    let mesh_bytes = build
+        .report()
+        .meshes
+        .iter()
+        .map(|m| m.stored)
+        .sum::<usize>();
+    let expected = ((narrow[0] as usize - 32) * mesh_bytes / first) as i32;
     assert!(
         app.dispatch("paint", "", [0.; 2], narrow)?
             .iter()
-            .any(|q| q.rgba == 0x28c6a3ff)
+            .any(|q| q.rgba == 0x28c6a3ff && q.dst[2] == expected),
+        "mesh bar should span {expected} pixels"
     );
     app.click_at("pinSize", narrow)?;
     app.click_at("back", narrow)?;
