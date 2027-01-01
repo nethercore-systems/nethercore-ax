@@ -290,16 +290,30 @@ enum Observation {
     Unversioned(u64, Option<std::time::SystemTime>),
 }
 
+fn observation(file: &std::fs::File, try_version: bool) -> std::io::Result<Observation> {
+    if try_version && let Some(v) = version(file) {
+        return Ok(Observation::Version(v));
+    }
+    let stat = file.metadata()?;
+    Ok(Observation::Unversioned(stat.len(), stat.modified().ok()))
+}
+
 fn observe_file(root: &Path, name: &str, try_version: bool) -> Result<Observation, Diagnostic> {
     let path = super::source_path(root, name)?;
     super::with_input(&path, format_args!("{name}:1"), |f| {
-        if try_version && let Some(v) = version(&f) {
-            return Ok(Observation::Version(v));
-        }
-        let stat = f.metadata()?;
-        Ok(Observation::Unversioned(stat.len(), stat.modified().ok()))
+        observation(&f, try_version)
     })
     .map_err(|e| Diagnostic::new("io", e))
+}
+
+fn observe_handle(
+    file: &std::fs::File,
+    name: &str,
+    try_version: bool,
+) -> Result<Observation, Diagnostic> {
+    observation(file, try_version).map_err(|error| {
+        Diagnostic::new("io", super::input_error(&format_args!("{name}:1"), error))
+    })
 }
 
 fn source_version(root: &Path, name: &str) -> Result<Option<FileVersion>, Diagnostic> {
@@ -536,7 +550,10 @@ impl Inputs {
                 return Err(limit_error());
             }
             if let Some(check) = recheck.as_mut() {
-                let current = observe_file(root, &name, true)?;
+                let current = match classified.as_ref() {
+                    Some(handle) => observe_handle(handle, &name, true)?,
+                    None => observe_file(root, &name, true)?,
+                };
                 let unchanged = matches!(&current, Observation::Version(v)
                     if self.versions.get(relative).and_then(Option::as_ref) == Some(v));
                 if name != NAME {
@@ -546,18 +563,25 @@ impl Inputs {
                     continue;
                 }
             }
-            // Header reuse is optional. The full comparison below owns the
-            // publication decision and names the changed file even if its
-            // replacement is no longer a valid recording.
-            if READS.with_borrow(Option::is_some)
-                && super::streams::source_name(&name)
-                && let Ok(Some(headers)) = super::streams::wav_headers(root, &name, limits, work)
-            {
-                observe_headers(&name, headers);
-            }
-            if let Some(handle) = classified {
+            if let Some(mut handle) = classified {
                 verify_handle(&handle, &name, *size, expected, work)?;
+                if READS.with_borrow(Option::is_some)
+                    && std::io::Seek::rewind(&mut handle).is_ok()
+                    && let Ok(headers) = super::streams::wav_header(handle, *size, limits, work)
+                {
+                    observe_headers(&name, headers);
+                }
             } else {
+                // Header reuse is optional. The full comparison below owns the
+                // publication decision and names the changed file even if its
+                // replacement is no longer a valid recording.
+                if READS.with_borrow(Option::is_some)
+                    && super::streams::source_name(&name)
+                    && let Ok(Some(headers)) =
+                        super::streams::wav_headers(root, &name, limits, work)
+                {
+                    observe_headers(&name, headers);
+                }
                 verify_content(&file, &name, *size, expected, work)?;
             }
         }
@@ -1709,4 +1733,65 @@ impl Project {
         })?;
         Ok((vm, Grant(grant)))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn compressed_classified_handle_replacement() {
+    use sha2::{Digest, Sha256};
+
+    let original = include_bytes!("../../../tests/fixtures/media-kit/pickup.wav");
+    assert!(original.len() > 4096);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("theme.wav");
+    std::fs::write(&path, original).unwrap();
+    let limits = SourceLimits {
+        pcm_bytes: original.len() + 10,
+        ..4096.into()
+    };
+    let expected_header = super::streams::wav_headers(&root, "theme.wav", limits, Work::default())
+        .unwrap()
+        .unwrap();
+    let (limit, mut handle) = super::with_input(&path, "theme.wav:1", |mut handle| {
+        let (_, wave) = super::streams::classify(&mut handle)?;
+        Ok((super::streams::recording_limit(wave, limits), handle))
+    })
+    .unwrap();
+    assert_eq!(limit, limits.pcm_bytes);
+    let expected: [u8; 32] = Sha256::digest(original).into();
+    let replacement = [original.as_ref(), &[0]].concat();
+    let next = root.join("next.wav");
+    std::fs::write(&next, &replacement).unwrap();
+    std::fs::rename(&next, &path).unwrap();
+    match observe_handle(&handle, "theme.wav", true).unwrap() {
+        Observation::Version(v) => assert_eq!(v.size, original.len() as u64),
+        Observation::Unversioned(size, _) => assert_eq!(size, original.len() as u64),
+    }
+    match observe_file(&root, "theme.wav", true).unwrap() {
+        Observation::Version(v) => assert_eq!(v.size, replacement.len() as u64),
+        Observation::Unversioned(size, _) => assert_eq!(size, replacement.len() as u64),
+    }
+    verify_handle(
+        &handle,
+        "theme.wav",
+        original.len(),
+        &expected,
+        Work::default(),
+    )
+    .unwrap();
+    assert!(
+        verify_content(
+            &path,
+            "theme.wav",
+            original.len(),
+            &expected,
+            Work::default()
+        )
+        .is_err()
+    );
+    assert!(std::io::Seek::rewind(&mut handle).is_ok());
+    let header =
+        super::streams::wav_header(handle, original.len(), limits, Work::default()).unwrap();
+    assert_eq!(header, expected_header);
 }

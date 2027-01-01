@@ -258,17 +258,19 @@ impl Pcm {
         if self.frames == 0 {
             return Err("empty recording");
         }
+        let frames = u32::try_from(self.frames).map_err(|_| wav::TOO_LONG)?;
         let pcm_bytes = self.frames.saturating_mul(self.channels).saturating_mul(2);
         match self.mode {
             Mode::Buffered(samples) => Ok(Source::Wave(Wave::decoded(
                 samples.into_boxed_slice(),
                 self.rate,
                 self.channels,
+                frames,
             ))),
             Mode::Streamed(stream) => {
                 let stereo = self.channels == 2;
                 let mono = stream.settings.mono && stereo;
-                let plan = wav::plan(self.rate, stereo, mono, self.frames as u32)?;
+                let plan = wav::plan(self.rate, stereo, mono, frames)?;
                 (*stream).finish(stereo, plan, pcm_bytes)
             }
         }
@@ -669,6 +671,21 @@ fn compressed_stream() {
     assert!(result.pcm_bytes > bounded);
     let (_, _, recording) = buffered(flac, false, false, 64);
     assert!(same(&result.recording, &recording));
+
+    // Out-of-range durations fail before either mode can narrow the count.
+    if let Ok(frames) = usize::try_from(u64::from(u32::MAX) + 1) {
+        let catalog = StreamSettings {
+            kbps: 64,
+            mono: false,
+            encode: false,
+            available: 0,
+        };
+        for stream in [None, Some(catalog)] {
+            let mut pcm = Pcm::new(48000, 2, stream).unwrap();
+            pcm.frames = frames;
+            assert_eq!(pcm.finish().err(), Some(wav::TOO_LONG));
+        }
+    }
 
     // Growth stays within a tight physical limit, including the final offset.
     let packets = [60usize, 1, 1, 55, 1];

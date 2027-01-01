@@ -400,7 +400,12 @@ impl Recording {
         if pcm.len() != len {
             return Err("truncated Opus effect");
         }
-        Ok(wav::Wave::decoded(pcm.into_boxed_slice(), 48000, channels))
+        Ok(wav::Wave::decoded(
+            pcm.into_boxed_slice(),
+            48000,
+            channels,
+            self.frames,
+        ))
     }
 }
 
@@ -640,6 +645,15 @@ fn open_source(
     Ok((file, len as usize, pcm))
 }
 
+pub(super) fn wav_header(
+    file: std::fs::File,
+    size: usize,
+    limits: super::SourceLimits,
+    meter: document::Work,
+) -> Result<[u8; 32], Diagnostic> {
+    Ok(wav::Wave::open(file, size, limits.input_bytes, true, meter)?.header_digest())
+}
+
 pub(super) fn wav_headers(
     root: &Path,
     name: &str,
@@ -650,9 +664,7 @@ pub(super) fn wav_headers(
     if !pcm {
         return Ok(None);
     }
-    Ok(Some(
-        wav::Wave::open(file, size, limits.input_bytes, true, meter)?.header_digest(),
-    ))
+    Ok(Some(wav_header(file, size, limits, meter)?))
 }
 
 fn read_source(

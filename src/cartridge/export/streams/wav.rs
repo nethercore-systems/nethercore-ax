@@ -18,6 +18,7 @@ use wav_io::{
 const FORMAT: &str = "expected 8/16/24/32-bit integer or 32-bit float WAV, mono/stereo at 8000–48000 Hz with one whole-frame data chunk";
 const ENCODE: &str = "cannot encode recording with pinned Opus settings";
 const SKIP: u16 = 120; // Restricted low delay at 48 kHz; verify against the live encoder.
+pub(super) const TOO_LONG: &str = "recording too long at the requested sample rate";
 
 pub(super) struct Wave {
     samples: Samples,
@@ -42,7 +43,7 @@ fn scale_frames(frames: u32, from: u32, to: u32) -> Result<u32, &'static str> {
     (u64::from(frames) * u64::from(to))
         .div_ceil(u64::from(from))
         .try_into()
-        .map_err(|_| "recording too long at the requested sample rate")
+        .map_err(|_| TOO_LONG)
 }
 
 fn opus_channels(stereo: bool, mono: bool) -> Channels {
@@ -444,9 +445,9 @@ impl Wave {
         }
     }
 
-    pub(super) fn decoded(samples: Box<[i16]>, rate: u32, channels: usize) -> Self {
+    pub(super) fn decoded(samples: Box<[i16]>, rate: u32, channels: usize, frames: u32) -> Self {
         Self {
-            frames: (samples.len() / channels) as u32,
+            frames,
             samples: Samples::Decoded(samples),
             rate,
             stereo: channels == 2,
