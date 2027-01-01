@@ -161,8 +161,25 @@ impl From<&str> for Diagnostic {
     }
 }
 
-/// Compiler output is measured, never packaged. Display preserves the aggregate
-/// atlas totals; format the [`Build`] for the full CLI report with each sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Models,
+    Skies,
+    Materials,
+    Shaders,
+    Fonts,
+    Atlases,
+    Samples,
+    Streams,
+    Trackers,
+    Scene,
+    Meshes,
+    Code,
+    Manifest,
+    Container,
+}
+
+/// Compiler output is measured, never packaged.
 #[derive(Debug)]
 pub struct Report {
     pub project_bytes: usize,
@@ -179,6 +196,7 @@ pub struct Report {
     pub atlas_bytes: usize,
     pub atlas_stored: usize,
     pub atlas_pixels: usize,
+    atlases: Vec<AtlasCost>,
     pub shader_bytes: usize,
     pub shader_stored: usize,
     pub material_bytes: usize,
@@ -299,18 +317,14 @@ impl Report {
 
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.write_full(f, &[])
+        self.write_project(f)?;
+        write!(f, "{}{}{}", self.trackers, self.streams, self.samples)?;
+        self.write_summary(f)
     }
 }
 
 impl Report {
-    fn write_full(&self, f: &mut fmt::Formatter<'_>, atlases: &[AtlasCost]) -> fmt::Result {
-        self.write_project(f, atlases)?;
-        write!(f, "{}{}{}", self.trackers, self.streams, self.samples)?;
-        self.write_summary(f)
-    }
-
-    fn write_project(&self, f: &mut impl fmt::Write, atlases: &[AtlasCost]) -> fmt::Result {
+    fn write_project(&self, f: &mut impl fmt::Write) -> fmt::Result {
         for warning in self.warnings() {
             writeln!(f, "warning {warning}")?;
         }
@@ -371,7 +385,7 @@ impl Report {
                 "atlases rgba8 stored={} resident={} planned_gpu={}",
                 self.atlas_stored, self.atlas_bytes, self.atlas_pixels
             )?;
-            for atlas in atlases {
+            for atlas in &self.atlases {
                 writeln!(f, "{atlas}")?;
             }
         }
@@ -508,124 +522,175 @@ impl Report {
                 .sum::<usize>()
     }
 
-    /// Keep the final size and compiler advice together on refusal.
-    pub fn write_summary(&self, f: &mut impl fmt::Write) -> fmt::Result {
-        let mesh_bytes = self.meshes.iter().map(|m| m.stored).sum::<usize>();
+    // Count each stored section once. Asset rows within a section can be
+    // aliases or share a compressed frame and cannot be added independently.
+    fn sections(&self) -> [(Section, usize); 13] {
+        [
+            (Section::Models, self.model_stored),
+            (Section::Skies, self.skies.stored),
+            (Section::Materials, self.material_stored),
+            (Section::Shaders, self.shader_stored),
+            (Section::Fonts, self.font_stored),
+            (Section::Atlases, self.atlas_stored),
+            (Section::Samples, self.samples.stored),
+            (Section::Streams, self.streams.stored),
+            (Section::Trackers, self.trackers.stored),
+            (Section::Scene, self.scene_stored),
+            (Section::Meshes, self.meshes.iter().map(|m| m.stored).sum()),
+            (Section::Code, self.compressed_bytes),
+            (Section::Manifest, self.manifest_bytes),
+        ]
+    }
+
+    fn container(&self) -> usize {
+        self.final_bytes - self.sections().iter().map(|r| r.1).sum::<usize>()
+    }
+
+    /// Compact totals for the project ledger, separate from the size chart.
+    pub fn write_totals(&self, f: &mut impl fmt::Write) -> fmt::Result {
         writeln!(
             f,
             "container={} resident={} upload={} packed={} compression=zstd",
-            self.final_bytes
-                - self.trackers.stored
-                - self.streams.stored
-                - self.samples.stored
-                - self.manifest_bytes
-                - self.compressed_bytes
-                - self.scene_stored
-                - self.atlas_stored
-                - self.font_stored
-                - self.shader_stored
-                - self.material_stored
-                - self.skies.stored
-                - self.model_stored
-                - mesh_bytes,
+            self.container(),
             self.resident_bytes(),
             self.planned_graphics(),
             self.packed_bytes()
         )?;
         let size = self.final_bytes;
         if size <= MAX_PACKAGED_BYTES {
-            write!(f, "final={size} remaining={}", MAX_PACKAGED_BYTES - size)?;
+            write!(f, "final={size} remaining={}", MAX_PACKAGED_BYTES - size)
         } else {
-            write!(f, "final={size} over={}", size - MAX_PACKAGED_BYTES)?;
+            write!(f, "final={size} over={}", size - MAX_PACKAGED_BYTES)
         }
-        let largest = self
-            .streams
-            .stored
-            .max(self.trackers.stored)
-            .max(self.samples.stored)
-            .max(self.scene_stored)
-            .max(self.model_stored)
-            .max(self.compressed_bytes)
-            .max(mesh_bytes)
-            .max(self.skies.stored)
-            .max(self.atlas_stored)
-            .max(self.shader_stored)
-            .max(self.material_stored)
-            .max(self.font_stored);
-        if size > MAX_PACKAGED_BYTES && self.model_stored == largest {
-            write!(
-                f,
-                "\nmodels: compare directory_decoded per file. Remove unused placements or simplify animation keys."
-            )?;
-        } else if size > MAX_PACKAGED_BYTES
-            && self.skies.stored == largest
-            && let Some(sky) = self.skies.assets.iter().max_by_key(|s| s.compiled)
-        {
-            write!(
-                f,
-                "\nax.toml [skies.{}]: reduce face dimensions of the largest compiled sky or remove unused skies",
-                sky.id
-            )?;
-        } else if size > MAX_PACKAGED_BYTES && self.material_stored == largest {
-            write!(
-                f,
-                "\nax.toml [materials]: reduce output dimensions or share finishes"
-            )?;
-        } else if size > MAX_PACKAGED_BYTES && self.shader_stored == largest {
-            write!(f, "\nax.toml [shaders]: remove unused shader assets")?;
-        } else if size > MAX_PACKAGED_BYTES && self.font_stored == largest {
-            write!(f, "\nax.toml [fonts]: remove unused glyphs or faces")?;
-        } else if size > MAX_PACKAGED_BYTES && self.atlas_stored == largest {
-            write!(
-                f,
-                "\nax.toml [atlases]: reduce atlas dimensions or remove unused sheets"
-            )?;
-        } else if size > MAX_PACKAGED_BYTES
-            && self.samples.stored == largest
-            && let Some(a) = self.samples.assets.iter().max_by_key(|a| a.stored)
-        {
-            write!(
-                f,
-                "\n{}: shorten this sample, reduce sample_rate or put long recordings in [streams]",
-                a.name
-            )?;
-        } else if size > MAX_PACKAGED_BYTES
-            && self.streams.stored == largest
-            && let Some(a) = self
-                .streams
-                .assets
-                .iter()
-                .max_by_key(|a| a.packets + a.index)
-        {
-            write!(
-                f,
-                "\n{}: shorten the recording or reduce its bitrate",
-                a.name
-            )?;
-        } else if size > MAX_PACKAGED_BYTES
-            && self.trackers.stored == largest
-            && let Some(m) = self.trackers.assets.iter().max_by_key(|m| m.compiled)
-        {
-            write!(f, "\n{}: trim unused module samples", m.name)?;
-        } else if size > MAX_PACKAGED_BYTES
-            && self.scene_stored > self.compressed_bytes.max(mesh_bytes)
-        {
-            write!(f, "\nax.toml: remove unused scene properties")?;
-        } else if size > MAX_PACKAGED_BYTES
-            && mesh_bytes == largest
-            && let Some(m) = self.meshes.iter().max_by_key(|m| m.stored)
-        {
-            m.remedy(f)?;
-        } else if size > MAX_PACKAGED_BYTES || self.compressed_bytes >= self.source_bytes {
-            write!(
-                f,
-                "\nmain.luau: remove unused text or generate large tables procedurally"
-            )?;
+    }
+
+    fn chart(&self, f: &mut impl fmt::Write, totals: bool) -> fmt::Result {
+        fn bar(bytes: usize, scale: usize) -> String {
+            let cells = bytes.min(scale) * 16 / scale;
+            format!("[{}{}]", "#".repeat(cells), ".".repeat(16 - cells))
         }
-        Ok(())
+        let size = self.final_bytes;
+        writeln!(
+            f,
+            "ROM size {} {size} / {MAX_PACKAGED_BYTES} B",
+            bar(size, MAX_PACKAGED_BYTES)
+        )?;
+        if size > MAX_PACKAGED_BYTES {
+            writeln!(f, "Over by {} B", size - MAX_PACKAGED_BYTES)?;
+        } else {
+            writeln!(f, "{} B free", MAX_PACKAGED_BYTES - size)?;
+        }
+        writeln!(f, "Stored bytes by category. Shared data counts once.")?;
+        let mut sections = self.sections();
+        sections.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
+        for (name, bytes) in sections
+            .into_iter()
+            .chain([(Section::Container, self.container())])
+        {
+            if bytes != 0 {
+                writeln!(f, "{name:?} {} {bytes} B", bar(bytes, size))?;
+            }
+        }
+        if totals {
+            self.write_totals(f)?;
+        }
+        for (name, _) in sections
+            .into_iter()
+            .filter(|&(n, b)| b != 0 && n != Section::Manifest)
+            .take(2)
+        {
+            match name {
+                Section::Models => write!(
+                    f,
+                    "\nmodels: compare directory_decoded per file. Remove unused placements or simplify animation keys."
+                )?,
+                Section::Skies => {
+                    if let Some(sky) = self.skies.assets.iter().max_by_key(|s| s.compiled) {
+                        write!(
+                            f,
+                            "\nax.toml [skies.{}]: reduce face dimensions of the largest compiled sky or remove unused skies",
+                            sky.id
+                        )?;
+                    }
+                }
+                Section::Materials => write!(
+                    f,
+                    "\nax.toml [materials]: reduce output dimensions or share finishes"
+                )?,
+                Section::Shaders => write!(f, "\nax.toml [shaders]: remove unused shader assets")?,
+                Section::Fonts => write!(f, "\nax.toml [fonts]: remove unused glyphs or faces")?,
+                Section::Atlases => {
+                    write!(
+                        f,
+                        "\nax.toml [atlases]: reduce atlas dimensions or remove unused sheets"
+                    )?;
+                    if let Some(a) = self.atlases.iter().max_by_key(|a| a.compiled) {
+                        write!(
+                            f,
+                            "\n  largest sheet {} ({} bytes before compression)",
+                            a.name, a.compiled
+                        )?;
+                    }
+                }
+                Section::Samples => {
+                    if let Some(a) = self.samples.assets.iter().max_by_key(|a| a.stored) {
+                        write!(
+                            f,
+                            "\n{}: shorten this sample, reduce sample_rate or put long recordings in [streams]",
+                            a.name
+                        )?;
+                    }
+                }
+                Section::Streams => {
+                    if let Some(a) = self
+                        .streams
+                        .assets
+                        .iter()
+                        .max_by_key(|a| a.packets + a.index)
+                    {
+                        write!(
+                            f,
+                            "\n{}: shorten the recording or reduce its bitrate",
+                            a.name
+                        )?;
+                    }
+                }
+                Section::Trackers => {
+                    if let Some(m) = self.trackers.assets.iter().max_by_key(|m| m.compiled) {
+                        write!(f, "\n{}: trim unused module samples", m.name)?;
+                    }
+                }
+                Section::Scene => write!(f, "\nax.toml: remove unused scene properties")?,
+                Section::Meshes => {
+                    if let Some(m) = self.meshes.iter().max_by_key(|m| m.stored) {
+                        m.remedy(f)?;
+                    }
+                }
+                Section::Code => write!(
+                    f,
+                    "\nmain.luau: remove unused text or generate large tables procedurally"
+                )?,
+                Section::Manifest | Section::Container => (),
+            }
+        }
+        write!(
+            f,
+            "\nTry edits on a copy. Preview or listen, then compare exports."
+        )
+    }
+
+    /// Workshop shows the chart and advice on their own page.
+    pub fn write_budget(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        self.chart(f, false)
+    }
+
+    /// Keep the final size and compiler advice together on refusal.
+    pub fn write_summary(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        self.chart(f, true)
     }
 }
 
+#[derive(Debug)]
 struct AtlasCost {
     id: u32,
     name: String,
@@ -651,19 +716,18 @@ pub struct Build {
     actions: Option<ActionSchema>,
     source_map: SourceMap,
     report: Report,
-    atlases: Vec<AtlasCost>,
 }
 
 impl fmt::Display for Build {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.report.write_full(f, &self.atlases)
+        self.report.fmt(f)
     }
 }
 
 impl Build {
     /// Code, metadata and graphics. Audio categories have their own formatters.
     pub fn write_project(&self, f: &mut impl fmt::Write) -> fmt::Result {
-        self.report.write_project(f, &self.atlases)
+        self.report.write_project(f)
     }
 
     pub fn report(&self) -> &Report {
@@ -1343,6 +1407,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
             .map(|m| m.prepared)
             .sum(),
         model_stored,
+        atlases: costs,
         atlas_pixels: atlas_bytes - 12 * atlases.len(),
         project_bytes: config.len(),
         manifest_bytes: manifest.len(),
@@ -1363,7 +1428,6 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
         actions,
         source_map,
         report,
-        atlases: costs,
     })
 }
 

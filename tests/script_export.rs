@@ -311,8 +311,8 @@ fn devkit_matches_direct_build_and_failed_publication() {
     let full = cli(&dir, &output, true);
     assert_eq!(full, format!("{atlas}\n"));
     let row = format!("atlas riders.png id=3 original={original} compiled=512 stored=shared\n");
-    assert!(full.contains(&row));
-    assert_eq!(full.replace(&row, ""), format!("{}\n", atlas.report()));
+    assert_eq!(full.matches(&row).count(), 1);
+    assert_eq!(full, format!("{}\n", atlas.report()));
 
     let manifest = |name| {
         fs::write(

@@ -687,7 +687,7 @@ def check_distribution(install, root, env, hashes, debug_console):
             manifest.write(f'{i}="sheet{i}.png"\n')
         manifest.write('7="last.png"\n')
     image = atlas / 'last.png'
-    kept = None
+    kept = refused = None
     for width, height, code in [(1024, 256, 0), (65536, 1, 1), (2048, 2048, 1), (2048, 2047, 0)]:
         rng = Random(7)
         pixels = (b''.join(b'\0' + rng.randbytes(4 * width) for _ in range(height))
@@ -714,7 +714,16 @@ def check_distribution(install, root, env, hashes, debug_console):
             balance = f'over={-remaining}' if code else f'remaining={remaining}'
             total = f'final={final} {balance}'.encode()
             assert total in report.splitlines() and total in project.splitlines(), (total, report, project)
+            budget = staged if code else json.loads(staged)['budget'].encode()
+            chart = [line for line in budget.splitlines() if b' [' in line and b'] ' in line and line.endswith(b' B')]
+            assert chart[0].startswith(b'ROM size [') and chart[0].endswith(f'] {final} / {16 << 20} B'.encode())
+            assert chart[-1].startswith(b'Container [') and sum(int(line.split()[-2]) for line in chart[1:]) == final
+            assert all(line in report.splitlines() for line in chart)
+            if width == 2048:
+                assert b'largest sheet last.png' in budget
+                assert any(line.startswith(b'Atlases [') and int(line.split()[-2]) == stored for line in chart)
             if code:
+                refused = final
                 assert remaining < 0 and b'reduce atlas dimensions' in project
                 assert b'reduce atlas dimensions' in report, report
                 before = set(root.glob('ax-test-*'))
@@ -732,6 +741,7 @@ def check_distribution(install, root, env, hashes, debug_console):
             compiled = 1024 * heights[i] * 4 if i < 7 else width * height * 4
             row = f'atlas {name} id={i} original={original} compiled={compiled} stored=shared'.encode()
             assert row in report.splitlines() and row in project.splitlines(), (row, report, project)
+    assert refused is not None and kept is not None and refused - len(kept) == 8195
     run('copy pickup original')
     run('copy pickup edited')
     # The offline editor input must match the kit and never enter a cartridge.

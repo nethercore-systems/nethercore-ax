@@ -163,8 +163,22 @@ return function(ui,s,examples,refreshAssets)
         if item and not s.source then s.source = item.source(selected) end
         local src = testing and not s.comparing and s.report or ledger and ledger[2] or s.source
         local wrap = testing or (inspecting and s.section~='summary')
+        local measured = inspecting and (s.section=='failure' and s.refusedSize or s.section=='budget' and ledger[10])
+        if measured then
+            local pin = s.sizePin
+            row('pinSize',pin and 'Clear pin' or 'Pin size',8,top,104,28)
+            local change = 'Keep this size to compare after Refresh'
+            if pin then
+                local diff = pin-measured
+                change = 'Pinned '..pin..' B   '..(if diff>0 then diff..' B saved'
+                    elseif diff<0 then -diff..' B larger' else 'No change')
+            end
+            row(false,change,116,top,width-124,28)
+            top += 32
+        end
         if inspecting then
             if s.section=='failure' then src=s.importError
+            elseif s.section=='budget' then src=ledger[9]
             elseif s.section=='streams' then src=streams
             elseif s.section=='trackers' then src=trackers
             elseif s.section=='samples' then src=samples end
@@ -202,7 +216,26 @@ return function(ui,s,examples,refreshAssets)
                         eol=pos+#label-1
                     else more=true end
                 end
-                row(false,(wrap or report) and label or string.format('%5d  ',nextLine)..label,8,top,width-16,23)
+                -- Keep the exporter's text and proportions on the same page.
+                local title,used,unused,cost
+                if measured then
+                    title,used,unused,cost = label:match('^([%a ]+) %[(#*)(%.*)%] (.+)$')
+                end
+                if title then
+                    local n = rows.n
+                    row(false,title..'  '..cost,8,top,width-16,23)
+                    if event=='paint' and rows.n>n then
+                        local fill = if #used==0 then 1 else (width-32)*#used//(#used+#unused)
+                        local color = if s.section=='failure' then 0xff975fff else 0x28c6a3ff
+                        rows[rows.n].parts = {
+                            {8,top,width-16,23,0x0b1524ff},
+                            {16,top+19,width-32,3,0x24384dff},
+                            {16,top+19,fill,3,color},
+                        }
+                    end
+                else
+                    row(false,(wrap or report) and label or string.format('%5d  ',nextLine)..label,8,top,width-16,23)
+                end
                 pos,nextLine,top = report and 1 or eol+1,nextLine+1,top+24
                 report = s.romLine and s.romLine(nextLine-1)
             end
@@ -211,6 +244,9 @@ return function(ui,s,examples,refreshAssets)
                 if report or pos<=length then row('next','Next',98,height-72,64,28) end
                 if column>0 then row('left','Left',166,height-72,60,28) end
                 if more then row('right','Right',230,height-72,60,28) end
+                if ledger and s.section~='failure' then
+                    row('budget',s.section=='budget' and 'Details' or 'ROM size',width-116,height-72,108,28)
+                end
             end
         end
         if event == 'paint' then
@@ -298,6 +334,11 @@ return function(ui,s,examples,refreshAssets)
             s.panel,s.source,s.example = nil,nil,nil
             selected=1
             reset()
+        elseif a=='budget' then
+            s.section = if s.section=='budget' then 'summary' else 'budget'
+            reset()
+        elseif a=='pinSize' then
+            s.sizePin = if s.sizePin then nil else measured
         elseif a=='streams' or a=='trackers' or a=='samples' or a=='summary' or a=='failure' then
             s.section=a
             reset()

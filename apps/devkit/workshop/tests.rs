@@ -1605,6 +1605,83 @@ fn test_selection() -> Result<()> {
 }
 
 #[test]
+fn compare_cartridge_sizes_on_the_saved_copy() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("room");
+    copy_room(&root)?;
+    let app = App::start(Some(&root))?;
+    let narrow = [560, 540];
+    app.click_at("assets", narrow)?;
+    app.state.set("request", mlua::Nil)?;
+    stage_assets(&app, &root)?;
+    let first = ax_core::cartridge::export::build(&root)?.bytes().len();
+    app.click_at("ledger", narrow)?;
+    app.click_at("budget", narrow)?;
+    let before = app.labels(narrow)?;
+    assert!(
+        before.contains(&format!("ROM size  {first} / 16777216 B")),
+        "{before}"
+    );
+    assert!(before.contains("Meshes") && before.contains("Container"));
+    assert!(
+        app.dispatch("paint", "", [0.; 2], narrow)?
+            .iter()
+            .any(|q| q.rgba == 0x28c6a3ff)
+    );
+    app.click_at("pinSize", narrow)?;
+    app.click_at("back", narrow)?;
+
+    // A failed comparison can be pinned, but never displaces a loaded preview.
+    let costs = app.state.get::<Table>("costs")?;
+    app.import_failed(&"ROM size [################] 16780470 / 16777216 B\nOver by 3254 B\n")?;
+    app.click_at("ledger", narrow)?;
+    assert!(
+        app.labels(narrow)?
+            .contains(&format!("{} B larger", 16780470 - first))
+    );
+    assert!(
+        app.dispatch("paint", "", [0.; 2], narrow)?
+            .iter()
+            .any(|q| q.rgba == 0xff975fff)
+    );
+    app.click_at("pinSize", narrow)?;
+    app.click_at("pinSize", narrow)?;
+    assert_eq!(app.state.get::<Table>("costs")?, costs);
+    app.click_at("back", narrow)?;
+    app.import_failed(&"Missing asset")?;
+    app.click_at("ledger", narrow)?;
+    assert!(app.at("pinSize", narrow).is_err());
+    app.click_at("back", narrow)?;
+
+    let config = root.join("ax.toml");
+    fs::write(
+        &config,
+        format!("title = \"After\"\n{}", fs::read_to_string(&config)?),
+    )?;
+    let changed = stage_assets(&app, &root)?
+        .0
+        .expect("refresh reopens project");
+    let after = ax_core::cartridge::export::build(&root)?.bytes().len();
+    assert_ne!(first, after);
+    changed.click_at("ledger", narrow)?;
+    changed.click_at("budget", narrow)?;
+    for size in [narrow, SIZE] {
+        let text = changed.labels(size)?;
+        assert!(
+            text.contains(&format!("ROM size  {after} / 16777216 B")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("{} B saved", 16780470 - after)),
+            "{text}"
+        );
+    }
+    changed.click_at("pinSize", narrow)?;
+    assert!(!changed.labels(narrow)?.contains("16780470"));
+    Ok(())
+}
+
+#[test]
 fn atlas_open_status() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let room = scratch.0.join("room");
