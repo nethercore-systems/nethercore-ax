@@ -305,12 +305,14 @@ impl Document {
                 && weights.placements[0].len() == 1
                 && self.meshes[0].primitives.len() == 1;
             bindings = Some(weights);
-            // A lone unnamed finish is always slot 1. It needs no directory.
-            let named = self
-                .materials
-                .iter()
-                .any(|m| m.name.as_ref().is_some_and(|n| !n.is_empty()));
-            if single && !self.animations.is_empty() && !named {
+            // A lone unnamed finish is always slot 1 and needs no directory.
+            // Several material entries keep their table and slots even unnamed.
+            let directory = self.materials.len() > 1
+                || self
+                    .materials
+                    .iter()
+                    .any(|m| m.name.as_ref().is_some_and(|n| !n.is_empty()));
+            if single && !self.animations.is_empty() && !directory {
                 inline = Some(rig);
                 None
             } else {
@@ -465,11 +467,16 @@ impl Document {
                 if shaded {
                     let mut default = material::Paint::default();
                     let mut inherited = mesh::ImportedMaterial::THREE_MAPS;
-                    let (paint, material, uv_set) = if let Some(m) = material_index {
+                    let (paint, material, uv_set, opaque_material) = if let Some(m) = material_index
+                    {
                         let binding = paints.get_mut(m).ok_or("invalid primitive material")?;
                         binding.used = true;
-                        let (id, material, uv_set) =
-                            (binding.layer_source, binding.defaults, binding.uv_set);
+                        let (id, material, uv_set, opaque_material) = (
+                            binding.layer_source,
+                            binding.defaults,
+                            binding.uv_set,
+                            binding.opaque,
+                        );
                         let paint = &mut paints[id];
                         if let Some(group) = &mut model
                             && paint.mapped()
@@ -483,14 +490,15 @@ impl Document {
                                 inherited = original;
                             }
                         }
-                        (paint, material, uv_set)
+                        (paint, material, uv_set, opaque_material)
                     } else {
                         let material = default.defaults;
-                        (&mut default, material, 0)
+                        let opaque_material = default.opaque;
+                        (&mut default, material, 0, opaque_material)
                     };
                     // Imported OPAQUE pixels have already dropped their alpha.
                     // A replacement image may serve several different modes.
-                    if maps.contains(crate::cartridge::generation::Slot::Base) && paint.opaque {
+                    if maps.contains(crate::cartridge::generation::Slot::Base) && opaque_material {
                         opaque.insert(slot);
                     }
                     // A part with no normals needs its own unlit tag even
@@ -504,7 +512,14 @@ impl Document {
                         basis.matrix3,
                         data,
                         &mut source,
-                        (paint, &material, uv_set, maps, targets.surface),
+                        (
+                            paint,
+                            &material,
+                            uv_set,
+                            maps,
+                            opaque_material,
+                            targets.surface,
+                        ),
                         &mut remaining,
                     )
                     .map_err(locate)?;

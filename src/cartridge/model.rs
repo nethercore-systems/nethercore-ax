@@ -240,16 +240,30 @@ pub(crate) struct Materials<'a> {
 impl<'a> Materials<'a> {
     fn read(bytes: &mut &'a [u8], parts: usize) -> Result<Self> {
         let count = number(bytes)?;
-        if count == 0 || count > parts {
+        if count == 0 {
+            return Err("invalid model material count");
+        }
+        // The count is not related to the primitive count: variants can keep
+        // several authored materials for one part. Bound it by the bytes in
+        // the admitted model body: two four-byte index columns per material
+        // and one four-byte slot per primitive.
+        let index_bytes = count.checked_mul(4).ok_or("invalid model material count")?;
+        let slot_bytes = parts.checked_mul(4).ok_or("invalid model material count")?;
+        let minimum = index_bytes
+            .checked_mul(2)
+            .and_then(|size| size.checked_add(slot_bytes))
+            .ok_or("invalid model material count")?;
+        if minimum > bytes.len() {
             return Err("invalid model material count");
         }
         let start = *bytes;
-        let ends = take(bytes, count.checked_mul(4).ok_or("invalid material index")?)?;
-        let len = u32::from_le_bytes(*ends.last_chunk().unwrap()) as usize;
-        take(bytes, ends.len())?; // search order
+        let ends = take(bytes, index_bytes)?;
+        let len =
+            u32::from_le_bytes(*ends.last_chunk().ok_or("invalid model material count")?) as usize;
+        take(bytes, index_bytes)?; // search order
         take(bytes, len)?;
         let names = &start[..start.len() - bytes.len()];
-        let slots = take(bytes, parts * 4)?;
+        let slots = take(bytes, slot_bytes)?;
         Ok(Self {
             count,
             names,

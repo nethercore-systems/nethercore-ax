@@ -173,7 +173,7 @@ def write_variant_manifest(source, form, packed, selection=None):
 
 
 def variant_project(source, packed, *, form='mesh', selection='"Blue"', required=False,
-                    plain=None, names=None, mappings=None):
+                    plain=None, names=None, mappings=None, single=False):
     doc = project(source, packed)
     base = doc['materials'][0]
     base['name'] = 'Base'
@@ -209,8 +209,10 @@ def variant_project(source, packed, *, form='mesh', selection='"Blue"', required
         if mappings is None:
             mappings = [dict(material=1, variants=[0]), dict(material=2, variants=[1])]
         primitive['extensions'] = {VARIANTS: {'mappings': mappings}}
-        parts = [primitive, dict(primitive, material=0),
-                 dict(primitive, material=2), dict(primitive, material=1)]
+        parts = [primitive]
+        if not single:
+            parts += [dict(primitive, material=0),
+                      dict(primitive, material=2), dict(primitive, material=1)]
         for part in parts[1:]:
             part.pop('extensions')
     doc['meshes'][0]['primitives'] = parts
@@ -223,6 +225,84 @@ def variant_project(source, packed, *, form='mesh', selection='"Blue"', required
             (source/name).rename(folder/name)
     write_variant_manifest(source, form, packed, selection)
     return doc
+
+
+def emissive_quads(source, materials, assignments, *, variant=None):
+    source.mkdir()
+    (source/'main.luau').write_text(pickup_source(PICKUP/'main.luau', DRAW), newline='\n')
+    data, views, accessors, primitives = bytearray(), [], [], []
+    def view(blob, target):
+        data.extend(bytes(-len(data) % 4))
+        views.append(dict(buffer=0, byteOffset=len(data), byteLength=len(blob), target=target))
+        data.extend(blob)
+        return len(views) - 1
+    def add(kind, rows, fmt, target, *, normalized=False, bounds=None):
+        blob = b''.join(struct.pack('<'+len(row)*fmt, *row) for row in rows)
+        accessor = dict(bufferView=view(blob, target), componentType={'f':5126,'B':5121,'H':5123}[fmt],
+                        count=len(rows), type=kind)
+        if normalized:
+            accessor['normalized'] = True
+        if bounds is not None:
+            accessor['min'], accessor['max'] = bounds
+        accessors.append(accessor)
+        return len(accessors) - 1
+    quad = [(-.25,-.125,0), (0,-.125,0), (0,.125,0), (-.25,.125,0)]
+    for index, material in enumerate(assignments):
+        shift = index * .25
+        positions = [(x+shift, y, z) for x, y, z in quad]
+        bounds = ([min(p[c] for p in positions) for c in range(3)],
+                  [max(p[c] for p in positions) for c in range(3)])
+        attrs = dict(
+            POSITION=add('VEC3', positions, 'f', 34962, bounds=bounds),
+            NORMAL=add('VEC3', [(0,0,1)]*4, 'f', 34962),
+            TEXCOORD_0=add('VEC2', [(0,0),(1,0),(1,1),(0,1)], 'f', 34962),
+            COLOR_0=add('VEC4', [(255,255,255,0)]*4, 'B', 34962, normalized=True),
+        )
+        indices = [(i,) for i in (0,1,2,0,2,3)]
+        primitives.append(dict(attributes=attrs, indices=add('SCALAR', indices, 'H', 34963),
+                               material=material))
+    doc = dict(asset=dict(version='2.0'), scene=0, scenes=[dict(nodes=[0])], nodes=[dict(mesh=0)],
+               meshes=[dict(primitives=primitives)], accessors=accessors, bufferViews=views,
+               buffers=[dict(uri='mesh.bin', byteLength=len(data))],
+               images=[dict(uri='image0.png')], textures=[dict(sampler=0, source=0)],
+               samplers=[dict(minFilter=9728, magFilter=9728)], materials=materials)
+    selection = None
+    if variant is not None:
+        name, material = variant
+        assert len(primitives) == 2
+        doc['extensions'] = {VARIANTS: {'variants': [{'name': name}]}}
+        doc['extensionsUsed'] = [VARIANTS]
+        primitives[1]['extensions'] = {VARIANTS: {'mappings': [
+            dict(material=material, variants=[0])]}}
+        selection = json.dumps(name)
+    (source/'mesh.bin').write_bytes(data)
+    (source/'image0.png').write_bytes(png([(255,255,255,255)]*4))
+    (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
+    write_variant_manifest(source, 'mesh', False, selection)
+    return doc
+
+
+def vertex_rows(rom, primitive_count):
+    envelope = struct.unpack_from('<H', rom, 4)[0]
+    start = 20 + sum(struct.unpack_from('<II', rom, 8))
+    if envelope < 7:
+        assert envelope == 3 and primitive_count == 1
+        records = [rom[start:]]
+    else:
+        assert envelope == 9
+        assert struct.unpack_from('<5I', rom, start) == (0, 0, 0, 0, primitive_count)
+        at, records = start + 20, []
+        for _ in range(primitive_count):
+            size = struct.unpack_from('<I', rom, at)[0]
+            records.append(rom[at+4:at+4+size])
+            at += 4 + size
+    result = []
+    for record in records:
+        version, target, stride, count = struct.unpack_from('<HBBI', record)
+        assert version == 12 and target & 0x80 and (target & 0x7f) in (4, 10) and stride == 24
+        body = zstd.ZstdDecompressor().decompress(record[63:-32])
+        result.append([struct.unpack_from('<4H', body, i*stride+16) for i in range(count)])
+    return result
 
 
 def export(exe, source, out, error=None, *, animated=False, dark=False):
@@ -1023,6 +1103,199 @@ class MaterialImport(unittest.TestCase):
             write_variant_doc(single_src, False, plain)
             write_variant_manifest(single_src, 'mesh', False, None)
             self.assertEqual(build(single_src, root/'plain-single.axrom'), single_rom)
+
+    def test_retained_model_variant_material_count(self):
+        exe = DEVKIT
+        def build(source, out):
+            r = subprocess.run([exe, 'export', source, out], capture_output=True, text=True, timeout=30)
+            assert r.returncode == 0, r.stderr
+            return out.read_bytes()
+        def inspect(path, error=None):
+            r = subprocess.run([exe, 'inspect', 'rom', path], capture_output=True, text=True, timeout=30)
+            if error:
+                assert r.returncode == 1 and error in r.stderr, (error, r.returncode, r.stderr)
+                return None
+            assert r.returncode == 0, r.stderr
+            return json.loads(r.stdout)
+        def part(report):
+            return report['meshes'][0] if 'meshes' in report else report['mesh']
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            def selected(name, selection):
+                src = root/name
+                variant_project(src, False, form='models', selection=selection, single=True)
+                out = root/f'{name}.axrom'
+                return src, out, build(src, out)
+
+            default_src, default_out, default = selected('m-default', None)
+            blue_src, blue_out, blue = selected('m-blue', '"Blue"')
+            _, index_out, index = selected('m-index', '1')
+            _, flat_out, flat = selected('m-flat', '"Flat"')
+            _, flat_index_out, flat_index = selected('m-flat-index', '2')
+            self.assertEqual(blue, index)
+            self.assertEqual(flat, flat_index)
+            self.assertNotEqual(default, blue)
+            self.assertNotEqual(default, flat)
+            for path, slots, unlit in [
+                (default_out, [1], False), (blue_out, [2], False), (index_out, [2], False),
+                (flat_out, [3], True), (flat_index_out, [3], True),
+            ]:
+                report = inspect(path)
+                asset = report['models']['assets']['pickup']
+                self.assertEqual(asset['materials'], dict(names=['Base', 'Blue', 'Flat'], slots=slots))
+                self.assertEqual(asset['count'], 1)
+                self.assertEqual(part(report)['material'].get('unlit', False), unlit)
+            report = inspect(blue_out)
+            self.assertEqual(part(report)['material']['base'], [.25, .5, .75, .5])
+            self.assertEqual(part(report)['material']['roughness'], .25)
+            self.assertEqual(part(report)['material']['metallic'], .75)
+            self.assertEqual(part(report)['material']['alpha_cutoff'], .25)
+            report = inspect(default_out)
+            self.assertEqual(part(report)['material']['base'], [1, 1, 1, 1])
+            self.assertEqual(part(report)['material']['roughness'], 1)
+
+            # One animated skin with two unnamed materials keeps its directory.
+            skin_src = root/'skin'
+            skin_doc = project(skin_src, False, animated=True)
+            self.assertNotIn('name', skin_doc['materials'][0])
+            alt = deepcopy(skin_doc['materials'][0])
+            alt['pbrMetallicRoughness']['baseColorFactor'] = [.25, .5, .75, .5]
+            skin_doc['materials'].append(alt)
+            skin_doc['extensions'] = {VARIANTS: {'variants': [{'name': 'Alt'}]}}
+            skin_doc['extensionsUsed'] = [VARIANTS]
+            skin_doc['meshes'][0]['primitives'][0]['extensions'] = {
+                VARIANTS: {'mappings': [dict(material=1, variants=[0])]}}
+            write_variant_doc(skin_src, False, skin_doc)
+            manifest = (skin_src/'ax.toml').read_text()
+            (skin_src/'ax.toml').write_text(
+                manifest + '\n[material_variants]\npickup = "Alt"\n', newline='\n')
+            skin_out = root/'skin-alt.axrom'
+            skin_alt = build(skin_src, skin_out)
+            report = inspect(skin_out)
+            self.assertEqual(report['models']['assets']['pickup']['materials'],
+                             dict(names=['', ''], slots=[2]))
+            self.assertEqual(part(report)['material']['base'], [.25, .5, .75, .5])
+            (skin_src/'ax.toml').write_text(manifest, newline='\n')
+            skin_default_out = root/'skin-default.axrom'
+            skin_default = build(skin_src, skin_default_out)
+            self.assertNotEqual(skin_alt, skin_default)
+            report = inspect(skin_default_out)
+            self.assertEqual(report['models']['assets']['pickup']['materials'],
+                             dict(names=['', ''], slots=[1]))
+            self.assertEqual(part(report)['material']['base'], [1, 1, 1, 1])
+
+            # Corrupt the production model directory and check reader refusal.
+            manifest_len, stored = struct.unpack_from('<II', blue, 8)
+            start = 20 + manifest_len + stored
+            self.assertEqual(struct.unpack_from('<5I', blue, start), (0, 0, 0, 0, 1))
+            first_record = struct.unpack_from('<I', blue, start + 20)[0]
+            at = start + 24 + first_record
+            directory = bytearray(zstd.decompress(blue[at + 4:-32]))
+            self.assertEqual(len(directory), struct.unpack_from('<I', blue, at)[0])
+            self.assertEqual(struct.unpack_from('<I', directory, 0)[0], len(directory) - 4)
+            count_at = 4 + 16 + 4
+            count = struct.unpack_from('<I', directory, count_at)[0]
+            self.assertEqual(count, 3)
+            ends_at = count_at + 4
+            names_len = struct.unpack_from('<I', directory, ends_at + (count - 1) * 4)[0]
+            names_at = ends_at + 8 * count
+            slots_at = names_at + names_len
+            bad_path = root/'bad.axrom'
+            def reject(data, reason):
+                section = struct.pack('<I', len(data)) + frame(data)
+                bad_path.write_bytes(blue[:at] + section + bytes.fromhex(digest(section)))
+                self.assertIsNone(inspect(bad_path, reason))
+            zero = bytearray(directory)
+            struct.pack_into('<I', zero, count_at, 0)
+            reject(zero, 'invalid model material count')
+            huge = bytearray(directory)
+            struct.pack_into('<I', huge, count_at, 0xffffffff)
+            reject(huge, 'invalid model material count')
+            slot = bytearray(directory)
+            struct.pack_into('<I', slot, slots_at, count + 1)
+            reject(slot, 'unknown model material slot')
+            reject(directory[:-8], 'truncated model record')
+            truncated_names = bytearray(directory)
+            struct.pack_into('<I', truncated_names, ends_at + (count - 1) * 4, 0x7fffffff)
+            reject(truncated_names, 'truncated model record')
+            utf8 = bytearray(directory)
+            utf8[names_at] = 0xff
+            reject(utf8, 'invalid UTF-8 in material name')
+            order = bytearray(directory)
+            order_at = ends_at + 4 * count
+            first = struct.unpack_from('<I', directory, order_at)[0]
+            second = struct.unpack_from('<I', directory, order_at + 4)[0]
+            struct.pack_into('<I', order, order_at, second)
+            struct.pack_into('<I', order, order_at + 4, first)
+            reject(order, 'unsorted material name index')
+
+            # A moved draw uses the active higher material slot by number.
+            script = blue_src/'main.luau'
+            script.write_bytes(script.read_bytes().replace(
+                b'ax.mesh(0, 0, 0, nil)',
+                b'ax.model("pickup", {1,0,0,0,1,0,0,0,1,0,0,0}, '
+                b'{materials = {[2] = {emission_scale = 0}}})'))
+            moved = build(blue_src, root/'moved.axrom')
+            play = root/'play'
+            play.mkdir()
+            (play/'game.axrom').write_bytes(moved)
+            write_pickup_inputs(play)
+            console = exe.with_name('ax-console' + SUFFIX)
+            report = run_pickup(console, play, mode='draw', out='draw', cart='game')
+            pickup_trace(report, digest(console.read_bytes()), digest(moved), mode='draw')
+
+    def test_emissive_quad_material_alpha(self):
+        exe = DEVKIT
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            def build(source, out):
+                r = subprocess.run([exe, 'export', source, out], capture_output=True, text=True, timeout=30)
+                assert r.returncode == 0, r.stderr
+                return out.read_bytes()
+            def shade(mode, rgb, name):
+                return dict(name=name, alphaMode=mode, emissiveFactor=[1, 1, 1],
+                            emissiveTexture=dict(index=0),
+                            pbrMetallicRoughness=dict(baseColorFactor=[*rgb, 1]))
+            opaque = shade('OPAQUE', (1, .25, .25), 'Opaque')
+            mask = shade('MASK', (.25, .25, 1), 'Masked')
+            def single(name, material):
+                src = root/name
+                emissive_quads(src, [deepcopy(material)], [0])
+                out = root/f'{name}.axrom'
+                return out, build(src, out)
+            _, opaque_rom = single('opaque-control', opaque)
+            opaque_rows = vertex_rows(opaque_rom, 1)[0]
+            self.assertEqual([row[3] for row in opaque_rows], [65535] * 4)
+            _, mask_rom = single('mask-control', mask)
+            mask_rows = vertex_rows(mask_rom, 1)[0]
+            self.assertEqual([row[3] for row in mask_rows], [0] * 4)
+            for name, materials, assignments, variant in [
+                ('ordinary-opaque-first', [opaque, mask], [0, 1], None),
+                ('ordinary-mask-first', [mask, opaque], [1, 0], None),
+                ('variant-opaque-first', [opaque, mask], [0, 0], ('Masked', 1)),
+                ('variant-mask-first', [mask, opaque], [1, 1], ('Masked', 0)),
+            ]:
+                with self.subTest(name=name):
+                    src = root/name
+                    emissive_quads(src, [deepcopy(m) for m in materials], assignments, variant=variant)
+                    out = root/f'{name}.axrom'
+                    rom = build(src, out)
+                    left, right = vertex_rows(rom, 2)
+                    self.assertEqual(left, opaque_rows)
+                    self.assertEqual(right, mask_rows)
+                    report = json.loads(subprocess.check_output([exe, 'inspect', 'rom', out]))
+                    parts = report['meshes']
+                    self.assertEqual(len(parts), 2)
+                    self.assertNotIn('alpha_cutoff', parts[0]['material'])
+                    self.assertEqual(parts[1]['material']['alpha_cutoff'], .5)
+            src = root/'variant-default'
+            emissive_quads(src, [deepcopy(opaque), deepcopy(mask)], [0, 0], variant=('Masked', 1))
+            write_variant_manifest(src, 'mesh', False, None)
+            default_rom = build(src, root/'variant-default.axrom')
+            left, right = vertex_rows(default_rom, 2)
+            self.assertEqual(left, opaque_rows)
+            self.assertEqual(right, opaque_rows)
 
     def test_portable(self):
         exe = DEVKIT

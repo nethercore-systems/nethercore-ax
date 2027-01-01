@@ -802,11 +802,12 @@ impl Document {
         basis: glam::DMat3,
         data: &[u8],
         source: &mut mesh::Source,
-        (paint, material, set, maps, hook): (
+        (paint, material, set, maps, opaque, hook): (
             &mut Paint,
             &mesh::ImportedMaterial,
             u32,
             mesh::Maps,
+            bool,
             bool,
         ),
         remaining: &mut usize,
@@ -894,7 +895,7 @@ impl Document {
             tangents: vec![[0.; 4]; size],
             colors: color
                 .map(|id| {
-                    self.colors(input, id, data, count, paint.opaque)
+                    self.colors(input, id, data, count, opaque)
                         .map_err(|why| format!("COLOR_0: {why}"))
                 })
                 .transpose()?,
