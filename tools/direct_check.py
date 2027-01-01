@@ -315,6 +315,9 @@ def capture(root, console, exporter, profile='software-vulkan', *, linux=None):
         refusal = run(name, 6, spec=spec, **driver)
         assert refusal['failed_tick'] == -1 and refusal['phase'] == 'presentation'
         assert 'indices' in refusal['detail'] and refusal['capture']['completed'] == 0
+        view = spec['frames'][0].get('view', spec['view'])
+        assert refusal['capture']['first_missing'] == dict(picture=1, at='initial', view=view)
+        assert view in refusal['detail']
         assert refusal['capture']['effective'] == [] and refusal['reason'] == 'adapter'
         assert profile in refusal['detail'] and 'vulkaninfo' in refusal['detail']
         if linux is not None:
@@ -326,7 +329,8 @@ def capture(root, console, exporter, profile='software-vulkan', *, linux=None):
             evidence['case'] = name
         return refusal
 
-    missing = rejected('missing', play/'absent-icd.json', dict(request, size=[4096,4096]))
+    first_view = [dict(frames[0], view='slot:1'), *frames[1:]]
+    missing = rejected('missing', play/'absent-icd.json', dict(request, size=[4096,4096], frames=first_view))
     sizes = missing['limits']['frames']
     raw = 4096*4096*8 + 8
     assert sizes['padded_bytes_each'] == 4096*4096*4 + raw
@@ -345,6 +349,10 @@ def capture(root, console, exporter, profile='software-vulkan', *, linux=None):
             (dict(buffer=['indices',65536,4]), 'offset 65536'),
             (dict(buffer=['indices',0,65540]), 'length 65540'),
             (dict(view='slot:3'), 'view'),
+            (dict(frames=[dict(at='initial', view='slot:3')]), 'Frame 1'),
+            (dict(frames=[frames[0], dict(at='initial', view='slot:1'), frames[0]]),
+             'Frame 3 repeats slot:2'),
+            (dict(frames=[dict(at='initial', marker='bad\nname')]), 'Frame 1 marker'),
             (dict(frames=[dict(at='confirmed:4')]), '0 to 3'),
             (dict(frames=frames*2), 'Frame 6 must come after frame 5'),
             (dict(buffer=['indices', 2**64 - 4, 8]), 'buffer offset'),
@@ -377,6 +385,9 @@ def capture(root, console, exporter, profile='software-vulkan', *, linux=None):
     evidence['case'] = 'Pickup late'
     subprocess.run([exporter, 'copy', 'pickup', 'duel'], cwd=root, check=True, timeout=30)
     sequence = [dict(at=f'confirmed:{t}', pixels=[]) for t in range(171,183)]
+    # The first shader fallback belongs to the extra picture, even with a
+    # second picture at the same tick and a different default view.
+    sequence.insert(8, dict(at='confirmed:179', view='slot:2', marker='Point'))
     duel = root/'duel'
     (duel/'frames.json').write_text(json.dumps(dict(
         version=1, profile=profile, view='spectator', size=[960,540], frames=sequence)))
@@ -393,13 +404,13 @@ def capture(root, console, exporter, profile='software-vulkan', *, linux=None):
     main.write_text(main.read_text().replace(marker, f'{marker}\n        {lift}'))
     output = subprocess.check_output([exporter, 'test', 'duel', '--scenario', 'late', '--capture'],
                                      cwd=root, env=env, timeout=150)
-    assert output.count(b'warning late confirmed:179 spectator') == 1, output
+    assert output.count(b'warning late confirmed:179 slot:2') == 1, output
     assert b'screen hdr shader lift' in output and b'reduce frame operations' in output
     receipt, = root.glob('ax-test-*/case-*/report.json')
     checks = json.loads(receipt.read_bytes())
     assert checks['capture']['completed'] == len(sequence) and checks['resimulated'] > 0
     first = checks['capture']['first_shader_refusal']
-    assert first['tick'] == 179 and first['shader'] == 'lift'
+    assert first['tick'] == 179 and first['picture'] == 9 and first['shader'] == 'lift'
     assert first['limit']['requested'] > first['limit']['allowed']
     assert 'screen' not in checks['graphics']['last_frame']
     evidence['pickup_late'] = checks['capture']['completed']
@@ -529,6 +540,32 @@ def capture(root, console, exporter, profile='software-vulkan', *, linux=None):
                        ('both', dict(inputs='both', schedule=None))]:
         r = run(name, 1, **opts)
         assert r['failed_tick'] == (-1 if name == 'other' else 1)
+    # Use the moved replay alone to group views before play and after a
+    # correction. Compare each file with the corresponding single-view run.
+    evidence['case'] = 'marked views'
+    group = [dict(at=f['at'], marker='Point', **override)
+             for f in (frames[0], frames[2]) for override in ({}, {'view': 'slot:1'})]
+    (play/'group.json').write_text(json.dumps(dict(request, frames=group)))
+    subprocess.run([console, 'run', 'game.axrom', '--replay', 'cpu.axr',
+                    '--frames', 'group.json', '--out', 'group'],
+                   cwd=play, env=env, timeout=90, check=True)
+    folder = play/'group'
+    grouped = json.loads((folder/'report.json').read_bytes())
+    assert grouped['capture']['completed'] == len(group) and not grouped['partial']
+    assert 'first_missing' not in grouped['capture']
+    assert grouped['replay_sha256'] == digest((play/'cpu.axr').read_bytes())
+    assert grouped['identity'] == cpu['identity'] and grouped['trace_sha256'] == cpu['trace_sha256']
+    assert len(grouped['artifacts']) == 3 * len(group)
+    for i, (tick, name) in enumerate([(-1,'corrected'), (-1,'other'), (1,'corrected'), (1,'other')], 1):
+        view = 'slot:2' if name == 'corrected' else 'slot:1'
+        for ext in ('png', 'indices', 'rgba16f'):
+            path = f'frame-{i}.{ext}'
+            item, = [a for a in grouped['artifacts'] if a['path'] == path]
+            assert item['tick'] == tick and item['view'] == view and item['marker'] == 'Point'
+            data = (folder/path).read_bytes()
+            assert item['complete'] and digest(data) == item['sha256']
+            assert data == (play/name/f'frame-{tick+2}.{ext}').read_bytes()
+    assert (folder/'frame-1.png').read_bytes() != (folder/'frame-2.png').read_bytes()
     assert not failures, failures
     del evidence['case']
     print('pickup-frames PASS')

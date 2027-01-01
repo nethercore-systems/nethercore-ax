@@ -1,7 +1,7 @@
 //! Optional `run` sink. Keep the recording identity CPU-only: the same .axr
 //! replays without a GPU, and a picture request cannot change the input plan.
 use super::*;
-pub(super) use crate::launch::frames::{Request, png_limit};
+pub(super) use crate::launch::frames::{Request, Selection, png_limit};
 use crate::{
     Game, Run, input,
     launch::{INPUT_BYTES, Object},
@@ -9,8 +9,7 @@ use crate::{
 pub(crate) struct Capture<'a> {
     budgets: &'a Budgets,
     request: Request,
-    ticks: Vec<i32>,
-    slot: Option<u8>,
+    selected: Vec<Selection>,
     generation: Generation,
     frames: Vec<Recording>,
 }
@@ -31,7 +30,7 @@ impl<'a> Capture<'a> {
         let bytes = files::bytes(file, "frames", INPUT_BYTES)?;
         let request: Request = input::parse(&bytes, "frames")?;
         let n = request.frames.len();
-        let (slot, selected, report_bound) = request
+        let (selected, report_bound) = request
             .selection(ticks, slots)
             .map_err(|detail| invalid().detail(detail))?;
         if let Some((_, offset, len)) = &request.buffer {
@@ -61,25 +60,26 @@ impl<'a> Capture<'a> {
         run.limits["frames"] = json!({"selected":n,"request_bytes":INPUT_BYTES,
             "report_bound":report_bound,"pending_bytes":0,
             "restore_bytes":Game::HEAP_BYTES,"padded_bytes_each":staging,"png_bytes_each":png,"output_bound":output});
-        run.capture = Some(json!({"request":request,"sha256":files::hash(&bytes),
-            "required":request.required(),"effective":[],"completed":0}));
+        let mut receipt = json!({"request":request,"sha256":files::hash(&bytes),
+            "required":request.required(),"effective":[]});
+        request.progress(&mut receipt, 0);
+        run.capture = Some(receipt);
         Ok(Self {
             budgets,
             request,
-            ticks: selected,
-            slot,
+            selected,
             generation: Generation::default(),
             frames: Vec::with_capacity(n),
         })
     }
 
     pub(crate) fn start(&mut self, game: &mut Game) -> Result<()> {
-        if self.ticks[0] == -1 {
+        for picture in self.selected.iter().take_while(|s| s.tick == -1) {
             let frame = self
                 .generation
                 .draw(
                     game,
-                    &[self.slot],
+                    &[picture.slot],
                     Screen::new(self.request.size),
                     self.budgets,
                 )
@@ -90,7 +90,7 @@ impl<'a> Capture<'a> {
     }
 
     pub(crate) fn next_recording_bytes(&self) -> usize {
-        if self.frames.len() < self.ticks.len() {
+        if self.frames.len() < self.selected.len() {
             ax_core::game::View::RECORDING_BYTES
         } else {
             0
@@ -102,7 +102,7 @@ impl<'a> Capture<'a> {
         game: &mut Game,
         saved: &crate::replay::Boundaries,
     ) -> Result<()> {
-        while let Some(&tick) = self.ticks.get(self.frames.len()) {
+        while let Some(&Selection { tick, slot }) = self.selected.get(self.frames.len()) {
             if game
                 .last_confirmed()
                 .is_none_or(|confirmed| tick > confirmed)
@@ -111,7 +111,7 @@ impl<'a> Capture<'a> {
             }
             let screen = Screen::new(self.request.size);
             let (views, charge) = saved
-                .record(game, tick, &[self.slot], screen, self.budgets)
+                .record(game, tick, &[slot], screen, self.budgets)
                 .map_err(|error| {
                     let error = error.at(tick);
                     if error.reason == "recording_memory" {
@@ -139,8 +139,14 @@ impl<'a> Capture<'a> {
         dir: &Path,
         run: &mut Run<'_>,
     ) -> Result<()> {
-        if self.frames.len() != self.ticks.len() {
-            return Err(fault("missing_picture"));
+        if let Some(missing) = self.selected.get(self.frames.len()) {
+            let i = self.frames.len();
+            return Err(fault("missing_picture").at(missing.tick).detail(format!(
+                "Frame {} missing at {} for {}.",
+                i + 1,
+                self.request.frames[i].0.at,
+                self.request.view(i)
+            )));
         }
         check_mesh(rom, &self.frames)?;
         let receipt = run.capture.as_mut().unwrap();
@@ -159,7 +165,7 @@ impl<'a> Capture<'a> {
         desc.backends = w::Backends::VULKAN;
         let instance = w::Instance::new(desc);
         let size = self.request.size;
-        let resources = self.request.resources();
+        let resources = self.request.resources(0);
         let (mut scene, _) = Scene::open_target(
             &instance,
             None,
@@ -169,19 +175,19 @@ impl<'a> Capture<'a> {
             self.generation,
             Target::Capture(self.request),
         )
-        .map_err(|e| failure(e, self.ticks[0], &resources))?;
+        .map_err(|e| failure(e, self.selected[0].tick, &resources))?;
         run.graphics = Some(scene.report.clone());
-        for frame in self.frames {
+        for (index, frame) in self.frames.into_iter().enumerate() {
             let mut proof = Proof {
                 check: true,
                 dir,
                 artifacts: &mut run.artifacts,
             };
-            scene
-                .frame(&frame, size, None, &mut proof)
-                .map_err(|e| failure(e, frame.tick, &resources))?;
+            let result = scene.frame(&frame, size, None, &mut proof);
+            let request = scene.capture.as_ref().expect("capture target");
+            result.map_err(|e| failure(e, frame.tick, &request.resources(index)))?;
             receipt["effective"] = receipt["required"].clone();
-            receipt["completed"] = json!(scene.submissions);
+            request.progress(receipt, scene.submissions as usize);
             // Keep one refusal in admission order before the next capture
             // replaces last_frame. The renderer owns the reason and charge.
             if receipt.get("first_shader_refusal").is_none() {
@@ -194,6 +200,7 @@ impl<'a> Capture<'a> {
                     if let Some(issue) = stats["first_refusal"].as_object() {
                         let mut first = Value::Object(issue.clone());
                         first["tick"] = json!(frame.tick);
+                        first["picture"] = json!(index + 1);
                         first["domain"] = json!(domain);
                         receipt["first_shader_refusal"] = first;
                         break;
@@ -250,10 +257,22 @@ fn encode(size: [u32; 2], pixels: &[u8]) -> Result<Vec<u8>> {
 }
 
 impl Request {
-    pub(super) fn resources(&self) -> String {
+    // Advance only after every requested file for this picture is published.
+    fn progress(&self, receipt: &mut Value, completed: usize) {
+        receipt["completed"] = json!(completed);
+        if let Some(Object(picture)) = self.frames.get(completed) {
+            receipt["first_missing"] = json!({
+                "picture":completed + 1, "at":picture.at, "view":self.view(completed)
+            });
+        } else {
+            receipt.as_object_mut().unwrap().remove("first_missing");
+        }
+    }
+
+    pub(super) fn resources(&self, index: usize) -> String {
         format!(
             "{}: display{}{}",
-            self.view,
+            self.view(index),
             if self.texture.is_some() {
                 ", scene"
             } else {
@@ -277,7 +296,8 @@ impl Request {
     ) -> Result<()> {
         let (hdr, display, indices) = data;
         let [stride, hdr_stride] = strides;
-        let Object(picture) = &self.frames[number as usize - 1];
+        let index = number as usize - 1;
+        let Object(picture) = &self.frames[index];
         let [w, h] = self.size;
         let view = &frame.views[0];
         let mut save = |role: &str, ext: &str, bytes: &[u8], mut item: Value| -> Result<()> {
@@ -288,7 +308,10 @@ impl Request {
             item["path"] = json!(name);
             item["tick"] = json!(frame.tick);
             item["at"] = json!(picture.at);
-            item["view"] = json!(self.view);
+            item["view"] = json!(self.view(index));
+            if let Some(marker) = &picture.marker {
+                item["marker"] = json!(marker);
+            }
             item["bytes"] = json!(bytes.len());
             item["sha256"] = json!(files::hash(bytes));
             item["complete"] = json!(true);
@@ -330,7 +353,7 @@ impl Request {
             "canvas":{"logical":view.canvas,"origin":origin,"step":step,"denominator":denominator}}),
         )?;
         if report.get("first_difference").is_none()
-            && let Some(diff) = self.difference(number as usize - 1, frame.tick, &rgba)
+            && let Some(diff) = self.difference(index, frame.tick, &rgba)
         {
             report["first_difference"] = diff;
         }
