@@ -603,6 +603,11 @@ fn deferred_room_edit() -> Result<()> {
     replace(&bytes, time)?;
     app.click("translation1")?;
     app.dispatch("text", "3", [0.; 2], SIZE)?;
+    // The player can close Console in the middle of editing a scene field.
+    app.state.set("playtesting", true)?;
+    app.complete_operation("playtestEnded", Some("Console closed"))?;
+    app.check("not s.playtesting and s.message == ''")?;
+    assert!(app.labels(SIZE)?.contains("3_"));
     app.deliver("Enter", "", [0.; 2], SIZE, &budgets)?;
     app.request_save(&mut job)?;
     app.dispatch("Enter", "", [0.; 2], SIZE)?;

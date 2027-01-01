@@ -135,6 +135,13 @@ return function(ui, s, preview, replace, quote, number, projectPoint, examples, 
                     else 'Close again to end playtest.'
             end
         end
+        if event == 'playtestEnded' then
+            s.playtesting = false
+            if s.focus == 'endTest' then s.focus = if s.panel then 'back' else 'export' end
+            -- Keep the current prompt when Console closes during an edit.
+            if not (edit or picker or drag or s.saving or s.typing or s.importing) then s.message = key end
+            return rows
+        end
         if event == 'checked' or event == 'cancelled' then
             s.saving,s.capture = nil,nil
             if event == 'cancelled' then key = pending and 'Edit cancelled.' or 'Save cancelled.' end

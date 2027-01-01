@@ -519,22 +519,7 @@ impl App {
     fn finish(&mut self, message: &str) -> Result<()> {
         self.play.take();
         if self.state.get::<bool>("playtesting")? {
-            self.state.set("playtesting", false)?;
-            if self.state.get::<Option<String>>("focus")?.as_deref() == Some("endTest") {
-                self.state.set(
-                    "focus",
-                    if self.state.get::<bool>("panel")? {
-                        "back"
-                    } else {
-                        "export"
-                    },
-                )?;
-            }
-            // An independently closed Console must not interrupt an edit or export.
-            if !self.state.get::<bool>("typing")? && !self.state.get::<bool>("importing")? {
-                self.state.set("message", message)?;
-            }
-            return Ok(());
+            return self.complete_operation("playtestEnded", Some(message));
         }
         self.state.set("running", false)?;
         self.state.set("capture", Nil)?;

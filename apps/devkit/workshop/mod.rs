@@ -252,7 +252,7 @@ impl App {
         self.state.set("request", mlua::Nil)?;
         if request == "cancelSave" {
             slot.take();
-            return self.end_save("cancelled", None);
+            return self.complete_operation("cancelled", None);
         }
         let lease = self._lease.as_ref().ok_or("Project closed")?;
         if request == "checkEdit" {
@@ -262,14 +262,14 @@ impl App {
         let revision = self.state.get::<String>("saving")?;
         match lease.save(&revision) {
             Ok(save) => *slot = Some(save),
-            Err(e) => self.end_save("checked", Some(&e.detail))?,
+            Err(e) => self.complete_operation("checked", Some(&e.detail))?,
         }
         Ok(())
     }
 
-    fn end_save(&self, event: &str, error: Option<&str>) -> Result<()> {
+    fn complete_operation(&self, event: &str, message: Option<&str>) -> Result<()> {
         self.vm
-            .run(|_| self.handler.call::<()>((event, error, 0, 0, 0, 0)))?;
+            .run(|_| self.handler.call::<()>((event, message, 0, 0, 0, 0)))?;
         Ok(())
     }
 
@@ -281,7 +281,7 @@ impl App {
             Err(e) => Some(e.detail),
         };
         slot.take();
-        self.end_save("checked", error.as_deref())?;
+        self.complete_operation("checked", error.as_deref())?;
         Ok(true)
     }
 
