@@ -1117,7 +1117,7 @@ On a Windows desktop with a GPU, run `cargo test --locked --release --bin ax-con
 CI also [compares the confirmed Pickup races](core-vm.md#replay-pickup-on-both-hosts) on Windows and Linux. The following internal tools stay outside the distribution.
 
 - `copy-floor` and `tools/compare.py` measure raw byte copies independently of gameplay.
-- `fixtures/material-inspector` retains the sphere reference, roughness test and #171/#176 checks until an ordinary material project (#206/#27) reproduces those observations. It isn't a shipped editor.
+- `fixtures/material-inspector` keeps the live sphere fixture, its independent numerical calibration, roughness and inspector tests (#171/#176) until an ordinary material project (#206/#27) reproduces those observations. Its [historical captures](https://github.com/nethercore-systems/nethercore-ax/tree/6bb59b6f06fe6d57b6a50a0158759788103d767c/fixtures/material-inspector/captures) are archived at 6bb59b6f. It isn't a shipped editor.
 
 When coverage transfers, remove redundant fixture targets, scripts, selectors and instructions together. Keep independent oracles. These migrations do not block distribution checks.
 

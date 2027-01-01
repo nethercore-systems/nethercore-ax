@@ -381,12 +381,6 @@ impl Batch {
 }
 
 impl<'a> Peers<'a> {
-    /// Retain the agreed installation while packet cursors advance. No second
-    /// admission, charge or mutable access to the active slot.
-    pub fn cartridge(&self) -> Rc<CartridgeSlot<'a, Rom<'a>>> {
-        self.setup.cart.clone()
-    }
-
     pub fn schema(&self) -> &ActionSchema {
         &self.setup.schema
     }
