@@ -82,6 +82,10 @@ fn round_trip() {
     assert_eq!(block["decoded"], report.shader_bytes);
     assert_eq!(block["assets"][0]["parameters"][2]["label"], "Intensity");
     assert!(report.to_string().contains("shaders (source"));
+    assert!(report.to_string().contains(&format!(
+        "shader pulse.toml id=pulse original={} compiled=",
+        DEFINITION.len()
+    )));
     let b = Budgets::new(32 << 20);
     let mut slot = CartridgeSlot::new(&b);
     slot.read_rom(cart.bytes(), None).unwrap();

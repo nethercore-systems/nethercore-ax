@@ -31,6 +31,8 @@ const VERSION: [u8; 2] = [1, 1]; // record schema and Texture API/behavior
 pub(in crate::cartridge::export) struct Packed {
     pub indices: BTreeMap<String, usize>,
     pub bytes: Vec<u8>,
+    pub sources: Vec<(usize, Vec<String>)>,
+    pub generators: Vec<String>,
 }
 
 // Once per distinct selected module, root schema and effective call.
@@ -432,16 +434,30 @@ impl Selected {
         for (id, source) in self.modules {
             sources.entry(source).or_default().push(id);
         }
-        bytes.extend(bitcode::encode(&Archive {
+        let archive = Archive {
             sources: sources.into_iter().collect(),
             roots: self.roots,
             calls,
-        }));
+        };
+        bytes.extend(bitcode::encode(&archive));
+        let generators = archive
+            .calls
+            .iter()
+            .map(|call| archive.roots[call.root as usize].id.clone())
+            .collect();
+        let sources = archive
+            .sources
+            .into_iter()
+            .map(|(source, names)| (source.len(), names))
+            .collect();
+        drop((archive.calls, archive.roots));
         // Validate exactly what a moved cartridge will supply, in one
         // bounded compiler. No authored code executes in either direction.
         game::inspect_recipes(&bytes).map_err(String::from)?;
         Ok(Packed {
             bytes,
+            generators,
+            sources,
             indices: self
                 .names
                 .into_iter()

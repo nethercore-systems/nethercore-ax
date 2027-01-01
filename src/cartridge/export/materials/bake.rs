@@ -299,7 +299,7 @@ fn read_revision(
     slots: &[Slot],
     limit: usize,
     code: usize,
-) -> Result<Vec<generation::Layer>, String> {
+) -> Result<Product, String> {
     let name = format!("{key}.axbake");
     let bytes = super::super::artwork_file(project, &name, "bake", limit).map_err(|e| e.detail)?;
     if revision(&Sha256::digest(&bytes)) != key {
@@ -346,10 +346,20 @@ fn read_revision(
     if receipt(settings, &sources, &layers)? != header {
         return Err("settings, tool or output changed".into());
     }
-    Ok(layers)
+    Ok(Product {
+        layers,
+        original: bytes.len(),
+        revision: key.to_owned(),
+    })
 }
 
-pub(in crate::cartridge::export) type Baked = BTreeMap<String, Vec<generation::Layer>>;
+pub(in crate::cartridge::export) struct Product {
+    pub layers: Vec<generation::Layer>,
+    pub original: usize,
+    pub revision: String,
+}
+
+pub(in crate::cartridge::export) type Baked = BTreeMap<String, Product>;
 
 impl Catalog {
     // Resolve only selected baked assets. Loading or saving an editable
@@ -400,7 +410,7 @@ impl Catalog {
                     &format!("{id}: {reason}. Bake this material again."),
                 )
             })?;
-            for layer in &output {
+            for layer in &output.layers {
                 remaining -= layer.bytes.len();
             }
             products.insert(id.clone(), output);

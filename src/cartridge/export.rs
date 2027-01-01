@@ -23,6 +23,7 @@ use std::{
 };
 use toml_edit::{Array, Document, Item};
 
+mod costs;
 pub mod document;
 mod gltf;
 pub(super) mod materials;
@@ -197,6 +198,9 @@ pub struct Report {
     pub atlas_stored: usize,
     pub atlas_pixels: usize,
     atlases: Vec<AtlasCost>,
+    shaders: costs::Group,
+    materials: costs::Group,
+    fonts: costs::Group,
     pub shader_bytes: usize,
     pub shader_stored: usize,
     pub material_bytes: usize,
@@ -357,6 +361,7 @@ impl Report {
                 self.material_index,
                 self.material_upload
             )?;
+            self.materials.write(f, self.material_bytes)?;
             if self.generated_bytes != 0 {
                 writeln!(
                     f,
@@ -371,6 +376,7 @@ impl Report {
                 "shaders (source, interface, defaults and metadata) stored={} resident={}",
                 self.shader_stored, self.shader_bytes
             )?;
+            self.shaders.write(f, self.shader_bytes)?;
         }
         if self.font_bytes != 0 {
             writeln!(
@@ -378,6 +384,7 @@ impl Report {
                 "fonts stored={} resident={}",
                 self.font_stored, self.font_bytes
             )?;
+            self.fonts.write(f, self.font_bytes)?;
         }
         if self.atlas_bytes != 0 {
             writeln!(
@@ -613,12 +620,9 @@ impl Report {
                         )?;
                     }
                 }
-                Section::Materials => write!(
-                    f,
-                    "\nax.toml [materials]: reduce output dimensions or share finishes"
-                )?,
-                Section::Shaders => write!(f, "\nax.toml [shaders]: remove unused shader assets")?,
-                Section::Fonts => write!(f, "\nax.toml [fonts]: remove unused glyphs or faces")?,
+                Section::Materials => self.materials.advice(f)?,
+                Section::Shaders => self.shaders.advice(f)?,
+                Section::Fonts => self.fonts.advice(f)?,
                 Section::Atlases => {
                     write!(
                         f,
@@ -985,19 +989,30 @@ struct Sheet {
     extent: [u32; 2],
 }
 
+#[derive(Default)]
+struct ShaderBlock {
+    bytes: Vec<u8>,
+    costs: costs::Group,
+}
+
 fn pack_shaders(
     project: &Path,
     manifest: &[u8],
     files: &std::collections::BTreeMap<String, String>,
     atlases: &[Sheet],
     limit: usize,
-) -> Result<(Vec<u8>, bool), Diagnostic> {
+) -> Result<(ShaderBlock, bool), Diagnostic> {
     if files.is_empty() {
-        return Ok((Vec::new(), false));
+        return Ok((ShaderBlock::default(), false));
     }
+    let mut sizes = Vec::new();
     let bytes = super::shader::encode(
         files,
-        |path| limited_input(project, path, limit).map_err(|e| e.detail),
+        |path| {
+            let text = limited_input(project, path, limit).map_err(|e| e.detail)?;
+            sizes.push(text.len());
+            Ok(text)
+        },
         atlases.iter().map(|s| s.id),
         workspace().min(RESIDENT_BYTES),
     )
@@ -1015,7 +1030,8 @@ fn pack_shaders(
             }
         },
     )?;
-    Ok((bytes, surface))
+    let costs = costs::shaders(files, sizes, &bytes);
+    Ok((ShaderBlock { bytes, costs }, surface))
 }
 
 fn pack_atlases(
@@ -1196,7 +1212,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
         .map_err(|e| e.detail)?;
     let products: materials::Products = baked
         .iter()
-        .map(|(id, layers)| (id.clone(), layers.as_slice()))
+        .map(|(id, product)| (id.clone(), product.layers.as_slice()))
         .collect();
     let mut meshes = Vec::new();
     let mut primitives = Vec::new();
@@ -1253,7 +1269,9 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
     }
     debug_assert!(parts.is_empty());
 
-    let finishes = materials.pack(products, &generated?, primitives.len(), &mut images)?;
+    let generated = generated?;
+    let finishes = materials.pack(products, &generated, primitives.len(), &mut images)?;
+    let mut material_costs = costs::Group::default();
     let mut material_pixels = codec::pixels::Plan::default();
     let mut material_index = 0;
     let mut generated_bytes = 0;
@@ -1273,13 +1291,20 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
             super::reader::MaterialPlan::read(&finishes, &scene, &directory, &ids, &budgets, 0)
                 .map_err(|e| format!("ax.toml [materials]: {e}"))?;
         plan.plan_images(&finishes, &mut material_pixels);
+        material_costs = costs::materials(&finishes, &plan, &ids, &baked, &generated);
         material_index = plan.index_bytes();
         generated_bytes = plan.generated_resident;
         material_upload +=
             plan.uniform_bytes(&finishes, |part| uniforms[part]) + plan.generated_upload;
     }
     let mut bytes = codec::MAGIC.to_vec();
-    let (shader_data, _) = shaders.map_err(|e| e.detail)?;
+    let (
+        ShaderBlock {
+            bytes: shader_data,
+            costs: shader_costs,
+        },
+        _,
+    ) = shaders.map_err(|e| e.detail)?;
     let envelope: u16 = if !finishes.is_empty() {
         14
     } else if !shader_data.is_empty() {
@@ -1389,6 +1414,9 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
         skies,
         atlas_bytes,
         atlas_stored,
+        shaders: shader_costs,
+        materials: material_costs,
+        fonts: costs::fonts(&fonts),
         shader_stored,
         shader_bytes: shader_data.len(),
         material_stored,

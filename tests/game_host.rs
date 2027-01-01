@@ -326,6 +326,11 @@ end }
     let mut slot = CartridgeSlot::new(&b);
     slot.read_rom(cart.bytes(), None).unwrap();
     assert_eq!(cart.report().planned_graphics(), 512);
+    let summary = cart.report().to_string();
+    assert!(
+        summary.contains("font id=9 atlas=17 glyphs=1 original=shared compiled=52 stored=shared")
+    );
+    assert!(summary.contains("font id=3 atlas=17"));
     assert_eq!(cart.report().resident_bytes(), b.usage(Pool::Resident).live);
 
     // A valid Zstd frame cannot smuggle an invalid glyph past admission.

@@ -148,6 +148,16 @@ impl<'a> Table<'a> {
     }
 }
 
+pub(super) fn costs(data: &[u8]) -> impl Iterator<Item = (u32, u32, usize, usize)> + '_ {
+    Table::read(data).into_iter().flat_map(|table| {
+        table.faces.iter().enumerate().map(move |(i, header)| {
+            let face = table.face(i).expect("validated font");
+            let glyphs = face.glyphs.len();
+            (word(header, 0), face.atlas, glyphs, HEADER + ROW * glyphs)
+        })
+    })
+}
+
 // The exporter collects the minimum size of each sheet. The reader checks
 // those same rectangles against the decoded sheets before starting Game.
 pub(super) fn check(

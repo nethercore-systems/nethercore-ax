@@ -47,7 +47,7 @@ impl MaterialRef {
     }
 }
 
-pub(super) enum Layers<'a> {
+pub(in crate::cartridge) enum Layers<'a> {
     Images(mesh::Images<'a>),
     Recipe { job: usize, size: [u32; 2] },
 }
@@ -420,17 +420,26 @@ impl MaterialPlan {
         })
     }
 
+    /// Visit each validated material record, including its name and links.
+    pub(in crate::cartridge) fn records<'a>(
+        &'a self,
+        bytes: &'a [u8],
+    ) -> impl Iterator<Item = (&'a str, mesh::Maps, Layers<'a>, std::ops::Range<usize>)> {
+        self.outputs.iter().map(move |&offset| {
+            let mut tail = &bytes[offset as usize..];
+            let (id, maps, layers) = layer_set(&mut tail).expect("validated material");
+            (id, maps, layers, offset as usize..bytes.len() - tail.len())
+        })
+    }
+
     pub(in crate::cartridge) fn plan_images(
         &self,
         bytes: &[u8],
         plan: &mut crate::cartridge::codec::pixels::Plan,
     ) {
-        for &offset in &self.outputs {
-            let mut tail = &bytes[offset as usize..];
-            if let (_, _, Layers::Images(images)) =
-                layer_set(&mut tail).expect("validated material")
-            {
-                images.plan_images(bytes.len() - tail.len(), plan);
+        for (_, _, layers, span) in self.records(bytes) {
+            if let Layers::Images(images) = layers {
+                images.plan_images(span.end, plan);
             }
         }
     }
@@ -454,7 +463,8 @@ impl MaterialPlan {
         &'a self,
         bytes: &'a [u8],
     ) -> impl Iterator<Item = (&'a str, mesh::Maps, Layers<'a>)> {
-        (0..self.outputs.len()).map(move |i| self.layer(bytes, i))
+        self.records(bytes)
+            .map(|(id, maps, layers, _)| (id, maps, layers))
     }
 
     pub(super) fn selections<'a>(&'a self, bytes: &'a [u8]) -> impl Iterator<Item = &'a str> {

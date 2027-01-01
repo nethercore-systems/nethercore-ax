@@ -368,6 +368,13 @@ layers = {{ base = "rgba8" }}
     assert_eq!(packed.bytes, WHITE);
     assert_eq!(Directory::read(WHITE)?.outputs()?.upload, 4);
     let game = build(project)?;
+    let summary = game.report().to_string();
+    assert!(summary.contains("material id=x mode=load job=1 generator=ink"));
+    assert!(summary.contains("material id=y mode=load job=1 generator=ink alias=x"));
+    assert!(summary.contains("recipe ink.luau original=76"));
+    let mut tip = String::new();
+    game.report().materials.advice(&mut tip)?;
+    assert!(tip.contains("ink.luau") && tip.contains("recipe") && !tip.contains("dimensions"));
     // Both materials share one launch job. Check the compiler's exact fit
     // against a real Player install without the stream acquisition buffer.
     {
