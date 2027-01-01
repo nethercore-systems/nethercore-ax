@@ -51,7 +51,14 @@ struct Case {
     replay: Option<Object<Replay>>,
     frames: Option<String>,
     audio: Option<String>,
-    expect: Option<Object<launch::Expect>>,
+    expect: Option<Expectation>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "a result object or the string 'observed'")]
+enum Expectation {
+    Exact(Object<launch::Expect>),
+    Mode(String),
 }
 
 #[derive(Deserialize)]
@@ -97,6 +104,13 @@ impl Delay {
 }
 
 impl Case {
+    fn exact(&self) -> Option<&launch::Expect> {
+        match &self.expect {
+            Some(Expectation::Exact(Object(e))) => Some(e),
+            _ => None,
+        }
+    }
+
     fn check_players(&self, file: &str, roster: &str, slots: u64) -> Result<(), Error> {
         if slots != self.held.len() as u64 {
             return Err(Error::Stage(format!(
@@ -284,7 +298,10 @@ struct Replay {
     #[serde(default)]
     stalls: u16,
     watches: Vec<(String, Option<u8>)>,
+    #[serde(default)]
     checks: Vec<(u16, Vec<i32>)>,
+    #[serde(default)]
+    properties: Vec<Object<launch::Property>>,
 }
 
 // Bind each run to the saved inputs that produced its cartridge.
@@ -379,7 +396,7 @@ fn specification(
         if !(1..=MAX_SLOTS).contains(&case.held.len()) {
             return Err(invalid(&format!("held must cover 1–{MAX_SLOTS} slots")));
         }
-        if let Some(Object(expect)) = &case.expect {
+        if let Some(expect) = case.exact() {
             expect
                 .result(case.held.len(), None)
                 .map_err(|rule| invalid(&rule))?;
@@ -394,14 +411,28 @@ fn specification(
                 "changes need increasing ticks after 0 and before the end, with one mask per slot",
             ));
         }
+        if let Some(Expectation::Mode(mode)) = &case.expect {
+            if mode != "observed" {
+                return Err(invalid("expect needs a result object, null or 'observed'"));
+            }
+            if case
+                .replay
+                .as_ref()
+                .is_none_or(|Object(r)| r.properties.is_empty())
+            {
+                return Err(invalid("expect 'observed' needs replay.properties"));
+            }
+        }
         if case.expect.is_none() && case.replay.is_none() {
-            return Err(invalid("supply expect or a mid-match replay with checks"));
+            return Err(invalid(
+                "supply expect or a mid-match replay with checks or properties",
+            ));
         }
         if let Some(Object(r)) = &case.replay {
-            if r.checks.is_empty() {
-                return Err(invalid("replay needs checks"));
+            if r.checks.is_empty() && r.properties.is_empty() {
+                return Err(invalid("replay needs checks or properties"));
             }
-            launch::check_observations(&r.watches, &r.checks, case.ticks)
+            launch::check_observations(&r.watches, &r.checks, &r.properties, case.ticks)
                 .map_err(|e| Error::Stage(format!("{file}: scenarios[{index}].replay.{e}")))?;
             if let Some(slot) = r.remote {
                 if case.held.len() == 1 {
@@ -506,7 +537,7 @@ pub(super) fn validate(
     for Object(case) in &suite.scenarios {
         if let Some((roster, session)) = session {
             case.check_players(DEFAULT, roster, session.teams.len() as u64)?;
-            if let Some(Object(expect)) = &case.expect {
+            if let Some(expect) = case.exact() {
                 expect.validate(session, case.ticks).map_err(|reason| {
                     Error::Stage(format!("{DEFAULT}: {}: {reason}", case.name))
                 })?;
@@ -874,11 +905,11 @@ fn watch_difference(original: &[u8], other: &[u8], replay: &Replay) -> Option<St
     {
         if let Some(j) = a.iter().zip(b).position(|(x, y)| x != y) {
             let (name, index) = replay.watches.get(j)?;
-            let suffix = index.map(|slot| format!(".{slot}")).unwrap_or_default();
+            let name = launch::watch_label(name, *index);
             let at = i
                 .checked_sub(1)
                 .map_or_else(|| "initial".into(), |t| format!("tick {t}"));
-            return Some(format!("{at}: {name}{suffix} was {} vs {}", a[j], b[j]));
+            return Some(format!("{at}: {name} was {} vs {}", a[j], b[j]));
         }
     }
     None
@@ -1036,14 +1067,15 @@ pub fn execute(
         run.check_cancel()?;
         let (data, automatic) = case.expand(file, tests.build.actions().unwrap())?;
         let bytes = &data;
-        // A staged null asserts the match is still running. Omitting --expect
-        // would let an early finish pass, including on detached replay.
-        let expected = serde_json::to_vec(&case.expect).unwrap();
+        // A staged null still asserts an unfinished match. Only an explicit
+        // "observed" result lets the properties decide success without an
+        // exact finish tick. The recording and comparison retain the outcome.
+        let observe = matches!(case.expect, Some(Expectation::Mode(_)));
+        let expected = (!observe).then(|| serde_json::to_vec(&case.exact()).unwrap());
         let teams = session.as_ref().map(|(_, _, teams)| teams.as_slice());
         let result = json!(
-            case.expect
-                .as_ref()
-                .map(|Object(e)| e.result(case.held.len(), teams))
+            case.exact()
+                .map(|e| e.result(case.held.len(), teams))
                 .transpose()
                 .map_err(|rule| Error::Stage(format!("{file}: {}: {rule}", case.name)))?
         );
@@ -1051,9 +1083,11 @@ pub fn execute(
         let expect = format!("expect-{index}.json");
 
         write(&inputs, bytes)?;
-        write(&expect, &expected)?;
         run.remember(&inputs, bytes);
-        run.remember(&expect, &expected);
+        if let Some(data) = &expected {
+            write(&expect, data)?;
+            run.remember(&expect, data);
+        }
         let audio = format!("audio-{index}.toml");
         let mix = case
             .audio
@@ -1079,7 +1113,7 @@ pub fn execute(
             run.remember(&frames, &p.bytes);
         }
         let ticks = case.ticks.to_string();
-        let base = [
+        let mut base = vec![
             "run",
             "game.axrom",
             "--session",
@@ -1090,9 +1124,10 @@ pub fn execute(
             "schema.json",
             "--inputs",
             &inputs,
-            "--expect",
-            &expect,
         ];
+        if expected.is_some() {
+            base.extend(["--expect", &expect]);
+        }
         let declared = case.replay.as_ref().map(|Object(r)| r);
         let authored = declared.and_then(|r| {
             r.remote.map(|slot| Delay {
@@ -1144,7 +1179,7 @@ pub fn execute(
         for pass in passes.into_iter().flatten() {
             let receipt = format!("{}-{index}", pass.name());
             let plan_file = format!("{receipt}.json");
-            let mut args = base.to_vec();
+            let mut args = base.clone();
             let mut schedule = None;
             let delay = match pass {
                 Pass::Case | Pass::Replay => authored,
@@ -1164,6 +1199,7 @@ pub fn execute(
                     expected_work: Some(json!(work)),
                     watches: declared.map(|r| r.watches.clone()).unwrap_or_default(),
                     checks: declared.map(|r| r.checks.clone()).unwrap_or_default(),
+                    properties: declared.map(|r| r.properties.clone()).unwrap_or_default(),
                 };
                 let data = serde_json::to_vec(&plan).unwrap();
                 if data.len() > launch::REPLAY_PLAN_BYTES {
@@ -1265,14 +1301,14 @@ pub fn execute(
                 && id["rom_sha256"] == rom
                 && id["player_sha256"] == console
                 && id["inputs_sha256"] == hash(bytes)
-                && id["expect_sha256"] == hash(&expected)
+                && match &expected {
+                    Some(bytes) => id["expect_sha256"] == hash(bytes),
+                    None => id.get("expect_sha256").is_none(),
+                }
                 && session
                     .as_ref()
                     .is_some_and(|(seed, _, _)| id["seed"] == *seed)
-                && case
-                    .expect
-                    .as_ref()
-                    .is_none_or(|Object(e)| id["seed"] == e.seed)
+                && case.exact().is_none_or(|e| id["seed"] == e.seed)
                 && id["slots"] == case.held.len()
                 && id["neutral"] == false
                 && id["paced"] == run.paced
@@ -1304,7 +1340,15 @@ pub fn execute(
                 && report["stalls"] == work.stalls
                 && report["attempts"] == u64::from(case.ticks) + work.stalls
                 && report.get("first_difference") == Some(&Value::Null)
-                && report.get("result") == Some(&result);
+                && report.get("result").is_some_and(|actual| {
+                    if observe {
+                        first
+                            .as_ref()
+                            .is_none_or(|r| r.get("result") == Some(actual))
+                    } else {
+                        actual == &result
+                    }
+                });
             if declared.is_some() {
                 complete &= report["trace_sha256"]
                     .as_str()
@@ -1361,12 +1405,12 @@ pub fn execute(
                         let mut command =
                             vec!["ax-console", "run", "game.axrom", "--replay", &recording];
                         command.extend_from_slice(&args[media_start..]);
-                        writeln!(
-                            out,
-                            "Reproduce: {} --out reproduce-{index}",
-                            command.join(" ")
-                        )
-                        .map_err(output)?;
+                        let reproduce =
+                            format!("Reproduce: {} --out reproduce-{index}", command.join(" "));
+                        writeln!(out, "{reproduce}").map_err(output)?;
+                        if !passed {
+                            run.summary.insert_str(0, &format!("{reproduce}\n"));
+                        }
                     }
                 } else {
                     complete &= artifacts.is_empty();

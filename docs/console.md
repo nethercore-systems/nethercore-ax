@@ -576,7 +576,46 @@ Set `expect` to the first confirmed result. Match the session seed, zero-based t
 
 List every winning ID exactly once, in any order. For a shared team win, include all winning team IDs from the session and set `"teams":true`. Omit `teams` for seat winners and scores. An incorrect outcome fails even when the tick matches.
 
-To check part of a longer game, supply a `replay` with watched values and checks, then omit `expect` or set it to `null`. The game must still be in progress after the last tick. An early finish fails at its first result tick. Every scenario needs an expected result or replay checks.
+To check part of a longer game, supply a `replay` with watches and exact checks or properties, then omit `expect` or set it to `null`. The game must still be in progress after the last tick. An early finish fails at its first result tick. Every scenario needs an expected result, exact checks or properties.
+
+### Check gameplay over a window
+
+Use `replay.properties` when the exact tick can change. For example, run `ax-devkit copy pickup race`, then replace a scenario in `race/tests.json` with this one. Run `ax-devkit test race --scenario award`. Player two must collect the pickup by tick 181 and score just once.
+
+```json
+{
+  "name":"award", "ticks":185, "held":[1,1],
+  "changes":[[179,[0,1]]],
+  "expect":"observed",
+  "replay":{
+    "remote":1, "from":179, "depth":2, "stalls":1,
+    "watches":[["x",2],["score",1],["score",2]],
+    "properties":[
+      {"watch":"x.2","rule":"always","value":[80,140],"through":184},
+      {"watch":"score.1","rule":"never","value":1,"through":184},
+      {"watch":"score.2","rule":"eventually","value":1,"from":178,"through":181},
+      {"watch":"score.2","rule":{"enter":1},"value":1,"through":184}
+    ]
+  }
+}
+```
+
+For a later pickup, use `"held":[0,0]`, `"changes":[[2,[1,1]],[181,[0,1]]]` and set the remote delay's `from` to 181. Both versions pass the same properties. Shorten the third property's deadline to 180 and the second version fails at tick 180. Run the printed `Reproduce` command in the test folder to see the same failure.
+
+Each property names a declared [watch](#try-the-pickup-duel). Use `name` for a scalar or `name.index` for a table element. A single integer matches exactly. A pair matches any integer between its endpoints, inclusive. The interval includes both `from` (default 0) and `through` (required, before `ticks`). Intervals can overlap. Their total length, counting repeats, can be at most 5,242,880 ticks per plan, the maximum number of two-byte observations in the recording header.
+
+| Rule | First failure |
+| --- | --- |
+| `"always"` | First value outside the match |
+| `"never"` | First matching value |
+| `"eventually"` | The deadline if no tick matched |
+| `{"enter":n}` | First entry above count `n`, or the deadline if fewer occurred |
+
+An entry is a change from outside to inside the match. Compare the first tick with its predecessor, using the initial sample before tick zero. Holding a matching value does not count again. The count can be zero. Console checks only the final confirmed rows, once per run. Predicted awards that disappear on correction do not count.
+
+You can combine properties with exact `checks` and an exact result. With `"expect":"observed"` in the suite, at least one property is required. Console records the actual result (including no finish) and DevKit requires it to agree across passes without specifying its tick in advance. Omitted or null `expect` still requires an unfinished match. A finish leaves later observations active through the requested run, including resets. Missing or noninteger watches at init or any tick fail the run. An interrupted run cannot satisfy the properties.
+
+`first_difference` in `report.json` identifies the earliest failure. A property mismatch includes its zero-based `property` index, watch name, interval, rule, expected value and actual observation. For `enter`, `actual` is the number of entries seen. An exact watch check at the same tick takes precedence.
 
 ### Players on one Console and in the whole match
 
@@ -703,7 +742,7 @@ To test longer delays, copy Pickup, keep the `late` inputs and checks and change
 
 DevKit selects the GGRS prediction window from the schedule. After the first confirmed tick it includes that tick, so depth can reach 17 with the existing 18-tick window. From tick zero it can reach 18. At tick zero a one-update delay needs zero stalls because the input producer needs at least a two-tick window. Recordings, replays and straight controls use the same window. Direct Console plans can specify `prediction_window` from 2 through 18. Omitting it retains the three-tick default. The receipt records the actual window under `identity`.
 
-DevKit stages a v1 plan with `arrivals[t]` the zero-based attempt before which remote sample t arrives, in tick order (local control: `remote:null`, empty arrivals). DevKit includes optional `expected_work` in the plan (`restores`, `max_depth`, `resimulated`, `stalls`). Console checks these totals at the last tick on record and replay, independently of the measured work. Use unique `[key,index]` watches of signed 32-bit integers in the game's `sample` table, ASCII letters, digits or underscore, 1–64 bytes, index null or 1–255. Supply increasing `[tick, values]` checks in watch order. The recording must fit the header below, including all watched values after init and every update. Console also accepts empty watches and checks for a result-only correction. No expressions. Inspection reruns to completion and returns the corrected copy after that tick, or after init (tick −1), with the local result as of that boundary.
+DevKit stages a v1 plan with `arrivals[t]` the zero-based attempt before which remote sample t arrives, in tick order (local control: `remote:null`, empty arrivals). DevKit includes optional `expected_work` in the plan (`restores`, `max_depth`, `resimulated`, `stalls`). Console checks these totals at the last tick on record and replay, independently of the measured work. Use unique `[key,index]` watches of signed 32-bit integers in the game's `sample` table, ASCII letters, digits or underscore, 1–64 bytes, index null or 1–255. Supply increasing `[tick, values]` checks in watch order. Add optional [properties](#check-gameplay-over-a-window) in the same plan. Use `"checks":[]` in a direct Console plan with properties alone. The recording must fit the header below, including all watched values after init and every update. Console also accepts empty watches and checks for a result-only correction. No expressions. Inspection reruns to completion and returns the corrected copy after that tick, or after init (tick −1), with the local result as of that boundary.
 
 `--record` requires scripted inputs and works with `--paced` and `--expect`. A file containing JSON `null` after `--expect` asserts that the match is unfinished. Omitting `--expect` on a direct Console run skips the result assertion. Plan limit 768 KiB. `run.axr` v1 (54 MiB maximum) contains a canonical single-line JSON header (10 MiB maximum), LF, then the actual ordered 44-byte samples. The header retains exact session, schema and optional expectation text, identity, plan, initial and corrected rows, each attempt's forward count and confirmation frontier, work and result. A replay accepts no simulation overrides. [Window playback](#watch-a-recording) can select cameras and mute audio. It writes only a receipt, not saves or live outcomes. Exit 1 means a completed mismatch; see `first_difference`. Partial runs have no result. On a correction fault, `forward` counts completed forward updates and `failed_tick` identifies the repeated update. Unknown or different identity is exit 2 before init. This is a development format, not a peer protocol.
 

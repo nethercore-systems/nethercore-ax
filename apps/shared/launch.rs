@@ -14,7 +14,7 @@ use std::{ffi::OsString, fs, io, io::Write, path::Path, time::Duration};
 
 // Derived structs also accept positional sequences. Ask Serde for a map
 // without collecting it into a Value, which would discard duplicate keys.
-#[derive(serde::Serialize)]
+#[derive(Clone, serde::Serialize)]
 #[serde(transparent)]
 pub struct Object<T>(pub T);
 
@@ -213,12 +213,50 @@ pub struct Plan {
     pub version: u16,
     pub watches: Vec<(String, Option<u8>)>,
     pub checks: Vec<(u16, Vec<i32>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub properties: Vec<Object<Property>>,
     pub remote: Option<u8>,
     pub arrivals: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prediction_window: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_work: Option<serde_json::Value>,
+}
+
+/// A closed set of assertions on an existing integer watch. The Console
+/// evaluates them on confirmed observations, including when replayed.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Property {
+    pub watch: String,
+    #[serde(default)]
+    pub from: u16,
+    pub through: u16,
+    pub value: Predicate,
+    pub rule: Rule,
+}
+
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(
+    untagged,
+    expecting = "a signed 32-bit integer or an inclusive [low, high] pair"
+)]
+pub enum Predicate {
+    Equal(i32),
+    Range([i32; 2]),
+}
+
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Rule {
+    Always,
+    Eventually,
+    Never,
+    Enter(u16),
+}
+
+pub fn watch_label(key: &str, index: Option<u8>) -> String {
+    index.map_or_else(|| key.to_owned(), |i| format!("{key}.{i}"))
 }
 
 /// Diagnostics built from validated names and host data, shared with Workshop.
@@ -234,12 +272,14 @@ pub fn replay_diagnostic(reason: &str) -> bool {
 }
 
 /// Validate the editable suite and the standalone plan with the same field paths.
-/// Only validated watch names may appear in diagnostics.
+/// Only validated watch names may appear in diagnostics. Resolve each property
+/// to its input column once, before running the game.
 pub fn check_observations(
     watches: &[(String, Option<u8>)],
     checks: &[(u16, Vec<i32>)],
+    properties: &[Object<Property>],
     ticks: u16,
-) -> Result<(), String> {
+) -> Result<Vec<usize>, String> {
     if watches.is_empty() && !checks.is_empty() {
         return Err("checks need at least one watch".into());
     }
@@ -248,7 +288,7 @@ pub fn check_observations(
     if watches.len() > RECORDING_HEADER / 2 / (usize::from(ticks) + 1) {
         return Err("watch history cannot fit in the recording header".into());
     }
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = std::collections::BTreeMap::new();
     for (j, (key, index)) in watches.iter().enumerate() {
         if !(1..=64).contains(&key.len())
             || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -260,7 +300,7 @@ pub fn check_observations(
         if *index == Some(0) {
             return Err(format!("watches[{j}][1] must be null or 1-255"));
         }
-        if !seen.insert(&watches[j]) {
+        if seen.insert(watch_label(key, *index), j).is_some() {
             return Err(format!("watches[{j}] duplicates an earlier watch"));
         }
     }
@@ -285,7 +325,31 @@ pub fn check_observations(
             ));
         }
     }
-    Ok(())
+    // Overlapping intervals can reuse a column. Bound their combined
+    // work by the same number of observations as a full recording.
+    let mut left = RECORDING_HEADER / 2;
+    let mut columns = Vec::with_capacity(properties.len());
+    for (j, Object(p)) in properties.iter().enumerate() {
+        let Some(&column) = seen.get(&p.watch) else {
+            return Err(format!(
+                "properties[{j}].watch needs a declared watch such as score.2"
+            ));
+        };
+        if p.from > p.through || p.through >= ticks {
+            return Err(format!(
+                "properties[{j}] needs 0 <= from <= through < {ticks}"
+            ));
+        }
+        if matches!(p.value, Predicate::Range([low, high]) if low > high) {
+            return Err(format!("properties[{j}].value needs low <= high"));
+        }
+        let span = usize::from(p.through - p.from) + 1;
+        left = left.checked_sub(span).ok_or_else(|| format!(
+            "properties[{j}] exceeds the total of {} observed ticks. Shorten or split the intervals.", RECORDING_HEADER / 2
+        ))?;
+        columns.push(column);
+    }
+    Ok(columns)
 }
 
 /// Compare against independently reconstructed provenance, not a trace or a version label.

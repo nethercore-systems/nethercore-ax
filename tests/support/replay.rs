@@ -135,6 +135,44 @@ fn scheduled_pickup() {
         assert_eq!(result["field"], "prediction_window");
         assert_eq!(result["initialized"], false);
     }
+    let goals = json!([
+        {"watch":"x.1","through":3,"value":[-2,-1],"rule":"always"},
+        {"watch":"score.2","from":2,"through":3,"value":1,"rule":{"enter":0}},
+        {"watch":"score.2","through":1,"value":1,"rule":{"enter":1}},
+        {"watch":"x.1","through":0,"value":-2,"rule":{"enter":0}}
+    ]);
+    let mut conditions = plan.clone();
+    conditions["properties"] = goals;
+    let actual = record("combined", WAIT, &conditions, 0);
+    assert_eq!(actual["resimulated"], 2);
+    // A missed deadline at tick zero precedes an exact check and a
+    // different property, even when the latter comes first in the list.
+    conditions["checks"][1][1][0] = json!(10);
+    conditions["properties"][0]["value"] = json!(-1);
+    conditions["properties"][2]["rule"] = json!("eventually");
+    conditions["properties"][2]["through"] = json!(0);
+    let failed = record("earliest", WAIT, &conditions, 1);
+    assert_eq!(failed["failed_tick"], 0);
+    assert_eq!(failed["first_difference"]["property"], 2);
+    assert_eq!(failed["first_difference"]["actual"], 0);
+    for (field, value) in [
+        ("from", json!(4)),
+        ("through", json!(4)),
+        ("value", json!([2, 1])),
+        ("watch", json!("score.0")),
+    ] {
+        let mut bad = conditions.clone();
+        bad["properties"][1][field] = value;
+        let input = record(&format!("bad-{field}"), WAIT, &bad, 2);
+        assert_eq!(input["initialized"], false);
+        assert_eq!(input["reason"], "invalid_schedule");
+        assert!(
+            input["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("properties[1]")
+        );
+    }
     let late = record("late", WAIT, &plan, 0);
     assert_eq!(late["result"], score(0, 1));
     assert_eq!(late["restores"], 1);
@@ -145,6 +183,7 @@ fn scheduled_pickup() {
         let mut missing = plan.clone();
         missing["checks"] = json!([]);
         missing["watches"] = json!([[key, null]]);
+        missing["properties"] = json!([{"watch":key,"through":3,"value":0,"rule":"never"}]);
         let partial = record(key, WAIT, &missing, 2);
         assert_eq!(partial["reason"], "missing_integer_watch");
         let why = if key == "absent" {

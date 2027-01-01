@@ -483,6 +483,72 @@ layers = { base = "rgba8" }
     assert str(usage['work']).encode() in qualified.split()
 
 
+def check_properties(run, root, console, env):
+    run('copy pickup goals')
+    spec = root / 'goals/tests.json'
+    saved = json.loads(spec.read_bytes())
+    case = saved['scenarios'][2]
+    saved['scenarios'] = [case]
+    # Only an explicit string with properties may relax the exact result.
+    case['expect'] = {'observed': None}
+    spec.write_text(json.dumps(saved))
+    assert b'a result object' in run('test goals', 1).stderr
+    case['expect'] = 'observed'
+    spec.write_text(json.dumps(saved))
+    assert b'needs replay.properties' in run('test goals', 1).stderr
+    plan = case['replay']
+    del plan['checks']
+    plan['properties'] = [
+        dict(watch='x.2', rule='always', value=[80, 140], through=182),
+        dict(watch='score.1', rule='never', value=1, through=182),
+        {'watch': 'score.2', 'rule': 'eventually', 'value': 1, 'from': 178, 'through': 181},
+        dict(watch='score.2', rule={'enter': 1}, value=1, through=182),
+    ]
+
+    def test(code):
+        spec.write_text(json.dumps(saved))
+        prior = set(root.glob('ax-test-*'))
+        output = run('test goals', code).stdout
+        folder, = set(root.glob('ax-test-*')) - prior
+        assert b'Reproduce: ax-console run game.axrom --replay case-0.axr' in output, output
+        return output, folder
+
+    original = case['changes']
+    for delay in (0, 2):
+        if delay:
+            case['ticks'] += delay
+            case['held'] = [0, 0]
+            case['changes'] = [[delay, [1, 1]]] + [[t + delay, row] for t, row in original]
+            plan['from'] += delay
+        output, folder = test(0)
+        assert b'rollback verified' in output
+        reports = [json.loads((folder / f'{tag}-0/report.json').read_bytes())
+                   for tag in ('case', 'replay', 'straight')]
+        assert [r['resimulated'] for r in reports] == [2, 2, 0]
+        assert {r['result']['tick'] for r in reports} == {179 + delay}
+        assert len({r['trace_sha256'] for r in reports}) == 1
+
+    for deadline, double, tick, value, index in [(180, False, 180, 0, 2), (181, True, 364, 2, 3)]:
+        plan['properties'][2]['through'] = deadline
+        if double:
+            # Release after the reset and give the same player a second round.
+            case['ticks'] = 365
+            case['changes'].append([185, [0, 1]])
+            plan['properties'][3]['through'] = 364
+        output, folder = test(1)
+        assert f'late failed: tick {tick}:'.encode() in output, output
+        diff = json.loads((folder / 'case-0/report.json').read_bytes())['first_difference']
+        assert (diff['watch'], diff['property'], diff['tick'], diff['actual']) == ('score.2', index, tick, value)
+        assert diff['expected']['rule'] == plan['properties'][index]['rule']
+        detached = root / f'goal-{tick}'
+        detached.mkdir()
+        for name in ('game.axrom', 'case-0.axr'):
+            shutil.copyfile(folder / name, detached / name)
+        command = output.split(b'Reproduce: ax-console ', 1)[1].splitlines()[0].decode()
+        cli(console, detached, env, command, 1)
+        assert json.loads((detached / 'reproduce-0/report.json').read_bytes())['first_difference'] == diff
+
+
 def check_distribution(install, root, env, hashes, debug_console):
     console, kit = (install / name for name in APPS)
 
@@ -742,6 +808,7 @@ def check_distribution(install, root, env, hashes, debug_console):
             row = f'atlas {name} id={i} original={original} compiled={compiled} stored=shared'.encode()
             assert row in report.splitlines() and row in project.splitlines(), (row, report, project)
     assert refused is not None and kept is not None and refused - len(kept) == 8195
+    check_properties(run, root, console, env)
     run('copy pickup original')
     run('copy pickup edited')
     # The offline editor input must match the kit and never enter a cartridge.
