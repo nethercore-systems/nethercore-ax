@@ -121,14 +121,14 @@ The [nine-shader workload](../apps/console/presentation/shaders/workload.rs) exp
 
 | Elapsed host time in ms, median of each run | [Before](https://github.com/nethercore-systems/nethercore-ax/commit/57dc6a3eaa82c63041ca0abef96fc27d86f0ca8a) | With reuse |
 | --- | --- | --- |
-| Admit the full-declarations shader | 2.666 / 2.686 | 1.249 / 1.268 |
-| Read the complete ROM, including that shader | 6.176 / 6.226 | 2.198 / 2.242 |
-| Prepare eight new keys, including backend creation | 19.395 / 19.299 | 13.618 / 13.579 |
-| Repeat the full-declarations key | 2.773 / 2.764 | 0.042 / 0.042 |
+| Admit the full-declarations shader | 2.706 / 2.713 | 1.260 / 1.262 |
+| Read the complete ROM, including that shader | 6.309 / 6.260 | 2.212 / 2.234 |
+| Prepare eight new keys, including backend creation | 20.048 / 19.545 | 13.702 / 13.910 |
+| Repeat the full-declarations key | 2.772 / 2.755 | 0.043 / 0.043 |
 
 A temporary probe timed `read_rom`, the full-declarations row inside admission and `ShaderCache::prepare` with a host clock. Run order was before, with reuse, with reuse, before. Each process used one Vulkan device, five warmups and 100 new slots and caches on Linux x86-64 under WSL, Rust 1.94.1 release, Mesa 21.2.6 llvmpipe (LLVM 12). This measures only the reader and preparation calls. Device creation, frame presentation and physical GPUs are outside this comparison.
 
-The nine 104-byte records raised resident use after load from 19,005 to 19,941 bytes. Peak temporary use stayed at 16,932,383 bytes. All four ledgers returned to zero after every unload. A possible name collision with the host stages still gets a full linked check.
+The nine 104-byte records raised resident use after load from 19,005 to 19,941 bytes. Peak temporary use stayed at 16,932,383 bytes. All four ledgers returned to zero after every unload. Modules that might declare a constant, type alias or struct still get a full linked check. So do possible function name collisions with the host stages.
 
 ## Frame costs and reuse (#759)
 

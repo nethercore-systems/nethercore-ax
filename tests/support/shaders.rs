@@ -637,6 +637,14 @@ fn validate_at_export_and_untrusted_load() {
             "alias AxVaryings = f32; fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
         ),
         (
+            "parse",
+            "const ax_atlas = 1; fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
+        ),
+        (
+            "parse",
+            "struct AxVaryings { value:f32 } fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
+        ),
+        (
             "admission",
             "fn ax_texel(){ loop {} } fn canvas_fragment(v:Canvas)->vec4f{return v.color;}",
         ),
@@ -769,6 +777,10 @@ fn validate_at_export_and_untrusted_load() {
         };
         assert_eq!(location.line, Some(4 + line), "{source}");
         assert_eq!(location.shader, "canvas_vertex");
+        if source.starts_with("const ax_atlas") {
+            assert_eq!(location.column, Some(7));
+            assert!(location.reason.contains("rename"));
+        }
         if source.contains("mix")
             || source.contains("clamp")
             || source.starts_with("fn fragment(")

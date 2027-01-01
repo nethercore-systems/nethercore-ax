@@ -55,24 +55,19 @@ pub(super) fn check_linkage(source: &Source<'_>, m: &n::Module) -> Result<()> {
     Ok(())
 }
 
-// Canvas has fixed, separately checked entry points. With the hook signatures
-// and stage availability proven below, only a module-scope name can change
-// what the appended stages resolve. Keep the full link (and its diagnostics)
-// for any possible overlap. Naga may erase a type alias during lowering.
+// Only module-scope names can change resolution in the fixed stages.
+// Naga can erase aliases and unused abstract constants. For declarations
+// other than functions, even a possible keyword takes the full linked path.
+// Comments and longer identifiers may cost a second parse but stay valid.
 pub(super) fn canvas_bindings(
     source: &Source<'_>,
     m: &n::Module,
     info: &n::valid::ModuleInfo,
     suffix: &str,
 ) -> Option<u16> {
-    let overlaps = |name: &str| suffix.contains(name);
-    if source.shader.source.contains("alias")
-        || m.constants
-            .iter()
-            .any(|(_, c)| c.name.as_deref().is_some_and(overlaps))
-        || m.types.iter().any(|(h, t)| {
-            source.owned(m.types.get_span(h)) && t.name.as_deref().is_some_and(overlaps)
-        })
+    if ["alias", "const", "struct"]
+        .into_iter()
+        .any(|keyword| source.shader.source.contains(keyword))
     {
         return None;
     }
@@ -80,7 +75,7 @@ pub(super) fn canvas_bindings(
     for (h, f) in m.functions.iter() {
         let name = f.name.as_deref()?;
         if !matches!(name, "canvas_vertex" | "canvas_fragment") {
-            if source.owned(m.functions.get_span(h)) && overlaps(name) {
+            if source.owned(m.functions.get_span(h)) && suffix.contains(name) {
                 return None;
             }
             continue;
