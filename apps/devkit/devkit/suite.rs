@@ -22,23 +22,28 @@ use launch::{
     Object,
     frames::{Request, png_limit},
 };
+pub mod explore;
 mod media;
 mod retention;
 pub use media::Comparison;
 
 pub const DEFAULT: &str = "tests.json";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Suite {
     version: u16,
-    #[serde(default, deserialize_with = "launch::present")]
+    #[serde(
+        default,
+        deserialize_with = "launch::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     session: Option<String>,
     buttons: Vec<String>,
     scenarios: Vec<Object<Case>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Case {
     name: String,
@@ -54,9 +59,12 @@ struct Case {
     expect: Option<Expectation>,
 }
 
+#[derive(serde::Serialize)]
 enum Expectation {
-    Exact(launch::Expect),
+    #[serde(rename = "observed")]
     Observed,
+    #[serde(untagged)]
+    Exact(launch::Expect),
 }
 
 // Dispatch by JSON type. An untagged enum would discard field-specific
@@ -94,7 +102,7 @@ impl<'de> Deserialize<'de> for Expectation {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(
     untagged,
     expecting = "a scalar (0 to 65535) or an [x,y] pair (-32768 to 32767)"
@@ -320,7 +328,7 @@ impl Case {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Replay {
     remote: Option<u8>,
@@ -722,6 +730,7 @@ pub struct Run {
     paced: bool,
     pub comparison: Option<Comparison>,
     selection: Option<String>,
+    exploration: Option<Box<explore::Trial>>,
     verified: Option<std::time::SystemTime>,
     pub cancel: Arc<AtomicBool>,
     pub summary: String,
@@ -900,6 +909,9 @@ impl Run {
     }
 
     fn check_cancel(&self) -> Result<(), Error> {
+        if let Some(trial) = &self.exploration {
+            trial.check_cancel()?;
+        }
         check_cancel(Some(&self.cancel))
     }
 }
@@ -1315,13 +1327,14 @@ pub fn execute(
             if run.paced {
                 args.push("--paced");
             }
-            writeln!(
-                out,
-                "{}: ax-console {} --out rerun-{receipt}",
-                case.name,
-                args.join(" ")
-            )
-            .map_err(output)?;
+            let command = format!("ax-console {} --out rerun-{receipt}", args.join(" "));
+            writeln!(out, "{}: {command}", case.name).map_err(output)?;
+            let stderr = if let Some(trial) = &mut run.exploration {
+                trial.commands.push(command);
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            };
             run.check_cancel()?;
             // Recheck shared inputs and this case before Console opens them.
             run.verify_files(&mut shared, start_case)?;
@@ -1333,7 +1346,7 @@ pub fn execute(
             {
                 return Err(Error::Stage(format!("{receipt} already exists")));
             }
-            let mut child = spawn(&dir, &args, &receipt)?;
+            let mut child = spawn(&dir, &args, &receipt, stderr)?;
             run.receipts.push(stage);
             let response = run.collect(&mut child, case);
             // Reap Console before inspecting the fresh output it was writing.
@@ -1352,6 +1365,11 @@ pub fn execute(
             };
             let report: Value = serde_json::from_slice(&data).map_err(|_| invalid())?;
             let id = &report["identity"];
+            let failure = |run: &mut Run, difference: &Value| {
+                if let Some(trial) = &mut run.exploration {
+                    trial.record(&receipt, &report, difference);
+                }
+            };
             let mut artifacts = report["artifacts"]
                 .as_array()
                 .cloned()
@@ -1445,8 +1463,16 @@ pub fn execute(
                     wanted["schedule_sha256"] = json!(schedule);
                 }
                 complete &= launch::compare_identity(&wanted, id).is_ok();
-                if pass == Pass::Replay && status.success() {
-                    complete &= original["trace_sha256"] == report["trace_sha256"];
+                if complete && status.success() {
+                    if pass == Pass::Replay && original["trace_sha256"] != report["trace_sha256"] {
+                        failure(run, &json!("confirmed trace"));
+                        complete = false;
+                    } else if observe && original["result"] != report["result"] {
+                        failure(
+                            run,
+                            &json!({"expected":original["result"],"actual":report["result"]}),
+                        );
+                    }
                 }
             } else {
                 let roster = delay.map_or(json!("local"), |d| json!({"remote": d.slot}));
@@ -1457,6 +1483,7 @@ pub fn execute(
             }
             if completed {
                 if complete && report["confirmed_inputs_sha256"] != id["inputs_sha256"] {
+                    failure(run, &json!("confirmed inputs"));
                     return Err(Error::Stage(format!(
                         "{}: {receipt} confirmed inputs differ from {inputs}",
                         case.name
@@ -1478,6 +1505,7 @@ pub fn execute(
                         let baseline = input(&dir, &recording, launch::RECORDING_BYTES)?;
                         let mismatch =
                             watch_difference(&baseline, &data, plan).ok_or_else(invalid)?;
+                        failure(run, &json!(mismatch));
                         return Err(Error::Stage(format!(
                             "{} failed: {mismatch} (case-{index} vs {receipt})",
                             case.name
@@ -1513,6 +1541,25 @@ pub fn execute(
                 warned_shader = true;
             }
             if !passed {
+                let mismatch = status.code() == Some(1)
+                    && report["exit"] == 1
+                    && report["status"] == "mismatch"
+                    && report["failed_tick"].is_i64()
+                    && report["first_difference"]["tick"] == report["failed_tick"];
+                if mismatch
+                    || status.code() == Some(4)
+                        && report["exit"] == 4
+                        && report["status"] == "guest_fault"
+                        && report["partial"] == true
+                        && report["version"] == 1
+                        && id["rom_sha256"] == rom
+                        && id["player_sha256"] == console
+                        && id["session_file_sha256"] == tests.session_hash
+                        && id["schema_file_sha256"] == tests.schema_hash
+                        && id["inputs_sha256"] == inputs_hash
+                {
+                    failure(run, &report["first_difference"]);
+                }
                 let at = report["failed_tick"].as_i64().map_or_else(
                     || report["phase"].as_str().unwrap_or("receipt").to_owned(),
                     |tick| {
@@ -1581,13 +1628,12 @@ pub fn execute(
                 {
                     diagnostic.push_str(&format!("\n{hint}"));
                 }
+                if let Some(trial) = &mut run.exploration {
+                    trial.message =
+                        diagnostic.replace(&format!("{folder}{}", std::path::MAIN_SEPARATOR), "");
+                }
                 run.summary.insert_str(0, &format!("{diagnostic}\n"));
-                if status.code() == Some(1)
-                    && report["exit"] == 1
-                    && report["status"] == "mismatch"
-                    && report["failed_tick"].is_i64()
-                    && report["first_difference"]["tick"] == report["failed_tick"]
-                {
+                if mismatch {
                     run.console = console;
                     run.failed = Some(case.name.clone());
                     if report["first_difference"]["view"].is_null() {
@@ -1603,6 +1649,9 @@ pub fn execute(
                 }
                 return Err(Error::Stage("project test failed".into()));
             }
+        }
+        if let Some(trial) = &mut run.exploration {
+            trial.corrected = comparison == Some(Pass::Correction);
         }
         let rollback = if matches!(passes[0], Some(Pass::Replay)) {
             "detached replay only".to_owned()

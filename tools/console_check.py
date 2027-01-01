@@ -156,7 +156,8 @@ def check_help(exe, root, env, syntax, error):
         for private in (b'--ax-compile-worker', b'--devkit-out', b'--workshop'):
             assert private not in p.stdout, p
         assert set(root.iterdir()) == before
-    topics = (('test', (b'--scenario', b'--capture', b'--paced')), ) if exe.stem == 'ax-devkit' else (
+    topics = (('test', (b'--scenario', b'--capture', b'--paced')),
+              ('explore', (b'--scenario', b'--seed', b'--runs', b'--reduce'))) if exe.stem == 'ax-devkit' else (
         ('run', (b'--check-draw', b'--frames', b'--replay', b'--out')),
         ('check-texture', (b'--fit', b'--local-slots', b'--size')))
     for command, options in topics:
@@ -344,6 +345,12 @@ def check_offline(run, root, console, env):
                     print('Offline sound failed during', result['case'], file=f)
 
 
+def public_guest_error(report, message):
+    # Only the paired developer receipt gets guest text and a source line.
+    assert report.pop('game_line') > 0 and message.endswith(report['detail'])
+    report['detail'] = None
+
+
 def check_faults(run, root, console, env):
     run('copy pickup faults')
     project = root / 'faults'
@@ -393,8 +400,7 @@ def check_faults(run, root, console, env):
         report = json.loads((stage / 'receipt/report.json').read_bytes())
         assert report['exit'] == 4 and report['partial']
         if report['reason'] == 'guest_error':
-            assert report.pop('game_line') > 0 and message.endswith(report['detail'])
-            report['detail'] = None
+            public_guest_error(report, message)
         else:
             assert report['reason'] == message and report['detail'] is None
         draw_check = ' --check-draw' if report['phase'] == 'draw' else ''
@@ -549,6 +555,71 @@ def check_properties(run, root, console, env):
         assert json.loads((detached / 'reproduce-0/report.json').read_bytes())['first_difference'] == diff
 
 
+def check_explore(run, root, console, env):
+    run('copy pickup race-search')
+    game = root / 'race-search'
+    case = dict(name='movement', ticks=8, held=[0, 0], expect='observed',
+                replay=dict(watches=[['x', 1]], properties=[
+                    dict(watch='x.1', rule='always', value=[0, 160], through=7)]))
+    spec = game / 'search.json'
+    spec.write_text(json.dumps(dict(version=1, buttons=['move'], scenarios=[case])))
+    entry = game / 'main.luau'
+    original = entry.read_text()
+    hook = 'local function update()'
+    bug = 'if ax.held(1, move) and ax.held(2, move) then error("both raced") end'
+    entry.write_text(original.replace(hook, hook + '\n    ' + bug))
+    flags = '--suite search.json --scenario movement --seed 7 --runs 2 --reduce 12'
+    found = run(f'explore race-search found {flags}', 1)
+    assert b'Reduction complete' in found.stderr, found
+    base = root / 'found'
+    assert {p.name for p in base.iterdir()} == {'original', 'reduced'}
+    for name in ('original', 'reduced'):
+        folder = base / name / 'run'
+        evidence = json.loads((folder / 'failure.json').read_bytes())
+        failure = evidence['failure']
+        assert (evidence['seed'], evidence['run']) == (7, 1)
+        assert (failure['reason'], failure['tick'], failure['detail']) == ('guest_error', 0, 'both raced')
+        assert failure['rom'] == digest((folder / 'game.axrom').read_bytes())
+        cmd, = (folder / 'rerun.txt').read_text().splitlines()
+        cli(console, folder, env, cmd.removeprefix('ax-console '), 4)
+        report = json.loads((folder / 'case-0/report.json').read_bytes())
+        public_guest_error(report, 'both raced')
+        assert json.loads((folder / 'rerun-case-0/report.json').read_bytes()) == report
+        assert report['identity']['inputs_sha256'] == digest((folder / 'inputs-0.bin').read_bytes())
+        saved = folder / 'scenario.json'
+        trace, = json.loads(saved.read_bytes())['scenarios']
+        assert trace['held'] == [1, 1] and bool(trace['changes']) == (name == 'original')
+        shutil.copyfile(saved, game / f'{name}.json')
+    entry.write_text(original)
+    for name in ('original', 'reduced'):
+        result = run(f'test race-search --suite {name}.json')
+        assert b'rollback verified' in result.stdout, result
+    passed = run(f'explore race-search fixed {flags}')
+    assert b'Verified rollback in 2.' in passed.stdout, passed
+    assert not list((root / 'fixed').iterdir())
+
+    # View 1 on the first display and view 1 on the second fail at the same
+    # tick and source line. Clearing all controls must not switch the failure.
+    manifest = game / 'ax.toml'
+    manifest.write_bytes(manifest.read_bytes().replace(b'[[2], [2, 1, 1]]', b'[[16]]'))
+    roster = game / 'session.json'
+    session = json.loads(roster.read_bytes())
+    session.update(player_count=16, slots=list(range(1, 17)), teams=[None]*16, starting_saves=[None]*16)
+    roster.write_text(json.dumps(session))
+    entry.write_text('local target = 1\nreturn {init=function() end,\n'
+                     'update=function() target = if ax.held(1,1) then 1 else 5 end,\n'
+                     'draw=function() if ax.view("grid").slot == target then error("wrong view") end end}')
+    case = dict(name='seats', ticks=4, held=[0]*16,
+                expect=dict(version=1, seed=session['seed'], tick=3, scores=[0]*16))
+    spec.write_text(json.dumps(dict(version=1, buttons=['move'], scenarios=[case])))
+    control = run('test race-search --suite search.json', 1)
+    assert b'slots 5-8, view 1: wrong view' in control.stdout, control
+    result = run('explore race-search groups --suite search.json --scenario seats --seed 1 --runs 1 --reduce 1', 1)
+    assert b'view 1: wrong view' in result.stdout and b'budget exhausted' in result.stderr, result
+    evidence = json.loads((root / 'groups/original/run/failure.json').read_bytes())
+    assert evidence['failure']['draw_slots'] == [1, 2, 3, 4] and not (root / 'groups/reduced').exists()
+
+
 def check_distribution(install, root, env, hashes, debug_console):
     console, kit = (install / name for name in APPS)
 
@@ -598,6 +669,7 @@ def check_distribution(install, root, env, hashes, debug_console):
     shared, = json.loads((root / 'band-view/report.json').read_bytes())['views']
     assert shared['shared']
     check_faults(run, root, console, env)
+    check_explore(run, root, console, env)
     run('copy pickup p')
     run('check p stage')
     stage = root / 'stage'
