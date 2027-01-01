@@ -598,6 +598,27 @@ def check_explore(run, root, console, env):
     assert b'Verified rollback in 2.' in passed.stdout, passed
     assert not list((root / 'fixed').iterdir())
 
+    # View 1 on the first display and view 1 on the second fail at the same
+    # tick and source line. Clearing all controls must not switch the failure.
+    manifest = game / 'ax.toml'
+    manifest.write_bytes(manifest.read_bytes().replace(b'[[2], [2, 1, 1]]', b'[[16]]'))
+    roster = game / 'session.json'
+    session = json.loads(roster.read_bytes())
+    session.update(player_count=16, slots=list(range(1, 17)), teams=[None]*16, starting_saves=[None]*16)
+    roster.write_text(json.dumps(session))
+    entry.write_text('local target = 1\nreturn {init=function() end,\n'
+                     'update=function() target = if ax.held(1,1) then 1 else 5 end,\n'
+                     'draw=function() if ax.view("grid").slot == target then error("wrong view") end end}')
+    case = dict(name='seats', ticks=4, held=[0]*16,
+                expect=dict(version=1, seed=session['seed'], tick=3, scores=[0]*16))
+    spec.write_text(json.dumps(dict(version=1, buttons=['move'], scenarios=[case])))
+    control = run('test race-search --suite search.json', 1)
+    assert b'slots 5-8, view 1: wrong view' in control.stdout, control
+    result = run('explore race-search groups --suite search.json --scenario seats --seed 1 --runs 1 --reduce 1', 1)
+    assert b'view 1: wrong view' in result.stdout and b'budget exhausted' in result.stderr, result
+    evidence = json.loads((root / 'groups/original/run/failure.json').read_bytes())
+    assert evidence['failure']['draw_slots'] == [1, 2, 3, 4] and not (root / 'groups/reduced').exists()
+
 
 def check_distribution(install, root, env, hashes, debug_console):
     console, kit = (install / name for name in APPS)

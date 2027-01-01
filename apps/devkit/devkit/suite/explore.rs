@@ -27,11 +27,18 @@ impl Trial {
     pub(super) fn record(&mut self, receipt: &str, report: &Value, difference: &Value) {
         let id = &report["identity"];
         self.failure.get_or_insert_with(|| {
+            // Smoke draws restart view numbering for each display. The last
+            // attempted group owns the failing view, even on a partial draw.
+            let limits = &report["limits"];
+            let slots = limits["draw_groups"]
+                .as_array()
+                .and_then(|g| g.last())
+                .map(|g| &g["slots"]);
             json!({
                 "pass":receipt, "status":report["status"], "phase":report["phase"],
                 "tick":report["failed_tick"], "reason":report["reason"], "field":report["field"],
                 "line":report["game_line"], "detail":report["detail"], "difference":difference,
-                "view":report["limits"]["draw_breakdown"].as_array().map(Vec::len),
+                "view":limits["draw_breakdown"].as_array().map(Vec::len), "draw_slots":slots,
                 "rom":id["rom_sha256"], "player":id["player_sha256"],
                 "session":id["session_file_sha256"], "schema":id["schema_file_sha256"]
             })
@@ -319,7 +326,7 @@ pub fn run(project: &Path, dir: &Path, options: &[OsString], out: &mut impl Writ
     };
     writeln!(
         out,
-        "Exploring {selected}, seed {seed}, up to {runs} runs of {ticks} ticks. Create {}/STOP to cancel.",
+        "Exploring {selected} (seed {seed}, run limit {runs}, tick limit {ticks}). Create {}/STOP to cancel.",
         dir.display()
     )?;
     for number in 1..=runs {
@@ -386,11 +393,14 @@ pub fn run(project: &Path, dir: &Path, options: &[OsString], out: &mut impl Writ
         } else {
             "budget exhausted"
         };
-        return Err(format!("Failure reproduced. Reduction {status} after {calls} trials.").into());
+        return Err(format!(
+            "Failure reproduced. Reduction {status}. Used {calls}/{budget} trials."
+        )
+        .into());
     }
     writeln!(
         out,
-        "Passed {runs} generated runs of {ticks} ticks. Verified rollback in {}.",
+        "Passed all generated runs ({runs}/{runs}). Verified rollback in {}.",
         search.corrected
     )?;
     Ok(())
