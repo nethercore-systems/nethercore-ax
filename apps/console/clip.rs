@@ -1,4 +1,5 @@
 //! Operator-selected FFmpeg encoder for opt-in headless clip export.
+use crate::launch::MIX_RATE;
 use crate::launch::frames::{Clip, ClipPlan};
 use crate::{Failure, Result, files, input};
 use std::{
@@ -123,6 +124,8 @@ pub fn arguments(clip: &Clip, audio: Option<&Path>) -> Vec<OsString> {
             args.push(arg.into());
         }
     }
+    args.push("-movie_timescale".into());
+    args.push(MIX_RATE.to_string().into());
     for arg in ["-f", "mp4", "fd:"] {
         args.push(arg.into());
     }
@@ -573,6 +576,37 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert!(odd_text.windows(2).any(|w| w == ["-pix_fmt", "yuv444p"]));
+    }
+
+    #[test]
+    fn clip_movie_timescale_keeps_nonintegral_millisecond_audio() {
+        let request = Clip {
+            start: 1,
+            end: 9,
+            size: [322, 256],
+            ..clip(1, 9, 30)
+        };
+        let plan = request.validate(15, 2).unwrap();
+        assert_eq!((plan.frames, plan.period), (2, 4));
+        let samples = usize::from(request.end - request.start) * crate::launch::MIX_FRAMES;
+        assert_eq!(samples, 3200);
+        assert_ne!(samples % (MIX_RATE as usize / 1000), 0);
+
+        let audio = std::path::absolute("mix.wav").unwrap();
+        let rate = MIX_RATE.to_string();
+        for args in [arguments(&request, None), arguments(&request, Some(&audio))] {
+            let text: Vec<String> = args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let scale = text
+                .windows(2)
+                .position(|w| w[0] == "-movie_timescale" && w[1] == rate)
+                .expect("shared mix-rate movie timescale");
+            let format = text.windows(2).position(|w| w == ["-f", "mp4"]).unwrap();
+            assert!(scale < format);
+            assert_eq!(text.last().map(String::as_str), Some("fd:"));
+        }
     }
 
     #[test]
