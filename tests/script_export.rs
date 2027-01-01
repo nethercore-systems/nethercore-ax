@@ -232,6 +232,18 @@ fn sky_only_cartridge_releases_pixels_after_upload_and_can_be_reloaded() {
     assert!(both.to_string().contains(&format!(
         "sky id=noon original=0 compiled={pixels} stored=shared"
     )));
+    fs::write(
+        dir.join("ax.toml"),
+        format!("{config}\n[atlases]\n3='px.png'\n"),
+    )
+    .unwrap();
+    let mixed = build(&dir).unwrap();
+    assert!(
+        mixed
+            .to_string()
+            .contains("atlas px.png id=3 source_alias=sky.harbour original=shared compiled=256")
+    );
+    assert_eq!(mixed.report().planned_graphics(), pixels + 256);
     fs::write(dir.join("ax.toml"), config).unwrap();
     let build = build(&dir).unwrap();
     fs::remove_dir_all(dir).unwrap();
@@ -311,8 +323,20 @@ fn devkit_matches_direct_build_and_failed_publication() {
     let full = cli(&dir, &output, true);
     assert_eq!(full, format!("{atlas}\n"));
     let row = format!("atlas riders.png id=3 original={original} compiled=512 stored=shared\n");
-    assert!(full.contains(&row));
-    assert_eq!(full.replace(&row, ""), format!("{}\n", atlas.report()));
+    assert_eq!(full.matches(&row).count(), 1);
+    assert_eq!(full, format!("{}\n", atlas.report()));
+
+    fs::write(
+        dir.join("ax.toml"),
+        format!("{PROJECT}[atlases]\n4='riders.png'\n3='riders.png'\n"),
+    )
+    .unwrap();
+    let shared = build(&dir).unwrap().to_string();
+    assert_eq!(shared.matches(&row).count(), 1);
+    assert!(shared.contains(
+        "atlas riders.png id=4 source_alias=atlas.3 original=shared compiled=512 stored=shared"
+    ));
+    assert!(shared.contains("planned_gpu=1024"));
 
     let manifest = |name| {
         fs::write(

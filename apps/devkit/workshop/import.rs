@@ -48,6 +48,7 @@ struct Ledger {
     digest: [u8; 32],
     inputs: Inputs,
     report: String,
+    budget: String,
     warnings: bool,
     streams: String,
     samples: String,
@@ -102,7 +103,9 @@ pub(super) fn export(root: &Path, output: &Path, mut out: impl Write) -> Result<
         return Err(error.into());
     }
     build.write_project(&mut project)?;
-    report.write_summary(&mut project)?;
+    report.write_totals(&mut project)?;
+    let mut budget = String::new();
+    report.write_budget(&mut budget)?;
     let mut sizes = BTreeMap::new();
     for m in &report.meshes {
         sizes.insert(
@@ -117,6 +120,7 @@ pub(super) fn export(root: &Path, output: &Path, mut out: impl Write) -> Result<
         digest: Sha256::digest(build.bytes()).into(),
         inputs,
         report: project,
+        budget,
         warnings: report.warnings().next().is_some(),
         streams: report.streams.to_string(),
         samples: report.samples.to_string(),
@@ -1094,6 +1098,16 @@ fn import_process() -> Result<()> {
 impl App {
     pub(super) fn import_failed(&self, error: &dyn std::fmt::Display) -> Result<()> {
         let text = error.to_string();
+        // Failure replies are bounded plain text. Only a complete size header
+        // from a refused build can be pinned, never an asset diagnostic.
+        let refused = text
+            .lines()
+            .next()
+            .and_then(|s| s.strip_prefix("ROM size [################] "))
+            .and_then(|s| s.strip_suffix(&format!(" / {MAX_PACKAGED_BYTES} B")))
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > MAX_PACKAGED_BYTES);
+        self.state.set("refusedSize", refused)?;
         self.state.set("section", mlua::Nil)?;
         self.state
             .set("importError", &text[..text.floor_char_boundary(REPLY)])?;
@@ -1129,6 +1143,8 @@ impl App {
             )?;
             table.set(2, ledger.report.as_str())?;
             table.set(8, ledger.warnings)?;
+            table.set(9, ledger.budget.as_str())?;
+            table.set(10, ledger.total)?;
             // String keys belong to mesh IDs, including "streams" and "trackers".
             for (slot, text) in [
                 (4, &ledger.streams),
@@ -1218,6 +1234,7 @@ impl App {
                 "zoom",
                 "sceneAngle",
                 "sceneZoom",
+                "sizePin",
                 "high",
                 "assets",
                 "focus",
@@ -1253,6 +1270,7 @@ impl App {
         }
         target.state.set("costs", data)?;
         target.state.set("importError", mlua::Nil)?;
+        target.state.set("refusedSize", mlua::Nil)?;
         target.state.set("section", mlua::Nil)?;
         if replacement.is_none() {
             project.refresh_artwork(ledger.inputs);

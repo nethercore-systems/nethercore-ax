@@ -700,6 +700,9 @@ impl<'a> Screen<'a> {
             match App::opened(job, place) {
                 Ok(None) => return Ok(()),
                 Ok(Some((app, assets))) => {
+                    // A pinned byte count can follow a dropped comparison copy.
+                    app.state
+                        .set("sizePin", self.app.state.get::<Option<usize>>("sizePin")?)?;
                     (self.app, self.assets) = (app, assets);
                     self.model = None;
                     self.compare = None;

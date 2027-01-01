@@ -649,6 +649,27 @@ layers = { base = "rgba8" }
     let stored = root.join(format!("{red_key}.axbake"));
     let original = fs::read(&stored).unwrap();
     let first = super::build(root).unwrap();
+    let summary = first.report().to_string();
+    assert!(summary.contains(&format!(
+        "material id=red mode=bake owned_pixels=16 original={} compiled=",
+        original.len()
+    )));
+    assert!(!summary.contains("material id=green"));
+    let mut tip = String::new();
+    first.report().materials.advice(&mut tip).unwrap();
+    assert!(tip.contains("materials.red") && tip.contains("rebake"));
+
+    // Two selected IDs, one baked file and one stored layer. The first
+    // material in the directory owns the pixels regardless of draw order.
+    let shared = current
+        .replacen("2 = \"red\"", "2 = \"green\"", 1)
+        .replace("seed = 2", "seed = 1")
+        .replace(&green_key, &red_key);
+    fs::write(&manifest, shared).unwrap();
+    let summary = super::build(root).unwrap().to_string();
+    assert!(summary.contains("id=green mode=bake owned_pixels=16"));
+    assert!(summary.contains("id=red mode=bake owned_pixels=0 source_alias=green base_alias=material.green/layer.1 original=shared"));
+
     // With one valid binding, point to the other placement if its producer is missing.
     let mixed = current
         .replacen("2 = \"red\"", "2 = \"green\"", 1)

@@ -1,4 +1,5 @@
 //! Base color, ORM, normal, emissive and transmission layers. No runtime glTF state.
+use super::super::ExternalImages;
 use super::{DVec3, Diagnostic, Document, Path, artwork_file, mesh, numbers, png};
 use crate::cartridge::generation::Slot;
 use gltf::{
@@ -220,7 +221,7 @@ struct Maps<'a> {
     data: &'a [u8],
     limit: usize,
     remaining: usize,
-    external: usize,
+    external: ExternalImages,
     textures: Vec<bool>,
     samplers: Vec<bool>,
     decoded: Vec<Vec<[u8; 4]>>,
@@ -239,7 +240,7 @@ impl Document {
         root: &Path,
         limit: usize,
         warnings: &mut Vec<String>,
-    ) -> Result<(Vec<Paint>, usize), Diagnostic> {
+    ) -> Result<(Vec<Paint>, ExternalImages), Diagnostic> {
         let images = &self.images;
         #[derive(serde::Deserialize)]
         struct Factors {
@@ -264,7 +265,7 @@ impl Document {
             data,
             limit,
             remaining: super::super::workspace(),
-            external: 0,
+            external: ExternalImages::new(),
             textures: vec![false; self.textures.len()],
             samplers: vec![false; self.samplers.len()],
             sizes: vec![None; images.len()],
@@ -336,10 +337,7 @@ impl Document {
                 let name = image_name(uri)?;
                 // Only the current PNG coexists with the JSON, BIN and decoded maps.
                 file = artwork_file(maps.root, &name, "binary", maps.limit.min(maps.remaining))?;
-                maps.external = maps
-                    .external
-                    .checked_add(file.len())
-                    .ok_or("source size overflow")?;
+                maps.external.insert(name.into_owned(), file.len());
                 file.as_slice()
             }
             _ => {

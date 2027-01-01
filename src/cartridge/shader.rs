@@ -526,6 +526,13 @@ pub(super) fn lookup<'a>(bytes: &'a [u8], id: &str) -> Option<Shader<'a>> {
     Shader::read(name, row).ok()
 }
 
+/// Encoded ID and body in the same sorted order as the input files.
+pub(super) fn record_sizes(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    section(bytes)
+        .into_iter()
+        .flat_map(|(_, dir)| (0..dir.count).map(move |i| dir.at(i + 1) - dir.at(i)))
+}
+
 pub(crate) fn iter(bytes: &[u8]) -> impl Iterator<Item = Shader<'_>> {
     section(bytes).into_iter().flat_map(|(_, dir)| {
         (0..dir.count).map(move |i| {

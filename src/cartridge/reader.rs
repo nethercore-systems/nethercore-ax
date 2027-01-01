@@ -18,7 +18,7 @@ mod animation;
 mod bindings;
 pub(crate) use animation::{Animations, Channel as MotionChannel, Tracks};
 pub(crate) use bindings::Remap;
-pub(super) use bindings::{MaterialPlan, MaterialRef};
+pub(super) use bindings::{Layers, MaterialPlan, MaterialRef};
 mod inspect;
 pub use inspect::{Structure, check_structure, inspect_mesh};
 

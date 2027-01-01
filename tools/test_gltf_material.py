@@ -212,6 +212,27 @@ def decoded(rom, edited=False, *, animated=False):
 
 
 class MaterialImport(unittest.TestCase):
+    def test_shared_png_source(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src, out = Path(folder)/'p', Path(folder)/'paint.axrom'
+            doc = project(src, False)
+            doc['images'][4] = dict(uri='image%30.png')
+            (src/'mesh.gltf').write_bytes(json.dumps(doc).encode())
+            core = sum((src/f).stat().st_size for f in (
+                'mesh.gltf', 'mesh.bin', 'image1.png', 'image2.png', 'image3.png'))
+            shared = (src/'image0.png').stat().st_size
+
+            def report():
+                return subprocess.check_output([DEVKIT, 'export', src, out], text=True)
+
+            self.assertIn(f'original={core+shared} compiled=716 ', report())
+            with (src/'ax.toml').open('a') as manifest:
+                manifest.write('\n[atlases]\n7="image0.png"\n')
+            result = report()
+            self.assertIn(f'atlas image0.png id=7 original={shared} compiled=16 ', result)
+            self.assertIn(f'original={core} compiled=716 ', result)
+            self.assertIn('image image0.png source_alias=atlas.7 original=shared', result)
+
     def test_generated_tangents(self):
         # The same two mirrored panels, first with authored frames and then
         # with the two seam vertices shared. Check packed bytes, including

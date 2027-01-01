@@ -157,6 +157,16 @@ Contributors: [verify a fresh installation](#check-the-distribution) without cop
 
 During **Refresh** and **Export**, Workshop keeps the last good preview while it prepares one model at a time for display. It rechecks the saved sources in the background after the last model. Drives without reliable file versions need a second read. You can cancel until the final swap and keep your previous preview and ROM. If you edit files outside Workshop during an import, refresh again. An external save can still race the final check.
 
+### Compare cartridge sizes
+
+Choose **Assets → Refresh → Saved sizes → ROM size**. If the project has warnings, choose **Warnings → ROM size**. An oversized export or refresh opens the same chart in the error report. The first bar compares the complete cartridge with the 16 MiB limit. The remaining bars divide that measured size among stored sections and container overhead. Each shared block counts once. A sheet’s compiled size can help you choose what to edit, but only another export can tell you how much you saved. **Details** shows the individual files, aliases and separate runtime costs.
+
+In **Details**, `original` measures the input and `compiled` measures its record before compression. Font faces and load settings share the `ax.toml` source. Shader IDs can share a source file. When a PNG serves several roles, `source_alias` points to the record that counts its original bytes. Skies take precedence, followed by atlases in ID order and then glTF images. Each compiled use still counts. A baked finish lists the pixel bytes it owns and points to the owner of each shared map. A load-time finish names its generator and job. Matching jobs share one recipe, and the ROM contains no generated pixels. To save ROM space, trim recipe code or reuse settings across finishes. Smaller generated maps save runtime memory. `stored=shared` means the enclosing block has one compressed size for all its records.
+
+Use **Pin size** to keep one byte count while Workshop is open. Copy the whole project folder, drop the copy on the same window and edit one asset there. For example, crop an unused edge of a large atlas without moving any sprites. Refresh the copy and open **ROM size** again to see the difference. Use **Run saved** to check the artwork or hear the recording before applying changes to your original. Export to a new name for a side-by-side comparison. **Clear pin** forgets the measurement.
+
+The command-line report from `ax-devkit export` uses the same bars and byte counts. Compare the `final=` lines from both exports. If an asset fails before packing completes, there is no final size to compare.
+
 In `[scene.fields]` in `ax.toml`, use `amount = "number"` for a number without range limits. To constrain it, supply **both** bounds, as in `amount = { type = "number", min = 1, max = 40 }`. Both must be finite and `min` must be less than or equal to `max`. Records can use either endpoint. In this example a value of 1 passes and 0 fails.
 
 ## Give a game a title
