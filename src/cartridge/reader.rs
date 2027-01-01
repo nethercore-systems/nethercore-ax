@@ -197,10 +197,11 @@ pub enum Track<'a> {
 pub struct SoundBank<'a> {
     bank: samples::Bank,
     _sample_directory: Reservation<'a>,
+    _sample_pcm: Reservation<'a>,
     _stream_charge: Reservation<'a>,
-    trackers: Vec<u8>,
+    trackers: tracker::Modules,
     streams: Vec<u8>,
-    _resident: Reservation<'a>,
+    _tracker_charge: Reservation<'a>,
 }
 
 /// An upload owns its decoded storage and the graphics reservation.
@@ -341,12 +342,12 @@ impl SoundBank<'_> {
         self.streams.first().copied().unwrap_or_default().into()
     }
     pub fn music_count(&self) -> usize {
-        self.stream_count() + usize::from(self.trackers.first().copied().unwrap_or_default())
+        self.stream_count() + self.trackers.count()
     }
     pub fn music(&self) -> impl Iterator<Item = (&str, Track<'_>)> {
         self.streams()
             .map(|(name, stream)| (name, Track::Stream(stream)))
-            .chain(tracker::entries(&self.trackers).map(|t| {
+            .chain(self.trackers.entries().map(|t| {
                 (
                     t.id,
                     Track::Module {
@@ -363,7 +364,8 @@ impl SoundBank<'_> {
     }
     /// Borrow the original self-contained module; no playback or file lookup.
     pub fn tracker(&self, id: &str) -> Option<&[u8]> {
-        tracker::entries(&self.trackers)
+        self.trackers
+            .entries()
             .find(|t| t.id == id)
             .map(|t| t.bytes)
     }
@@ -1182,14 +1184,15 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 (tail, 0)
             };
             let mesh_id = ids.as_slice();
-            let tracker_len = if !trackers.is_empty() {
+            let tracker_plan = if !trackers.is_empty() {
                 let _work = budgets
                     .reserve(Pool::Temporary, tracker::SCRATCH)
                     .map_err(temporary)?;
-                tracker::scan(trackers, mesh_id, None).map_err(|e| e.in_rom(tracker_at))?
+                tracker::Plan::read(trackers, mesh_id).map_err(|e| invalid(tracker_at, e))?
             } else {
-                0
+                tracker::Plan::default()
             };
+            let tracker_len = tracker_plan.len;
             let _decoder = if expanded.is_some() || tracker_len != 0 {
                 Some(
                     budgets
@@ -1226,7 +1229,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 if delta.is_some() {
                     opus::convert(&mut data, opus::Index::Offsets).map_err(stream_error)?;
                 }
-                opus::validate(&data, mesh_id, trackers).map_err(stream_error)?;
+                opus::validate(&data, mesh_id, &tracker_plan).map_err(stream_error)?;
                 (data, charge)
             };
             let _sample_work = budgets
@@ -1239,19 +1242,35 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     },
                 )
                 .map_err(temporary)?;
-            let sample_count = samples::count(samples).map_err(|e| invalid(sample_at, e))?;
+            let directory = samples::directory(samples).map_err(|e| invalid(sample_at, e))?;
             let sample_directory = budgets
-                .reserve(Pool::Resident, samples::directory_bytes(sample_count))
+                .reserve(Pool::Resident, samples::directory_bytes(directory.count))
                 .map_err(resident_error)?;
             let (mut bank, pcm_bytes) = samples::Bank::plan(
-                samples,
-                sample_count,
+                directory,
                 budgets.remaining(Pool::Resident) / 2,
                 mesh_id,
                 &streams,
-                trackers,
+                &tracker_plan,
             )
             .map_err(|e| e.in_rom(sample_at))?;
+            // Validate samples first, but leave room for scene admission.
+            // When both cannot fit, check blocks without storing PCM and
+            // report the budget fault only after checking the scene.
+            let sample_pcm =
+                if pcm_bytes <= budgets.remaining(Pool::Resident).saturating_sub(scene_len) {
+                    let charge = budgets
+                        .reserve(Pool::Resident, pcm_bytes)
+                        .map_err(resident_error)?;
+                    let parallel = matches!(recipes, Recipes::Generate(_)).then_some(budgets);
+                    bank.decode(directory.rows, pcm_bytes, parallel)
+                        .map_err(|e| e.in_rom(sample_at))?;
+                    Some(charge)
+                } else {
+                    bank.check_blocks(directory.rows)
+                        .map_err(|e| e.in_rom(sample_at))?;
+                    None
+                };
             let sky_error = |e| invalid(sky_at, e);
             let sky = sky::plan(skies, |id| {
                 mesh_id.binary_search(&id).is_ok() || bank.index(id).is_some()
@@ -1262,7 +1281,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 return Err(sky_error("invalid sky pixel length"));
             }
             if !skies.is_empty() {
-                sky.check_music(&streams, trackers).map_err(sky_error)?;
+                sky.check_music(&streams, &tracker_plan)
+                    .map_err(sky_error)?;
             }
             upload = upload
                 .checked_add(sky.pixels)
@@ -1318,8 +1338,9 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let mut material_upload = 0usize;
             let art_len =
                 atlas_len + mesh::directory_bytes(count) + sky.directory.len() + sky.pixels;
-            let audio_charge = budgets
-                .reserve(Pool::Resident, tracker_len + pcm_bytes)
+            let sample_pcm = sample_pcm.ok_or_else(|| resident_error(Pool::Resident))?;
+            let tracker_charge = budgets
+                .reserve(Pool::Resident, tracker_len)
                 .map_err(resident_error)?;
             let art_charge = budgets
                 .hold_resident(art_len + manifest.len())
@@ -1399,8 +1420,6 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 };
                 (fonts, shaders)
             };
-            bank.decode(samples, pcm_bytes)
-                .map_err(|e| e.in_rom(sample_at))?;
             drop(_sample_work);
             let models = if model_len != 0 {
                 let charge = budgets.hold_resident(model_len).map_err(resident_error)?;
@@ -1588,18 +1607,14 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
 
             let sky_directory = copy(sky.directory)?;
             let sky_pixels = decode_section(sky_frame, sky.pixels, sky_at)?;
-            let mut modules = Vec::new();
-            if tracker_len != 0 {
+            let modules = if tracker_len != 0 {
                 let _work = budgets
                     .reserve(Pool::Temporary, tracker::SCRATCH)
                     .map_err(temporary)?;
-                modules
-                    .try_reserve_exact(tracker_len)
-                    .map_err(|_| ALLOCATION)?;
-                modules.resize(tracker_len, 0);
-                tracker::scan(trackers, mesh_id, Some(&mut modules))
-                    .map_err(|e| e.in_rom(tracker_at))?;
-            }
+                tracker_plan.decode().map_err(|e| e.in_rom(tracker_at))?
+            } else {
+                tracker::Modules::default()
+            };
             let mut text = Vec::new();
             text.try_reserve_exact(len).map_err(|_| ALLOCATION)?;
             if expanded.is_some() {
@@ -1624,7 +1639,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     + scene.capacity()
                     + streams.capacity()
                     + bank.pcm_bytes()
-                    + modules.capacity(),
+                    + modules.bytes.capacity(),
                 total
             );
             let mut rom = Rom {
@@ -1663,7 +1678,8 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                     _stream_charge: stream_charge,
                     trackers: modules,
                     streams,
-                    _resident: audio_charge,
+                    _tracker_charge: tracker_charge,
+                    _sample_pcm: sample_pcm,
                 },
                 art: Artwork {
                     manifest: declarations,

@@ -210,7 +210,8 @@ pub(super) fn entries(mut bytes: &[u8]) -> impl ExactSizeIterator<Item = Entry<'
     })
 }
 
-pub(super) fn validate(mut bytes: &[u8], mesh: &[&str], trackers: &[u8]) -> Check<()> {
+pub(super) fn validate(mut bytes: &[u8], mesh: &[&str], trackers: &tracker::Plan<'_>) -> Check<()> {
+    let mut names = trackers.names().peekable();
     let count = take(&mut bytes, 1)?[0];
     if count == 0 {
         return Err("empty stream directory");
@@ -220,11 +221,13 @@ pub(super) fn validate(mut bytes: &[u8], mesh: &[&str], trackers: &[u8]) -> Chec
     let mut unique = 0;
     for _ in 0..count {
         let (id, index, _, range) = row(&mut bytes)?;
+        // Both tables have ascending IDs. Visit each tracker at most once.
+        while names.next_if(|name| *name < id).is_some() {}
         if !valid_id(id)
             || id <= previous
             || index > unique
             || mesh.binary_search(&id).is_ok()
-            || tracker::contains(trackers, id)
+            || names.peek() == Some(&id)
         {
             return Err("invalid or duplicate stream ID or index");
         }

@@ -166,7 +166,11 @@ pub(super) fn plan(
 
 impl Plan<'_> {
     // Both music directories and the sky names are sorted.
-    pub fn check_music(&self, mut streams: &[u8], mut trackers: &[u8]) -> Result<(), &'static str> {
+    pub fn check_music(
+        &self,
+        mut streams: &[u8],
+        trackers: &super::tracker::Plan<'_>,
+    ) -> Result<(), &'static str> {
         let checker = || {
             let mut names = entries(self.directory).peekable();
             move |id: &str| {
@@ -179,11 +183,7 @@ impl Plan<'_> {
             let mut taken = checker();
             super::opus::directory(&mut streams, |id, _, _, _, _| overlap |= taken(id))?;
         }
-        if !trackers.is_empty() {
-            let mut taken = checker();
-            super::tracker::directory(&mut trackers, |id, _| overlap |= taken(id))?;
-        }
-        if overlap {
+        if overlap || trackers.names().any(checker()) {
             Err("sky ID already used by music")
         } else {
             Ok(())

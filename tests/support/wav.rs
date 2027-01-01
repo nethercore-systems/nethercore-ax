@@ -450,6 +450,25 @@ fn sample_bank() {
             .contains("resident")
     );
     drop(pressure);
+    // Scene admission precedes the PCM reservation. Even with exactly
+    // enough space for the sound bank, report the malformed scene first.
+    let scene = frame::encode(&[0, 0], 1);
+    let mut damaged = bytes.to_vec();
+    let at = damaged.len() - 12; // empty scene, atlas and mesh count
+    assert_eq!(damaged[at..], [0; 12]);
+    damaged[at..at + 4].copy_from_slice(&(scene.len() as u32).to_le_bytes());
+    damaged.splice(at + 4..at + 4, scene);
+    let audio = report.streams.resident + effects.resident;
+    let pressure = budgets
+        .reserve(Pool::Resident, budgets.remaining(Pool::Resident) - audio)
+        .unwrap();
+    let err = slot.read_rom(damaged.as_slice(), None).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid scene record count"),
+        "{err}"
+    );
+    drop(pressure);
+    assert_eq!(budgets.usage(Pool::Resident).live, live);
     // Mutate a valid export and repair the checksum to reach the structural reader.
     let start = frame::script_end(bytes) + 4;
     let sample = start + 5 + 14 + 4;
@@ -470,6 +489,7 @@ fn sample_bank() {
         );
         assert_eq!(budgets.usage(Pool::Resident).live, live);
         assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+        error.to_string()
     };
     // Corrupt bank metadata separately from the QOA bytes inside the frame.
     for (at, bad) in [
@@ -496,6 +516,14 @@ fn sample_bank() {
         assert_ne!(raw[at], bad);
         frame::edit(&mut damaged, sample, |qoa| qoa[at] = bad);
         reject(damaged, at);
+    }
+    // A bad last block precedes both the owner's loop check and the next
+    // alias. Header-only planning must still report the original QOA fault.
+    for at in [sample - 5, alias + 2] {
+        let mut damaged = bytes.to_vec();
+        damaged[at] = 2;
+        frame::edit(&mut damaged, sample, |qoa| *qoa.last_mut().unwrap() = 1);
+        assert!(reject(damaged, at).contains("invalid or truncated static QOA sample"));
     }
     slot.read_rom(bytes, None).unwrap();
     slot.unload();
