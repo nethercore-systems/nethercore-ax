@@ -1060,7 +1060,9 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             } = check_manifest(manifest, schema, session, budgets)?;
             let start = HEADER + manifest.len() + if expanded.is_some() { 4 } else { 0 };
             let material_at = start + entry.len() + 4;
-            let material_len = section_size(materials, material_at)?;
+            let material_frame =
+                codec::pixels::Frame::read(materials).map_err(|e| invalid(material_at, e))?;
+            let material_len = section_size(material_frame.stream, material_at)?;
             let shader_at = material_at + materials.len() + 4 * usize::from(envelope >= 14);
             let shader_stored = shaders.len();
             let shader_len = section_size(shaders, shader_at)?;
@@ -1100,7 +1102,9 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let scene_stored = scene.len();
             let atlas_at = mesh_at - atlas_stored;
             let scene_at = atlas_at - 4 * usize::from(envelope >= 8) - scene_stored;
-            let atlas_len = section_size(atlases, atlas_at)?;
+            let atlas_frame =
+                codec::pixels::Frame::read(atlases).map_err(|e| invalid(atlas_at, e))?;
+            let atlas_len = section_size(atlas_frame.stream, atlas_at)?;
             let scene_len = section_size(scene, scene_at)?;
             let mut prior = &[][..];
             for _ in 0..count {
@@ -1243,6 +1247,10 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 mesh_id.binary_search(&id).is_ok() || bank.index(id).is_some()
             })
             .map_err(sky_error)?;
+            let sky_frame = codec::pixels::Frame::read(sky.stream).map_err(sky_error)?;
+            if section_size(sky_frame.stream, sky_at)? != sky.pixels {
+                return Err(sky_error("invalid sky pixel length"));
+            }
             if !skies.is_empty() {
                 sky.check_music(&streams, trackers).map_err(sky_error)?;
             }
@@ -1310,7 +1318,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 .reserve(Pool::Resident, len)
                 .map_err(resident_error)?;
             let mesh_charge = budgets.hold_resident(mesh_len).map_err(resident_error)?;
-            let atlases = decode_section(atlases, atlas_len, atlas_at)?;
+            let atlases = decode_section(atlas_frame, atlas_len, atlas_at)?;
             let mut images = atlases.as_slice();
             let mut atlas_count = 0;
             let mut previous = 2;
@@ -1527,7 +1535,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 let _resident = budgets
                     .hold_resident(material_len)
                     .map_err(resident_error)?;
-                let bytes = decode_section(materials, material_len, material_at)?;
+                let bytes = decode_section(material_frame, material_len, material_at)?;
                 let plan =
                     MaterialPlan::read(&bytes, &scene, table, mesh_id, budgets, material_at)?;
                 material_upload += plan
@@ -1569,7 +1577,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let declarations = copy(manifest)?;
 
             let sky_directory = copy(sky.directory)?;
-            let sky_pixels = decode_section(sky.stream, sky.pixels, sky_at)?;
+            let sky_pixels = decode_section(sky_frame, sky.pixels, sky_at)?;
             let mut modules = Vec::new();
             if tracker_len != 0 {
                 let _work = budgets
@@ -1758,7 +1766,7 @@ pub(crate) fn check_text(entry: &[u8], start: usize) -> Result<(), RomError> {
     Ok(())
 }
 
-fn atlas<'a>(bytes: &mut &'a [u8]) -> Option<ax_graphics::canvas::Atlas<'a>> {
+pub(super) fn atlas<'a>(bytes: &mut &'a [u8]) -> Option<ax_graphics::canvas::Atlas<'a>> {
     let (header, data) = bytes.split_first_chunk::<12>()?;
     let [id, w, h] =
         std::array::from_fn(|i| u32::from_le_bytes(header[i * 4..i * 4 + 4].try_into().unwrap()));
@@ -1805,12 +1813,16 @@ fn section_size(frame: &[u8], at: usize) -> Result<usize, RomError> {
 }
 
 // The caller holds the resident reservation for this destination.
-fn decode_section(frame: &[u8], len: usize, at: usize) -> Result<Vec<u8>, RomError> {
+fn decode_section<'a>(
+    frame: impl Into<codec::pixels::Frame<'a>>,
+    len: usize,
+    at: usize,
+) -> Result<Vec<u8>, RomError> {
     let mut data = Vec::new();
     if len != 0 {
         data.try_reserve_exact(len).map_err(|_| ALLOCATION)?;
         data.resize(len, 0);
-        codec::decode(frame, &mut data).map_err(|e| e.in_rom(at))?;
+        frame.into().decode(&mut data).map_err(|e| e.in_rom(at))?;
     }
     Ok(data)
 }

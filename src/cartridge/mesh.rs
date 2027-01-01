@@ -266,6 +266,49 @@ impl<'a> StaticMesh<'a> {
         Self::with_rig(bytes, &[])
     }
 
+    fn appearance(
+        version: u8,
+        stride: usize,
+        tail: &mut &'a [u8],
+    ) -> Result<(Option<ImportedMaterial>, Option<Images<'a>>), &'static str> {
+        let shared = version == 11;
+        let material = (version == 10 || (shared && stride == SKIN_SURFACE))
+            .then(|| ImportedMaterial::take(tail))
+            .transpose()?;
+        let images = if let Some(m) = &material {
+            let count = m.layer_count();
+            // A model can supply local factors and borrow the mapped
+            // pixels. Admission must resolve this reference before installation.
+            let borrowed = (stride == SURFACE || shared) && tail.is_empty();
+            let images = (count != 0 && !borrowed)
+                .then(|| Images::take(tail, count))
+                .transpose()?;
+            if images.is_some_and(|i| i.layers != count || stride == SMOOTH)
+                || (count == 0 && (m.linear || m.min_linear.is_some()))
+            {
+                return Err("material does not match mesh layers");
+            }
+            images
+        } else if stride == SKIN_SURFACE || (stride == SURFACE && !tail.is_empty()) {
+            // Untagged surfaces can use the implicit three-map material.
+            let images = Images::take(tail, 3)?;
+            if stride == SKIN_SURFACE && images.layers != 3 {
+                return Err("expected three skinned surface layers");
+            }
+            Some(images)
+        } else {
+            None
+        };
+        // The three-layer profile has an implicit base / ORM / normal
+        // material. A Game can always supply an explicit replacement.
+        let material = material.or_else(|| {
+            images
+                .filter(|i| i.layers == 3)
+                .map(|_| ImportedMaterial::THREE_MAPS)
+        });
+        Ok((material, images))
+    }
+
     pub(super) fn with_rig(bytes: &'a [u8], rig: &'a [u8]) -> Result<Self, &'static str> {
         let (header, rest) = bytes
             .split_first_chunk::<HEADER>()
@@ -297,40 +340,7 @@ impl<'a> StaticMesh<'a> {
         }
         let (data, mut tail) = data.split_at(v * stride + i * 4);
         let shared = header[0] == 11;
-        let material = (header[0] == 10 || (shared && stride == SKIN_SURFACE))
-            .then(|| ImportedMaterial::take(&mut tail))
-            .transpose()?;
-        let images = if let Some(m) = &material {
-            let count = m.layer_count();
-            // A model can supply local factors and borrow the mapped
-            // pixels. Admission must resolve this reference before installation.
-            let borrowed = (stride == SURFACE || shared) && tail.is_empty();
-            let images = (count != 0 && !borrowed)
-                .then(|| Images::take(&mut tail, count))
-                .transpose()?;
-            if images.is_some_and(|i| i.layers != count || stride == SMOOTH)
-                || (count == 0 && (m.linear || m.min_linear.is_some()))
-            {
-                return Err("material does not match mesh layers");
-            }
-            images
-        } else if stride == SKIN_SURFACE || (stride == SURFACE && !tail.is_empty()) {
-            // Untagged surfaces can use the implicit three-map material.
-            let images = Images::take(&mut tail, 3)?;
-            if stride == SKIN_SURFACE && images.layers != 3 {
-                return Err("expected three skinned surface layers");
-            }
-            Some(images)
-        } else {
-            None
-        };
-        // The three-layer profile has an implicit base / ORM / normal
-        // material. A Game can always supply an explicit replacement.
-        let material = material.or_else(|| {
-            images
-                .filter(|i| i.layers == 3)
-                .map(|_| ImportedMaterial::THREE_MAPS)
-        });
+        let (material, images) = Self::appearance(header[0], stride, &mut tail)?;
         if !rig.is_empty() {
             debug_assert!(tail.is_empty());
             tail = rig;

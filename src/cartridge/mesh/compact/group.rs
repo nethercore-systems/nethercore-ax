@@ -4,7 +4,7 @@ use super::{Digest, Record, Result, Sha256, codec, word};
 use crate::cartridge::mesh::CHECKSUM;
 
 pub(super) const VERSION: u8 = 13;
-const LIMIT: usize = 8 << 20;
+pub(super) const LIMIT: usize = 8 << 20;
 const CONTROL: usize = 5;
 const PLAIN: u8 = 0;
 const PREDICTED: u8 = 1;
@@ -102,6 +102,7 @@ impl Record<'_> {
 pub(in crate::cartridge) struct Group<'a> {
     pub parts: &'a [Part<'a>],
     pub scratch: usize,
+    frame: codec::pixels::Frame<'a>,
 }
 
 impl<'a> Group<'a> {
@@ -109,8 +110,10 @@ impl<'a> Group<'a> {
         let first = &input.first().ok_or(INVALID)?.record;
         match first.storage() {
             Storage::Independent => {
+                let frame = codec::pixels::Frame::independent(first.stream, first.expanded)?;
                 return Ok(Self {
                     parts: &input[..1],
+                    frame,
                     scratch: 0,
                 });
             }
@@ -137,12 +140,14 @@ impl<'a> Group<'a> {
                 _ => return Err(INVALID),
             }
         }
-        if codec::expanded(&first.stream[CONTROL..])? != size {
+        let frame = codec::pixels::Frame::read(&first.stream[CONTROL..])?;
+        if codec::expanded(frame.stream)? != size {
             return Err(INVALID);
         }
         Ok(Self {
             parts,
             scratch: size,
+            frame,
         })
     }
 
@@ -153,7 +158,7 @@ impl<'a> Group<'a> {
         if self.scratch != 0 {
             bytes.try_reserve_exact(self.scratch)?;
             bytes.resize(self.scratch, 0);
-            codec::decode(&self.parts[0].record.stream[CONTROL..], &mut bytes)?;
+            self.frame.decode(&mut bytes)?;
         }
         Ok(bytes)
     }
@@ -161,7 +166,7 @@ impl<'a> Group<'a> {
     pub fn expand(&self, index: usize, data: &[u8], out: &mut [u8]) -> codec::Decoded<()> {
         let r = &self.parts[index].record;
         if self.scratch == 0 {
-            return codec::decode(r.stream, out);
+            return self.frame.decode(out);
         }
         let start = self.parts[r.alias().unwrap_or(index)].record.offset();
         let bytes = &data[start..start + r.expanded];
@@ -233,6 +238,7 @@ fn try_group(rows: &mut [Vec<u8>], size: usize, before: usize, totals: &mut Savi
     predicted.try_reserve_exact(size).ok()?;
     let mut trial = Vec::with_capacity(rows.len());
     let mut owners = std::collections::HashMap::new();
+    let mut images = codec::pixels::Plan::default();
     let mut aliases = 0;
     let mut overhead = 0;
     for (i, bytes) in rows.iter().enumerate() {
@@ -249,6 +255,13 @@ fn try_group(rows: &mut [Vec<u8>], size: usize, before: usize, totals: &mut Savi
             let from = plain.len();
             plain.resize(from + r.expanded, 0);
             codec::decode(r.stream, &mut plain[from..]).ok()?;
+            let mut tail = &plain[from + r.packed_geometry_bytes()..];
+            let (_, layers) =
+                super::StaticMesh::appearance(r.prefix[2] & !super::COLOR, r.target, &mut tail)
+                    .ok()?;
+            if let Some(layers) = layers {
+                layers.plan_images(plain.len() - tail.len(), &mut images);
+            }
             predicted.resize(plain.len(), 0);
             r.transform(
                 &plain[from..],
@@ -279,6 +292,12 @@ fn try_group(rows: &mut [Vec<u8>], size: usize, before: usize, totals: &mut Savi
     if use_delta {
         frame = delta;
     }
+    images.shrink(
+        &mut frame,
+        0,
+        &[],
+        if use_delta { &predicted } else { &plain },
+    );
     let after = overhead + frame.len();
     if after >= before {
         return None;
@@ -400,6 +419,44 @@ mod tests {
     }
 
     #[test]
+    fn filter_only_direct_images_inside_shared_mesh_frame() {
+        let mut bank = mesh::ImageBank::default();
+        let mut rows = Vec::new();
+        for i in 0..2u8 {
+            let mut source = mesh::painted_triangle([4, 2, 5]);
+            let images = source.surface.as_mut().unwrap().images.as_mut().unwrap();
+            images.layer_sizes = vec![[129, 168], [1, 1], [1, 1]];
+            images.layers[0] = (0..129 * 168u32)
+                .map(|n| {
+                    let g = (n / 129 + n % 129) as u8;
+                    [
+                        g.wrapping_add(i),
+                        g,
+                        g.wrapping_add(10),
+                        if n % 13 == 0 { 0 } else { 255 },
+                    ]
+                })
+                .collect::<Vec<_>>()
+                .into();
+            rows.push(
+                mesh::encode("car", source, usize::from(i), &mut bank)
+                    .unwrap()
+                    .0,
+            );
+        }
+        rows.push(rows[0].clone());
+        let expected = installed(&read(&rows).unwrap());
+        let result = optimize(&mut rows, LIMIT);
+        assert_eq!(result.aliases, 1);
+        assert_eq!(result.predicted, 0);
+        let parts = read(&rows).unwrap();
+        let group = Group::read(&parts).unwrap();
+        assert_eq!(group.parts.len(), 3);
+        assert!(parts[0].record.stream[CONTROL..].starts_with(b"AXP1"));
+        assert_eq!(installed(&parts), expected);
+    }
+
+    #[test]
     fn group_restores_ordered_seams_skin_and_float_rows() {
         let part = barrier(false, false);
         let mut rows = vec![
@@ -459,7 +516,7 @@ mod tests {
         for i in 1..n - 1 {
             geometry.extend([0, i + 1, i].into_iter().flat_map(u32::to_le_bytes));
         }
-        let row = compact::compress(&header, 6, false, &geometry, &[], &[], false).unwrap();
+        let row = compact::compress(&header, 6, false, &geometry, &[], &[], None).unwrap();
         let mut rows = vec![row; 7];
         // Even a very small compressed frame must fit beside the live
         // directory for the rest of the cartridge.

@@ -1184,6 +1184,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
     debug_assert!(parts.is_empty());
 
     let finishes = materials.pack(products, &generated?, primitives.len(), &mut images)?;
+    let mut material_pixels = codec::pixels::Plan::default();
     let mut material_index = 0;
     let mut generated_bytes = 0;
     let mut material_upload = images.costs.bytes;
@@ -1201,6 +1202,7 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
         let plan =
             super::reader::MaterialPlan::read(&finishes, &scene, &directory, &ids, &budgets, 0)
                 .map_err(|e| format!("ax.toml [materials]: {e}"))?;
+        plan.plan_images(&finishes, &mut material_pixels);
         material_index = plan.index_bytes();
         generated_bytes = plan.generated_resident;
         material_upload +=
@@ -1244,7 +1246,11 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
     bytes.extend_from_slice(&compressed);
 
     let material_stored = if envelope >= 14 {
-        codec::write_section(&mut bytes, &finishes, images.costs.bytes != 0)?
+        codec::write_section(
+            &mut bytes,
+            &finishes,
+            (images.costs.bytes != 0).then_some(&material_pixels),
+        )?
     } else {
         0
     };
@@ -1280,7 +1286,13 @@ fn build_document(project: &Path, limits: SourceLimits, config: &str) -> Result<
         0
     };
     let atlas_stored = if envelope >= 8 {
-        codec::write_section(&mut bytes, &sheets, true)?
+        let mut atlas_pixels = codec::pixels::Plan::default();
+        let mut rest = sheets.as_slice();
+        while !rest.is_empty() {
+            let sheet = super::reader::atlas(&mut rest).ok_or("invalid packed atlas")?;
+            atlas_pixels.push(sheets.len() - rest.len() - sheet.pixels.len(), sheet.size);
+        }
+        codec::write_section(&mut bytes, &sheets, Some(&atlas_pixels))?
     } else {
         0
     };

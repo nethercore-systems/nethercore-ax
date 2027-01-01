@@ -128,7 +128,20 @@ pub(super) fn pack(
         report.directory = directory.len();
         block.extend_from_slice(&(directory.len() as u32).to_le_bytes());
         block.extend(directory);
+        let mut plan = super::super::codec::pixels::Plan::default();
+        let mut at = 0;
+        for (_, mut side) in sky::entries(&block[4..]) {
+            while side >= 4 {
+                for _ in 0..6 {
+                    plan.push(at, [side; 2]);
+                    at += (side as usize).pow(2) * 4;
+                }
+                side /= 2;
+            }
+        }
+        let start = block.len();
         super::super::codec::frame(block, &[pixels.as_flattened()], true)?;
+        plan.shrink(block, start, &[], pixels.as_flattened());
         block.extend(Sha256::digest(&*block));
         report.stored = block.len();
     }
