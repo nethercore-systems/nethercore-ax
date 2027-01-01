@@ -87,6 +87,7 @@ struct Site {
 struct Capture {
     audience: Audience,
     update_peaks: Cell<(u32, usize)>,
+    update_luau_peak: Cell<Option<usize>>,
     draws: RefCell<Vec<DrawWork>>,
     load: Cell<Option<Load>>,
     work: Cell<Option<Charge>>,
@@ -162,6 +163,13 @@ unsafe fn record(l: State, operation: Operation, cost: u32, remaining: u32) {
 
 pub(super) unsafe fn draw_row(l: State, call: DrawCall, row: i64, cost: u32, remaining: u32) {
     unsafe { record(l, Operation::Draw(call, row), cost, remaining) }
+}
+
+pub(super) unsafe fn luau_bytes(l: State) -> usize {
+    unsafe {
+        1024 * ffi::lua_gc(l, ffi::LUA_GCCOUNT, 0) as usize
+            + ffi::lua_gc(l, ffi::LUA_GCCOUNTB, 0) as usize
+    }
 }
 
 // Build the same fixed string as luaL_error. Keep its identity only for this
@@ -463,10 +471,7 @@ impl Diagnostics {
         heap: LoadHeap,
     ) {
         // Only a successful module load completed the collection.
-        let luau_bytes = complete.then(|| unsafe {
-            1024 * ffi::lua_gc(l, ffi::LUA_GCCOUNT, 0) as usize
-                + ffi::lua_gc(l, ffi::LUA_GCCOUNTB, 0) as usize
-        });
+        let luau_bytes = complete.then(|| unsafe { luau_bytes(l) });
         let mut load = self.0.load.get().expect("module follows setup");
         load.heap = Some(heap);
         load.module = Some(Module {
@@ -619,6 +624,18 @@ impl Diagnostics {
     /// including repeated and failed updates. Never part of a Game snapshot.
     pub fn update_peaks(&self) -> (u32, usize) {
         self.0.update_peaks.get()
+    }
+
+    /// Largest post-collection Luau bytes after a completed update, including repeats.
+    pub fn update_luau_peak(&self) -> Option<usize> {
+        self.0.update_luau_peak.get()
+    }
+
+    pub(super) fn record_update_luau(&self, bytes: usize) {
+        let peak = self.0.update_luau_peak.get();
+        self.0
+            .update_luau_peak
+            .set(Some(peak.map_or(bytes, |peak| peak.max(bytes))));
     }
 
     /// One-based line in the linked Game chunk, when available, and a short cause.

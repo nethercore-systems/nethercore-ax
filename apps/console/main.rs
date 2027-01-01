@@ -1329,6 +1329,9 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
         run.limits["peak_update_work"] = json!(work);
         run.limits["query_scratch"] = json!({"peak":scratch,"budget":Game::QUERY_BYTES});
     }
+    if let Some(bytes) = run.diagnostics.update_luau_peak() {
+        run.limits["peak_update_luau_bytes"] = json!(bytes);
+    }
     let partial = result.as_ref().is_err_and(|e| e.exit != 1);
     if partial {
         run.result = None;

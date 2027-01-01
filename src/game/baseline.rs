@@ -1687,3 +1687,98 @@ fn inventory() {
     }
     access::fresh(&second, &fs::read(path).unwrap()).unwrap_or_else(|error| panic!("{error}"));
 }
+
+#[test]
+fn budgeted_updates_collect_incrementally_and_restore() -> Result<(), String> {
+    crate::ax_compile_worker();
+    let context = crate::game::Context {
+        version: 1,
+        mode: "test".into(),
+        teams: vec![None],
+        seed: 0,
+        params: BTreeMap::new(),
+    };
+    let diagnostics = super::Diagnostics::default();
+    let source = r#"return {
+        init = function() end,
+        draw = function() end,
+        update = function()
+            local axis = ax.input(1).axis
+            if axis == 1 then error('expected failure') end
+            local size = 16384
+            if axis >= 2 then size = 64 * 1024 end
+            string.rep("a", size)
+        end
+    }"#;
+    let mut vm = super::Vm::new(
+        source,
+        &context,
+        None,
+        None,
+        Some(diagnostics.clone()),
+        &[],
+        0,
+    )
+    .map_err(String::from)?;
+    let l = vm.l;
+    let base = unsafe { super::diagnostic::luau_bytes(l) };
+    assert_eq!(unsafe { lua_gc(l, LUA_GCISRUNNING, 0) }, 0);
+    assert_eq!(diagnostics.update_luau_peak(), None);
+    let small = crate::Sample::default();
+    let mut heavy = small;
+    heavy.vectors[0][0] = 2;
+    let mut fault = small;
+    fault.vectors[0][0] = 1;
+    let mut expected = 0;
+    let mut update = |vm: &mut super::Vm, sample: crate::Sample| -> Result<usize, String> {
+        vm.update(&[sample], &mut Vec::new(), &mut Default::default())
+            .map_err(String::from)?;
+        assert_eq!(unsafe { lua_gc(vm.l, LUA_GCISRUNNING, 0) }, 0);
+        let n = unsafe { super::diagnostic::luau_bytes(vm.l) };
+        expected = expected.max(n);
+        assert_eq!(diagnostics.update_luau_peak(), Some(expected));
+        Ok(n)
+    };
+    let mut backlog = 0;
+    for _ in 0..3 {
+        backlog = update(&mut vm, small)?;
+    }
+    assert!(backlog > base + (8 << 10), "{base} {backlog}");
+    let swept = update(&mut vm, heavy)?;
+    assert!(swept < base + (8 << 10), "{base} {backlog} {swept}");
+    let saved = update(&mut vm, small)?;
+    assert!(saved > base + (8 << 10), "{base} {saved}");
+    let image = vm.save();
+    let mut straight = Vec::new();
+    for _ in 0..12 {
+        straight.push(update(&mut vm, small)?);
+    }
+    assert!(
+        straight.windows(2).filter(|p| p[1] < p[0]).count() >= 2,
+        "{straight:?}"
+    );
+    assert!(
+        straight.iter().all(|&n| n >= base && n < base + (64 << 10)),
+        "{straight:?}"
+    );
+    assert!(
+        straight.iter().filter(|&&n| n < base + (8 << 10)).count() >= 2,
+        "{straight:?}"
+    );
+    vm.restore(&image).map_err(|e| format!("restore: {e}"))?;
+    assert_eq!(unsafe { lua_gc(l, LUA_GCISRUNNING, 0) }, 0);
+    assert_eq!(unsafe { super::diagnostic::luau_bytes(l) }, saved);
+    let mut restored = Vec::new();
+    for _ in 0..12 {
+        restored.push(update(&mut vm, small)?);
+    }
+    assert_eq!(restored, straight);
+    let peak = diagnostics.update_luau_peak();
+    assert!(
+        vm.update(&[fault], &mut Vec::new(), &mut Default::default())
+            .is_err()
+    );
+    assert_eq!(diagnostics.update_luau_peak(), peak);
+    assert_eq!(unsafe { lua_gc(l, LUA_GCISRUNNING, 0) }, 0);
+    Ok(())
+}

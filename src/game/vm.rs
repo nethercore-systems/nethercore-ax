@@ -715,8 +715,8 @@ impl Vm {
         Ok(vm)
     }
 
-    // Load, init and update keep their changes. Collect at the successful
-    // boundary, still inside the protected call and watchdog.
+    // Load, init and model batches keep their changes. Collect at the
+    // successful boundary, still inside the protected call and watchdog.
     fn run(
         &mut self,
         phase: &'static str,
@@ -729,6 +729,37 @@ impl Vm {
             ffi::lua_gc(l, ffi::LUA_GCCOLLECT, 0);
             ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
         })
+    }
+
+    // Updates collect fully for large growth or high occupancy. Smaller growth
+    // uses one native step with at least 16 KiB of allocation debt and one KiB
+    // per KiB of net growth.
+    fn run_update(
+        &mut self,
+        native_units: u32,
+        mut work: impl FnMut(State),
+    ) -> Result<Option<usize>, Fault> {
+        let measure = self.diagnostics.is_some();
+        let mut bytes = None;
+        self.protected("update", native_units, |l| unsafe {
+            let entry = diagnostic::luau_bytes(l);
+            work(l);
+            let after_work = diagnostic::luau_bytes(l);
+            ffi::lua_settop(l, 0);
+            let growth = after_work.saturating_sub(entry);
+            const FULL_GROWTH: usize = 64 << 10;
+            if growth >= FULL_GROWTH || after_work >= Game::HEAP_BYTES * 3 / 4 {
+                ffi::lua_gc(l, ffi::LUA_GCCOLLECT, 0);
+            } else {
+                let debt = growth.div_ceil(1024).max(16) as i32;
+                ffi::lua_gc(l, ffi::LUA_GCSTEP, debt);
+            }
+            ffi::lua_gc(l, ffi::LUA_GCSTOP, 0);
+            if measure {
+                bytes = Some(diagnostic::luau_bytes(l));
+            }
+        })?;
+        Ok(bytes)
     }
 
     // Draw and observe use this directly. Restoring the checkpoint discards
@@ -1244,7 +1275,7 @@ impl Vm {
         let mut outcome = None;
         let mut copied = Ok(());
         // Prepay one complete sample per slot even when only buttons are read.
-        self.run("update", 36 * inputs.len() as u32, |l| unsafe {
+        let bytes = self.run_update(36 * inputs.len() as u32, |l| unsafe {
             ffi::lua_rawgetfield(l, ffi::LUA_REGISTRYINDEX, c"ax.update".as_ptr());
             // Keep the canonical rows in the VM. No pointer into the host's
             // input list survives a callback or enters a rollback image.
@@ -1292,6 +1323,11 @@ impl Vm {
             }
         })?;
         copied?;
+        if let Some(bytes) = bytes
+            && let Some(capture) = &self.diagnostics
+        {
+            capture.record_update_luau(bytes);
+        }
         Ok(outcome)
     }
 }
