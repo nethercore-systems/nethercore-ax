@@ -338,6 +338,46 @@ pub(super) fn compile(
 }
 
 #[test]
+fn compiled_chunks_match_independent_compiler() {
+    let source = include_str!("../../tests/fixtures/conformance/arithmetic_closure.luau");
+    let compiled = chunks(source, |_, _| {}, false, None).unwrap();
+    let reference = mlua::chunk::Compiler::new()
+        .set_optimization_level(0)
+        .set_debug_level(1);
+    let wrapper = format!(
+        "local bindLength = false; {}",
+        include_str!("authority.luau")
+    );
+    let expected_wrapper = reference.compile(wrapper).unwrap();
+    let expected_guest = reference.compile(source).unwrap();
+    for (name, actual, expected) in [
+        ("Game wrapper", &compiled.wrapper, &expected_wrapper),
+        ("guest", &compiled.guest, &expected_guest),
+    ] {
+        assert!(
+            actual == expected,
+            "{name} differs at byte {} ({} vs {} bytes)",
+            actual
+                .iter()
+                .zip(expected)
+                .take_while(|(a, b)| a == b)
+                .count(),
+            actual.len(),
+            expected.len()
+        );
+    }
+    let optimized = mlua::chunk::Compiler::new()
+        .set_optimization_level(2)
+        .set_debug_level(1)
+        .compile(source)
+        .unwrap();
+    assert!(
+        compiled.guest != optimized,
+        "guest witness must differ at O2"
+    );
+}
+
+#[test]
 fn player_compile_failure_keeps_only_the_linked_line() {
     crate::ax_compile_worker();
     let report = super::Diagnostics::player();

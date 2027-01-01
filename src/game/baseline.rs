@@ -12,6 +12,7 @@ use std::{collections::BTreeMap, ffi::CStr, fs, path::Path};
 
 #[path = "access.rs"]
 mod access;
+use crate::game::conformance;
 use access::{completed, diff, probe};
 #[path = "classification.rs"]
 mod classification;
@@ -1679,6 +1680,42 @@ fn inventory() {
     let second = generate();
     access::fresh(&first, &second).unwrap_or_else(|error| panic!("{error}"));
     reference::check(&first, &second);
+    let generated: Value = serde_json::from_slice(&first).unwrap();
+    let build = &generated["build"];
+    let compiler = &build["compiler"];
+    let actual = json!({
+        "vector_width": build["vector_width"].clone(),
+        "codegen": build["codegen"].clone(),
+        "longjmp": build["longjmp"].clone(),
+        "max_cstack": build["max_cstack"].clone(),
+        "compiler": {
+            "Game_and_probe": {
+                "optimization_level": compiler["Game_and_probe"]["optimization"].clone(),
+                "debug_level": compiler["debug"].clone(),
+                "type_info_level": compiler["type_info"].clone(),
+                "coverage_level": compiler["coverage"].clone(),
+            },
+            "Editor_and_document": {
+                "optimization_level": compiler["Editor_and_document"]["optimization"].clone(),
+                "debug_level": compiler["debug"].clone(),
+                "type_info_level": compiler["type_info"].clone(),
+                "coverage_level": compiler["coverage"].clone(),
+            },
+        },
+    });
+    let manifest = conformance::manifest();
+    let linked = &manifest["linked"];
+    let declared = json!({
+        "vector_width": linked["vector_width"].clone(),
+        "codegen": linked["codegen"].clone(),
+        "longjmp": linked["longjmp"].clone(),
+        "max_cstack": linked["max_cstack"].clone(),
+        "compiler": linked["compiler"].clone(),
+    });
+    assert_eq!(
+        declared, actual,
+        "conformance manifest linked inventory differs from actual build JSON"
+    );
     let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
     fs::create_dir_all(&target).unwrap();
     let path = Path::new(&target).join(access::OUTPUT);
@@ -1686,6 +1723,107 @@ fn inventory() {
         fs::write(&path, first).unwrap();
     }
     access::fresh(&second, &fs::read(path).unwrap()).unwrap_or_else(|error| panic!("{error}"));
+}
+
+fn transcript(rows: Surface) -> BTreeMap<String, Value> {
+    conformance::filter_transcript(rows)
+}
+
+#[test]
+fn shared_fragment_matches_raw_vm_and_typed_expectation() {
+    let fragment = conformance::load_fragment();
+    assert_eq!(fragment.slices.len(), 2, "shared arithmetic/closure slices");
+    let actual = transcript(raw(&conformance::raw_source(&fragment.fixture)));
+    conformance::check_transcript(&fragment.expected, &actual).unwrap_or_else(|e| panic!("{e}"));
+    let empty = BTreeMap::new();
+    let error = conformance::check_transcript(&empty, &actual).unwrap_err();
+    assert!(error.contains("zero executed"), "{error}");
+    for slice in &fragment.slices {
+        assert!(slice["case"] == "basic.luau" || slice["case"] == "closure.luau");
+        assert!(slice["start_line"].as_u64().unwrap() >= 1);
+        assert!(slice["sha256"].as_str().unwrap().len() == 64);
+    }
+    println!(
+        "shared fragment {}: {} raw rows, {} slices",
+        fragment.id,
+        actual.len(),
+        fragment.slices.len()
+    );
+}
+
+#[test]
+fn harness_only_privileges_are_excluded_from_game() {
+    crate::ax_compile_worker();
+    let fragment = conformance::load_fragment();
+    for excluded in [
+        "collectgarbage",
+        "loadstring",
+        "getfenv",
+        "setfenv",
+        "print",
+    ] {
+        assert!(
+            !fragment.fixture.contains(excluded),
+            "fixture contains harness-only {excluded}"
+        );
+    }
+    let manifest = conformance::manifest();
+    let cases = manifest["corpus"]["cases"].as_array().unwrap();
+    for privilege in ["collectgarbage", "loadstring"] {
+        assert!(
+            cases.iter().any(|c| c["class"] == "upstream_only"
+                && c["reason"].as_str().unwrap().contains(privilege)),
+            "missing upstream-only exclusion for {privilege}"
+        );
+    }
+    // Base libraries in the locked raw state include _G but are not the upstream
+    // harness: it registers collectgarbage/loadstring and silences print separately.
+    let raw_rows = raw(
+        "assert(type(_G) == 'table' and type(collectgarbage) == 'nil' and type(loadstring) == 'nil' and type(print) == 'function')\nreturn { ok = true }",
+    );
+    assert_eq!(raw_rows["ok"]["value"], json!(true));
+    use crate::{
+        cartridge::{Layout, Manifest, Mode},
+        game::{Context, Game},
+    };
+    let manifest = Manifest {
+        contract_version: 1,
+        modes: &[Mode {
+            id: "solo",
+            layouts: &[Layout {
+                players: 1,
+                team_sizes: &[],
+            }],
+        }],
+        expected_match_duration: None,
+    };
+    let context = Context {
+        version: 1,
+        mode: "solo".into(),
+        teams: vec![None],
+        seed: 1,
+        params: Default::default(),
+    };
+    for (name, body) in [
+        ("collectgarbage", "collectgarbage()"),
+        ("print", "print('x')"),
+    ] {
+        let game = format!(
+            "return {{ init = function() {body} end, update = function() end, draw = function() end }}"
+        );
+        let error = Game::start(&manifest, context.clone(), &game, Delivery::OfflineReplay)
+            .err()
+            .unwrap_or_else(|| panic!("Game exposed harness-only {name}"));
+        assert!(error.contains("Game error during init"), "{name}: {error}");
+        println!("{name} excluded from Game: {error}");
+    }
+    let source = "return { init = function() loadstring('return 1') end, update = function() end, draw = function() end }";
+    let error = crate::game::check_source(source).unwrap_err().to_string();
+    assert!(
+        error.contains("reserves") && error.contains("loadstring"),
+        "{error}"
+    );
+    println!("harness-only exclusion: {error}");
 }
 
 #[test]

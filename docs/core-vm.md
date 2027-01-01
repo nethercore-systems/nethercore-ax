@@ -198,6 +198,92 @@ Run `cargo test --locked --release --lib game::source::` for separate parser, un
 
 The compiler accepts implicit iteration, length, interpolation and arithmetic without consulting globals. [Compiler.cpp](https://github.com/luau-lang/luau/blob/0.748/Compiler/src/Compiler.cpp#L6134-L6171) can override optimization even at level zero. The [visitor](../src/game/source.cpp) uses the same linked parser; its lexer preserves binding names, attribute tokens and actual comment positions that an AST walk alone loses. `cc` builds only this bridge; offline Cargo metadata locates the matched headers. Untrusted parsing runs after the worker installs its input, memory, CPU and deadline limits. DevKit checks the exact entry with the same wrapper, compiler settings and reply budget before writing a cartridge. CLI compilation uses the isolated worker. Workshop imports already run inside an isolated worker. Trusted library callers that have not enabled compiler re-entry can still build in process. Only a real launch exercises the Game heap and work limits. Grants, type checking and bytecode trust stay separate.
 
+## Check pinned Luau conformance (#339)
+
+AX checks Luau 0.748 at three levels. The raw VM and an exported cartridge run the same [arithmetic and closure fixture](../tests/fixtures/conformance/arithmetic_closure.luau). A prepared check runs the complete guest and rejection cases. Upstream's own harness runs separately with its host privileges.
+
+### Run the offline controls
+
+Run these from the repository root with the [build prerequisites](../CONTRIBUTING.md#fresh-checkout). The manifest and Python tests use tracked inputs. The Rust tests require the locked dependencies. None of these commands needs the upstream test archive.
+
+```sh
+python tools/luau_conformance.py manifest
+cargo test --locked -p ax-core --lib game::source::corpus::shared_fragment
+cargo test --locked -p ax-core --lib game::vm::baseline::shared_fragment
+cargo test --locked --offline -p ax-core --lib game::compile::compiled_chunks_match_independent_compiler -- --exact
+cargo test --locked -p ax-core --test console luau_conformance_shared_fragment -- --exact
+python -m unittest discover -s tools -p test_luau_conformance.py
+```
+
+The fixture includes unchanged slices from `basic.luau` (82–101) and `closure.luau` (136–144). The raw VM compares the exact key set and typed values, including string bytes, frozen tables and error classes. The moved ROM checks every listed row with the stock Console, including each table's `table.isfrozen` value. Only the raw check detects extra keys. Flipping the expected `readonly` value for `guard.arithmetic` must fail initialization with Console exit 4.
+
+### Prepare the upstream archive once
+
+Choose the commands for your shell. Keep the archive under the ignored `target/` directory. The [manifest](../tests/luau_conformance.json) pins the upstream commit, SHA-256, licenses and exact file inventory.
+
+**Bash**
+
+```sh
+mkdir -p target/ax-upstream-339
+curl -fsSL -o target/ax-upstream-339/luau-748.tar.gz https://codeload.github.com/luau-lang/luau/tar.gz/3d91c9d5c280c95bfc4be63aac46012cf861d394
+printf '%s  %s\n' 4d88a27f5811761fced8ac81b5191dbeef2803b07127fc866272fb53f1c2ec90 target/ax-upstream-339/luau-748.tar.gz | sha256sum -c -
+```
+
+**Windows PowerShell**
+
+```powershell
+New-Item -ItemType Directory -Force target/ax-upstream-339 | Out-Null
+curl.exe -fsSL -o target/ax-upstream-339/luau-748.tar.gz https://codeload.github.com/luau-lang/luau/tar.gz/3d91c9d5c280c95bfc4be63aac46012cf861d394
+if ((Get-FileHash target/ax-upstream-339/luau-748.tar.gz -Algorithm SHA256).Hash -ne '4D88A27F5811761FCED8AC81B5191DBEEF2803B07127FC866272FB53F1C2EC90') { throw 'luau-748.tar.gz SHA-256 mismatch' }
+```
+
+### Check the source, cartridge behavior and upstream reference
+
+After preparation, use the local Cargo registry cache and CMake 3.19 or newer. Upstream requires `file(REAL_PATH)`. The following commands use the archive path above. Pass `--archive PATH` to each Python command for a different cache.
+
+```sh
+python tools/luau_conformance.py verify
+cargo build --locked --offline --release -p ax-core --bin ax-devkit --bin ax-console
+python tools/luau_conformance.py scripts
+python tools/luau_conformance.py reference --jobs 2
+```
+
+- **Verify** resolves the locked host dependencies with offline Cargo metadata. It checks the selected `mlua`, `mlua-sys`, `luau0-src` and `libm` features and paths against [the inventory](luau-filter.json), the crate archive and the build sources. It checks how Game constructs the compiler and uses it for the probe, wrapper and guest. The Rust inventory test also checks the linked build JSON. Changes to vector width, code generation, compiler settings, reference configuration, case IDs, test associations or fixture slices require explicit review.
+- **Scripts** uses the sibling release binaries in `target/release` or under `CARGO_TARGET_DIR`. Pass both `--devkit` and `--console` for another build. Each script runs inside a local function called from Game initialization. The script body stays intact. The two positives must return `"OK"` before the first update finishes the match as a draw.
+- **Reference** builds the unmodified `Luau.Conformance` target in a temporary directory with `-DCMAKE_BUILD_TYPE=Debug -DLUAU_BUILD_CLI=OFF -DLUAU_BUILD_TESTS=ON`. It sets `LUAU_CONFORMANCE_SOURCE_DIR` to the extracted `tests/conformance` directory and checks exact totals for the current host. It removes both temporary trees on exit.
+
+The 57 scripts divide into four groups. The verifier prints the source IDs and exclusion reasons. Missing, new, changed, unclassified or empty inputs fail verification.
+
+| Group | Count | Expected evidence |
+| --- | ---: | --- |
+| Guest-compatible | 2 | `explicit_type_instantiations` and `stringinterp` both draw. |
+| Shared fragments | 2 | The raw VM and exported ROM agree on every pinned row. |
+| Upstream-only | 39 | The manifest identifies each host, allocator, callback, debug or code generation requirement. |
+| Expected AX rejection | 14 | Ten fail export with exit 1, a source location and no ROM. Four fail initialization with exit 4, `guest_error` and `initialized=false`. |
+
+### Interpret the results
+
+The Debug reference passes 317 cases with zero marked skipped on each host. Windows MSVC 19.32.31332 checks 12,001 assertions. Linux GCC 9.4 checks 11,999 because `tests/SharedCodeAllocator.test.cpp:182–192` omits two self-move assertions under `__GNUC__`. The totals include `Native` and `NativeTypeAnnotations`, which return before any assertions when code generation is disabled (`tests/Conformance.test.cpp:4967` and `:5023`).
+
+| Compiler setting | Upstream Debug | Game and raw probe | Editor and document |
+| --- | ---: | ---: | ---: |
+| Optimization | 1 | 0 | 1 |
+| Debug | 1 | 1 | 1 |
+| Type information | 1 | 0 | 0 |
+| Coverage | 0 | 0 | 0 |
+
+**Upstream** uses three float components (`LUA_VECTOR_DOUBLE=0` in `VM/include/luaconf.h`) and disables native code generation unless requested. The VM target uses C++11 and the other Luau targets use C++17. Assertions compile when `!NDEBUG || LUAU_ENABLE_ASSERT`. MSVC adds `/D_CRT_SECURE_NO_WARNINGS`, `/we4018`, `/we4388` and `/MP`. MSVC 1924 or later adds `/d2ssa-pre-` to `lvmexecute.cpp`. Other compilers use `-fno-math-errno` for the VM.
+
+The harness registers `collectgarbage` and `loadstring`, silences `print` unless verbose, sandboxes the state and thread with a writable `_G`, and installs test-specific callbacks, allocators and flags. It defines `limitedstack` under `LUAU_ENABLE_ASAN`, `_NOOPT`, `_DEBUG` or `__ANDROID__` (`tests/Conformance.test.cpp:372`).
+
+**Cargo** pins `luau0-src 0.24.1+luau748` at package revision `b1d1c809b3d6e0f27e37b9adf9bd46215677294f`. Its 243 common files match upstream byte for byte. The crate adds `Custom/src/lextra.cpp` and `Custom/src/lflags.cpp`. Verification also compares the resolved builder (`src/lib.rs`) with the archived copy. Retain both upstream licenses and the crate license with the cache. The kit includes the [Luau](luau-LICENSE.txt) and [luau-src](luau-src-LICENSE.txt) notices.
+
+The crate uses C++17 with warnings off, `LUAI_MAXCSTACK=1000000`, `LUA_VECTOR_SIZE=3`, `LUA_API=extern "C"`, C++ exceptions and no code generation. Debug builds define `LUAU_ENABLE_ASSERT`. Other builds request `-fno-math-errno` where supported. Game and the raw probe use the same `compiler()` constructor. Editor and document use mlua defaults.
+
+The arithmetic fixture needs no length rewriting. That lets `compiled_chunks_match_independent_compiler` compare the actual guest and wrapper bytecode with the same sources compiled independently at optimization level 0 and debug level 1. The test also checks that level 2 produces different guest bytes, even when the arithmetic results agree.
+
+The raw VM opens the standard libraries with writable `_G` and no harness setup. Game freezes its environment. It rejects `loadstring` in source and denies `collectgarbage` and `print` at runtime. Keep those boundaries when upgrading. Check both baseline and candidate, triage every changed ID and review source hashes, notices, settings, expected results and counts together.
+
 ## Check Core registration (#429)
 
 The [inventory command](#reproduce-the-linked-luau-inventory-334) also checks installed grants against the independent classifications and compares native values with `lua_rawequal` in each state. Substituting `error` for `assert` in one document must fail identity even though the name and kind still match. Compared with #334, only the document `string` table and its alias `@meta.string.__index` become read-only. The globals remain writable. `Bindings` in `src/host.rs` installs upstream values directly; trusted libraries are not guest grants. The host adds the requested and allowed clock, scoped project operations or Game authority before dispatch.

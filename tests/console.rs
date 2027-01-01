@@ -2116,6 +2116,9 @@ fn collected_updates_or_terminal_fault() {
 
 #[path = "support/access_diff.rs"]
 mod access_diff;
+#[allow(dead_code)]
+#[path = "support/conformance.rs"]
+mod conformance;
 const ACCESS_TEST: &str = "--test console profile_access";
 
 fn access_report(c: &Case, name: &str, exit: i32) -> Value {
@@ -2141,6 +2144,32 @@ fn access_value(path: &str, expected: Value, actual: &Value) {
             access_diff::diff("Game", path, expected, actual.clone())
         );
     }
+}
+
+#[test]
+fn luau_conformance_shared_fragment() {
+    ax_compile_worker();
+    let fragment = conformance::load_fragment();
+    assert_eq!(fragment.slices.len(), 2);
+    let source = conformance::game_source(&fragment.fixture, &fragment.expected);
+    let c = Case::with_project("luau-fragment", PROJECT, &source);
+    let report = c.run("fragment", "1", "--neutral", 0);
+    assert_eq!(report["result"]["tick"], 0);
+    assert_eq!(report["result"]["outcome"]["kind"], "draw");
+    assert_eq!(report["result"]["outcome"]["values"], json!({}));
+    println!(
+        "fragment {}: {} {}",
+        fragment.id, report["identity"]["rom_sha256"], report["result"]
+    );
+    let wrong = conformance::mismatched(&fragment.expected, "guard.arithmetic");
+    assert_eq!(wrong["guard.arithmetic"]["readonly"], json!(true));
+    let bad = conformance::game_source(&fragment.fixture, &wrong);
+    let c = Case::with_project("luau-fragment-mismatch", PROJECT, &bad);
+    let fault = c.run("mismatch", "1", "--neutral", 4);
+    assert_eq!(fault["phase"], "init");
+    assert_eq!(fault["reason"], "guest_error");
+    assert_eq!(fault["initialized"], false);
+    println!("deliberate readonly mismatch: {}", fault["reason"]);
 }
 
 #[test]
