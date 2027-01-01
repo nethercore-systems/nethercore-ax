@@ -987,6 +987,34 @@ fn declared(root: &Value, name: &str) -> bool {
         .is_some_and(|list| list.iter().any(|n| n == name))
 }
 
+// Only annotations on the variant and mapping schema objects are ignored.
+// Match Path structurally so keys containing dots cannot alias another field.
+fn annotation(path: &serde_ignored::Path<'_>) -> bool {
+    let serde_ignored::Path::Map { key, parent } = path else {
+        return false;
+    };
+    if key != "extras" {
+        return false;
+    }
+    let serde_ignored::Path::Seq { parent, .. } = *parent else {
+        return false;
+    };
+    let serde_ignored::Path::Map {
+        key: collection,
+        parent,
+    } = parent
+    else {
+        return false;
+    };
+    if collection != "variants" && collection != "mappings" {
+        return false;
+    }
+    let serde_ignored::Path::Some { parent } = parent else {
+        return false;
+    };
+    matches!(parent, serde_ignored::Path::Map { key, .. } if key == VARIANTS)
+}
+
 fn parse(text: &str) -> Result<Document, String> {
     let SourceValue(raw) = serde_json::from_str(text).map_err(|e| e.to_string())?;
     for key in ["extensionsRequired", "extensionsUsed"] {
@@ -1164,7 +1192,9 @@ fn parse(text: &str) -> Result<Document, String> {
     let mut ignored = None;
     let root: json::Root =
         serde_ignored::deserialize(&mut serde_json::Deserializer::from_str(text), |path| {
-            ignored = Some(path.to_string());
+            if !annotation(&path) {
+                ignored = Some(path.to_string());
+            }
         })
         .map_err(|e| e.to_string())?;
     if let Some(path) = ignored {
