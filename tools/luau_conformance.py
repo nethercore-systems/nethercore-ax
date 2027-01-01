@@ -531,15 +531,27 @@ def open_archive(archive_path, manifest):
 
 
 def resolve_metadata(root=ROOT):
-    rustc = subprocess.run(["rustc", "-vV"], check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    rustc = subprocess.run(["rustc", "-vV"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           encoding="utf-8")
+    if rustc.returncode != 0:
+        detail = rustc.stderr or rustc.stdout or ""
+        raise ConformanceError(f"rustc host unavailable: {detail[-2000:]}")
     host = next((line[len("host: "):] for line in rustc.stdout.splitlines() if line.startswith("host: ")), None)
     check(host is not None, "rustc host missing")
     cargo = os.environ.get("CARGO", "cargo")
     result = subprocess.run([cargo, "metadata", "--locked", "--offline", "--format-version", "1",
                              "--filter-platform", host], cwd=root, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True)
-    check(result.returncode == 0, f"locked offline Cargo metadata unavailable: {result.stdout[-2000:]}")
-    return host, json.loads(result.stdout)
+                            stderr=subprocess.PIPE, encoding="utf-8")
+    if result.returncode != 0:
+        detail = result.stderr or result.stdout or ""
+        raise ConformanceError(f"locked offline Cargo metadata unavailable: {detail[-2000:]}")
+    try:
+        metadata = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        detail = (result.stderr or "").strip()
+        suffix = f"; stderr: {detail[-2000:]}" if detail else ""
+        raise ConformanceError(f"locked offline Cargo metadata is not JSON: {error}{suffix}") from error
+    return host, metadata
 
 
 def verify_metadata_chain(manifest, metadata, lock, filter_data):

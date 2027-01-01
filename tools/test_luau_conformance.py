@@ -8,6 +8,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 import luau_conformance as lc
 
@@ -450,6 +451,50 @@ class ReferenceAndCli(unittest.TestCase):
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("manifest ok:", run.stdout)
+
+    def test_resolve_metadata_keeps_json_stdout_separate_from_stderr(self):
+        rustc_stdout = "rustc 1.90.0\nhost: x86_64-pc-windows-msvc\n"
+        metadata = {"packages": [{"name": "mlua"}], "resolve": {"nodes": []}}
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append((args, kwargs))
+            if args[0] == "rustc":
+                return subprocess.CompletedProcess(args, 0, rustc_stdout,
+                                                   "warning: rustc progress\nhost: poisoned\n")
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps(metadata),
+                "warning: waiting for file lock on package cache\nBlocking waiting for file lock\n")
+
+        with mock.patch.object(lc.subprocess, "run", side_effect=fake_run):
+            host, parsed = lc.resolve_metadata(Path("root"))
+        self.assertEqual(host, "x86_64-pc-windows-msvc")
+        self.assertEqual(parsed, metadata)
+        self.assertEqual(len(calls), 2)
+        for _, kwargs in calls:
+            self.assertEqual(kwargs["stdout"], subprocess.PIPE)
+            self.assertEqual(kwargs["stderr"], subprocess.PIPE)
+            self.assertEqual(kwargs["encoding"], "utf-8")
+
+    def test_resolve_metadata_failures_preserve_stderr_diagnostics(self):
+        rustc_ok = subprocess.CompletedProcess(["rustc"], 0, "host: test-host\n", "")
+        failed = subprocess.CompletedProcess(
+            ["cargo"], 101, "", "error: no matching package named mlua found\nwarning: progress\n")
+        with mock.patch.object(lc.subprocess, "run", side_effect=[rustc_ok, failed]):
+            with self.assertRaisesRegex(lc.ConformanceError,
+                                        "locked offline Cargo metadata unavailable: "
+                                        "error: no matching package named mlua found"):
+                lc.resolve_metadata(Path("root"))
+        broken = subprocess.CompletedProcess(
+            ["cargo"], 0, '{"partial":', "warning: cargo stderr stayed separate\n")
+        with mock.patch.object(lc.subprocess, "run", side_effect=[rustc_ok, broken]):
+            with self.assertRaisesRegex(lc.ConformanceError,
+                                        "is not JSON: .*; stderr: warning: cargo stderr stayed separate"):
+                lc.resolve_metadata(Path("root"))
+        rustc_failed = subprocess.CompletedProcess(["rustc"], 1, "", "error: rustc failed\n")
+        with mock.patch.object(lc.subprocess, "run", side_effect=[rustc_failed]):
+            with self.assertRaisesRegex(lc.ConformanceError, "rustc host unavailable: error: rustc failed"):
+                lc.resolve_metadata(Path("root"))
 
 
 if __name__ == "__main__":
