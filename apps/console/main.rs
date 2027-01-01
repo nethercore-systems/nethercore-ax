@@ -5,6 +5,7 @@ mod audio;
 #[cfg(windows)]
 #[path = "../shared/builds/mod.rs"]
 pub mod builds;
+mod clip;
 #[cfg(test)]
 mod compile_tests;
 mod desktop;
@@ -197,6 +198,8 @@ struct Run<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     capture: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    clip: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     audio: Option<Value>,
     #[serde(skip)]
     pictures: Option<presentation::Capture<'a>>,
@@ -307,6 +310,13 @@ impl<'a> Run<'a> {
         } else {
             None
         };
+        let clip_file = if run { options.value("--clip")? } else { None };
+        let ffmpeg_arg = if run {
+            options.value("--ffmpeg")?
+        } else {
+            None
+        };
+        let clip_requested = clip_file.is_some();
         let check_draw = run && options.flag("--check-draw")?;
         if check_draw && frames_file.is_some() {
             return Err(usage("Choose either --check-draw or --frames."));
@@ -346,6 +356,29 @@ impl<'a> Run<'a> {
             return Err(usage("Choose either --spectator or --local-slots."));
         }
         let explicit_pacing = (run || replay.is_none()) && options.flag("--paced")?;
+        if clip_requested != ffmpeg_arg.is_some() {
+            return Err(usage("Use --clip and --ffmpeg together."));
+        }
+        if clip_requested {
+            if frames_file.is_some() || check_draw {
+                return Err(usage("Choose --clip without --frames or --check-draw."));
+            }
+            if replay.is_none() {
+                return Err(usage("--clip requires --replay FILE.axr."));
+            }
+            if explicit_pacing {
+                return Err(usage("--clip runs offline. Omit --paced."));
+            }
+            if listen || mute {
+                return Err(usage(
+                    "--clip exports explicit audio or silence without --listen or --mute.",
+                ));
+            }
+        }
+        let mut ffmpeg = match ffmpeg_arg {
+            Some(arg) => Some(clip::validate_tool(arg)?),
+            None => None,
+        };
         let (session, ticks) = if let Some(file) = replay {
             let inspect = if run {
                 options.pair("--inspect", "--watch")?
@@ -462,6 +495,24 @@ impl<'a> Run<'a> {
         };
         self.identity["effective"] = self.identity["required"].clone();
         let slots = context.teams.len();
+        let mut clip_request = if let Some(file) = clip_file {
+            Some(clip::Request::read(file, ticks, slots)?)
+        } else {
+            None
+        };
+        let mut clip_audio = None;
+        if let Some(request) = &clip_request
+            && let Some(arg) = audio_arg
+        {
+            let plan = audio::Plan::read(arg, ticks, slots, self)?;
+            if plan.start != request.clip.start || plan.end != request.clip.end {
+                return Err(Failure::input("invalid_audio", "audio").detail(format!(
+                    "Audio interval {}..{} must match the clip interval {}..{}.",
+                    plan.start, plan.end, request.clip.start, request.clip.end
+                )));
+            }
+            clip_audio = Some(plan);
+        }
         let wanted = if let Some((expected, hash)) = expectation {
             self.identity["expect_sha256"] = json!(hash);
             Some(
@@ -566,7 +617,9 @@ impl<'a> Run<'a> {
             let (samples, hash) = match recording.as_mut().and_then(|r| r.inputs.take()) {
                 Some((file, start)) => {
                     // Hash the same bytes we play. Keep the capture index outside the CPU identity.
-                    self.replay_sha256 = frames_file.map(|_| files::hash(&file));
+                    if frames_file.is_some() || clip_requested {
+                        self.replay_sha256 = Some(files::hash(&file));
+                    }
                     input::decode(&file[start..], &cart, source, slots, ticks)?
                 }
                 None => input::samples(sample_file, &cart, source, slots, ticks)?,
@@ -626,6 +679,20 @@ impl<'a> Run<'a> {
                 file, ticks, slots, rom, budgets, self,
             )?);
         }
+        if let Some(request) = clip_request.take() {
+            let ffmpeg = ffmpeg
+                .take()
+                .ok_or_else(|| usage("Use --clip and --ffmpeg together."))?;
+            self.pictures = Some(presentation::Capture::read_clip(
+                request.clip,
+                request.plan,
+                request.sha256,
+                ffmpeg,
+                audio_arg.is_some(),
+                budgets,
+                self,
+            )?);
+        }
         let texture = *mode == "check-texture";
         let restore = if check_draw || self.pictures.is_some() || texture {
             Some(
@@ -683,9 +750,13 @@ impl<'a> Run<'a> {
         };
         let listener = seats.first().copied().flatten();
         if !split && !playback {
-            let plan = audio_arg
-                .map(|arg| audio::Plan::read(arg, ticks, slots, self))
-                .transpose()?;
+            let plan = if clip_requested {
+                clip_audio.take()
+            } else {
+                audio_arg
+                    .map(|arg| audio::Plan::read(arg, ticks, slots, self))
+                    .transpose()?
+            };
             let mut sound = audio::Output::new(
                 rom.audio(),
                 budgets,
@@ -706,7 +777,8 @@ impl<'a> Run<'a> {
             // A recording's clock needn't slow down media export. An explicit
             // --paced request or live listener still needs the real clock.
             let offline = !explicit_pacing
-                && (audio_arg.is_some() || (replay.is_some() && frames_file.is_some() && !listen));
+                && (audio_arg.is_some()
+                    || (replay.is_some() && (frames_file.is_some() || clip_requested) && !listen));
             self.drive(
                 &mut game,
                 ticks,
@@ -1259,7 +1331,9 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
             } else {
                 usize::from(args.contains(&"--listen") || args.contains(&"--mute"))
             };
-            input + audio + usize::from(args.contains(&"--check-draw"))
+            let clip = 2 * usize::from(args.contains(&"--clip"))
+                + 2 * usize::from(args.contains(&"--ffmpeg"));
+            input + audio + clip + usize::from(args.contains(&"--check-draw"))
         }
         ["draw" | "check-texture", ..] => 16,
         ["peer", ..] => {
@@ -1280,6 +1354,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
     if args.len() > limit || args.contains(&"--out") || args.contains(&launch::DEVKIT_OUT) {
         return Err(usage("Use each option once and end with --out NEW_DIR."));
     }
+    let started = Instant::now();
     let dir = files::create_output(name)?;
     let budgets = Budgets::console();
     let mut run = Run {
@@ -1332,6 +1407,13 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
     if let Some(bytes) = run.diagnostics.update_luau_peak() {
         run.limits["peak_update_luau_bytes"] = json!(bytes);
     }
+    if let Some(clip) = run.clip.as_mut().and_then(Value::as_object_mut) {
+        let elapsed = started.elapsed().as_secs_f64();
+        clip.insert(
+            "elapsed_seconds".into(),
+            json!((elapsed * 1_000_000.0).round() / 1_000_000.0),
+        );
+    }
     let partial = result.as_ref().is_err_and(|e| e.exit != 1);
     if partial {
         run.result = None;
@@ -1372,8 +1454,10 @@ const USAGE: launch::Usage = launch::Usage {
         ("run", &[
             " ROM --session FILE --ticks N INPUT [--paced] [--expect FILE] [--record PLAN] [--check-draw | --frames FILE] [AUDIO] --out NEW_DIR",
             " ROM --replay FILE.axr [--paced] [--inspect AT --watch NAME] [--check-draw | --frames FILE] [AUDIO] --out NEW_DIR",
+            " ROM --replay FILE.axr --clip PLAN --ffmpeg EXE [--audio START..END | --audio PLAN.toml] --out NEW_DIR",
         ], "INPUT is --neutral or --input-schema FILE --inputs FILE. Recording needs scripted inputs.
 Use --check-draw to check the first confirmed screen without a GPU, or --frames FILE for Vulkan pictures.
+--clip exports confirmed ticks as MP4 using the absolute --ffmpeg executable and existing mix.wav when --audio matches the clip interval.
 AT is initial or confirmed:T.
 AUDIO is --audio START..END, --audio PLAN.toml, --mute or --listen with paced playback.
 For --replay, add --paced to export media on the recorded clock of a paced run."),
@@ -1428,6 +1512,8 @@ Recording requires SCRIPT. AT is initial or confirmed:T (zero-based tick).
 To add one, update replay.watches and checks in tests.json and record again.
 Use the original Console executable and ROM for --replay.
 --check-draw checks the first confirmed screen without a GPU. --frames selects offscreen Vulkan frames.
+--clip encodes a confirmed tick interval as MP4 from raw RGBA readback using the selected --ffmpeg executable.
+--clip needs --replay, a matching explicit audio interval or video-only silence, and runs offline without --paced.
 draw and check-texture --local-slots 1,3 preview this screen. Supply every player's inputs.
 peer --local-slots 1,3 sends only seats 1 and 3. Supply those two inputs per tick, in order.
 draw uses a 1920x1080 target by default without a GPU. Use --size WxH for a different size.
@@ -1506,6 +1592,10 @@ fn main() -> ExitCode {
                         | "audio_memory"
                         | "tracker_decode"
                         | "invalid_capture"
+                        | "invalid_tool"
+                        | "tool_unavailable"
+                        | "encoder_failed"
+                        | "encoder_timeout"
                         | "invalid_roster"
                         | "local_capacity"
                         | "unsafe_path"
