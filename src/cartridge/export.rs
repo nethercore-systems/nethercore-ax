@@ -389,11 +389,14 @@ impl Report {
             for sky in &s.assets {
                 writeln!(
                     f,
-                    "sky id={} original={} compiled={} stored=shared faces={}",
+                    "sky id={} original={} compiled={} stored=shared faces={}{}",
                     sky.id,
                     sky.original,
                     sky.compiled,
-                    sky.faces.join(",")
+                    sky.faces.join(","),
+                    sky.owner
+                        .map(|index| format!(" alias={}", s.assets[index].id))
+                        .unwrap_or_default()
                 )?;
             }
         }

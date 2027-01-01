@@ -62,22 +62,37 @@ pub(super) fn frame(
     // Reuse the same borrowed pieces and 2 MiB window. A fixed slice stops
     // the second pass as soon as a strictly smaller, usable frame is impossible.
     let limit = (out.len() - start - 1).min(super::MAX_PACKAGED_BYTES);
+    if let Some(candidate) = bounded(pieces, limit, true)? {
+        out.truncate(start);
+        out.extend_from_slice(&candidate);
+    }
+    Ok(())
+}
+
+// For optional layouts, stop before retaining a second oversized frame.
+pub(super) fn bounded(
+    pieces: &[&[u8]],
+    limit: usize,
+    long: bool,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    let len = pieces.iter().map(|p| p.len()).sum();
     let mut candidate = Vec::new();
     candidate.try_reserve_exact(limit).map_err(|_| ENCODE)?;
     candidate.resize(limit, 0);
     let mut remaining = candidate.as_mut_slice();
     let mut other = encoder(&mut remaining, len)?;
-    other.long_distance_matching(true).map_err(|_| ENCODE)?;
+    if long {
+        other.long_distance_matching(true).map_err(|_| ENCODE)?;
+    }
     match write_frame(other, pieces) {
         Ok(()) => {
             let stored = limit - remaining.len();
-            out.truncate(start);
-            out.extend_from_slice(&candidate[..stored]);
+            candidate.truncate(stored);
+            Ok(Some(candidate))
         }
-        Err(e) if remaining.is_empty() && e.kind() == io::ErrorKind::WriteZero => {}
-        Err(_) => return Err(ENCODE),
+        Err(e) if remaining.is_empty() && e.kind() == io::ErrorKind::WriteZero => Ok(None),
+        Err(_) => Err(ENCODE),
     }
-    Ok(())
 }
 
 pub(super) fn section(out: &mut Vec<u8>, data: &[u8]) -> Result<usize, &'static str> {

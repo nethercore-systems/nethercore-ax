@@ -1,12 +1,16 @@
 //! Optional lossless RGBA8 prediction. Only the layout owner selects pixel
 //! ranges. Directories, geometry, links and unselected images pass through.
-use super::{Decoded, SCRATCH};
+use super::Decoded;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::ops::Range;
 
 const MAGIC: &[u8; 4] = b"AXP1";
 const ENTRY: usize = 13;
+// Whole-row prediction restarts are part of AXP1. Changing the
+// decoder workspace allowance must not move those boundaries.
+const BAND: usize = 128 << 10;
+const _: () = assert!(BAND <= super::SCRATCH);
 const INVALID: &str = "invalid image filter layout";
 const MODES: [u8; 8] = [0, 4, 5, 7, 8, 12, 13, 14];
 const H: u8 = 1;
@@ -92,7 +96,7 @@ fn spans(
         });
         let mode = entry[12];
         if start < after
-            || !(1..=SCRATCH / 4).contains(&w)
+            || !(1..=BAND / 4).contains(&w)
             || h == 0
             || mode == 0
             || !MODES.contains(&mode)
@@ -118,7 +122,7 @@ fn visit(
     mut run: impl FnMut(Range<usize>, usize, u8) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     spans(table, range, |mut cursor, end, row, mode| {
-        let band = SCRATCH / row * row;
+        let band = BAND / row * row;
         while cursor < end {
             let next = cursor + band.min(end - cursor);
             run(cursor..next, row, mode)?;
@@ -176,11 +180,41 @@ impl<'a> Frame<'a> {
         Ok(frame)
     }
 
+    fn verify(self, prefix: &[u8], data: &[u8]) -> Option<()> {
+        let len = prefix.len() + data.len();
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(BAND * 3).ok()?;
+        storage.resize(BAND * 3, 0);
+        let (buf, other) = storage.split_at_mut(BAND);
+        let (work, tmp) = other.split_at_mut(BAND);
+        if super::expanded(self.stream).ok()? != len {
+            return None;
+        }
+        let mut decoder = super::stream(self.stream).ok()?;
+        let mut expected = prefix.chain(data);
+        visit(self.table, 0..len, |range, row, mode| {
+            let block = &mut buf[..range.len()];
+            let raw = &mut tmp[..range.len()];
+            decoder.read_exact(block).map_err(|_| INVALID)?;
+            restore(block, row, mode, work);
+            expected.read_exact(raw).map_err(|_| INVALID)?;
+            if block != raw {
+                return Err(INVALID);
+            }
+            Ok(())
+        })
+        .ok()?;
+        if decoder.read(&mut [0]).ok()? != 0 {
+            return None;
+        }
+        Some(())
+    }
+
     pub fn decode(self, data: &mut [u8]) -> Decoded<()> {
         super::decode(self.stream, data)?;
         if !self.table.is_empty() {
             let mut scratch = Vec::new();
-            let len = SCRATCH.min(data.len());
+            let len = BAND.min(data.len());
             scratch.try_reserve_exact(len)?;
             scratch.resize(len, 0);
             visit(self.table, 0..data.len(), |range, row, mode| {
@@ -204,7 +238,7 @@ pub(in crate::cartridge) struct Plan {
 impl Plan {
     pub fn push(&mut self, at: usize, size: [u32; 2]) {
         // Wider rows stay raw, as do small inputs below the search threshold.
-        if (1..=SCRATCH / 4).contains(&(size[0] as usize))
+        if (1..=BAND / 4).contains(&(size[0] as usize))
             && u64::from(size[0]) * u64::from(size[1]) >= 16
             && self.images.try_reserve(1).is_ok()
         {
@@ -225,6 +259,28 @@ impl Plan {
         }
     }
 
+    // A second bank with fewer physical owners must also beat the first
+    // one after counting the new directory. The filtered option can still
+    // win if neither unfiltered frame fits.
+    pub fn below(&self, data: &[u8], limit: usize) -> Option<Vec<u8>> {
+        let mut best = super::bounded(&[data], limit, false).ok()?;
+        let bound = |frame: &Option<Vec<u8>>| frame.as_ref().map_or(limit, |v| v.len() - 1);
+        if data.len() >= crate::cartridge::MAX_PACKAGED_BYTES
+            && let Some(other) = super::bounded(&[data], bound(&best), true).ok()?
+        {
+            best = Some(other);
+        }
+        if !self.images.is_empty()
+            && data.len() >= 2048
+            && let Some(filtered) = self.trial(bound(&best), &[], data)
+        {
+            return Some(filtered);
+        }
+        let result = best?;
+        Frame::read(&result).ok()?.verify(&[], data)?;
+        Some(result)
+    }
+
     fn trial(&self, limit: usize, prefix: &[u8], data: &[u8]) -> Option<Vec<u8>> {
         let capacity = limit.checked_sub(32)?;
         let len = prefix.len() + data.len();
@@ -238,9 +294,9 @@ impl Plan {
             v.resize(len, 0);
             Some(v)
         };
-        let mut buf = allocate(SCRATCH)?;
-        let mut work = allocate(SCRATCH)?;
-        let mut tmp = allocate(zstd::zstd_safe::compress_bound(SCRATCH))?;
+        let mut buf = allocate(BAND)?;
+        let mut work = allocate(BAND)?;
+        let mut tmp = allocate(zstd::zstd_safe::compress_bound(BAND))?;
         {
             let mut probe = zstd::bulk::Compressor::new(1).ok()?;
             for &(at, [w, h]) in &self.images {
@@ -296,28 +352,8 @@ impl Plan {
         candidate.extend(Sha256::digest(&candidate));
         // Stream the candidate through the same inverse and compare the
         // entire original, without allocating another image bank.
-        let frame = Frame::read(&candidate).ok()?;
-        if super::expanded(frame.stream).ok()? != len {
-            return None;
-        }
-        let mut decoder = super::stream(frame.stream).ok()?;
-        let mut expected = prefix.chain(data);
-        visit(frame.table, 0..len, |range, row, mode| {
-            let block = &mut buf[..range.len()];
-            let raw = &mut tmp[..range.len()];
-            decoder.read_exact(block).map_err(|_| INVALID)?;
-            restore(block, row, mode, &mut work);
-            expected.read_exact(raw).map_err(|_| INVALID)?;
-            if block != raw {
-                return Err(INVALID);
-            }
-            Ok(())
-        })
-        .ok()?;
-        if decoder.read(&mut [0]).ok()? != 0 {
-            return None;
-        }
-        drop(decoder);
+        drop((buf, work, tmp));
+        Frame::read(&candidate).ok()?.verify(prefix, data)?;
         Some(candidate)
     }
 }
@@ -328,7 +364,7 @@ mod tests {
 
     #[test]
     fn pixel_modes_reset_at_rows_images_and_band_edges() {
-        let mut scratch = vec![0; SCRATCH];
+        let mut scratch = vec![0; BAND];
         // Non-power of two width, wrapping values, RGB beneath zero alpha.
         let w = 259u32;
         let h = 131u32;
@@ -345,7 +381,7 @@ mod tests {
             let mut encoded = input.clone();
             let mut restored = Vec::new();
             let row = w as usize * 4;
-            let band = SCRATCH / row * row;
+            let band = BAND / row * row;
             for chunk in encoded[17..input.len() - 11].chunks_mut(band) {
                 let original = chunk.to_vec();
                 predict(&original, row, mode, chunk, &mut scratch);

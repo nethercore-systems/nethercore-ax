@@ -1,6 +1,6 @@
 //! Convert named cube faces at export. Nothing in this module runs in Game.
 use super::{Diagnostic, artwork_file, asset_path, gltf};
-use crate::cartridge::sky;
+use crate::cartridge::{codec, sky};
 use assetc_ibl::Level;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
@@ -49,6 +49,7 @@ pub(super) struct SkyCost {
     pub original: usize,
     pub compiled: usize,
     pub faces: [String; 6],
+    pub owner: Option<usize>,
 }
 
 pub(super) fn pack(
@@ -67,6 +68,7 @@ pub(super) fn pack(
     // repeated paths, including references from later skies in the same ROM.
     let mut sources = BTreeMap::<&str, (u32, usize)>::new();
     let mut pixels = Vec::new();
+    let mut seen = BTreeMap::new();
     for (id, names) in inputs {
         let mut grid = None;
         let before = report.original;
@@ -114,38 +116,148 @@ pub(super) fn pack(
         let compiled = sky::bytes(side).unwrap();
         report.pixels += compiled;
         if output.is_some() {
+            let sharp = 6 * (side as usize).pow(2);
+            let start = pixels.len() - sharp;
+            let key =
+                (inputs.len() > 1).then(|| (side, Sha256::digest(pixels[start..].as_flattened())));
+            // Baking depends only on the sharp RGBA8 faces in order.
+            // A hash match is not enough to reuse a previous bake.
+            let owner = if let Some(&(i, at)) = key.as_ref().and_then(|key| seen.get(key))
+                && pixels[at..at + sharp] == pixels[start..]
+            {
+                pixels.extend_from_within(at + sharp..at + compiled / 4);
+                Some(i)
+            } else {
+                if let Some(key) = key {
+                    seen.insert(key, (report.assets.len(), start));
+                }
+                bake(side as usize, &mut pixels);
+                None
+            };
             report.assets.push(SkyCost {
+                owner,
                 id: id.clone(),
                 original: report.original - before,
                 compiled,
                 faces: names.clone(),
             });
-            bake(side as usize, &mut pixels);
             debug_assert_eq!(pixels.len() * 4, report.pixels);
         }
     }
     if let Some(block) = output {
         report.directory = directory.len();
         block.extend_from_slice(&(directory.len() as u32).to_le_bytes());
-        block.extend(directory);
-        let mut plan = super::super::codec::pixels::Plan::default();
-        let mut at = 0;
-        for (_, mut side) in sky::entries(&block[4..]) {
-            while side >= 4 {
-                for _ in 0..6 {
-                    plan.push(at, [side; 2]);
-                    at += (side as usize).pow(2) * 4;
+        block.extend(&directory);
+        let start = block.len();
+        let data = pixels.as_flattened_mut();
+        codec::frame(block, &[data], true)?;
+        plan(&directory).shrink(block, start, &[], data);
+        block.extend(Sha256::digest(&*block));
+        if let Some((trial, dir, size)) = shared(&report.assets, &directory, data, block.len()) {
+            *block = trial;
+            report.directory = dir;
+            report.pixels = size;
+            for asset in &mut report.assets {
+                if asset.owner.is_some() {
+                    asset.compiled = 0;
                 }
-                side /= 2;
+            }
+        } else {
+            for asset in &mut report.assets {
+                asset.owner = None;
             }
         }
-        let start = block.len();
-        super::super::codec::frame(block, &[pixels.as_flattened()], true)?;
-        plan.shrink(block, start, &[], pixels.as_flattened());
-        block.extend(Sha256::digest(&*block));
         report.stored = block.len();
     }
     Ok(report)
+}
+
+fn plan(directory: &[u8]) -> codec::pixels::Plan {
+    let mut plan = codec::pixels::Plan::default();
+    for row in sky::rows(directory) {
+        if row.owner.is_some() {
+            continue;
+        }
+        let mut side = row.side;
+        let mut at = row.offset;
+        while side >= 4 {
+            for _ in 0..6 {
+                plan.push(at, [side; 2]);
+                at += (side as usize).pow(2) * 4;
+            }
+            side /= 2;
+        }
+    }
+    plan
+}
+
+// Keep the ordinary compressed block. Reuse its original pixel workspace
+// to compare a second encoding with only one mip chain per owner.
+fn shared(
+    assets: &[SkyCost],
+    plain: &[u8],
+    pixels: &mut [u8],
+    cap: usize,
+) -> Option<(Vec<u8>, usize, usize)> {
+    if !assets.iter().any(|r| r.owner.is_some()) {
+        return None;
+    }
+    let len = 5 + plain.len() + 4 * assets.len();
+    let room = cap
+        .checked_sub(len + 4 + 32 + 1)?
+        .min(crate::cartridge::MAX_PACKAGED_BYTES);
+    let mut dir = Vec::new();
+    dir.try_reserve_exact(len).ok()?;
+    dir.push(0);
+    dir.extend(u32::try_from(assets.len()).ok()?.to_le_bytes());
+    let mut total = 0usize;
+    for (asset, (_, side)) in assets.iter().zip(sky::entries(plain)) {
+        if let Some(owner) = asset.owner {
+            dir.extend(0u16.to_le_bytes());
+            dir.extend(u32::try_from(owner).ok()?.to_le_bytes());
+        } else {
+            dir.extend((side as u16).to_le_bytes());
+            dir.extend(u32::try_from(total).ok()?.to_le_bytes());
+            total += asset.compiled;
+        }
+    }
+    // Many tiny, distinct cubes and just one repeat could make the
+    // larger directory cost more resident memory than the omitted pixels.
+    if len + total > plain.len() + pixels.len() {
+        return None;
+    }
+    for asset in assets {
+        dir.push(asset.id.len() as u8);
+        dir.extend(asset.id.as_bytes());
+    }
+    let mut at = 0;
+    for ((asset, (id, side)), row) in assets.iter().zip(sky::entries(plain)).zip(sky::rows(&dir)) {
+        if (row.id, row.side, row.owner) != (id, side, asset.owner) {
+            return None;
+        }
+        let end = at + asset.compiled;
+        if row.owner.is_none() {
+            pixels.copy_within(at..end, row.offset);
+        } else if pixels[at..end] != pixels[row.offset..row.offset + asset.compiled] {
+            return None;
+        }
+        at = end;
+    }
+    if at != pixels.len() {
+        return None;
+    }
+    let frame = plan(&dir).below(&pixels[..total], room)?;
+    let mut trial = Vec::new();
+    trial.try_reserve_exact(len + 36 + frame.len()).ok()?;
+    trial.extend(u32::try_from(len).ok()?.to_le_bytes());
+    trial.extend(&dir);
+    trial.extend(frame);
+    trial.extend(Sha256::digest(&trial));
+    let decoded = sky::plan(&trial, |_| false).ok()?;
+    if decoded.pixels != total || decoded.directory != dir || trial.len() >= cap {
+        return None;
+    }
+    Some((trial, dir.len(), total))
 }
 
 fn linear(code: f32) -> f32 {
