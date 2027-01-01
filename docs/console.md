@@ -682,6 +682,40 @@ In each scenario, optional `axes` rows are `[tick, slot, actionName, value]`. Ti
 | `scalar` | Integer from 0 to 65535 | Holds until changed |
 | `delta` | Integer pair `[x,y]`, each from -32768 to 32767 | Returns to zero |
 
+### Explore a scenario with generated input
+
+Use `explore` to look for a broken game rule. Start with a scenario that should hold for many ways of playing. An exact win on tick 179 is useful for testing a particular move. A property such as “the player stays on the board” makes a better target for this search.
+
+For example, copy Pickup with `ax-devkit copy pickup race`. Save the following as `race/search.json`.
+
+```json
+{
+  "version": 1,
+  "buttons": ["move"],
+  "scenarios": [{
+    "name": "movement", "ticks": 32, "held": [0, 0], "expect": "observed",
+    "replay": {
+      "watches": [["x", 1]],
+      "properties": [{"watch": "x.1", "rule": "always", "value": [0, 160], "through": 31}]
+    }
+  }]
+}
+```
+
+```text
+ax-devkit explore race search-out --suite search.json --scenario movement --seed 7 --runs 8 --reduce 24
+```
+
+The scenario sets the tick limit for each run. `--runs` sets a maximum of 1 to 255 runs. The unsigned 64-bit seed selects the controls independently of the session seed. Use the same project, suite, seed and paired applications to repeat a search. Create a file named `STOP` in the new output folder to cancel.
+
+DevKit replaces the scripted controls and delay. It keeps the roster, exact or observed result, watches, checks and properties. It starts with simultaneous presses, holds and releases when the duration allows. Up to 64 input changes across all seats exercise declared buttons, stick extremes, triggers and relative motion. The paired Console checks gameplay, the first draw and the usual replay and automatic rollback comparisons where applicable. Frame and audio plans stay out of this run. Ordinary tests, Play and export never start a search.
+
+To try a failure, temporarily add `if ax.held(1, move) and ax.held(2, move) then error("both raced") end` at the start of Pickup’s `update`. Run the command with a new output folder. DevKit stops at the first failure and saves `original/run` before retrying in a fresh Console. From inside that directory, run the commands in `rerun.txt` in order. `failure.json` identifies the build, session and first failure. The matching Console reports, cartridge and inputs are beside it. The session can contain starting saves.
+
+After confirmation, up to 24 extra trials by default remove groups of input changes at their original ticks. Set `--reduce` from 0 (off) to 255. A smaller case has to produce the same failure on the same pass and tick. Look in `reduced/run` for the best smaller case found. Completion means no single remaining input event could be removed in the final sweep. The CLI reports a failed confirmation or exhausted reduction budget separately. All three outcomes exit with failure.
+
+Restore `update`. Copy either saved `scenario.json` into `race` as `regression.json` and run `ax-devkit test race --suite regression.json`. Keep the original scenario and session files intact. The promoted case uses the source project’s roster. Search discards passing trials and keeps at most the original failure, one smaller case and a trial in progress. Move or delete your own result folder when you are done.
+
 ### Compare frames
 
 Run `ax-devkit test p --scenario late` on a fresh `ax-devkit copy pickup p` first. Add `--capture` to test the display too. If `frames.json` requests `software-vulkan`, the Vulkan loader must see a fallback device of type CPU, such as Mesa Lavapipe. The `vulkan` profile also permits hardware. AX never silently changes profiles. If available, run `vulkaninfo` in the same environment and check the device type and driver. The renderer needs an sRGB output, an RGBA16F scene, depth, and a read-only storage buffer per shader stage for meshes and labels.

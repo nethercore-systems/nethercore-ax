@@ -389,7 +389,7 @@ fn input(dir: &Path, name: impl AsRef<Path>, cap: usize) -> Result<Vec<u8>, Erro
 }
 
 fn console(dir: &Path, args: &[&str]) -> Result<Console, Error> {
-    spawn(dir, args, "receipt")
+    spawn(dir, args, "receipt", Stdio::inherit())
 }
 
 fn executable() -> Result<PathBuf, Error> {
@@ -407,7 +407,7 @@ fn executable() -> Result<PathBuf, Error> {
     }
 }
 
-fn spawn(dir: &Path, args: &[&str], out: &str) -> Result<Console, Error> {
+fn spawn(dir: &Path, args: &[&str], out: &str, stderr: Stdio) -> Result<Console, Error> {
     let receipt = Path::new(out).join("report.json");
     let child = Command::new(executable()?)
         .current_dir(dir)
@@ -417,6 +417,7 @@ fn spawn(dir: &Path, args: &[&str], out: &str) -> Result<Console, Error> {
             Stdio::null()
         })
         .stdout(Stdio::null())
+        .stderr(stderr)
         .args(args)
         .args([launch::DEVKIT_OUT, out])
         .spawn()

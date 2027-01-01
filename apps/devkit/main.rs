@@ -99,6 +99,14 @@ Read the JSON result on stdout. With --cancel-on-eof close stdin to cancel.",
 F6 pauses and resumes the test. Use Ctrl+F6 if the game binds F6.",
         ),
         (
+            "explore",
+            &[" PROJECT_DIR NEW_DIR --scenario NAME --seed N --runs N [--suite FILE.json] [--reduce N]"],
+            "Try generated controls for the selected test's ticks and expectations.
+Use an unsigned 64-bit seed and 1 to 255 runs. Stop at the first failure.
+Save it before a fresh confirmation and up to 24 reduction trials (--reduce 0 to 255).
+Create STOP in the new folder to cancel. No pictures or audio are captured.",
+        ),
+        (
             "test",
             &[" PROJECT_DIR [--suite FILE.json] [--scenario NAME] [--capture] [--paced]"],
             "Run tests.json or choose a suite in the project folder with --suite.
@@ -555,6 +563,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         [cmd, options @ ..] if cmd == "script" => return devkit::script::run(options, &mut out),
+        [cmd, project, dir, options @ ..] if cmd == "explore" => {
+            return devkit::suite::explore::run(
+                Path::new(project),
+                examples::leaf(dir.to_str().ok_or(USAGE)?)?,
+                options,
+                &mut out,
+            );
+        }
         [cmd, project, options @ ..] if cmd == "test" => {
             let mut suite = None;
             let mut selected = None;
