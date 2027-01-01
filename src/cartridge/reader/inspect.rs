@@ -1,7 +1,5 @@
 //! Structural checks and DevKit diagnostics.
-use super::{
-    Budgets, CartridgeSlot, Pool, Read, Recipes, Rom, RomError, opus, resident_error, tracker,
-};
+use super::{Budgets, CartridgeSlot, Pool, Read, Recipes, Rom, RomError, opus, resident_error};
 use crate::cartridge::budget::READER_TEMPORARY;
 use crate::game::{Game, View};
 use serde_json::{Value, json};
@@ -384,7 +382,7 @@ fn trackers(rom: &Rom<'_>) -> Value {
     let mut assets = json!({});
     let mut owners = Vec::new();
     let mut leader = None;
-    for t in tracker::entries(&rom.audio.trackers) {
+    for t in rom.audio.trackers.entries() {
         assets[t.id] = if let Some(owner) = owners.get(t.index) {
             json!({"format":t.format, "alias":owner})
         } else {
@@ -398,7 +396,7 @@ fn trackers(rom: &Rom<'_>) -> Value {
             info
         };
     }
-    json!({"stored":rom.tracker_stored, "resident":rom.audio.trackers.len(), "compression":"zstd", "assets":assets})
+    json!({"stored":rom.tracker_stored, "resident":rom.audio.trackers.bytes.len(), "compression":"zstd", "assets":assets})
 }
 
 fn streams(rom: &Rom<'_>) -> Value {

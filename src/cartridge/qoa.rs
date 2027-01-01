@@ -5,7 +5,7 @@ use super::codec::{DecodeError, Decoded};
 const SLICE: usize = 20;
 const FRAME: usize = SLICE * 256;
 pub(super) const MAX_FRAME_BYTES: usize = 8 + 2 * (16 + 8 * 256);
-const INVALID: &str = "invalid or truncated static QOA sample";
+pub(super) const INVALID: &str = "invalid or truncated static QOA sample";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Format {
@@ -99,9 +99,13 @@ impl Predictor {
         value
     }
 
-    fn encode(&mut self, pcm: &[i16], channels: usize) -> u64 {
+    fn encode(&mut self, pcm: &[i16], channels: usize, hint: usize) -> u64 {
         let mut best = (i64::MAX, 0, *self);
-        for (scale, levels) in LEVELS.iter().enumerate() {
+        // Neighbouring slices tend to agree. A good first candidate lets
+        // the other scales stop as soon as they cannot beat its error.
+        'scales: for offset in 0..LEVELS.len() {
+            let scale = (hint + offset) % LEVELS.len();
+            let levels = LEVELS[scale];
             let mut state = *self;
             let mut word = (scale as u64) << 60;
             let mut error = 0;
@@ -135,15 +139,15 @@ impl Predictor {
                 };
                 let decoded = state.reconstruct(predicted, residual);
                 error += (i64::from(decoded) - i64::from(sample)).pow(2);
-                if error >= best.0 {
-                    break;
+                // Scale occupies the high nibble. A smaller scale can
+                // still win a tie if every remaining residual is exact.
+                if (error, word) >= (best.0, best.1) {
+                    continue 'scales;
                 }
                 let code = (index as u64) * 2 + u64::from(diff < 0);
                 word |= code << (57 - 3 * i);
             }
-            if error < best.0 {
-                best = (error, word, state);
-            }
+            best = (error, word, state);
         }
         *self = best.2;
         best.1
@@ -160,6 +164,22 @@ impl Predictor {
             );
         }
     }
+}
+
+#[test]
+fn a_scale_hint_cannot_change_a_tie_or_the_next_predictor() {
+    let mut initial = Predictor {
+        history: [0; 4],
+        weights: [0, 0, 0, 8192],
+    };
+    // Both scales 0 and 1 reconstruct +5 exactly, with different codes.
+    let mut hinted = initial;
+    assert_eq!(hinted.encode(&[5], 1, 1), 4 << 57);
+    initial.encode(&[5], 1, 0);
+    let tone = [8, 11, 13, 14, 13, 11, 8, 5, 2, -1, -3, -4, -3, -1, 2, 5];
+    assert_eq!(hinted.encode(&tone, 1, 15), initial.encode(&tone, 1, 0));
+    assert_eq!(hinted.history, initial.history);
+    assert_eq!(hinted.weights, initial.weights);
 }
 
 fn clamp(x: i32) -> i16 {
@@ -179,6 +199,7 @@ pub(super) fn encode(
         history: [0; 4],
         weights: [0, 0, 0, 8192],
     }; 2];
+    let mut hints = [0; 2];
     let mut bytes = Vec::new();
     let mut left = frames as usize;
     bytes
@@ -201,7 +222,9 @@ pub(super) fn encode(
         }
         for slice in block.chunks(SLICE * channels) {
             for (channel, state) in states[..channels].iter_mut().enumerate() {
-                bytes.extend(state.encode(&slice[channel..], channels).to_be_bytes());
+                let word = state.encode(&slice[channel..], channels, hints[channel]);
+                hints[channel] = (word >> 60) as usize;
+                bytes.extend(word.to_be_bytes());
             }
         }
         emit(&bytes)?;
@@ -210,20 +233,15 @@ pub(super) fn encode(
     Ok(())
 }
 
-// Check the complete slice before admission. The second pass decodes into
-// already charged storage. No file access, allocation or codec work at playback.
-pub(super) fn read(
-    mut data: impl std::io::Read,
-    remaining_pcm: usize,
-    mut output: Option<&mut [i16]>,
-) -> Decoded<Format> {
+// Only the file header and first format word are needed to size a PCM range.
+pub(super) fn header(mut data: impl std::io::Read, remaining_pcm: usize) -> Decoded<Format> {
     let read_error = |e| DecodeError::from_io(e, INVALID);
     let mut header = [0; 8];
     data.read_exact(&mut header).map_err(read_error)?;
     let frames = u32::from_be_bytes(header[4..].try_into().unwrap());
-    let mut buf = [0; MAX_FRAME_BYTES];
-    data.read_exact(&mut buf[..4]).map_err(read_error)?;
-    let desc = u32::from_be_bytes(buf[..4].try_into().unwrap());
+    let mut word = [0; 4];
+    data.read_exact(&mut word).map_err(read_error)?;
+    let desc = u32::from_be_bytes(word);
     let spec = Format {
         channels: (desc >> 24) as u8,
         rate: desc & 0x00ff_ffff,
@@ -233,7 +251,6 @@ pub(super) fn read(
         || frames == 0
         || !matches!(spec.channels, 1 | 2)
         || !supported_rate(spec.rate)
-        || output.as_ref().is_some_and(|p| p.len() != spec.pcm_len())
     {
         return Err(INVALID.into());
     }
@@ -242,7 +259,26 @@ pub(super) fn read(
             "sample exceeds remaining resident budget",
         ));
     }
+    Ok(spec)
+}
+
+// Validate the entire stream as we decode into the reserved range. When
+// another directory error is pending, check earlier owners without allocation.
+pub(super) fn read(
+    mut data: impl std::io::Read,
+    remaining_pcm: usize,
+    mut output: Option<&mut [i16]>,
+) -> Decoded<Format> {
+    let spec = header(&mut data, remaining_pcm)?;
+    if output.as_ref().is_some_and(|p| p.len() != spec.pcm_len()) {
+        return Err(INVALID.into());
+    }
+    let read_error = |e| DecodeError::from_io(e, INVALID);
+    let desc = spec.format_word();
+    let mut buf = [0; MAX_FRAME_BYTES];
+    buf[..4].copy_from_slice(&desc.to_be_bytes());
     let channels = spec.channels as usize;
+    let frames = spec.frames;
     let mut left = frames as usize;
     while left > 0 {
         let n = left.min(FRAME);

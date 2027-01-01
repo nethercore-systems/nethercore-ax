@@ -470,6 +470,7 @@ fn sample_bank() {
         );
         assert_eq!(budgets.usage(Pool::Resident).live, live);
         assert_eq!(budgets.usage(Pool::Temporary).live, 0);
+        error.to_string()
     };
     // Corrupt bank metadata separately from the QOA bytes inside the frame.
     for (at, bad) in [
@@ -496,6 +497,14 @@ fn sample_bank() {
         assert_ne!(raw[at], bad);
         frame::edit(&mut damaged, sample, |qoa| qoa[at] = bad);
         reject(damaged, at);
+    }
+    // A bad last block precedes both the owner's loop check and the next
+    // alias. Header-only planning must still report the original QOA fault.
+    for at in [sample - 5, alias + 2] {
+        let mut damaged = bytes.to_vec();
+        damaged[at] = 2;
+        frame::edit(&mut damaged, sample, |qoa| *qoa.last_mut().unwrap() = 1);
+        assert!(reject(damaged, at).contains("invalid or truncated static QOA sample"));
     }
     slot.read_rom(bytes, None).unwrap();
     slot.unload();

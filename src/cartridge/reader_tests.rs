@@ -366,7 +366,7 @@ fn allocation_errors_survive_sample_decoding() {
 
     // Force a capacity error without requesting any addressable allocation.
     let mut bank = samples::Bank::default();
-    let pcm = bank.decode(&[], usize::MAX).unwrap_err();
+    let pcm = bank.decode(&[], usize::MAX, None).unwrap_err();
     let stream = qoa::read(Starved, 0, None).unwrap_err();
     for error in [pcm, stream] {
         let error = error.in_rom(16);

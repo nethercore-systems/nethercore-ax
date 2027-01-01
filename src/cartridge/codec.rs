@@ -177,6 +177,27 @@ pub(super) fn stream(frame: &[u8]) -> Decoded<impl io::Read + '_> {
     Ok(decoder.single_frame())
 }
 
+/// Reuse a single streaming window for a sequence of independent owners.
+pub(super) struct Streams(zstd_safe::DCtx<'static>);
+
+impl Streams {
+    pub fn new() -> Decoded<Self> {
+        let mut context = zstd_safe::DCtx::try_create().ok_or(DecodeError::Allocation)?;
+        context
+            .set_parameter(zstd_safe::DParameter::WindowLogMax(WINDOW_LOG))
+            .map_err(|_| DecodeError::Invalid(INVALID))?;
+        Ok(Self(context))
+    }
+
+    pub fn open<'a>(&'a mut self, frame: &'a [u8]) -> Decoded<(usize, impl io::Read + 'a)> {
+        let size = expanded(frame)?;
+        // with_context drops any partial header read from the previous session,
+        // preserving the window limit. Each owner must still end at its frame.
+        let decoder = zstd::stream::read::Decoder::with_context(frame, &mut self.0);
+        Ok((size, decoder.single_frame()))
+    }
+}
+
 pub(super) fn decode(input: &[u8], output: &mut [u8]) -> Decoded<()> {
     use zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_memory_allocation;
     if expanded(input)? != output.len() {

@@ -32,7 +32,8 @@ fn row<'a>(data: &mut &'a [u8]) -> Check<(&'a str, u8)> {
 
 // IDs in byte order, indices assigned at first use. The resident copy keeps
 // the directory and length-prefixed native bytes, never a second alias copy.
-pub(super) fn directory<'a>(data: &mut &'a [u8], mut visit: impl FnMut(&'a str, u8)) -> Check<u8> {
+fn directory(data: &mut &[u8], mesh: &[&str]) -> Check<u8> {
+    let mut conflict = false;
     let count = byte(data)?;
     let mut previous = "";
     let mut unique = 0;
@@ -43,17 +44,15 @@ pub(super) fn directory<'a>(data: &mut &'a [u8], mut visit: impl FnMut(&'a str, 
         }
         previous = id;
         unique += u8::from(index == unique);
-        visit(id, index);
+        conflict |= mesh.binary_search(&id).is_ok();
     }
     if unique == 0 {
         return Err("empty tracker directory");
     }
+    if conflict {
+        return Err("duplicate mesh and tracker ID");
+    }
     Ok(unique)
-}
-
-pub(super) fn contains(mut block: &[u8], name: &str) -> bool {
-    let mut found = false;
-    directory(&mut block, |id, _| found |= id == name).is_ok() && found
 }
 
 // Keep the two validated length words and one format byte with each native
@@ -68,29 +67,43 @@ pub(super) struct Entry<'a> {
     pub bytes: &'a [u8],
 }
 
-// Borrow the validated native slices once per catalog, including aliases.
-pub(super) fn entries(mut data: &[u8]) -> impl ExactSizeIterator<Item = Entry<'_>> {
-    let (count, mut rows) = data.split_first().map_or((0, &[][..]), |(&n, b)| (n, b));
-    let mut payloads: Payloads = [&[]; 255];
-    if count != 0 {
-        let unique = directory(&mut data, |_, _| {}).expect("validated tracker directory");
-        for body in &mut payloads[..usize::from(unique)] {
+// The native payloads follow the checked directory. Remember its end so
+// catalog lookups never need another validation pass.
+#[derive(Default)]
+pub(super) struct Modules {
+    pub bytes: Vec<u8>,
+    directory_len: usize,
+}
+
+impl Modules {
+    pub fn count(&self) -> usize {
+        usize::from(self.bytes.first().copied().unwrap_or_default())
+    }
+
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = Entry<'_>> {
+        let (prefix, mut data) = self.bytes.split_at(self.directory_len);
+        let mut rows = prefix.get(1..).unwrap_or_default();
+        let mut payloads: Payloads = [&[]; 255];
+        for body in &mut payloads {
+            if data.is_empty() {
+                break;
+            }
             let n = HEADER + long(data, 0);
             *body = take(&mut data, n).unwrap();
         }
+        (0..self.count()).map(move |_| {
+            let (id, index) = row(&mut rows).expect("validated tracker row");
+            let index = usize::from(index);
+            let body = payloads[index];
+            Entry {
+                id,
+                index,
+                format: FORMATS[usize::from(body[8])].0,
+                stored: long(body, 4),
+                bytes: &body[HEADER..],
+            }
+        })
     }
-    (0..count).map(move |_| {
-        let (id, index) = row(&mut rows).expect("validated tracker row");
-        let index = usize::from(index);
-        let body = payloads[index];
-        Entry {
-            id,
-            index,
-            format: FORMATS[usize::from(body[8])].0,
-            stored: long(body, 4),
-            bytes: &body[HEADER..],
-        }
-    })
 }
 
 // Use the same playable range for admission and Game seeks.
@@ -184,61 +197,73 @@ impl<'a> Group<'a> {
     }
 }
 
-/// First pass checks all framing without expansion. Second pass writes directly
-/// into the reserved installation and checks each native slice independently.
-pub(super) fn scan(
-    block: &[u8],
-    mesh: &[&str],
-    mut output: Option<&mut [u8]>,
-) -> codec::Decoded<usize> {
-    let (mut data, digest) = block
-        .split_last_chunk::<32>()
-        .ok_or("missing tracker digest")?;
-    if output.is_none() && Sha256::digest(data)[..] != *digest {
-        return Err("tracker checksum mismatch".into());
-    }
-    let mut conflict = false;
-    let count = directory(&mut data, |id, _| {
-        conflict |= mesh.binary_search(&id).is_ok()
-    })?;
-    if conflict {
-        return Err("duplicate mesh and tracker ID".into());
-    }
-    let mut total = block.len() - 32 - data.len();
-    if let Some(out) = &mut output {
-        out.split_off_mut(..total)
-            .unwrap()
-            .copy_from_slice(&block[..total]);
-    }
-    let mut payloads: Payloads = [&[]; u8::MAX as usize];
-    let payloads = &mut payloads[..usize::from(count)];
-    let mut todo = &mut payloads[..];
-    while !todo.is_empty() {
-        let h = take(&mut data, 8)?;
-        let n = long(h, 0);
-        let input = take(&mut data, long(h, 4))?;
-        if input.is_empty() {
-            return Err("empty tracker stream".into());
+/// Keep the checked directory separate from the framed payloads. Other
+/// catalogs can compare sorted IDs without rechecking every tracker row.
+#[derive(Default)]
+pub(super) struct Plan<'a> {
+    directory: &'a [u8],
+    frames: &'a [u8],
+    owners: u8,
+    pub len: usize,
+}
+
+impl<'a> Plan<'a> {
+    pub fn read(block: &'a [u8], mesh: &[&str]) -> Check<Self> {
+        let (body, digest) = block
+            .split_last_chunk::<32>()
+            .ok_or("missing tracker digest")?;
+        if Sha256::digest(body)[..] != *digest {
+            return Err("tracker checksum mismatch");
         }
-        let group = if n == 0 {
-            Some(Group::read(input)?)
-        } else {
-            None
-        };
-        let count = group.as_ref().map_or(1, |g| g.count);
-        let size = match &group {
-            Some(g) => g.expanded,
-            None => n.checked_add(HEADER).ok_or("tracker size overflow")?,
-        };
-        let slots = todo.split_off_mut(..count).ok_or(INVALID)?;
-        total = total.checked_add(size).ok_or("tracker size overflow")?;
-        if let Some(out) = &mut output {
-            let mut block = out.split_off_mut(..size).ok_or(INVALID)?;
-            if let Some(g) = group {
+        let mut frames = body;
+        let owners = directory(&mut frames, mesh)?;
+        let directory = &body[..body.len() - frames.len()];
+        let mut len = directory.len();
+        let mut data = frames;
+        let mut left = usize::from(owners);
+        while left != 0 {
+            let frame = Frame::read(&mut data)?;
+            left = left.checked_sub(frame.count).ok_or(INVALID)?;
+            len = len.checked_add(frame.size).ok_or("tracker size overflow")?;
+        }
+        end(data)?;
+        Ok(Self {
+            directory,
+            frames,
+            owners,
+            len,
+        })
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &'a str> {
+        let mut rows = self.directory.get(1..).unwrap_or_default();
+        std::iter::from_fn(move || {
+            (!rows.is_empty()).then(|| row(&mut rows).expect("checked tracker row").0)
+        })
+    }
+
+    pub fn decode(self) -> codec::Decoded<Modules> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(self.len)?;
+        bytes.resize(self.len, 0);
+        let mut out = bytes.as_mut_slice();
+        out.split_off_mut(..self.directory.len())
+            .unwrap()
+            .copy_from_slice(self.directory);
+        let mut data = self.frames;
+        let count = self.owners;
+        let mut payloads: Payloads = [&[]; u8::MAX as usize];
+        let payloads = &mut payloads[..usize::from(count)];
+        let mut todo = &mut payloads[..];
+        while !todo.is_empty() {
+            let frame = Frame::read(&mut data)?;
+            let slots = todo.split_off_mut(..frame.count).ok_or(INVALID)?;
+            let mut block = out.split_off_mut(..frame.size).ok_or(INVALID)?;
+            if let Some(g) = frame.group {
                 g.decode(block)?;
             } else {
-                block[..8].copy_from_slice(h);
-                codec::decode(input, &mut block[HEADER..])?;
+                block[..8].copy_from_slice(frame.header);
+                codec::decode(frame.input, &mut block[HEADER..])?;
             }
             for payload in slots {
                 let header = block.split_off_mut(..HEADER).ok_or(INVALID)?;
@@ -248,17 +273,53 @@ pub(super) fn scan(
             }
             end(block)?;
         }
-    }
-    end(data)?;
-    if output.is_some() && count > 1 {
-        // Compare borrowed native slices, not potentially different Zstd frames.
-        // Group by length first to avoid scanning unequal-sized prefixes.
+        // Compare native slices, not potentially different Zstd frames.
         payloads.sort_unstable_by_key(|p| (p.len(), *p));
         if payloads.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err("duplicate tracker payload; share one index".into());
         }
+        Ok(Modules {
+            bytes,
+            directory_len: self.directory.len(),
+        })
     }
-    Ok(total)
+}
+
+// The size pass and direct decode borrow the same packet layout. No retained
+// table of per-packet offsets is needed between them.
+struct Frame<'a> {
+    header: &'a [u8],
+    input: &'a [u8],
+    group: Option<Group<'a>>,
+    count: usize,
+    size: usize,
+}
+
+impl<'a> Frame<'a> {
+    fn read(data: &mut &'a [u8]) -> Check<Self> {
+        let header = take(data, 8)?;
+        let n = long(header, 0);
+        let input = take(data, long(header, 4))?;
+        if input.is_empty() {
+            return Err("empty tracker stream");
+        }
+        let group = if n == 0 {
+            Some(Group::read(input)?)
+        } else {
+            None
+        };
+        let (count, size) = match &group {
+            Some(g) => (g.count, g.expanded),
+            None => (1, n.checked_add(HEADER).ok_or("tracker size overflow")?),
+        };
+        Ok(Self {
+            header,
+            input,
+            group,
+            count,
+            size,
+        })
+    }
 }
 
 type Format = (&'static str, fn(&[u8]) -> Option<Check>);
