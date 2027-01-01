@@ -1,9 +1,9 @@
-"""Verify the pinned Luau 0.748 conformance corpus and reference build.
+"""Verify the pinned Luau 0.748 conformance corpus, linked inventory and reference build.
 
-No VM or Luau parser lives here. Source admission and the shared raw/Game
-execution comparison are Rust tests; this script checks immutable inputs,
-provenance, classifications, source differences and the upstream CMake
-reference target. Ordinary checks never need the ignored archive cache.
+No VM or Luau parser lives here. Source admission and execution run through the
+Rust tests and real AX applications; this script checks immutable inputs,
+resolved dependencies, classifications, source differences and the upstream
+CMake reference target. Ordinary checks never need the ignored archive cache.
 """
 import argparse
 import hashlib
@@ -26,8 +26,17 @@ CLASSES = (
     "upstream_only",
     "expected_ax_rejection",
 )
+PREPARED = ("draw", "export_refused", "init_guest_error", "not_run")
+PACKAGES = ("libm", "luau0-src", "mlua", "mlua-sys")
 HARNESS_ONLY = ("collectgarbage", "loadstring", "getfenv", "setfenv", "print")
+FIXTURE = "tests/fixtures/conformance/arithmetic_closure.luau"
+FRAGMENT_ID = "arithmetic_closure"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+COMPILER_KEYS = ("optimization_level", "debug_level", "type_info_level", "coverage_level")
+COMPILER = {
+    "Game_and_probe": {"optimization_level": 0, "debug_level": 1, "type_info_level": 0, "coverage_level": 0},
+    "Editor_and_document": {"optimization_level": 1, "debug_level": 1, "type_info_level": 0, "coverage_level": 0},
+}
 
 
 class ConformanceError(ValueError):
@@ -49,6 +58,12 @@ def load_manifest(path):
 
 def manifest_path():
     return ROOT / "tests" / "luau_conformance.json"
+
+
+def unique(pattern, text, cast, label):
+    hits = re.findall(pattern, text)
+    check(len(hits) == 1, f"{label}: expected one match, found {len(hits)}")
+    return cast(hits[0])
 
 
 def validate_expected(expected, where):
@@ -77,7 +92,44 @@ def validate_expected(expected, where):
                   f"{where}: host diagnostic stored at {path}")
 
 
-def validate_manifest(manifest):
+def validate_linked(linked, root=ROOT):
+    expected_keys = {
+        "cxx_standard", "vector_width", "codegen", "longjmp", "max_cstack",
+        "assertions", "compiler", "raw_baseline_host_setup", "game_host_setup",
+    }
+    check(isinstance(linked, dict) and set(linked) == expected_keys,
+          f"linked configuration fields: {sorted(set(linked) ^ expected_keys)}")
+    root = Path(root)
+    filters = json.loads((root / "docs/luau-filter.json").read_bytes()).get("packages", {})
+    check(set(filters) == set(PACKAGES)
+          and all(isinstance(filters[name].get("features"), list) for name in PACKAGES),
+          "docs/luau-filter.json resolved inventory changed")
+    features = set(filters["mlua"]["features"]) | set(filters["mlua-sys"]["features"])
+    check(not ({"luau-vector4", "luau-jit", "luau-codegen"} & features),
+          "resolved metadata enables unsupported mlua features")
+    check(linked["vector_width"] == 3, "linked vector_width contradicts docs/luau-filter.json")
+    check(linked["codegen"] is False, "linked codegen must remain disabled")
+    check(linked["longjmp"] is False, "linked longjmp must remain disabled")
+    check(linked["max_cstack"] == 1000000, "linked max_cstack changed")
+    build_rs = (root / "build.rs").read_text(encoding="utf-8")
+    check(linked["cxx_standard"] == unique(r'\.std\("([^"]+)"\)', build_rs, str, "build.rs C++ standard"),
+          "linked cxx_standard contradicts build.rs")
+    check(linked["assertions"] == "debug_only", "linked assertions must be debug_only")
+    compiler = linked["compiler"]
+    check(isinstance(compiler, dict) and set(compiler) == set(COMPILER), "linked compiler variants")
+    for name, values in compiler.items():
+        check(isinstance(values, dict) and set(values) == set(COMPILER_KEYS), f"linked compiler fields: {name}")
+        check(all(isinstance(v, int) and not isinstance(v, bool) for v in values.values()),
+              f"linked compiler values: {name}")
+    check(compiler == COMPILER, "linked compiler contradicts pinned compiler profile")
+    check(isinstance(linked["raw_baseline_host_setup"], str) and "_G" in linked["raw_baseline_host_setup"]
+          and "no collectgarbage/loadstring" in linked["raw_baseline_host_setup"],
+          "linked raw baseline host setup must include _G and exclude harness globals")
+    check(isinstance(linked["game_host_setup"], str) and linked["game_host_setup"],
+          "linked Game host setup")
+
+
+def validate_manifest(manifest, root=ROOT):
     check(manifest.get("schema") == 1, "unsupported manifest schema")
     upstream = manifest["upstream"]
     check(upstream["release"] == "0.748", "release mismatch")
@@ -95,13 +147,37 @@ def validate_manifest(manifest):
     check(crate["package_vcs_sha1"] == "b1d1c809b3d6e0f27e37b9adf9bd46215677294f", "package provenance")
     check(crate["files"] == 245 and crate["matching_files"] == 243, "crate source counts")
     check(crate["extra_files"] == ["Custom/src/lextra.cpp", "Custom/src/lflags.cpp"], "crate-only files")
+
     reference = manifest["reference"]
+    check(set(reference) == {
+        "config", "target", "compile_options", "host_setup", "cmake_defaults",
+        "configure_options", "cmake_minimum", "verified_hosts", "host_assertion_note",
+        "early_return_tests",
+    }, f"reference fields: {sorted(set(reference))}")
+    check(reference["config"] == "Debug", "reference config must be Debug")
     check(reference["target"] == "Luau.Conformance", "reference target")
+    options = reference["compile_options"]
+    check(set(options) == {"optimization_level", "debug_level", "type_info_level",
+                           "coverage_level", "vector_precision", "codegen"}, "reference compile options")
+    check(all(isinstance(options[key], int) and not isinstance(options[key], bool) and 0 <= options[key] <= 2
+              for key in ("optimization_level", "debug_level", "type_info_level", "coverage_level")),
+          "reference compiler values")
+    check(options["vector_precision"] in ("LUA_VECTOR_DOUBLE", "LUA_VECTOR_SINGLE"), "reference vector precision")
+    check(isinstance(options["codegen"], bool), "reference codegen")
     check(reference["configure_options"] == {"LUAU_BUILD_CLI": "OFF", "LUAU_BUILD_TESTS": "ON"},
           "reference configure options")
-    check(reference["cmake_defaults"]["LUAU_VECTOR_FOUR_WIDE"] == "OFF"
-          and reference["cmake_defaults"]["LUAU_VECTOR_DOUBLE"] == "OFF"
-          and reference["cmake_defaults"]["LUAU_EXTERN_C"] == "OFF", "reference CMake defaults")
+    check(reference["cmake_minimum"] == "3.19", "reference CMake minimum")
+    check(reference["early_return_tests"] == ["Native", "NativeTypeAnnotations"],
+          "reference early-return tests")
+    check(isinstance(reference["host_setup"], list) and reference["host_setup"]
+          and all(isinstance(item, str) and item for item in reference["host_setup"]), "reference host setup")
+    defaults = reference["cmake_defaults"]
+    check(set(defaults) == {
+        "LUAU_BUILD_CLI", "LUAU_BUILD_TESTS", "LUAU_VECTOR_FOUR_WIDE", "LUAU_VECTOR_DOUBLE",
+        "LUAU_EXTERN_C", "LUAU_STATIC_CRT", "LUAU_BUILD_SHARED",
+    }, "reference CMake default keys")
+    check(defaults["LUAU_VECTOR_FOUR_WIDE"] == "OFF" and defaults["LUAU_VECTOR_DOUBLE"] == "OFF"
+          and defaults["LUAU_EXTERN_C"] == "OFF", "reference CMake vector/longjmp defaults")
     hosts = reference["verified_hosts"]
     check(set(hosts) == {"windows-x86_64", "linux-x86_64"}, "reference host pins")
     for host, result in hosts.items():
@@ -114,13 +190,18 @@ def validate_manifest(manifest):
           and hosts["linux-x86_64"]["assertions"] == 11999,
           "exact reference host assertion totals changed")
     check("SharedCodeAllocator" in hosts["linux-x86_64"].get("note", ""), "Linux assertion-count note missing")
+
+    validate_linked(manifest["linked"], root)
+
     corpus = manifest["corpus"]
     cases = corpus["cases"]
     ids = [c["id"] for c in cases]
     check(len(ids) == len(set(ids)), "duplicate corpus ID")
     check(ids == sorted(ids), "corpus IDs are not sorted")
     check(corpus["count"] == len(cases) and len(cases) > 0, "zero or mismatched corpus count")
+    check(corpus["glob"] == "tests/conformance/*.luau", "corpus glob")
     counts = {name: 0 for name in CLASSES}
+    prepared_counts = {name: 0 for name in PREPARED}
     by_id = {}
     for case in cases:
         check(case["id"].endswith(".luau") and "/" not in case["id"], f"invalid corpus ID: {case['id']}")
@@ -131,28 +212,47 @@ def validate_manifest(manifest):
         check(isinstance(case["reason"], str) and len(case["reason"].strip()) >= 8, f"missing reason: {case['id']}")
         check(isinstance(case["upstream_test"], str) and case["upstream_test"], f"missing upstream test: {case['id']}")
         check(isinstance(case["upstream_setup"], list), f"invalid upstream setup: {case['id']}")
+        prepared = case["prepared"]
+        check(prepared in PREPARED, f"unknown prepared outcome: {case['id']}")
+        if case["class"] == "unmodified_guest_compatible":
+            check(prepared == "draw", f"{case['id']}: class requires prepared draw")
+        elif case["class"] == "expected_ax_rejection":
+            check(prepared in ("export_refused", "init_guest_error"),
+                  f"{case['id']}: rejection class needs refusal or init failure")
+        else:
+            check(prepared == "not_run", f"{case['id']}: class must not run whole-script prepared check")
         counts[case["class"]] += 1
+        prepared_counts[prepared] += 1
         by_id[case["id"]] = case
     check(corpus["summary"] == counts, f"summary does not match cases: {corpus['summary']} vs {counts}")
+    check(corpus["prepared_summary"] == prepared_counts,
+          f"prepared summary does not match cases: {corpus['prepared_summary']} vs {prepared_counts}")
+    check(prepared_counts == {"draw": 2, "export_refused": 10, "init_guest_error": 4, "not_run": 41},
+          f"prepared execution totals changed: {prepared_counts}")
+
     fragments = manifest["shared_fragments"]
-    check(isinstance(fragments, list) and fragments, "missing shared fragment")
+    check(isinstance(fragments, list) and len(fragments) == 1,
+          "expected exactly one shared fragment fixture")
     shared_ids = {c["id"] for c in cases if c["class"] == "shared_semantic_fragment"}
-    sliced_ids = set()
+    sliced_ids = []
     for fragment in fragments:
-        check(fragment["fixture"].startswith("tests/fixtures/"), f"fixture outside tests/fixtures: {fragment['id']}")
+        check(fragment["id"] == FRAGMENT_ID, "shared fragment id")
+        check(fragment["fixture"] == FIXTURE, "shared fragment path")
         check(HEX64.fullmatch(fragment["fixture_sha256"]), f"invalid fixture hash: {fragment['id']}")
         check(fragment["harness_only_exclusions"] == list(HARNESS_ONLY), f"harness-only exclusions changed: {fragment['id']}")
         validate_expected(fragment["expected"], fragment["id"])
-        check(isinstance(fragment["upstream_slices"], list) and fragment["upstream_slices"], "missing upstream slices")
-        for item in fragment["upstream_slices"]:
+        slices = fragment["upstream_slices"]
+        check(isinstance(slices, list) and len(slices) == 2, "both upstream slices required")
+        for item in slices:
             check(item["case"] in by_id, f"slice references unknown case: {item['case']}")
             check(by_id[item["case"]]["class"] == "shared_semantic_fragment",
                   f"slice case is not shared_semantic_fragment: {item['case']}")
             check(isinstance(item["start_line"], int) and item["start_line"] >= 1, "slice start")
             check(isinstance(item["end_line"], int) and item["end_line"] >= item["start_line"], "slice end")
             check(HEX64.fullmatch(item["sha256"]), "slice hash")
-            sliced_ids.add(item["case"])
-    check(sliced_ids == shared_ids, f"shared cases without slices: {sorted(shared_ids - sliced_ids)}")
+            sliced_ids.append(item["case"])
+    check(len(set(sliced_ids)) == len(sliced_ids) and set(sliced_ids) == shared_ids,
+          f"shared cases must have exactly one slice: {sorted(shared_ids)} vs {sorted(sliced_ids)}")
     return by_id, counts
 
 
@@ -168,7 +268,7 @@ def verify_fixture(manifest, root=ROOT):
             check(re.search(rf"\b{re.escape(excluded)}\b", text) is None,
                   f"shared fixture uses harness-only {excluded}")
         hashes = [item["sha256"] for item in fragment["upstream_slices"]]
-        check(hashes and len(set(hashes)) == len(hashes), "slice hashes")
+        check(len(hashes) == 2 and len(set(hashes)) == 2, "slice hashes")
 
 
 def verify_notices(manifest, root=ROOT):
@@ -193,6 +293,15 @@ def discover_corpus(files):
     return corpus
 
 
+def test_blocks(source):
+    matches = list(re.finditer(r'TEST_CASE\("([^"]+)"\)', source))
+    blocks = {}
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(source)
+        blocks[match.group(1)] = source[match.start():end]
+    return blocks
+
+
 def verify_corpus(manifest, files, root=ROOT, fixture_text=None):
     root = Path(root)
     prefix = manifest["upstream"]["archive"]["root"] + "/"
@@ -207,6 +316,7 @@ def verify_corpus(manifest, files, root=ROOT, fixture_text=None):
     check(not new, f"untriaged new conformance scripts: {new}")
     check(not missing, f"missing conformance scripts: {missing}")
     conformance_source = relative.get("tests/Conformance.test.cpp", b"").decode("utf-8", "replace")
+    blocks = test_blocks(conformance_source)
     by_id = {c["id"]: c for c in expected}
     checked = 0
     for case_id in sorted(found_ids):
@@ -215,17 +325,13 @@ def verify_corpus(manifest, files, root=ROOT, fixture_text=None):
         check(sha256(data) == case["sha256"], f"conformance script changed unexpectedly: {case_id}")
         check(len(data) == case["bytes"], f"conformance script byte count changed: {case_id}")
         check(len(data.splitlines()) == case["lines"], f"conformance script line count changed: {case_id}")
-        check(f'TEST_CASE("{case["upstream_test"]}")' in conformance_source,
-              f"upstream test name missing for {case_id}: {case['upstream_test']}")
-        check(f'"{case_id}"' in conformance_source, f"upstream harness does not name {case_id}")
+        test = case["upstream_test"]
+        check(test in blocks, f"upstream test case missing for {case_id}: {test}")
+        check(f'"{case_id}"' in blocks[test], f"upstream test {test} does not bind {case_id}")
         checked += 1
     check(checked == len(expected), "case count not fully checked")
-    fixture_cache = {}
     for fragment in manifest["shared_fragments"]:
-        fixture = fixture_cache.get(fragment["fixture"])
-        if fixture is None:
-            fixture = (root / fragment["fixture"]).read_bytes() if fixture_text is None else fixture_text
-            fixture_cache[fragment["fixture"]] = fixture
+        fixture = (root / fragment["fixture"]).read_bytes() if fixture_text is None else fixture_text
         for item in fragment["upstream_slices"]:
             lines = corpus[item["case"]].splitlines(keepends=True)
             check(item["end_line"] <= len(lines), f"slice past end of {item['case']}")
@@ -235,7 +341,7 @@ def verify_corpus(manifest, files, root=ROOT, fixture_text=None):
     return checked
 
 
-def verify_crate(manifest, crate_files, source_dir=None, root=ROOT):
+def verify_crate(manifest, crate_files, source_dir=None):
     crate = manifest["crate"]
     prefix = f"{crate['name']}-{crate['version']}/"
     relative = {}
@@ -302,42 +408,105 @@ def verify_upstream_sources(manifest, files, luau):
     return {"identical": len(identical), "extra": extra, "upstream": len(upstream_sources)}
 
 
-def verify_build_config(manifest, files, crate_files, root=ROOT):
+def verify_reference_config(manifest, files):
     prefix = manifest["upstream"]["archive"]["root"] + "/"
     relative = {name[len(prefix):]: data for name, data in files.items() if name.startswith(prefix)}
     cmake = relative["CMakeLists.txt"].decode("utf-8", "replace")
-    for key, value in manifest["reference"]["cmake_defaults"].items():
+    reference = manifest["reference"]
+    for key, value in reference["cmake_defaults"].items():
         pattern = rf'option\({re.escape(key)}\s+"[^"]*"\s+{re.escape(value)}\)'
         check(re.search(pattern, cmake) is not None, f"reference option differs in CMakeLists.txt: {key}")
     conformance = relative["tests/Conformance.test.cpp"].decode("utf-8", "replace")
-    for snippet in (
-        "copts.optimizationLevel = optimizationLevel;",
-        "copts.debugLevel = 1;",
-        "copts.typeInfoLevel = 1;",
-        "copts.vectorPrecision = LUA_VECTOR_DOUBLE;",
-    ):
-        check(snippet in conformance, f"reference compiler option missing: {snippet}")
+    match = re.search(r"static lua_CompileOptions defaultOptions\(\)\s*\{(?P<body>.*?)\n\}", conformance, re.S)
+    check(match is not None, "Conformance defaultOptions missing")
+    body = match.group("body")
+    check("copts.optimizationLevel = optimizationLevel;" in body
+          and "copts.vectorPrecision = LUA_VECTOR_DOUBLE;" in body and "coverageLevel" not in body,
+          "Conformance defaultOptions differs")
+    debug = unique(r"copts\.debugLevel = (\d+);", body, int, "Conformance debug level")
+    type_info = unique(r"copts\.typeInfoLevel = (\d+);", body, int, "Conformance type info level")
     main_cpp = relative["tests/main.cpp"].decode("utf-8", "replace")
-    check("int optimizationLevel = 1;" in main_cpp and "bool codegen = false;" in main_cpp,
-          "reference defaults differ in tests/main.cpp")
+    optimization = unique(r"int optimizationLevel = (\d+);", main_cpp, int, "reference optimization")
+    codegen = unique(r"bool codegen = (true|false);", main_cpp, lambda value: value == "true", "reference codegen")
+    derived = {
+        "optimization_level": optimization,
+        "debug_level": debug,
+        "type_info_level": type_info,
+        "coverage_level": 0,
+        "vector_precision": "LUA_VECTOR_DOUBLE",
+        "codegen": codegen,
+    }
+    check(reference["compile_options"] == derived,
+          f"reference compile options contradict upstream source: {reference['compile_options']} vs {derived}")
+    blocks = test_blocks(conformance)
+    for name in reference["early_return_tests"]:
+        check(name in blocks, f"early-return test missing: {name}")
+        check(re.search(r"if \(!codegen \|\| !luau_codegen_supported\(\)\)\s*return;", blocks[name]) is not None,
+              f"early-return test changed: {name}")
+    for snippet in ("collectgarbage", "loadstring", "luaL_sandbox(L)", "luaL_sandboxthread(L)",
+                    '"limitedstack"', 'setfield(L, -1, "_G")'):
+        check(snippet in conformance, f"reference harness setup missing: {snippet}")
+
+
+def verify_linked_config(manifest, crate_files, chain, root=ROOT):
     crate = manifest["crate"]
-    crate_lib = crate_files[f"{crate['name']}-{crate['version']}/src/lib.rs"].decode("utf-8", "replace")
-    for snippet in (
-        'max_cstack_size: 1000000',
-        'use_longjmp: false',
-        'enable_codegen: false',
-        'vector_size: 3',
-        '.std("c++17")',
-        '.define("LUAI_MAXCSTACK"',
-        '.define("LUA_VECTOR_SIZE"',
-        '.define("LUA_API", "extern \\"C\\"")',
-        'config.define("LUAU_ENABLE_ASSERT", None)',
-        '"-fno-math-errno"',
-    ):
-        check(snippet in crate_lib, f"linked build setting differs in crate source: {snippet}")
-    game_mod = (Path(root) / "src/game/mod.rs").read_text(encoding="utf-8")
-    check(".set_optimization_level(0)" in game_mod and ".set_debug_level(1)" in game_mod,
-          "Game compiler settings differ in src/game/mod.rs")
+    prefix = f"{crate['name']}-{crate['version']}/"
+    crate_lib = crate_files[prefix + "src/lib.rs"].decode("utf-8", "replace")
+    for snippet in ("max_cstack_size: 1000000", "use_longjmp: false", "enable_codegen: false",
+                    "vector_size: 3", '.std("c++17")', '.define("LUAI_MAXCSTACK"',
+                    '.define("LUA_VECTOR_SIZE"', '.define("LUA_API", "extern \\"C\\"")',
+                    'if cfg!(debug_assertions)', 'config.define("LUAU_ENABLE_ASSERT", None)',
+                    '"-fno-math-errno"'):
+        check(snippet in crate_lib, f"linked crate source missing: {snippet}")
+    mlua_sys = chain["mlua-sys"]["path"]
+    vendored = (mlua_sys / "build/find_vendored.rs").read_text(encoding="utf-8")
+    check("set_max_cstack_size(1000000)" in vendored
+          and ".enable_codegen(cfg!(feature = \"luau-codegen\"))" in vendored,
+          "mlua-sys build mapping differs")
+    vector = re.search(r"set_vector_size\(if cfg!\(feature = \"luau-vector4\"\) \{ (\d+) \} else \{ (\d+) \}\)",
+                       vendored)
+    check(vector is not None, "mlua-sys vector ABI mapping missing")
+    features = set(chain["mlua-sys"]["features"])
+    actual = {
+        "cxx_standard": unique(r'\.std\("([^"]+)"\)', crate_lib, str, "crate C++ standard"),
+        "vector_width": int(vector.group(1)) if "luau-vector4" in features else int(vector.group(2)),
+        "codegen": "luau-codegen" in features,
+        "longjmp": unique(r"use_longjmp: (true|false)", crate_lib, lambda value: value == "true", "crate longjmp"),
+        "max_cstack": unique(r"set_max_cstack_size\((\d+)\)", vendored, int, "mlua-sys max cstack"),
+    }
+    check(actual["vector_width"] == unique(r"vector_size: (\d+)", crate_lib, int, "crate vector size")
+          or actual["vector_width"] == 4, "crate vector ABI mismatch")
+    check(actual["max_cstack"] == unique(r"max_cstack_size: (\d+)", crate_lib, int, "crate max cstack"),
+          "crate max cstack mismatch")
+    mlua = chain["mlua"]["path"]
+    chunk = (mlua / "src/chunk.rs").read_text(encoding="utf-8")
+    default_block = re.search(r"impl Default for Compiler.*?pub const fn new\(\) -> Self \{(?P<body>.*?)\n    \}",
+                              chunk, re.S)
+    check(default_block is not None, "mlua Compiler default missing")
+    body = default_block.group("body")
+    defaults = {
+        "optimization_level": unique(r"optimization_level: (\d+)", body, int, "mlua optimization"),
+        "debug_level": unique(r"debug_level: (\d+)", body, int, "mlua debug"),
+        "type_info_level": unique(r"type_info_level: (\d+)", body, int, "mlua type info"),
+        "coverage_level": unique(r"coverage_level: (\d+)", body, int, "mlua coverage"),
+    }
+    game_source = (Path(root) / "src/game/mod.rs").read_text(encoding="utf-8")
+    game = {
+        "optimization_level": unique(r"\.set_optimization_level\((\d+)\)", game_source, int, "Game optimization"),
+        "debug_level": unique(r"\.set_debug_level\((\d+)\)", game_source, int, "Game debug level"),
+    }
+    host = (Path(root) / "src/host.rs").read_text(encoding="utf-8")
+    for setter in ("set_optimization_level", "set_debug_level", "set_type_info_level", "set_coverage_level"):
+        check(setter not in host, f"unexpected Editor compiler override: {setter}")
+    actual["compiler"] = {
+        "Game_and_probe": {**defaults, **game},
+        "Editor_and_document": dict(defaults),
+    }
+    actual["assertions"] = "debug_only"
+    linked = manifest["linked"]
+    for key in ("cxx_standard", "vector_width", "codegen", "longjmp", "max_cstack", "assertions", "compiler"):
+        check(linked[key] == actual[key],
+              f"declared linked {key} differs from actual chain: {linked[key]!r} vs {actual[key]!r}")
 
 
 def read_tar_bytes(data):
@@ -361,47 +530,82 @@ def open_archive(archive_path, manifest):
     return data
 
 
-def read_archive_bytes(data, manifest):
-    return read_tar_bytes(data)
+def resolve_metadata(root=ROOT):
+    rustc = subprocess.run(["rustc", "-vV"], check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    host = next((line[len("host: "):] for line in rustc.stdout.splitlines() if line.startswith("host: ")), None)
+    check(host is not None, "rustc host missing")
+    cargo = os.environ.get("CARGO", "cargo")
+    result = subprocess.run([cargo, "metadata", "--locked", "--offline", "--format-version", "1",
+                             "--filter-platform", host], cwd=root, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True)
+    check(result.returncode == 0, f"locked offline Cargo metadata unavailable: {result.stdout[-2000:]}")
+    return host, json.loads(result.stdout)
 
 
-def find_crate(manifest, root=ROOT, crate_archive=None):
+def verify_metadata_chain(manifest, metadata, lock, filter_data):
+    check(filter_data.get("schema") == 1 and set(filter_data.get("packages", {})) == set(PACKAGES),
+          "docs/luau-filter.json resolved inventory changed")
+    metadata_packages = metadata["packages"]
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    chain = {}
+    for name in PACKAGES:
+        packages = [p for p in metadata_packages if p["name"] == name]
+        check(len(packages) == 1, f"resolved package missing or duplicated: {name}")
+        package = packages[0]
+        node = nodes.get(package["id"])
+        check(node is not None, f"resolve node missing: {name}")
+        entries = [p for p in lock["package"] if p["name"] == name and p["version"] == package["version"]]
+        check(len(entries) == 1 and entries[0].get("checksum"), f"lock entry missing: {name}")
+        actual = {
+            "version": package["version"],
+            "checksum": entries[0]["checksum"],
+            "features": sorted(node["features"]),
+        }
+        expected = filter_data["packages"][name]
+        check(actual["version"] == expected["version"] and actual["checksum"] == expected["checksum"]
+              and actual["features"] == sorted(expected["features"]),
+              f"resolved {name} differs from docs/luau-filter.json: {actual} vs {expected}")
+        path = Path(package["manifest_path"]).parent
+        check(path.is_dir(), f"resolved package path missing: {name}")
+        chain[name] = {**actual, "path": path}
+    check(chain["luau0-src"]["version"] == manifest["crate"]["version"]
+          and chain["luau0-src"]["checksum"] == manifest["crate"]["checksum"],
+          "resolved luau0-src differs from manifest crate pin")
+    return chain
+
+
+def crate_archive_bytes(manifest, source_dir):
     crate = manifest["crate"]
     package = f"{crate['name']}-{crate['version']}"
-    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
-    if crate_archive is None:
-        candidates = list((cargo_home / "registry" / "cache").glob(f"*/{package}.crate"))
-        check(candidates, f"missing cached crate archive for {package}")
-        crate_archive = sorted(candidates)[0]
-    crate_archive = Path(crate_archive)
-    check(crate_archive.is_file(), f"missing crate archive: {crate_archive}")
-    data = crate_archive.read_bytes()
-    check(sha256(data) == crate["checksum"], f"crate archive checksum changed: {crate_archive}")
-    sources = [p for p in (cargo_home / "registry" / "src").glob(f"*/{package}") if p.is_dir()]
-    source_dir = sorted(sources)[0] if sources else None
-    return read_tar_bytes(data), source_dir
+    source_dir = Path(source_dir)
+    candidate = source_dir.parent.parent.parent / "cache" / source_dir.parent.name / f"{source_dir.name}.crate"
+    check(candidate.is_file(), f"cached crate archive missing beside metadata source: {candidate}")
+    data = candidate.read_bytes()
+    check(sha256(data) == crate["checksum"], f"crate archive checksum changed: {candidate}")
+    return data
 
 
-def verify(archive_path, root=ROOT, crate_archive=None, manifest_file=None):
+def verify(archive_path, root=ROOT, manifest_file=None):
     root = Path(root)
     manifest = load_manifest(manifest_file or manifest_path())
-    by_id, counts = validate_manifest(manifest)
+    by_id, counts = validate_manifest(manifest, root)
     verify_fixture(manifest, root)
     verify_notices(manifest, root)
     lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
-    packages = [p for p in lock["package"] if p["name"] == manifest["crate"]["name"]]
-    check(len(packages) == 1, "locked luau0-src package missing or duplicated")
-    check(packages[0]["version"] == manifest["crate"]["version"], "locked crate version changed")
-    check(packages[0]["checksum"] == manifest["crate"]["checksum"], "locked crate checksum changed")
+    filter_data = json.loads((root / "docs" / "luau-filter.json").read_text(encoding="utf-8"))
+    host, metadata = resolve_metadata(root)
+    chain = verify_metadata_chain(manifest, metadata, lock, filter_data)
+    crate_files = read_tar_bytes(crate_archive_bytes(manifest, chain["luau0-src"]["path"]))
+    luau = verify_crate(manifest, crate_files, chain["luau0-src"]["path"])
     archive_bytes = open_archive(archive_path, manifest)
-    files = read_archive_bytes(archive_bytes, manifest)
-    crate_files, source_dir = find_crate(manifest, root, crate_archive)
-    luau = verify_crate(manifest, crate_files, source_dir, root)
+    files = read_tar_bytes(archive_bytes)
     diffs = verify_upstream_sources(manifest, files, luau)
-    verify_build_config(manifest, files, crate_files, root)
+    verify_reference_config(manifest, files)
+    verify_linked_config(manifest, crate_files, chain, root)
     checked = verify_corpus(manifest, files, root)
     skipped = [c for c in manifest["corpus"]["cases"] if c["class"] in ("upstream_only", "expected_ax_rejection")]
     return {
+        "host": host,
         "cases": checked,
         "counts": counts,
         "source": diffs,
@@ -515,9 +719,103 @@ def reference(archive_path, manifest_file=None, jobs=None):
         return {"host": reference_host(), "verified": observed}
 
 
+def script_source(body, positive):
+    call = 'assert(test() == "OK")' if positive else "test()"
+    return (
+        "local function test()\n"
+        + body
+        + "\nend\nreturn {\n"
+        + "  init = function()\n    " + call + "\n  end,\n"
+        + "  update = function() ax.finish_match({ draw = true }) end,\n"
+        + "  draw = function() end,\n}\n"
+    )
+
+
+def classify_script_outcome(export_code, export_stderr=b"", rom_exists=False, run_code=None, report=None):
+    if export_code != 0:
+        refused = (export_code == 1 and not rom_exists
+                   and re.search(rb"main\.luau:\d+", export_stderr) is not None)
+        return "export_refused" if refused else "unexpected"
+    if not rom_exists:
+        return "unexpected"
+    if run_code == 0 and isinstance(report, dict):
+        result = report.get("result")
+        if isinstance(result, dict) and result.get("outcome", {}).get("kind") == "draw":
+            return "draw"
+    if (run_code == 4 and isinstance(report, dict) and report.get("phase") == "init"
+            and report.get("reason") == "guest_error" and report.get("initialized") is False):
+        return "init_guest_error"
+    return "unexpected"
+
+
+def scripts(archive_path, devkit=None, console=None, manifest_file=None, root=ROOT):
+    from pickup_support import SESSION, release_pair
+    root = Path(root)
+    manifest = load_manifest(manifest_file or manifest_path())
+    validate_manifest(manifest, root)
+    verify_fixture(manifest, root)
+    verify_notices(manifest, root)
+    archive_bytes = open_archive(archive_path, manifest)
+    files = read_tar_bytes(archive_bytes)
+    verify_corpus(manifest, files, root)
+    if devkit is None or console is None:
+        default_console, default_devkit = release_pair()
+        devkit = devkit or default_devkit
+        console = console or default_console
+    devkit, console = Path(devkit).resolve(), Path(console).resolve()
+    check(devkit.is_file() and console.is_file(), f"missing AX applications: {devkit}, {console}")
+    prefix = manifest["upstream"]["archive"]["root"] + "/"
+    corpus = discover_corpus({k[len(prefix):]: v for k, v in files.items() if k.startswith(prefix)})
+    project = (root / "tests/support/pickup.toml").read_bytes()
+    mesh = (root / "examples/pickup/mesh.json").read_bytes()
+    session = json.dumps(SESSION, separators=(",", ":")).encode("utf-8")
+    expected = {}
+    for case in manifest["corpus"]["cases"]:
+        if case["prepared"] != "not_run":
+            expected[case["id"]] = (case["prepared"], corpus[case["id"]].decode("utf-8"))
+    check(len(expected) == 16, f"prepared script coverage: {len(expected)}")
+    observed = {}
+    with tempfile.TemporaryDirectory(prefix="ax-luau-scripts-") as tmp:
+        temp = Path(tmp)
+        for case_id, (want, body) in sorted(expected.items()):
+            work = temp / case_id.removesuffix(".luau")
+            source, play = work / "source", work / "play"
+            source.mkdir(parents=True)
+            play.mkdir()
+            (source / "ax.toml").write_bytes(project)
+            (source / "mesh.json").write_bytes(mesh)
+            (source / "main.luau").write_bytes(script_source(body, want == "draw").encode("utf-8"))
+            cart = play / "game.axrom"
+            export = subprocess.run([str(devkit), "export", str(source), str(cart)],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
+            rom_exists = cart.is_file()
+            if export.returncode != 0 or not rom_exists:
+                outcome = classify_script_outcome(export.returncode, export.stderr, rom_exists)
+                check(outcome != "unexpected",
+                      f"prepared script {case_id}: DevKit export failed unexpectedly "
+                      f"(exit {export.returncode}, rom={rom_exists}): "
+                      f"{export.stderr[:400].decode('utf-8', 'replace')}")
+            else:
+                (play / "session.json").write_bytes(session)
+                run = subprocess.run(
+                    [str(console), "run", "game.axrom", "--session", "session.json", "--ticks", "1",
+                     "--neutral", "--out", "out"], cwd=play, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, timeout=45)
+                report_path = play / "out/report.json"
+                report = json.loads(report_path.read_bytes()) if report_path.is_file() else None
+                outcome = classify_script_outcome(0, export.stderr, True, run.returncode, report)
+            observed[case_id] = outcome
+            check(outcome == want, f"prepared script {case_id}: expected {want}, observed {outcome}")
+    summary = {"not_run": len(manifest["corpus"]["cases"]) - len(expected)}
+    for outcome in observed.values():
+        summary[outcome] = summary.get(outcome, 0) + 1
+    check(summary == manifest["corpus"]["prepared_summary"], f"prepared summary: {summary}")
+    return {"prepared": observed, "summary": summary}
+
+
 def report(result):
     counts = result["counts"]
-    print("verified Luau 0.748 conformance inputs:")
+    print(f"verified Luau 0.748 conformance inputs on {result['host']}:")
     print("  " + ", ".join(f"{name}={counts[name]}" for name in CLASSES))
     source = result["source"]
     print(f"  sources: {source['identical']} identical common files + {len(source['extra'])} Custom files")
@@ -529,12 +827,16 @@ def report(result):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    verify_parser = sub.add_parser("verify", help="verify pinned archive, crate provenance, corpus and manifest")
+    verify_parser = sub.add_parser("verify", help="verify pinned archive, resolved dependencies, corpus and manifest")
     verify_parser.add_argument("--archive", default=ROOT / "target" / "ax-upstream-339" / "luau-748.tar.gz")
-    verify_parser.add_argument("--crate-archive")
     verify_parser.add_argument("--manifest", default=manifest_path())
-    manifest_parser = sub.add_parser("manifest", help="validate the tracked manifest and files only (no cache)")
+    manifest_parser = sub.add_parser("manifest", help="validate tracked manifest and inputs only (no caches)")
     manifest_parser.add_argument("--manifest", default=manifest_path())
+    scripts_parser = sub.add_parser("scripts", help="run prepared Game export/Console controls for admitted/rejected scripts")
+    scripts_parser.add_argument("--archive", default=ROOT / "target" / "ax-upstream-339" / "luau-748.tar.gz")
+    scripts_parser.add_argument("--manifest", default=manifest_path())
+    scripts_parser.add_argument("--devkit")
+    scripts_parser.add_argument("--console")
     ref = sub.add_parser("reference", help="build and run upstream Luau.Conformance separately")
     ref.add_argument("--archive", default=ROOT / "target" / "ax-upstream-339" / "luau-748.tar.gz")
     ref.add_argument("--manifest", default=manifest_path())
@@ -542,7 +844,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "verify":
-            result = verify(args.archive, manifest_file=args.manifest, crate_archive=args.crate_archive)
+            result = verify(args.archive, manifest_file=args.manifest)
             report(result)
         elif args.command == "manifest":
             manifest = load_manifest(args.manifest)
@@ -550,6 +852,9 @@ def main(argv=None):
             verify_fixture(manifest)
             verify_notices(manifest)
             print("manifest ok: " + ", ".join(f"{name}={counts[name]}" for name in CLASSES))
+        elif args.command == "scripts":
+            result = scripts(args.archive, args.devkit, args.console, args.manifest)
+            print(json.dumps(result, indent=2))
         else:
             result = reference(args.archive, args.manifest, args.jobs)
             print(json.dumps(result, indent=2))

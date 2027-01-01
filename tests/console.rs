@@ -2161,14 +2161,15 @@ fn luau_conformance_shared_fragment() {
         "fragment {}: {} {}",
         fragment.id, report["identity"]["rom_sha256"], report["result"]
     );
-    let wrong = conformance::mismatched(&fragment.expected, "guard.arithmetic.add");
+    let wrong = conformance::mismatched(&fragment.expected, "guard.arithmetic");
+    assert_eq!(wrong["guard.arithmetic"]["readonly"], json!(true));
     let bad = conformance::game_source(&fragment.fixture, &wrong);
     let c = Case::with_project("luau-fragment-mismatch", PROJECT, &bad);
     let fault = c.run("mismatch", "1", "--neutral", 4);
     assert_eq!(fault["phase"], "init");
     assert_eq!(fault["reason"], "guest_error");
     assert_eq!(fault["initialized"], false);
-    println!("deliberate mismatch: {}", fault["reason"]);
+    println!("deliberate readonly mismatch: {}", fault["reason"]);
 }
 
 #[test]

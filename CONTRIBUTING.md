@@ -33,7 +33,7 @@ Ordinary tests cover four short redraw modes. Both hosts also run the [extended 
 
 Use only the relevant [change evidence](docs/design-philosophy.md#change-specific-evidence), [distribution and widget checks](docs/console.md#check-the-distribution), [VM controls](docs/core-vm.md#check-game-lifecycle-and-isolation), [replay checks](docs/core-vm.md#replay-pickup-on-both-hosts) or [benchmarks](docs/core-vm.md#benchmarks-and-regressions).
 
-For a pinned Luau package or conformance triage change, follow [pinned Luau conformance](docs/core-vm.md#check-pinned-luau-conformance-339): run the offline manifest/raw/ROM controls, then the prepared `tools/luau_conformance.py verify` and separate upstream `Luau.Conformance` target. Never copy or rewrite the upstream scripts into AX.
+For a pinned Luau package or conformance triage change, follow [pinned Luau conformance](docs/core-vm.md#check-pinned-luau-conformance-339): run the offline manifest/raw/ROM controls, then the prepared `tools/luau_conformance.py verify` and `scripts` checks and separate upstream `Luau.Conformance` target. Never copy or rewrite the upstream scripts into AX.
 
 ### Dev archives
 

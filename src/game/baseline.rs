@@ -1680,6 +1680,42 @@ fn inventory() {
     let second = generate();
     access::fresh(&first, &second).unwrap_or_else(|error| panic!("{error}"));
     reference::check(&first, &second);
+    let generated: Value = serde_json::from_slice(&first).unwrap();
+    let build = &generated["build"];
+    let compiler = &build["compiler"];
+    let actual = json!({
+        "vector_width": build["vector_width"].clone(),
+        "codegen": build["codegen"].clone(),
+        "longjmp": build["longjmp"].clone(),
+        "max_cstack": build["max_cstack"].clone(),
+        "compiler": {
+            "Game_and_probe": {
+                "optimization_level": compiler["Game_and_probe"]["optimization"].clone(),
+                "debug_level": compiler["debug"].clone(),
+                "type_info_level": compiler["type_info"].clone(),
+                "coverage_level": compiler["coverage"].clone(),
+            },
+            "Editor_and_document": {
+                "optimization_level": compiler["Editor_and_document"]["optimization"].clone(),
+                "debug_level": compiler["debug"].clone(),
+                "type_info_level": compiler["type_info"].clone(),
+                "coverage_level": compiler["coverage"].clone(),
+            },
+        },
+    });
+    let manifest = conformance::manifest();
+    let linked = &manifest["linked"];
+    let declared = json!({
+        "vector_width": linked["vector_width"].clone(),
+        "codegen": linked["codegen"].clone(),
+        "longjmp": linked["longjmp"].clone(),
+        "max_cstack": linked["max_cstack"].clone(),
+        "compiler": linked["compiler"].clone(),
+    });
+    assert_eq!(
+        declared, actual,
+        "conformance manifest linked inventory differs from actual build JSON"
+    );
     let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
     fs::create_dir_all(&target).unwrap();
     let path = Path::new(&target).join(access::OUTPUT);
@@ -1740,10 +1776,10 @@ fn harness_only_privileges_are_excluded_from_game() {
             "missing upstream-only exclusion for {privilege}"
         );
     }
-    // Base libraries in the locked raw state are not the upstream harness:
-    // it registers collectgarbage/loadstring and silences print separately.
+    // Base libraries in the locked raw state include _G but are not the upstream
+    // harness: it registers collectgarbage/loadstring and silences print separately.
     let raw_rows = raw(
-        "assert(type(collectgarbage) == 'nil' and type(loadstring) == 'nil' and type(print) == 'function')\nreturn { ok = true }",
+        "assert(type(_G) == 'table' and type(collectgarbage) == 'nil' and type(loadstring) == 'nil' and type(print) == 'function')\nreturn { ok = true }",
     );
     assert_eq!(raw_rows["ok"]["value"], json!(true));
     use crate::{

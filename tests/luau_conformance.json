@@ -54,23 +54,15 @@
     ]
   },
   "reference": {
-    "generator": "Visual Studio 17 2022 -A x64 (Windows) or any generator; single-config builds explicitly use CMAKE_BUILD_TYPE=Debug",
     "config": "Debug",
-    "options": {
-      "LUAU_BUILD_CLI": "OFF",
-      "LUAU_BUILD_TESTS": "ON",
-      "LUAU_VECTOR_FOUR_WIDE": "OFF",
-      "LUAU_VECTOR_DOUBLE": "OFF",
-      "LUAU_EXTERN_C": "OFF"
-    },
     "target": "Luau.Conformance",
     "compile_options": {
       "optimization_level": 1,
       "debug_level": 1,
       "type_info_level": 1,
       "coverage_level": 0,
-      "vector_precision": "LUA_VECTOR_DOUBLE enum; 32-bit components",
-      "codegen": "off by default; --codegen opt-in"
+      "vector_precision": "LUA_VECTOR_DOUBLE",
+      "codegen": false
     },
     "host_setup": [
       "luaL_openlibs",
@@ -95,7 +87,6 @@
       "LUAU_BUILD_TESTS": "ON"
     },
     "cmake_minimum": "3.19",
-    "cmake_note": "Upstream CMake uses file(REAL_PATH), which needs CMake >= 3.19; pass -DCMAKE_BUILD_TYPE=Debug on single-config generators.",
     "verified_hosts": {
       "windows-x86_64": {
         "platform": "windows-x86_64-msvc-19.32.31332",
@@ -123,19 +114,19 @@
         "note": "Upstream tests/SharedCodeAllocator.test.cpp lines 182-192 intentionally omit two NativeModuleRef self-move assertions under __GNUC__."
       }
     },
-    "host_assertion_note": "Windows 12001 and Linux 11999 are exact expected Debug assertion totals; never use a tolerance."
+    "host_assertion_note": "Windows 12001 and Linux 11999 are exact expected Debug assertion totals; never use a tolerance.",
+    "early_return_tests": [
+      "Native",
+      "NativeTypeAnnotations"
+    ]
   },
   "linked": {
-    "source": "luau0-src 0.24.1+luau748 crate; 243 upstream component files byte-identical; two Custom files",
     "cxx_standard": "c++17",
-    "defines": [
-      "LUAI_MAXCSTACK=1000000",
-      "LUA_VECTOR_SIZE=3",
-      "LUA_API=extern \"C\"",
-      "LUAU_ENABLE_ASSERT (debug only)"
-    ],
+    "vector_width": 3,
     "codegen": false,
     "longjmp": false,
+    "max_cstack": 1000000,
+    "assertions": "debug_only",
     "compiler": {
       "Game_and_probe": {
         "optimization_level": 0,
@@ -150,7 +141,7 @@
         "coverage_level": 0
       }
     },
-    "raw_baseline_host_setup": "luaL_newstate + luaL_openlibs only; no collectgarbage/loadstring registration, print override, sandbox or _G",
+    "raw_baseline_host_setup": "luaL_newstate + luaL_openlibs only; no collectgarbage/loadstring registration, print override or sandbox; _G is the writable global table",
     "game_host_setup": "frozen Game environment; no collectgarbage/loadstring/debug/os/coroutine/vector/print; typed callbacks only"
   },
   "corpus": {
@@ -173,7 +164,8 @@
         "upstream_test": "ApiCalls",
         "upstream_setup": [
           "limitedRealloc"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "assert.luau",
@@ -183,7 +175,8 @@
         "class": "expected_ax_rejection",
         "reason": "calls print and defines globals; Game denies host output and freezes the global environment",
         "upstream_test": "Assert",
-        "upstream_setup": []
+        "upstream_setup": [],
+        "prepared": "init_guest_error"
       },
       {
         "id": "attrib.luau",
@@ -193,7 +186,8 @@
         "class": "expected_ax_rejection",
         "reason": "calls print, writes globals and uses the ^ operator; Game freezes globals, denies print and rejects ^",
         "upstream_test": "Attrib",
-        "upstream_setup": []
+        "upstream_setup": [],
+        "prepared": "export_refused"
       },
       {
         "id": "basic.luau",
@@ -201,11 +195,12 @@
         "bytes": 44890,
         "lines": 1018,
         "class": "shared_semantic_fragment",
-        "reason": "lines 82-101 are the shared arithmetic fragment; the full script also needs print, loadstring, getfenv, setfenv, newproxy, pairs, ^ and writable globals",
+        "reason": "lines 82-101 are the shared arithmetic fragment; the full script also needs print, loadstring, getfenv, newproxy, pairs, ^, _G and writable globals",
         "upstream_test": "Basic",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "bitwise.luau",
@@ -215,7 +210,8 @@
         "class": "expected_ax_rejection",
         "reason": "calls print, uses pairs iteration and ^; Game denies print, withholds unordered iteration and rejects ^",
         "upstream_test": "Bitwise",
-        "upstream_setup": []
+        "upstream_setup": [],
+        "prepared": "export_refused"
       },
       {
         "id": "buffers.luau",
@@ -229,7 +225,8 @@
           "DebugLuauBufferVectorLibrary",
           "DebugLuauBufferVectorFastcalls",
           "is_native"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "calls.luau",
@@ -241,7 +238,8 @@
         "upstream_test": "Calls",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "classes.luau",
@@ -254,7 +252,8 @@
         "upstream_setup": [
           "DebugLuauUserDefinedClasses",
           "DebugLuauUserDefinedClassesRuntime"
-        ]
+        ],
+        "prepared": "export_refused"
       },
       {
         "id": "clear.luau",
@@ -262,9 +261,10 @@
         "bytes": 2403,
         "lines": 79,
         "class": "expected_ax_rejection",
-        "reason": "uses print, pairs/next, table.clear and writable globals; these are denied, pending or frozen in Game",
+        "reason": "uses pairs/next, table.clear and writable globals; Game refuses loop iteration over pairs and next, withholds table.clear and freezes globals",
         "upstream_test": "Clear",
-        "upstream_setup": []
+        "upstream_setup": [],
+        "prepared": "export_refused"
       },
       {
         "id": "closure.luau",
@@ -276,7 +276,8 @@
         "upstream_test": "Closure",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "constructs.luau",
@@ -288,7 +289,8 @@
         "upstream_test": "Constructs",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "coroutine.luau",
@@ -301,7 +303,8 @@
         "upstream_setup": [
           "LuauCoroutineFinally",
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "coroutinehost.luau",
@@ -315,7 +318,8 @@
           "hostresume",
           "hostcancel",
           "LuauCoroutineFinally"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "coverage.luau",
@@ -328,7 +332,8 @@
         "upstream_setup": [
           "coverageLevel=2",
           "getcoverage"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "cyield.luau",
@@ -341,7 +346,8 @@
         "upstream_setup": [
           "LuauPcallErrorContinuationReentry",
           "host_yield_functions"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "datetime.luau",
@@ -351,7 +357,8 @@
         "class": "expected_ax_rejection",
         "reason": "tests the os date/time library, which Game intentionally denies; also uses print and tonumber",
         "upstream_test": "DateTime",
-        "upstream_setup": []
+        "upstream_setup": [],
+        "prepared": "init_guest_error"
       },
       {
         "id": "debug.luau",
@@ -361,7 +368,8 @@
         "class": "upstream_only",
         "reason": "exercises the debug library and host debug stack support; debug is denied in Game",
         "upstream_test": "Debug",
-        "upstream_setup": []
+        "upstream_setup": [],
+        "prepared": "not_run"
       },
       {
         "id": "debugger.luau",
@@ -375,7 +383,8 @@
           "debugLevel=2",
           "breakpoint",
           "LuauCoroutineFinally"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "errors.luau",
@@ -387,7 +396,8 @@
         "upstream_test": "Errors",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "events.luau",
@@ -399,7 +409,8 @@
         "upstream_test": "Events",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "exceptions.luau",
@@ -411,7 +422,8 @@
         "upstream_test": "ExceptionObject",
         "upstream_setup": [
           "limitedRealloc"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "explicit_type_instantiations.luau",
@@ -421,7 +433,8 @@
         "class": "unmodified_guest_compatible",
         "reason": "explicit type instantiations are erased at runtime; the script uses only granted assert and local functions",
         "upstream_test": "ExplicitTypeInstantiations",
-        "upstream_setup": []
+        "upstream_setup": [],
+        "prepared": "draw"
       },
       {
         "id": "gc.luau",
@@ -436,7 +449,8 @@
           "setblockallocations",
           "LuauLoadExplicitGcDisable",
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "ifelseexpr.luau",
@@ -446,7 +460,8 @@
         "class": "expected_ax_rejection",
         "reason": "calls print and defines writable globals; Game denies print and freezes globals",
         "upstream_test": "IfElseExpression",
-        "upstream_setup": []
+        "upstream_setup": [],
+        "prepared": "init_guest_error"
       },
       {
         "id": "iflocal.luau",
@@ -458,7 +473,8 @@
         "upstream_test": "IfLocal",
         "upstream_setup": [
           "LuauExperimentalIfLocalSyntax"
-        ]
+        ],
+        "prepared": "export_refused"
       },
       {
         "id": "interrupt.luau",
@@ -470,7 +486,8 @@
         "upstream_test": "Interrupt",
         "upstream_setup": [
           "interrupt_callback"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "iter.luau",
@@ -483,7 +500,8 @@
         "upstream_setup": [
           "cYieldingIterator",
           "is_native"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "iter_fenv.luau",
@@ -495,7 +513,8 @@
         "upstream_test": "IterFenv",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "jit_inliner.luau",
@@ -510,7 +529,8 @@
           "jit_inliner",
           "LuauBytecodeFold",
           "LuauBytecodeSlotAlloc"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "lazyload.luau",
@@ -523,7 +543,8 @@
         "upstream_setup": [
           "luau_loadlazy",
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "literals.luau",
@@ -535,7 +556,8 @@
         "upstream_test": "Literals",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "locals.luau",
@@ -547,7 +569,8 @@
         "upstream_test": "Locals",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "math.luau",
@@ -559,7 +582,8 @@
         "upstream_test": "Math",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "move.luau",
@@ -569,7 +593,8 @@
         "class": "expected_ax_rejection",
         "reason": "uses print, pairs and writable globals; Game denies print, withholds unordered iteration and freezes globals",
         "upstream_test": "Move",
-        "upstream_setup": []
+        "upstream_setup": [],
+        "prepared": "export_refused"
       },
       {
         "id": "native.luau",
@@ -577,12 +602,13 @@
         "bytes": 26726,
         "lines": 958,
         "class": "upstream_only",
-        "reason": "requires native code generation with the is_native helper and codegen fast flags",
+        "reason": "default Debug reference returns early without --codegen at Conformance.test.cpp:4967 (zero assertions, counted passed/not skipped) so this script does not run; with --codegen it needs native code generation, is_native and codegen fast flags",
         "upstream_test": "Native",
         "upstream_setup": [
           "codegen",
           "is_native"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "native_types.luau",
@@ -590,13 +616,14 @@
         "bytes": 2164,
         "lines": 91,
         "class": "upstream_only",
-        "reason": "requires native code generation with is_native and vector helper setup",
+        "reason": "default Debug reference returns early without --codegen at Conformance.test.cpp:5023 (zero assertions, counted passed/not skipped) so this script does not run; with --codegen it needs native code generation, is_native and vector helper setup",
         "upstream_test": "NativeTypeAnnotations",
         "upstream_setup": [
           "codegen",
           "is_native",
           "setupVectorHelpers"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "native_userdata.luau",
@@ -604,14 +631,14 @@
         "bytes": 1184,
         "lines": 55,
         "class": "upstream_only",
-        "reason": "requires native code generation with vec2/vertex userdata helpers and IR hooks",
+        "reason": "runs interpreted without codegen; needs vec2/vertex host userdata helpers and IR-hook options and uses writable globals/print",
         "upstream_test": "NativeUserdata",
         "upstream_setup": [
-          "codegen",
           "IR_hooks",
           "setupVectorHelpers",
           "setupUserdataHelpers"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "ndebug_upvalues.luau",
@@ -624,7 +651,8 @@
         "upstream_setup": [
           "debugLevel=0",
           "host_upvalue_hook"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "pcall.luau",
@@ -639,7 +667,8 @@
           "cxxthrow",
           "resumeerror",
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "pm.luau",
@@ -651,7 +680,8 @@
         "upstream_test": "PatternMatch",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "promotion.luau",
@@ -665,7 +695,8 @@
           "codegen",
           "runtime_feedback",
           "setupUserdataHelpers"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "safeenv.luau",
@@ -673,11 +704,12 @@
         "bytes": 533,
         "lines": 23,
         "class": "upstream_only",
-        "reason": "tests getfenv/setfenv sandbox environment reset behavior; uses print",
+        "reason": "tests getfenv environment reset behavior; uses print",
         "upstream_test": "SafeEnv",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "sort.luau",
@@ -689,7 +721,8 @@
         "upstream_test": "Sort",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "strconv.luau",
@@ -699,7 +732,8 @@
         "class": "expected_ax_rejection",
         "reason": "calls print; Game denies host output while the tostring/math assertions use granted operations",
         "upstream_test": "StringConversion",
-        "upstream_setup": []
+        "upstream_setup": [],
+        "prepared": "init_guest_error"
       },
       {
         "id": "stringinterp.luau",
@@ -709,7 +743,8 @@
         "class": "unmodified_guest_compatible",
         "reason": "string interpolation and assert/error/typeof/table.concat/string.format are granted to Game",
         "upstream_test": "StringInterp",
-        "upstream_setup": []
+        "upstream_setup": [],
+        "prepared": "draw"
       },
       {
         "id": "strings.luau",
@@ -721,7 +756,8 @@
         "upstream_test": "Strings",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "tables.luau",
@@ -736,7 +772,8 @@
           "makelud",
           "setallocationlimit",
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "tmerror.luau",
@@ -749,7 +786,8 @@
         "upstream_setup": [
           "debugprotectederror",
           "yield_hook"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "tpack.luau",
@@ -757,9 +795,10 @@
         "bytes": 11070,
         "lines": 329,
         "class": "expected_ax_rejection",
-        "reason": "uses print, ^ and ipairs/unpack forms refused by Game policy or profile",
+        "reason": "uses the ^ operator and print; Game source policy rejects ^ and Game denies print",
         "upstream_test": "Pack",
-        "upstream_setup": []
+        "upstream_setup": [],
+        "prepared": "export_refused"
       },
       {
         "id": "types.luau",
@@ -772,7 +811,8 @@
         "upstream_setup": [
           "RTTI",
           "LuauCoroutineFinallyAnalysis"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "udata_direct.luau",
@@ -787,7 +827,8 @@
           "setupUserdataHelpers",
           "direct_userdata_hooks",
           "useratom"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "userdata.luau",
@@ -799,7 +840,8 @@
         "upstream_test": "Userdata",
         "upstream_setup": [
           "int64_userdata"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "utf8.luau",
@@ -811,7 +853,8 @@
         "upstream_test": "UTF8",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "vararg.luau",
@@ -823,7 +866,8 @@
         "upstream_test": "VarArg",
         "upstream_setup": [
           "harness_globals"
-        ]
+        ],
+        "prepared": "not_run"
       },
       {
         "id": "vector.luau",
@@ -831,13 +875,14 @@
         "bytes": 7209,
         "lines": 194,
         "class": "expected_ax_rejection",
-        "reason": "Game keeps vector pending and absent; upstream adds vector helper metatables/native helpers and runs O0/O1/O2 variants",
+        "reason": "Game source policy rejects ^ (2^14) and Game keeps vector pending and absent; upstream adds vector helper metatables/native helpers and runs O0/O1/O2 variants",
         "upstream_test": "Vector",
         "upstream_setup": [
           "setupVectorHelpers",
           "is_native",
           "O0/O1/O2"
-        ]
+        ],
+        "prepared": "export_refused"
       },
       {
         "id": "vector_library.luau",
@@ -845,12 +890,13 @@
         "bytes": 14459,
         "lines": 283,
         "class": "expected_ax_rejection",
-        "reason": "Game keeps the vector library pending and absent; upstream adds native helpers and runs O0/O1/O2 variants",
+        "reason": "Game source policy rejects generalized iteration (for i,v in ans) and Game keeps the vector library pending and absent; upstream adds native helpers and runs O0/O1/O2 variants",
         "upstream_test": "VectorLibrary",
         "upstream_setup": [
           "is_native",
           "O0/O1/O2"
-        ]
+        ],
+        "prepared": "export_refused"
       },
       {
         "id": "whilelocal.luau",
@@ -862,9 +908,16 @@
         "upstream_test": "WhileLocal",
         "upstream_setup": [
           "LuauExperimentalWhileLocalSyntax"
-        ]
+        ],
+        "prepared": "export_refused"
       }
-    ]
+    ],
+    "prepared_summary": {
+      "not_run": 41,
+      "init_guest_error": 4,
+      "export_refused": 10,
+      "draw": 2
+    }
   },
   "shared_fragments": [
     {

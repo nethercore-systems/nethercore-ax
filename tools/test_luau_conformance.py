@@ -30,10 +30,10 @@ def corpus_manifest(files):
             "cases": [
                 {"id": "a.luau", "sha256": lc.sha256(a), "bytes": len(a), "lines": 1,
                  "class": "unmodified_guest_compatible", "reason": "whole script granted",
-                 "upstream_test": "A", "upstream_setup": []},
+                 "upstream_test": "A", "upstream_setup": [], "prepared": "draw"},
                 {"id": "b.luau", "sha256": lc.sha256(b), "bytes": len(b), "lines": 2,
                  "class": "upstream_only", "reason": "harness-only setup", "upstream_test": "B",
-                 "upstream_setup": []},
+                 "upstream_setup": [], "prepared": "not_run"},
             ]
         },
         "shared_fragments": [],
@@ -52,9 +52,11 @@ class ConformanceManifest(unittest.TestCase):
             "upstream_only": 39,
             "expected_ax_rejection": 14,
         })
+        self.assertEqual(manifest["corpus"]["prepared_summary"],
+                         {"not_run": 41, "init_guest_error": 4, "export_refused": 10, "draw": 2})
         self.assertEqual({c["id"] for c in by_id.values() if c["class"] == "shared_semantic_fragment"},
                          {"basic.luau", "closure.luau"})
-        fragment = manifest["shared_fragments"][0]
+        fragment, = manifest["shared_fragments"]
         self.assertEqual(fragment["id"], "arithmetic_closure")
         self.assertEqual([s["case"] for s in fragment["upstream_slices"]], ["basic.luau", "closure.luau"])
         lc.verify_fixture(manifest)
@@ -62,8 +64,31 @@ class ConformanceManifest(unittest.TestCase):
 
     def test_manifest_invariants_fail_closed(self):
         original = lc.load_manifest(lc.manifest_path())
+        cases = {c["id"]: c for c in original["corpus"]["cases"]}
+
+        def swap_classes(m):
+            by = {c["id"]: c for c in m["corpus"]["cases"]}
+            by["assert.luau"]["class"], by["stringinterp.luau"]["class"] = (
+                by["stringinterp.luau"]["class"], by["assert.luau"]["class"])
+
+        def apicalls_as_shared(m):
+            for case in m["corpus"]["cases"]:
+                if case["id"] == "apicalls.luau":
+                    case["class"] = "shared_semantic_fragment"
+            m["corpus"]["summary"]["shared_semantic_fragment"] += 1
+            m["corpus"]["summary"]["upstream_only"] -= 1
+
+        def extra_fragment(m):
+            m["shared_fragments"].append(copy.deepcopy(m["shared_fragments"][0]))
+
+        def extra_fragment_slice(m):
+            m["shared_fragments"][0]["upstream_slices"].append(
+                copy.deepcopy(m["shared_fragments"][0]["upstream_slices"][0]))
+
         controls = [
             ("summary mismatch", lambda m: m["corpus"]["summary"].__setitem__("upstream_only", 0), "summary"),
+            ("swapped classes", swap_classes, "requires prepared draw"),
+            ("apicalls as shared", apicalls_as_shared, "shared cases must have exactly one slice"),
             ("unknown class", lambda m: m["corpus"]["cases"][0].__setitem__("class", "unknown"), "unknown class"),
             ("duplicate id", lambda m: m["corpus"]["cases"].append(copy.deepcopy(m["corpus"]["cases"][0])),
              "duplicate"),
@@ -77,6 +102,20 @@ class ConformanceManifest(unittest.TestCase):
              "not shared_semantic_fragment"),
             ("missing fixture bytes", lambda m: m["shared_fragments"][0].__setitem__("fixture_sha256", "0" * 64),
              "immutable shared fixture changed"),
+            ("extra fragment", extra_fragment, "exactly one shared fragment"),
+            ("extra slice", extra_fragment_slice, "both upstream slices"),
+            ("release config", lambda m: m["reference"].__setitem__("config", "Release"),
+             "reference config must be Debug"),
+            ("linked codegen", lambda m: m["linked"].__setitem__("codegen", True),
+             "codegen must remain disabled"),
+            ("linked vector", lambda m: m["linked"].__setitem__("vector_width", 4),
+             "vector_width contradicts docs/luau-filter.json"),
+            ("linked compiler", lambda m: m["linked"]["compiler"]["Game_and_probe"]
+             .__setitem__("optimization_level", 2), "contradicts pinned compiler profile"),
+            ("linked unknown field", lambda m: m["linked"].__setitem__("extra", 1), "linked configuration fields"),
+            ("linked cxx", lambda m: m["linked"].__setitem__("cxx_standard", "c++11"), "contradicts build.rs"),
+            ("host config", lambda m: m["reference"]["verified_hosts"]["linux-x86_64"]
+             .__setitem__("config", "Release"), "reference runs Debug"),
         ]
         for name, mutate, message in controls:
             with self.subTest(name=name):
@@ -85,6 +124,8 @@ class ConformanceManifest(unittest.TestCase):
                 with self.assertRaisesRegex(lc.ConformanceError, message):
                     lc.validate_manifest(manifest)
                     lc.verify_fixture(manifest)
+        self.assertEqual(cases["assert.luau"]["prepared"], "init_guest_error")
+        self.assertEqual(cases["stringinterp.luau"]["prepared"], "draw")
 
     def test_fixture_and_notice_file_controls(self):
         manifest = lc.load_manifest(lc.manifest_path())
@@ -124,6 +165,10 @@ class CorpusControls(unittest.TestCase):
         files = synthetic_corpus()
         manifest = corpus_manifest(files)
         self.assertEqual(lc.verify_corpus(manifest, files), 2)
+        wrong_test = copy.deepcopy(manifest)
+        wrong_test["corpus"]["cases"][0]["upstream_test"] = "B"
+        with self.assertRaisesRegex(lc.ConformanceError, "does not bind a.luau"):
+            lc.verify_corpus(wrong_test, files)
         extra = dict(files)
         extra["luau-test/tests/conformance/new.luau"] = b"return 'OK'\n"
         with self.assertRaisesRegex(lc.ConformanceError, "untriaged new conformance scripts"):
@@ -160,7 +205,7 @@ class CorpusControls(unittest.TestCase):
                 "corpus": {"cases": [{
                     "id": "a.luau", "sha256": lc.sha256(source), "bytes": len(source), "lines": 4,
                     "class": "shared_semantic_fragment", "reason": "shared slice",
-                    "upstream_test": "A", "upstream_setup": [],
+                    "upstream_test": "A", "upstream_setup": [], "prepared": "not_run",
                 }]},
                 "shared_fragments": [{
                     "fixture": "tests/fixtures/conformance/f.luau",
@@ -244,6 +289,93 @@ class ProvenanceControls(unittest.TestCase):
         with self.assertRaisesRegex(lc.ConformanceError, "missing from crate"):
             lc.verify_upstream_sources(manifest, files, missing)
 
+    def test_resolved_chain_rejects_feature_drift_and_false_declarations(self):
+        manifest = lc.load_manifest(lc.manifest_path())
+        filter_data = json.loads((Path(lc.ROOT) / "docs/luau-filter.json").read_text(encoding="utf-8"))
+        lock = {"package": [{"name": name, "version": pkg["version"], "checksum": pkg["checksum"]}
+                            for name, pkg in filter_data["packages"].items()]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            packages, nodes = [], []
+            for index, name in enumerate(lc.PACKAGES):
+                path = root / name
+                path.mkdir()
+                (path / "Cargo.toml").write_text("[package]\n", encoding="utf-8")
+                package_id = f"path+file:///{name}#0.1.0"
+                packages.append({"id": package_id, "name": name,
+                                 "version": filter_data["packages"][name]["version"],
+                                 "manifest_path": str(path / "Cargo.toml")})
+                nodes.append({"id": package_id, "features": filter_data["packages"][name]["features"]})
+            metadata = {"packages": packages, "resolve": {"nodes": nodes}}
+            chain = lc.verify_metadata_chain(manifest, metadata, lock, filter_data)
+            self.assertEqual(chain["mlua-sys"]["features"], ["luau", "luau0-src"])
+            for feature in ("luau-vector4", "luau-jit", "luau-codegen"):
+                drifted = copy.deepcopy(metadata)
+                for package in drifted["packages"]:
+                    if package["name"] in ("mlua", "mlua-sys"):
+                        node = next(n for n in drifted["resolve"]["nodes"] if n["id"] == package["id"])
+                        node["features"].append(feature)
+                with self.subTest(feature=feature), self.assertRaisesRegex(lc.ConformanceError, "differs from docs"):
+                    lc.verify_metadata_chain(manifest, drifted, lock, filter_data)
+            bad_lock = copy.deepcopy(lock)
+            bad_lock["package"][1]["checksum"] = "0" * 64
+            with self.assertRaisesRegex(lc.ConformanceError, "differs from docs"):
+                lc.verify_metadata_chain(manifest, metadata, bad_lock, filter_data)
+
+    def test_reference_source_contradictions_and_prepared_outcomes(self):
+        manifest = lc.load_manifest(lc.manifest_path())
+        options = "\n".join(f'option({key} "x" {value})' for key, value in manifest["reference"]["cmake_defaults"].items())
+        early = "\n".join(
+            f'TEST_CASE("{name}")\n{{\n    if (!codegen || !luau_codegen_supported())\n        return;\n}}\n'
+            for name in manifest["reference"]["early_return_tests"])
+        root = manifest["upstream"]["archive"]["root"] + "/"
+        files = {
+            root + "CMakeLists.txt": (options + "\n").encode(),
+            root + "tests/Conformance.test.cpp": (
+                "static lua_CompileOptions defaultOptions()\n{\n"
+                "    lua_CompileOptions copts = {};\n"
+                "    copts.optimizationLevel = optimizationLevel;\n"
+                "    copts.debugLevel = 1;\n"
+                "    copts.typeInfoLevel = 1;\n"
+                "    copts.vectorPrecision = LUA_VECTOR_DOUBLE;\n"
+                "    return copts;\n}\n"
+                "luaL_openlibs(L); collectgarbage; loadstring; luaL_sandbox(L); luaL_sandboxthread(L);\n"
+                'lua_pushboolean(L, true); lua_setglobal(L, "limitedstack");\n'
+                'lua_pushvalue(L, LUA_GLOBALSINDEX); lua_setfield(L, -1, "_G");\n' + early).encode(),
+            root + "tests/main.cpp": b"int optimizationLevel = 1;\nbool codegen = false;\n",
+        }
+        lc.verify_reference_config(manifest, files)
+        wrong = copy.deepcopy(manifest)
+        wrong["reference"]["compile_options"]["optimization_level"] = 2
+        with self.assertRaisesRegex(lc.ConformanceError, "compile options contradict"):
+            lc.verify_reference_config(wrong, files)
+        positive = lc.script_source("return 'OK'", True)
+        negative = lc.script_source("error('x')", False)
+        self.assertIn("assert(test() == \"OK\")", positive)
+        self.assertNotIn("assert(test()", negative)
+        refusal = b"ax-devkit: main: main.luau:89: Game does not support ^ or ^="
+        self.assertEqual(lc.classify_script_outcome(1, refusal, False), "export_refused")
+        self.assertEqual(lc.classify_script_outcome(1, b"note\nmain.luau:3: text\n", False),
+                         "export_refused")
+        for name, code, stderr, rom in [
+            ("usage", 1, b"ax-devkit: usage: ax-devkit export PROJECT OUTPUT", False),
+            ("crash", 2, refusal, False),
+            ("blank", 1, b"", False),
+            ("unrelated", 1, b"ax-devkit: project not found", False),
+            ("rom", 1, refusal, True),
+        ]:
+            with self.subTest(name=name):
+                self.assertEqual(lc.classify_script_outcome(code, stderr, rom), "unexpected")
+        self.assertEqual(lc.classify_script_outcome(0, b"", False, 0), "unexpected")
+        self.assertEqual(lc.classify_script_outcome(0, b"", True, 0,
+                         {"result": {"outcome": {"kind": "draw"}}}), "draw")
+        self.assertEqual(lc.classify_script_outcome(0, b"", True, 4, {
+            "phase": "init", "reason": "guest_error", "initialized": False}), "init_guest_error")
+        self.assertEqual(lc.classify_script_outcome(0, b"", True, 4, {
+            "phase": "load", "reason": "guest_error", "initialized": False}), "unexpected")
+        self.assertEqual(lc.classify_script_outcome(0, b"", True, 4, {
+            "phase": "init", "reason": "other", "initialized": False}), "unexpected")
+
 
 class ReferenceAndCli(unittest.TestCase):
     def test_reference_output_controls(self):
@@ -281,6 +413,10 @@ class ReferenceAndCli(unittest.TestCase):
         ]:
             with self.subTest(host=host, config=config), self.assertRaisesRegex(lc.ConformanceError, message):
                 lc.reference_expected(manifest, host, config)
+        with self.assertRaisesRegex(lc.ConformanceError, "reference config must be Debug"):
+            bad = copy.deepcopy(manifest)
+            bad["reference"]["config"] = "Release"
+            lc.validate_manifest(bad)
         with self.assertRaisesRegex(lc.ConformanceError, "exact reference host assertion totals"):
             bad = copy.deepcopy(manifest)
             bad["reference"]["verified_hosts"]["linux-x86_64"]["assertions"] = 12000

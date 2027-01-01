@@ -142,7 +142,12 @@ fn assertion(path: &str, row: &Value) -> String {
     let message = lua_quote(path);
     let kind = row["kind"].as_str().expect("row kind");
     match kind {
-        "table" => format!("assert(type({expr}) == \"table\", {message})"),
+        "table" => {
+            let readonly = row["readonly"].as_bool().expect("table readonly flag");
+            format!(
+                "assert(type({expr}) == \"table\" and table.isfrozen({expr}) == {readonly}, {message})"
+            )
+        }
         "boolean" => {
             let value = row["value"].as_bool().expect("boolean value");
             format!("assert(type({expr}) == \"boolean\" and {expr} == {value}, {message})")
@@ -172,7 +177,9 @@ fn assertion(path: &str, row: &Value) -> String {
 }
 
 /// Wrap the immutable fragment in an ordinary Game entry whose init checks
-/// every recorded typed outcome. No source line of the fragment is rewritten.
+/// every recorded typed outcome, including table readonly state. No source line
+/// of the fragment is rewritten. Extra result keys are not enumerated here; the
+/// raw VM test compares the exact key set.
 pub fn game_source(fixture: &str, expected: &BTreeMap<String, Value>) -> String {
     let mut source = String::from("local function __check()\n  local __result = (function()\n");
     source.push_str(fixture);
@@ -194,7 +201,10 @@ pub fn mismatched(expected: &BTreeMap<String, Value>, path: &str) -> BTreeMap<St
     let row = changed
         .get_mut(path)
         .unwrap_or_else(|| panic!("missing {path}"));
-    if let Some(value) = row.get_mut("value") {
+    if row["kind"] == "table" {
+        let readonly = row["readonly"].as_bool().expect("table readonly flag");
+        row["readonly"] = Value::Bool(!readonly);
+    } else if let Some(value) = row.get_mut("value") {
         let next = match &*value {
             Value::String(text) if text == "-0" => Value::String("1".into()),
             Value::String(text) if text.parse::<f64>().is_ok() => {
