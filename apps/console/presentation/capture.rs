@@ -288,28 +288,17 @@ fn show_pictures(
         )));
     }
     check_mesh(rom, &frames)?;
-    let size = request.size;
-    let Run {
-        capture,
-        artifacts,
-        graphics,
-        first_difference,
-        ..
-    } = run;
-    let receipt = capture.as_mut().unwrap();
     render_frames(
         budgets,
-        size,
-        receipt,
+        request.size,
+        Receipt::Capture,
         "picture",
         frames,
         generation,
         Sink::Pictures(request),
         rom,
         dir,
-        artifacts,
-        graphics,
-        first_difference,
+        run,
     )
 }
 
@@ -399,27 +388,17 @@ fn encode_clip(
     };
     let encoder = Encoder::spawn(ffmpeg, request, audio_path.as_deref(), stdout, ENCODER_WAIT)?;
     let target = ClipTarget::new(request.clone(), encoder)?;
-    let Run {
-        clip,
-        artifacts,
-        graphics,
-        first_difference,
-        ..
-    } = run;
-    let receipt = clip.as_mut().unwrap();
     render_frames(
         budgets,
         request.size,
-        receipt,
+        Receipt::Clip,
         "frame",
         frames,
         generation,
         Sink::Clip(target),
         rom,
         dir,
-        artifacts,
-        graphics,
-        first_difference,
+        run,
     )?;
     let bytes = file
         .metadata()
@@ -436,23 +415,38 @@ fn encode_clip(
     Ok((bytes, format!("{digest:x}")))
 }
 
+enum Receipt {
+    Capture,
+    Clip,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_frames(
     budgets: &Budgets,
     size: [u32; 2],
-    receipt: &mut Value,
+    kind: Receipt,
     shader_index: &'static str,
     frames: Vec<Recording>,
     generation: Generation,
     sink: Sink,
     rom: &mut Artwork,
     dir: &Path,
-    artifacts: &mut Vec<Value>,
-    graphics: &mut Option<Value>,
-    first_difference: &mut Option<Value>,
+    run: &mut Run<'_>,
 ) -> Result<()> {
     let resources = sink.resources(0);
     let first_tick = frames.first().map_or(0, |frame| frame.tick);
+    let Run {
+        capture,
+        clip,
+        artifacts,
+        graphics,
+        first_difference,
+        ..
+    } = run;
+    let receipt = match kind {
+        Receipt::Capture => capture.as_mut().unwrap(),
+        Receipt::Clip => clip.as_mut().unwrap(),
+    };
     let renderer = if frames.iter().any(Recording::uses_standard) {
         "standard_mesh"
     } else if frames.iter().any(Recording::draws_mesh) {

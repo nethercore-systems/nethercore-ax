@@ -380,6 +380,20 @@ impl Encoder {
                 .phase("presentation")
                 .detail(format!("FFmpeg exited with {status}.")));
         }
+        let written = self
+            .output
+            .metadata()
+            .map_err(|_| {
+                Failure::host("encoder_failed", "ffmpeg")
+                    .phase("presentation")
+                    .detail("Could not inspect encoder output.".into())
+            })?
+            .len();
+        if written == 0 {
+            return Err(Failure::host("encoder_failed", "ffmpeg")
+                .phase("presentation")
+                .detail("FFmpeg exited successfully without writing any output.".into()));
+        }
         Ok(())
     }
 }
@@ -662,6 +676,41 @@ mod tests {
             .stderr(Stdio::null());
         let encoder = Encoder::start(command, output, timeout).unwrap();
         (dir, encoder)
+    }
+
+    #[test]
+    fn encoder_rejects_empty_output_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut failure = None;
+        let published = files::publish_with(dir.path(), "clip.mp4", |file| {
+            let output = file.try_clone().unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", "clip::tests::fake_encoder_child", "--nocapture"])
+                .env("AX_CLIP_FAKE", "ok")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut encoder = Encoder::start(command, output, Duration::from_secs(2)).unwrap();
+            encoder.write_frame(vec![0; 1024]).unwrap();
+            match encoder.finish() {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    failure = Some(error);
+                    Err(io::Error::other("empty encoder output"))
+                }
+            }
+        });
+        assert!(published.is_err());
+        let error = failure.unwrap();
+        assert_eq!(
+            (error.exit, error.reason, error.field.as_str()),
+            (5, "encoder_failed", "ffmpeg")
+        );
+        let detail = error.detail.unwrap();
+        assert!(detail.contains("without writing any output"), "{detail}");
+        assert!(!dir.path().join("clip.mp4").exists());
+        assert!(!dir.path().join("clip.mp4.partial").exists());
     }
 
     #[test]
