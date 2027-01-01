@@ -669,6 +669,16 @@ Use [KHR_texture_transform](https://github.com/KhronosGroup/glTF/tree/main/exten
 
 Within a rigid model several finishes can share images. `layer_source` names the earlier part supplying the images. `material_source` supplies the entire finish. The inspector shows each part’s resolved settings. See [import limits and color rules](render-measurements.md#pickup-import-v1-static-gltf-and-glb-318).
 
+Use glTF `KHR_materials_variants` to keep alternate material assignments on the same geometry. AX selects one finish per declared mesh or model at import. Add an optional `[material_variants]` table to `ax.toml` mapping an existing glTF or GLB mesh or model ID to an exact unique variant name, or to its one-based position when names repeat:
+
+```toml
+[material_variants]
+sign = "Blue"
+bench = 2
+```
+
+Omit the table or an asset’s entry to keep the original glTF assignments. A primitive without a mapping for the chosen variant keeps its original material, which may be absent. The table works with the root `mesh` and `mesh_source` and with glTF or GLB entries in `[meshes]` and `[models]`; `mesh.json` has no variants. Edit `ax.toml` and reopen or use **Assets → Refresh** after changing the glTF. AX validates the default assignment and every mapping even when a variant is not selected. It refuses malformed or undeclared extensions, empty arrays, duplicate variant use on one primitive, invalid or out-of-range indices, unknown or ambiguous choices and invalid selector types without fallback. Both `extensionsUsed` and `extensionsRequired` declarations are accepted. No Game API, runtime selector or per-frame work is added.
+
 Use glTF `OPAQUE` for solid surfaces, `MASK` for cutouts such as grilles and leaves, and `BLEND` for alpha blending. For a cutout, AX multiplies base factor alpha, base texture alpha and vertex alpha. At or above `alphaCutoff` (default 0.5) the pixel is solid and writes depth. Below it the whole pixel disappears, including emission. The background remains visible even if drawn later. A cutoff of zero keeps every pixel. Use a positive normal 32-bit float for any other threshold. Inspect `material.alpha_cutoff` on the exported part. To keep its cutout, draw with the imported finish.
 
 ### Draw a saved finish

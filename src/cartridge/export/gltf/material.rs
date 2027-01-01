@@ -188,6 +188,7 @@ pub(super) struct Paint {
     pub uv_set: u32,
     pub layer_source: usize,
     pub used: bool,
+    pub opaque: bool,
     sizes: Vec<[u32; 2]>,
     layers: Vec<mesh::Pixels>,
     unique_bytes: usize,
@@ -210,6 +211,7 @@ impl Default for Paint {
             uv_set: 0,
             layer_source: 0,
             used: false,
+            opaque: true,
             layers: Vec::new(),
             unique_bytes: 0,
         }
@@ -705,6 +707,7 @@ impl Document {
                 .map(|layer| maps.sizes[layer.source()].expect("resolved image"))
                 .collect(),
             layer_source: index,
+            opaque,
             ..Default::default()
         };
         if layers.is_empty() {
@@ -757,6 +760,7 @@ impl Document {
         id: gltf::json::Index<gltf::json::Accessor>,
         data: &[u8],
         count: usize,
+        opaque: bool,
     ) -> Result<Vec<[f32; 4]>, String> {
         use gltf::accessor::DataType::{U8, U16};
         let a = self.accessor(id)?;
@@ -774,7 +778,6 @@ impl Document {
             );
         }
         Self::extent(&a, view, true)?;
-        let opaque = primitive.material().alpha_mode() == AlphaMode::Opaque;
         let rows = primitive
             .reader(|_| Some(data))
             .read_colors(0)
@@ -891,7 +894,7 @@ impl Document {
             tangents: vec![[0.; 4]; size],
             colors: color
                 .map(|id| {
-                    self.colors(input, id, data, count)
+                    self.colors(input, id, data, count, paint.opaque)
                         .map_err(|why| format!("COLOR_0: {why}"))
                 })
                 .transpose()?,

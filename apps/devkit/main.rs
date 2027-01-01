@@ -145,6 +145,13 @@ Blender materials
   uses its colors, maps and culling. Add {glow = 0.36} as argument 3
   to brighten one painted instance. For a skinned mesh add a clip and seconds
   after the material or nil. Use a unique Blender name to follow key edits.
+  Select one glTF material variant per mesh or model in ax.toml:
+  [material_variants]
+  sign = \"Blue\"
+  hull = 2
+  Use an exact unique name, or a one-based number for repeated names.
+  Omit it for the original assignments. Reopen after editing ax.toml;
+  Refresh reloads changed glTF or GLB sources.
   See clips.named and clips.bindings in inspect rom. clip-0 depends on order.
   For attachments use ax.model(id, world, {clips = {Run = seconds}}).
   For blending use ax.sample_pose(id, 'Run', seconds) in draw.

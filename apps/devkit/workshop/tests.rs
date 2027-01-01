@@ -311,6 +311,156 @@ fn glass_warning() -> Result<()> {
 }
 
 #[test]
+fn material_variants_preview_refresh() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("variants");
+    let control = scratch.0.join("plain");
+    let pickup = |target: &Path, plain: bool| -> Result<()> {
+        crate::examples::EXAMPLES
+            .iter()
+            .find(|e| e.name == "pickup")
+            .unwrap()
+            .copy(target)?;
+        let source = target.join("mesh.gltf");
+        fs::write(
+            &source,
+            include_bytes!("../../../examples/pickup/mesh.gltf"),
+        )?;
+        fs::write(
+            target.join("mesh.bin"),
+            include_bytes!("../../../examples/pickup/mesh.bin"),
+        )?;
+        let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&source)?)?;
+        doc["materials"] = serde_json::json!([
+            {"name":"Base","extensions":{"KHR_materials_unlit":{}},
+             "pbrMetallicRoughness":{"baseColorFactor":[1,0,0,1]}},
+            {"name":"Blue","extensions":{"KHR_materials_unlit":{}},
+             "pbrMetallicRoughness":{"baseColorFactor":[0,0,1,1]}}
+        ]);
+        doc["extensionsUsed"] = if plain {
+            serde_json::json!(["KHR_materials_unlit"])
+        } else {
+            serde_json::json!(["KHR_materials_variants", "KHR_materials_unlit"])
+        };
+        let primitive = doc["meshes"][0]["primitives"][0].clone();
+        let mut mapped = primitive.clone();
+        let mut fallback = primitive;
+        mapped["material"] = serde_json::json!(if plain { 1 } else { 0 });
+        fallback["material"] = serde_json::json!(0);
+        if !plain {
+            doc["extensions"] = serde_json::json!({"KHR_materials_variants":{
+                "variants":[{"name":"Blue"},{"name":"Other"}]}});
+            mapped["extensions"] = serde_json::json!({"KHR_materials_variants":{"mappings":[
+                {"material":1,"variants":[0]},{"material":0,"variants":[1]}]}});
+        }
+        doc["meshes"][0]["primitives"] = serde_json::json!([mapped, fallback]);
+        fs::write(&source, doc.to_string())?;
+        let manifest = target.join("ax.toml");
+        let saved = format!(
+            "mesh_source = \"mesh.gltf\"\n{}",
+            fs::read_to_string(&manifest)?
+        );
+        fs::write(
+            &manifest,
+            if plain {
+                saved
+            } else {
+                format!("{saved}\n[material_variants]\npickup = \"Blue\"\n")
+            },
+        )?;
+        Ok(())
+    };
+    pickup(&root, false)?;
+    pickup(&control, true)?;
+    let expected = ax_core::cartridge::export::build(&control)?
+        .bytes()
+        .to_vec();
+    let app = App::start(Some(&root))?;
+    app.click("assets")?;
+    let budgets = Budgets::new(32 << 20);
+    let dir = projects::Scratch::new()?;
+    import::export(
+        &root.canonicalize()?,
+        &dir.0.join("preview.axrom"),
+        fs::File::create_new(dir.0.join("ledger"))?,
+    )?;
+    let selected = fs::read(dir.0.join("preview.axrom"))?;
+    assert_eq!(selected, expected);
+    let project = app.project.as_ref().unwrap();
+    let mut loaded = Vec::new();
+    let (_, assets) = app.refresh(None, &project.revision(), &dir.0, &budgets, |mesh| {
+        loaded.push(
+            mesh.parts
+                .iter()
+                .map(|part| part.material.as_ref().map(|material| material.base))
+                .collect::<Vec<_>>(),
+        );
+        Ok(mesh.id.to_owned())
+    })?;
+    assert_eq!(assets, ["pickup"]);
+    assert_eq!(
+        loaded,
+        vec![vec![Some([0., 0., 1., 1.]), Some([1., 0., 0., 1.])]]
+    );
+
+    let source = root.join("mesh.gltf");
+    let good = fs::read_to_string(&source)?;
+    let mut bad: serde_json::Value = serde_json::from_str(&good)?;
+    bad["meshes"][0]["primitives"][0]["extensions"]["KHR_materials_variants"]["mappings"][0]["material"] =
+        serde_json::json!(9);
+    fs::write(&source, bad.to_string())?;
+    let failed = projects::Scratch::new()?;
+    let error = import::export(
+        &root.canonicalize()?,
+        &failed.0.join("preview.axrom"),
+        fs::File::create_new(failed.0.join("ledger"))?,
+    )
+    .expect_err("out-of-range mapping material must fail");
+    let message = error.to_string();
+    assert!(
+        message.contains("material index 9 is out of range"),
+        "{message}"
+    );
+    app.import_failed(&message)?;
+    app.click_at("ledger", [560, 540])?;
+    let labels = app.labels([560, 540])?.replace('\n', " ");
+    assert!(
+        labels.contains("material index 9 is out of range"),
+        "{labels}"
+    );
+    assert_eq!(fs::read(dir.0.join("preview.axrom"))?, selected);
+    fs::write(&source, good)?;
+    let (_, recovered) = stage_assets(&app, &root)?;
+    assert_eq!(recovered, ["pickup"]);
+    let retry = projects::Scratch::new()?;
+    import::export(
+        &root.canonicalize()?,
+        &retry.0.join("preview.axrom"),
+        fs::File::create_new(retry.0.join("ledger"))?,
+    )?;
+    assert_eq!(fs::read(retry.0.join("preview.axrom"))?, expected);
+
+    let manifest = root.join("ax.toml");
+    let saved = fs::read_to_string(&manifest)?;
+    fs::write(
+        &manifest,
+        saved.replace("pickup = \"Blue\"", "pickup = \"Missing\""),
+    )?;
+    let opened = App::start(Some(&root))
+        .err()
+        .expect("unknown variant must fail open");
+    assert!(
+        opened
+            .to_string()
+            .contains("variant \"Missing\" is unknown"),
+        "{opened}"
+    );
+    fs::write(&manifest, saved)?;
+    App::start(Some(&root))?;
+    Ok(())
+}
+
+#[test]
 fn audio_ledger() -> Result<()> {
     let scratch = projects::Scratch::new()?;
     let root = scratch.0.join("room");
@@ -5054,6 +5204,56 @@ fn placed_viewport() -> Result<()> {
         assert_eq!(crane, base);
         for (channel, expected) in unlit.into_iter().zip([187, 77, 65, 255]) {
             assert!(channel.abs_diff(expected) <= 1, "{unlit:?}");
+        }
+
+        // Select a magenta unlit finish for Cargo alone through one named
+        // material variant, leaving the crane base and all other parts intact.
+        let magenta = doc["materials"].as_array().unwrap().len();
+        doc["materials"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name":"Magenta", "extensions":{"KHR_materials_unlit":{}},
+                "pbrMetallicRoughness":{"baseColorFactor":[1,0,1,1]}
+            }));
+        doc["extensionsUsed"] =
+            serde_json::json!(["KHR_materials_unlit", "KHR_materials_variants"]);
+        doc["extensions"] = serde_json::json!({"KHR_materials_variants":{
+            "variants":[{"name":"Magenta"}]}});
+        let freight = doc["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|node| node["name"] == "Freight")
+            .unwrap();
+        let cargo_mesh = doc["nodes"][freight]["mesh"].as_u64().unwrap() as usize;
+        assert_eq!(
+            doc["meshes"][cargo_mesh]["primitives"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(doc["meshes"][cargo_mesh]["primitives"][0]["material"], 5);
+        doc["meshes"][cargo_mesh]["primitives"][0]["extensions"] = serde_json::json!({"KHR_materials_variants":{"mappings":[
+                {"material":magenta,"variants":[0]}]}});
+        glb.json = serde_json::to_vec(&doc)?.into();
+        fs::write(winch.join("crane/mesh.glb"), glb.to_vec()?)?;
+        let manifest = winch.join("ax.toml");
+        fs::write(
+            &manifest,
+            format!(
+                "{}\n[material_variants]\ncrane = \"Magenta\"\n",
+                fs::read_to_string(&manifest)?
+            ),
+        )?;
+        crate::devkit::Job::export(&winch, &path)?.publish()?;
+        let model = inspector.preview(Some(&path), load)?.unwrap();
+        inspector.click("model")?;
+        let [magenta, crane] = sample_view(&inspector, &[], SIZE, Some(&model))?;
+        assert_eq!(crane, base);
+        for (channel, expected) in magenta.into_iter().zip([188, 0, 188, 255]) {
+            assert!(channel.abs_diff(expected) <= 1, "{magenta:?}");
         }
     }
     {

@@ -1,5 +1,6 @@
 """Portable pickup import. CPU qualification in CI; explicit Console capture only."""
 from compression import zstd
+from copy import deepcopy
 import json
 import math
 import os
@@ -21,6 +22,9 @@ DEVKIT = TARGET / 'debug' / ('ax-devkit' + SUFFIX)
 ROM = '6e2bfc000824d428af002032a7859760b6d60cd0a6a17905b8ed59831760c6ec'
 SKIN_ROM = 'e95030380c5ba2e82f01ce9275216e73140c72aeeb0cc51001994bc5936bb074'
 SKIN_EDIT = '1a47745b7a971f9e97c8d4b5caa5c703f9cf361cba0b7c520b3f91424cbcf437'
+VARIANTS = 'KHR_materials_variants'
+UNLIT = 'KHR_materials_unlit'
+UV = 'KHR_texture_transform'
 MR = [(15, 144, 96, 13), (31, 168, 77, 17), (39, 108, 177, 51), (56, 199, 48, 77)]
 AO = [(48, 97, 55, 11), (99, 31, 66, 12), (172, 88, 44, 13), (224, 64, 92, 14)]
 EMIT = [(*c[:3], 37) for c in BASE[:2]] + [(0, 0, 0, 255)]*2
@@ -135,6 +139,89 @@ def project(source, packed, edited=False, *, green=None, animated=False, extra_c
         quoted = json.dumps(factor[1]).encode()
         assert blob.count(quoted) == 1
         path.write_bytes(blob.replace(quoted, b' '+quoted[1:-1]+b' '))
+    return doc
+
+
+def write_variant_doc(source, packed, doc):
+    if packed:
+        data = json.loads(json.dumps(doc))
+        assert data['buffers'][0].pop('uri') == 'mesh.bin'
+        raw = (source/'mesh.glb').read_bytes()
+        length = struct.unpack_from('<I', raw, 12)[0]
+        chunk = raw[20+length:]
+        text = json.dumps(data, separators=(',', ':')).encode()
+        text += b' ' * (-len(text) % 4)
+        total = 12 + 8 + len(text) + len(chunk)
+        (source/'mesh.glb').write_bytes(
+            struct.pack('<4sII', b'glTF', 2, total)
+            + struct.pack('<I4s', len(text), b'JSON') + text + chunk)
+    else:
+        (source/'mesh.gltf').write_bytes(json.dumps(doc).encode())
+
+
+def write_variant_manifest(source, form, packed, selection=None):
+    name = 'mesh.glb' if packed else 'mesh.gltf'
+    manifest = ('contract = 1\nentry = "main.luau"\nactions = [["move", "button"]]\n'
+                '[modes]\npickup-duel = [[2], [2, 1, 1]]\n')
+    if form == 'mesh':
+        manifest = f'mesh_source="{name}"\nmesh = "pickup"\n' + manifest
+    else:
+        manifest += f'[{form}]\npickup = "pickup/{name}"\n'
+    if selection is not None:
+        manifest += f'[material_variants]\npickup = {selection}\n'
+    (source/'ax.toml').write_text(manifest, newline='\n')
+
+
+def variant_project(source, packed, *, form='mesh', selection='"Blue"', required=False,
+                    plain=None, names=None, mappings=None):
+    doc = project(source, packed)
+    base = doc['materials'][0]
+    base['name'] = 'Base'
+    blue = deepcopy(base)
+    blue['name'] = 'Blue'
+    blue['pbrMetallicRoughness'].update(baseColorFactor=[.25, .5, .75, .5],
+                                        roughnessFactor=.25, metallicFactor=.75)
+    blue['pbrMetallicRoughness']['baseColorTexture']['extensions'] = {
+        UV: dict(offset=[.5, 0], scale=[2, 1])}
+    blue.update(alphaMode='MASK', alphaCutoff=.25, doubleSided=True)
+    blue['normalTexture']['scale'] = .5
+    blue['occlusionTexture']['strength'] = .5
+    blue['emissiveFactor'] = [.2, .5, .75]
+    flat = deepcopy(base)
+    flat['name'] = 'Flat'
+    flat['extensions'] = {UNLIT: {}}
+    flat['pbrMetallicRoughness'].update(baseColorFactor=[1, .25, .75, 1])
+    for key in ('normalTexture', 'occlusionTexture', 'emissiveTexture'):
+        flat.pop(key, None)
+    doc['materials'] = [base, blue, flat]
+    variant_names = names or ['Blue', 'Flat']
+    doc['extensions'] = {VARIANTS: {'variants': [{'name': name} for name in variant_names]}}
+    doc['extensionsUsed'] = [VARIANTS, UV, UNLIT]
+    if required:
+        doc['extensionsRequired'] = [VARIANTS]
+    primitive = doc['meshes'][0]['primitives'][0]
+    if plain is not None:
+        doc.pop('extensions')
+        doc['extensionsUsed'] = [UV, UNLIT]
+        doc.pop('extensionsRequired', None)
+        parts = [dict(primitive, material=material) for material in plain]
+    else:
+        if mappings is None:
+            mappings = [dict(material=1, variants=[0]), dict(material=2, variants=[1])]
+        primitive['extensions'] = {VARIANTS: {'mappings': mappings}}
+        parts = [primitive, dict(primitive, material=0),
+                 dict(primitive, material=2), dict(primitive, material=1)]
+        for part in parts[1:]:
+            part.pop('extensions')
+    doc['meshes'][0]['primitives'] = parts
+    write_variant_doc(source, packed, doc)
+    if form != 'mesh':
+        folder = source/'pickup'
+        folder.mkdir()
+        moved = ['mesh.glb'] if packed else ['mesh.gltf', 'mesh.bin'] + [f'image{i}.png' for i in range(5)]
+        for name in moved:
+            (source/name).rename(folder/name)
+    write_variant_manifest(source, form, packed, selection)
     return doc
 
 
@@ -711,6 +798,231 @@ class MaterialImport(unittest.TestCase):
                 pixels = geometry(rom[20+manifest+script:], False)
                 self.assertEqual(pixels[:4], bytes((*BASE[0][:3], 0)))
                 self.assertEqual(pixels[32:48], bytes(NORMAL)*4)
+
+    def test_material_variants(self):
+        exe = DEVKIT
+        def build(source, out, reason=None, field='mesh.'):
+            r = subprocess.run([exe, 'export', source, out], capture_output=True, text=True, timeout=30)
+            if reason is None:
+                assert r.returncode == 0, r.stderr
+            else:
+                assert r.returncode == 1, (reason, r.stdout, r.stderr)
+                assert reason in r.stderr, (reason, r.stderr)
+                if field:
+                    assert field in r.stderr, (field, r.stderr)
+            return out.read_bytes()
+        def report(path):
+            return json.loads(subprocess.check_output([exe, 'inspect', 'rom', path]))
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            out = root/'game.axrom'
+            # Plain glTF material assignments are the byte-for-byte controls.
+            controls = {}
+            for packed in (False, True):
+                for name, assignment in [('default', [0, 0, 2, 1]), ('Blue', [1, 0, 2, 1]),
+                                         ('Flat', [2, 0, 2, 1])]:
+                    src = root/f'plain-{packed}-{name}'
+                    variant_project(src, packed, plain=assignment, selection=None)
+                    controls[packed, name] = build(src, root/f'plain-{packed}-{name}.axrom')
+            self.assertNotEqual(controls[False, 'default'], controls[False, 'Blue'])
+            self.assertNotEqual(controls[False, 'Blue'], controls[False, 'Flat'])
+
+            selected = {}
+            for packed in (False, True):
+                for required in (False, True):
+                    src = root/f'variant-{packed}-{required}'
+                    variant_project(src, packed, required=required, selection='"Blue"')
+                    path = root/f'variant-{packed}-{required}.axrom'
+                    rom = build(src, path)
+                    self.assertEqual(rom, controls[packed, 'Blue'])
+                    self.assertEqual(build(src, path), rom)
+                    selected[packed, required] = rom
+            for key in [(True, False), (False, True), (True, True)]:
+                self.assertEqual(selected[False, False], selected[key])
+
+            mesh = report(root/'variant-False-False.axrom')
+            self.assertEqual(mesh['models']['assets']['pickup']['materials'],
+                             dict(names=['Base', 'Blue', 'Flat'], slots=[2, 1, 3, 2]))
+            parts = mesh['meshes']
+            self.assertEqual(len(parts), 4)
+            self.assertEqual(parts[0]['material']['base'], [.25, .5, .75, .5])
+            self.assertEqual(parts[0]['material']['roughness'], .25)
+            self.assertEqual(parts[0]['material']['metallic'], .75)
+            self.assertEqual(parts[0]['material']['alpha_cutoff'], .25)
+            self.assertTrue(parts[0]['material']['double_sided'])
+            self.assertAlmostEqual(parts[0]['material']['normal_scale'], .5)
+            self.assertEqual(parts[0]['material']['occlusion_strength'], .5)
+            for actual, expected in zip(parts[0]['material']['emissive'], [.2, .5, .75]):
+                self.assertAlmostEqual(actual, expected)
+            self.assertEqual(parts[1]['material']['base'], [1, 1, 1, 1])
+            self.assertTrue(parts[2]['material']['unlit'])
+            self.assertEqual(parts[2]['material']['base'], [1, .25, .75, 1])
+            self.assertEqual(parts[2]['material']['maps'], [1, 0, 0, 0])
+
+            src = root/'flat'
+            variant_project(src, False, selection='"Flat"')
+            self.assertEqual(build(src, root/'flat.axrom'), controls[False, 'Flat'])
+            self.assertTrue(report(root/'flat.axrom')['meshes'][0]['material']['unlit'])
+
+            src = root/'default'
+            variant_project(src, False, selection=None)
+            default = build(src, root/'default.axrom')
+            self.assertEqual(default, controls[False, 'default'])
+            self.assertNotEqual(default, controls[False, 'Blue'])
+
+            for form, packed in [('meshes', False), ('models', False), ('models', True)]:
+                src = root/f'form-{form}-{packed}'
+                variant_project(src, packed, form=form, selection='"Blue"')
+                self.assertEqual(build(src, root/f'form-{form}-{packed}.axrom'),
+                                 controls[packed, 'Blue'])
+
+            for packed in (False, True):
+                src = root/f'dupe-{packed}'
+                variant_project(src, packed, names=['Blue', 'Blue'], selection='"Blue"')
+                path = root/f'dupe-{packed}.axrom'
+                path.write_bytes(controls[packed, 'Blue'])
+                self.assertEqual(build(src, path, 'ambiguous'), controls[packed, 'Blue'])
+                write_variant_manifest(src, 'mesh', packed, '1')
+                self.assertEqual(build(src, path), controls[packed, 'Blue'])
+                write_variant_manifest(src, 'mesh', packed, '2')
+                self.assertEqual(build(src, path), controls[packed, 'Flat'])
+
+            src = root/'manifest'
+            variant_project(src, False, selection='"Blue"')
+            prior = controls[False, 'Blue']
+            out.write_bytes(prior)
+            manifest = (src/'ax.toml').read_text()
+            for selection, reason, field in [
+                ('"Green"', 'variant "Green" is unknown', 'mesh.'),
+                ('3', 'variant 3 is out of range', 'mesh.'),
+                ('0', 'positive one-based integer', None),
+                ('-1', 'positive one-based integer', None),
+                ('1.5', 'variant selector must be an exact variant name or a positive one-based integer', None),
+                ('true', 'variant selector must be an exact variant name or a positive one-based integer', None),
+                ('["Blue"]', 'variant selector must be an exact variant name or a positive one-based integer', None),
+                ('{name="Blue"}', 'variant selector must be an exact variant name or a positive one-based integer', None),
+            ]:
+                write_variant_manifest(src, 'mesh', False, selection)
+                self.assertEqual(build(src, out, reason, field), prior)
+            (src/'ax.toml').write_text(manifest.replace('pickup = "Blue"', 'missing = "Blue"'))
+            self.assertEqual(build(src, out, 'unknown mesh or model ID', None), prior)
+            (src/'ax.toml').write_text('material_variants = "Blue"\n' + manifest.split('[material_variants]')[0])
+            self.assertEqual(build(src, out, 'nonempty [material_variants] table', None), prior)
+            (src/'ax.toml').write_text(manifest.split('[material_variants]')[0] + '[material_variants]\n')
+            self.assertEqual(build(src, out, 'nonempty [material_variants] table', None), prior)
+            (src/'ax.toml').write_text(manifest)
+
+            plain = root/'json-source'
+            plain.mkdir()
+            (plain/'mesh.json').write_bytes((PICKUP/'mesh.json').read_bytes())
+            (plain/'main.luau').write_bytes((PICKUP/'main.luau').read_bytes())
+            (plain/'ax.toml').write_text(manifest.replace('mesh_source="mesh.gltf"\n', ''))
+            self.assertEqual(build(plain, out, 'not a glTF or GLB source', None), prior)
+
+            src = root/'invalid'
+            good = variant_project(src, False, selection='"Blue"')
+            good = json.loads(json.dumps(good))
+            self.assertEqual(build(src, out), prior)
+            def primitive(doc, index=0):
+                return doc['meshes'][0]['primitives'][index]
+            def mapping(doc, index=0):
+                return primitive(doc)['extensions'][VARIANTS]['mappings'][index]
+            def reject(reason, mutate):
+                bad = deepcopy(good)
+                mutate(bad)
+                write_variant_doc(src, False, bad)
+                self.assertEqual(build(src, out, reason), prior)
+            reject('only allowed on the glTF root and mesh primitives',
+                   lambda d: d['materials'][0].update(extensions={VARIANTS: {}}))
+            reject('declare KHR_materials_variants in extensionsUsed',
+                   lambda d: d['extensionsUsed'].remove(VARIANTS))
+            def missing_used(doc):
+                doc['extensionsUsed'].remove(VARIANTS)
+                doc['extensionsRequired'] = [VARIANTS]
+            reject('include KHR_materials_variants in extensionsUsed', missing_used)
+            reject('requires a nonempty variants array',
+                   lambda d: d['extensions'][VARIANTS].update(variants=[]))
+            reject('variants', lambda d: d['extensions'][VARIANTS].pop('variants'))
+            write_variant_manifest(src, 'mesh', False, None)
+            reject('require a root KHR_materials_variants variants declaration',
+                   lambda d: d.pop('extensions'))
+            write_variant_manifest(src, 'mesh', False, '"Blue"')
+            reject('mappings must not be empty',
+                   lambda d: primitive(d)['extensions'][VARIANTS].update(mappings=[]))
+            reject('mappings', lambda d: primitive(d)['extensions'][VARIANTS].pop('mappings'))
+            reject('variants must not be empty', lambda d: mapping(d).update(variants=[]))
+            reject('variants', lambda d: mapping(d).pop('variants'))
+            reject('duplicate use of variant 0', lambda d: mapping(d, 1).update(variants=[0]))
+            reject('duplicate use of variant 0', lambda d: mapping(d).update(variants=[0, 0]))
+            reject('variant index 2 is out of range', lambda d: mapping(d).update(variants=[2]))
+            reject('material index 3 is out of range', lambda d: mapping(d).update(material=3))
+            reject('expected u32', lambda d: mapping(d).update(material=-1))
+            reject('expected u32', lambda d: mapping(d).update(material=1.5))
+            reject('expected u32', lambda d: mapping(d).update(variants=[-1]))
+            reject('expected u32', lambda d: mapping(d).update(variants=['Blue']))
+            reject('material', lambda d: mapping(d).pop('material'))
+            reject('name', lambda d: d['extensions'][VARIANTS].update(variants=[{}]))
+            reject('invalid primitive material index 3',
+                   lambda d: primitive(d, 1).update(material=3))
+            reject('material index 99 is out of range', lambda d: primitive(d, 2).update(
+                extensions={VARIANTS: {'mappings': [dict(material=99, variants=[1])]}}))
+            reject('duplicate use of variant 1', lambda d: primitive(d, 2).update(
+                extensions={VARIANTS: {'mappings': [
+                    dict(material=1, variants=[1]), dict(material=2, variants=[1])]}}))
+            reject('remove unreferenced materials', lambda d: d['materials'].append(
+                dict(deepcopy(d['materials'][0]), name='Orphan')))
+            reject('remove unused textures, samplers and images', lambda d: d['textures'].append(
+                dict(source=0, sampler=0)))
+
+            absent = deepcopy(good)
+            primitive(absent, 1).pop('material')
+            write_variant_doc(src, False, absent)
+            absent_rom = build(src, out)
+            self.assertNotEqual(absent_rom, prior)
+            other = deepcopy(good)
+            primitive(other, 1)['extensions'] = {VARIANTS: {'mappings': [
+                dict(material=1, variants=[1])]}}
+            write_variant_doc(src, False, other)
+            self.assertEqual(build(src, out), prior)
+            write_variant_doc(src, False, good)
+            self.assertEqual(build(src, out), prior)
+
+            # Alternate-only materials count as referenced while inactive, and
+            # a single static primitive still selects the named finish.
+            only = variant_project(root/'alt-only', False, selection=None)
+            extra = deepcopy(only['materials'][0])
+            extra['name'] = 'AltOnly'
+            extra['pbrMetallicRoughness']['baseColorTexture'] = {'index': 5}
+            only['materials'].append(extra)
+            only['textures'].append(dict(source=0, sampler=0))
+            only['extensions'][VARIANTS]['variants'].append({'name': 'Hidden'})
+            only['meshes'][0]['primitives'][0]['extensions'][VARIANTS]['mappings'].append(
+                dict(material=3, variants=[2]))
+            only_src = root/'alt-only'
+            write_variant_doc(only_src, False, only)
+            self.assertNotEqual(build(only_src, out), prior)
+            write_variant_manifest(only_src, 'mesh', False, '"Hidden"')
+            build(only_src, out)
+
+            single = variant_project(root/'single', False, selection='"Blue"')
+            single['meshes'][0]['primitives'] = single['meshes'][0]['primitives'][:1]
+            single['materials'] = single['materials'][:2]
+            single['meshes'][0]['primitives'][0]['extensions'][VARIANTS]['mappings'] = [
+                dict(material=1, variants=[0])]
+            single['extensions'][VARIANTS]['variants'] = [{'name': 'Blue'}]
+            single_src = root/'single'
+            write_variant_doc(single_src, False, single)
+            single_rom = build(single_src, root/'single.axrom')
+            plain = deepcopy(single)
+            plain.pop('extensions')
+            plain['extensionsUsed'] = [UV, UNLIT]
+            plain['meshes'][0]['primitives'][0].pop('extensions')
+            plain['meshes'][0]['primitives'][0]['material'] = 0
+            plain['materials'] = [plain['materials'][1]]
+            write_variant_doc(single_src, False, plain)
+            write_variant_manifest(single_src, 'mesh', False, None)
+            self.assertEqual(build(single_src, root/'plain-single.axrom'), single_rom)
 
     def test_portable(self):
         exe = DEVKIT
