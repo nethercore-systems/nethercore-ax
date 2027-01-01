@@ -138,7 +138,7 @@ impl Bank {
             Err(error) => {
                 // Keep file order even when a later row failed before we
                 // decoded an earlier owner. Only malformed banks take this path.
-                decode_range(&bank.entries, directory.rows, None)?;
+                bank.check_blocks(directory.rows)?;
                 Err(error)
             }
         }
@@ -219,6 +219,10 @@ impl Bank {
             return Err("sample ID already used by stream or tracker".into());
         }
         Ok(len)
+    }
+
+    pub fn check_blocks(&self, rows: &[u8]) -> codec::Decoded<()> {
+        decode_range(&self.entries, rows, None)
     }
 
     pub fn decode(

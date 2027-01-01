@@ -450,6 +450,25 @@ fn sample_bank() {
             .contains("resident")
     );
     drop(pressure);
+    // Scene admission precedes the PCM reservation. Even with exactly
+    // enough space for the sound bank, report the malformed scene first.
+    let scene = frame::encode(&[0, 0], 1);
+    let mut damaged = bytes.to_vec();
+    let at = damaged.len() - 12; // empty scene, atlas and mesh count
+    assert_eq!(damaged[at..], [0; 12]);
+    damaged[at..at + 4].copy_from_slice(&(scene.len() as u32).to_le_bytes());
+    damaged.splice(at + 4..at + 4, scene);
+    let audio = report.streams.resident + effects.resident;
+    let pressure = budgets
+        .reserve(Pool::Resident, budgets.remaining(Pool::Resident) - audio)
+        .unwrap();
+    let err = slot.read_rom(damaged.as_slice(), None).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid scene record count"),
+        "{err}"
+    );
+    drop(pressure);
+    assert_eq!(budgets.usage(Pool::Resident).live, live);
     // Mutate a valid export and repair the checksum to reach the structural reader.
     let start = frame::script_end(bytes) + 4;
     let sample = start + 5 + 14 + 4;

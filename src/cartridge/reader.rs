@@ -1254,14 +1254,23 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
                 &tracker_plan,
             )
             .map_err(|e| e.in_rom(sample_at))?;
-            // Finish sample validation before inspecting later sections.
-            // Structural inspection and DevKit reports need no helper threads.
-            let sample_pcm = budgets
-                .reserve(Pool::Resident, pcm_bytes)
-                .map_err(resident_error)?;
-            let parallel = matches!(recipes, Recipes::Generate(_)).then_some(budgets);
-            bank.decode(directory.rows, pcm_bytes, parallel)
-                .map_err(|e| e.in_rom(sample_at))?;
+            // Validate samples first, but leave room for scene admission.
+            // When both cannot fit, check blocks without storing PCM and
+            // report the budget fault only after checking the scene.
+            let sample_pcm =
+                if pcm_bytes <= budgets.remaining(Pool::Resident).saturating_sub(scene_len) {
+                    let charge = budgets
+                        .reserve(Pool::Resident, pcm_bytes)
+                        .map_err(resident_error)?;
+                    let parallel = matches!(recipes, Recipes::Generate(_)).then_some(budgets);
+                    bank.decode(directory.rows, pcm_bytes, parallel)
+                        .map_err(|e| e.in_rom(sample_at))?;
+                    Some(charge)
+                } else {
+                    bank.check_blocks(directory.rows)
+                        .map_err(|e| e.in_rom(sample_at))?;
+                    None
+                };
             let sky_error = |e| invalid(sky_at, e);
             let sky = sky::plan(skies, |id| {
                 mesh_id.binary_search(&id).is_ok() || bank.index(id).is_some()
@@ -1329,6 +1338,7 @@ impl<'a> CartridgeSlot<'a, Rom<'a>> {
             let mut material_upload = 0usize;
             let art_len =
                 atlas_len + mesh::directory_bytes(count) + sky.directory.len() + sky.pixels;
+            let sample_pcm = sample_pcm.ok_or_else(|| resident_error(Pool::Resident))?;
             let tracker_charge = budgets
                 .reserve(Pool::Resident, tracker_len)
                 .map_err(resident_error)?;
