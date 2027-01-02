@@ -175,6 +175,10 @@ struct Run<'a> {
     boundaries: Option<Vec<(Frame, Option<Frame>)>>,
     #[serde(skip)]
     sender: Option<replay::Sender>,
+    #[serde(skip)]
+    pending: Option<Pending>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     inspection: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,6 +208,11 @@ struct Run<'a> {
     pictures: Option<presentation::Capture<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     artifacts: Vec<Value>,
+}
+
+enum Pending {
+    Replay(std::sync::Arc<Vec<u8>>),
+    Recording(Box<replay::Recording>),
 }
 
 // Audio, pixels and replay checks finish in different phases. Keep the first
@@ -283,12 +292,28 @@ fn reserve_views(budgets: &Budgets, count: usize) -> Result<OwnedReservation> {
 }
 
 impl<'a> Run<'a> {
+    fn fresh(paired: bool, limits: Value) -> Self {
+        Self {
+            paired,
+            diagnostics: if paired {
+                Diagnostics::default()
+            } else {
+                Diagnostics::limits_only()
+            },
+            limits,
+            ..Self::default()
+        }
+    }
+
     fn execute(
         &mut self,
         args: &[&str],
         dir: &std::path::Path,
         budgets: &'a Budgets,
     ) -> Result<()> {
+        if args.first() == Some(&"branch") {
+            return self.branch(args, dir, budgets);
+        }
         if args.first() == Some(&"peer") {
             return direct::execute(self, args, dir, budgets);
         }
@@ -378,14 +403,30 @@ impl<'a> Run<'a> {
             Some(arg) => Some(clip::validate_tool(arg)?),
             None => None,
         };
-        let (session, ticks) = if let Some(file) = replay {
+        let mut pending = self.pending.take();
+        let (session, ticks) = if matches!(&pending, Some(Pending::Recording(_))) {
+            if replay.is_some() {
+                return Err(usage("Unexpected branch input state."));
+            }
+            let Some(Pending::Recording(rec)) = pending.take() else {
+                unreachable!();
+            };
+            let rec = *rec;
+            let ticks = rec.ticks();
+            recording = Some(rec);
+            ("", ticks)
+        } else if let Some(file) = replay {
             let inspect = if run {
                 options.pair("--inspect", "--watch")?
             } else {
                 None
             };
             options.finish()?;
-            let rec = replay::Recording::read(file, inspect)?;
+            let rec = match pending.take() {
+                Some(Pending::Replay(bytes)) => replay::Recording::read_bytes(bytes, inspect)?,
+                None => replay::Recording::read(file, inspect)?,
+                Some(Pending::Recording(_)) => unreachable!(),
+            };
             if explicit_pacing && !rec.paced() {
                 return Err(usage("This recording runs at full speed. Omit --paced."));
             }
@@ -393,6 +434,9 @@ impl<'a> Run<'a> {
             recording = Some(rec);
             ("", ticks)
         } else {
+            if pending.is_some() {
+                return Err(usage("Unexpected branch input state."));
+            }
             let session = options.required("--session")?;
             let ticks = options
                 .required("--ticks")?
@@ -550,6 +594,9 @@ impl<'a> Run<'a> {
             self.shader = e.shader_issue().map(|issue| json!(issue));
             error.detail(e.to_string())
         })?;
+        if let Some(expected) = recording.as_ref().and_then(replay::Recording::source_rom) {
+            replay::qualify_rom(expected, self.identity["rom_sha256"].as_str().unwrap_or(""))?;
+        }
         let rom = slot.installed().unwrap();
         if let Some((jobs, work)) = rom.generation_usage() {
             self.limits["generation"] = json!({"jobs": jobs, "work": work});
@@ -984,6 +1031,36 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
+    fn branch(&mut self, args: &[&str], dir: &std::path::Path, budgets: &'a Budgets) -> Result<()> {
+        let ["branch", path, words @ ..] = args else {
+            return Err(usage("Start with branch and a ROM file name."));
+        };
+        let mut options = Options::new(words);
+        let base = options.required("--replay")?;
+        let track = options.required("--replace")?;
+        options.finish()?;
+        let bytes = std::sync::Arc::new(files::bytes(base, "replay", launch::RECORDING_BYTES)?);
+        let mut verify = Run::fresh(self.paired, self.limits.clone());
+        verify.pending = Some(Pending::Replay(std::sync::Arc::clone(&bytes)));
+        if let Err(error) = verify.execute(&["run", path, "--replay", base], dir, budgets) {
+            *self = verify;
+            return Err(error);
+        }
+        let slots = verify.identity["slots"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| Failure::host("session_failed", "identity"))?;
+        let source_rom = verify.identity["rom_sha256"]
+            .as_str()
+            .ok_or_else(|| Failure::host("hash_failed", "rom"))?
+            .to_owned();
+        drop(verify);
+        let (recording, report) = replay::prepare_branch(bytes, track, slots, source_rom)?;
+        self.branch = Some(report);
+        self.pending = Some(Pending::Recording(Box::new(recording)));
+        self.execute(&["run", path], dir, budgets)
+    }
+
     fn draw_receipt(
         &mut self,
         budgets: &'a Budgets,
@@ -1356,14 +1433,9 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
     let started = Instant::now();
     let dir = files::create_output(name)?;
     let budgets = Budgets::console();
-    let mut run = Run {
-        paired: *_output == launch::DEVKIT_OUT,
-        diagnostics: if *_output == launch::DEVKIT_OUT {
-            Diagnostics::default()
-        } else {
-            Diagnostics::limits_only()
-        },
-        limits: json!({"ticks": LIVE_TICKS,
+    let mut run = Run::fresh(
+        *_output == launch::DEVKIT_OUT,
+        json!({"ticks": LIVE_TICKS,
             "vm_heap_bytes": Game::HEAP_BYTES, "base_work": Game::BASE_WORK,
             "startup_work": Game::STARTUP_WORK,
             "work_per_update": Game::UPDATE_WORK, "work_per_view": Game::DRAW_WORK,
@@ -1372,8 +1444,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
             "compiler_process_bytes": Game::COMPILER_BYTES, "compiler_cpu_seconds": Game::COMPILER_SECONDS,
             "compiler_timeout_seconds": Game::COMPILER_TIMEOUT.as_secs(), "compiler_reply_bytes": Game::COMPILER_REPLY,
             "json_bytes_each": input::JSON_LIMIT, "session_bytes_with_saves": launch::SESSION_LIMIT, "report_bytes": files::REPORT_LIMIT, "timeout_seconds": TIMEOUT.as_secs()}),
-        ..Default::default()
-    };
+    );
     let mut result = if *_output == launch::DEVKIT_OUT && args == ["open", "game.axrom"] {
         // Only System selects a session and starts Game. Closing it is not a game result.
         run.identity = json!({"application":"Console"});
@@ -1490,6 +1561,12 @@ SEATS is --local-slots LIST or --owners LIST. Supply local seats in ascending or
 For three or more Consoles use the same list everywhere, e.g. --owners 0,0,1,2.
 On Windows, --window shows a recording. Use --live instead of SCRIPT for local
 controls at 120 ticks/s. In invited rooms press F8 when ready. Esc leaves the match."),
+        ("branch", &[
+            " ROM --replay FILE.axr --replace TRACK.json --out NEW_DIR",
+        ], "Verify BASE.axr through the run --replay path, keep the parent file unchanged
+and write a fresh straight local recording with one seat replaced from a fork tick.
+TRACK.json is version 1 with slot, from, held and optional changes and axes.
+The report branch object labels the authored pass and records both digests."),
     ],
     guide: "
 Keep COMMAND and ROM first and --out NEW_DIR last. Other options can go in any order.
@@ -1512,6 +1589,9 @@ Use the original Console executable and ROM for --replay.
 --check-draw checks the first confirmed screen without a GPU. --frames selects offscreen Vulkan frames.
 --clip encodes a confirmed tick interval as MP4 from raw RGBA readback using the selected --ffmpeg executable.
 --clip needs --replay, a matching explicit audio interval or video-only silence, and runs offline without --paced.
+branch keeps every other seat sample and every sample before the fork bit for bit.
+Its TRACK.json uses [tick,mask] changes after from and [tick,action,value] axes at or after from.
+Base watches are kept. The new plan has no inherited schedule, checks or properties.
 draw and check-texture --local-slots 1,3 preview this screen. Supply every player's inputs.
 peer --local-slots 1,3 sends only seats 1 and 3. Supply those two inputs per tick, in order.
 draw uses a 1920x1080 target by default without a GPU. Use --size WxH for a different size.

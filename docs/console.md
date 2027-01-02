@@ -794,6 +794,39 @@ DevKit stages a v1 plan with `arrivals[t]` the zero-based attempt before which r
 
 `--record` requires scripted inputs and works with `--paced` and `--expect`. A file containing JSON `null` after `--expect` asserts that the match is unfinished. Omitting `--expect` on a direct Console run skips the result assertion. Plan limit 768 KiB. `run.axr` v1 (54 MiB maximum) contains a canonical single-line JSON header (10 MiB maximum), LF, then the actual ordered 44-byte samples. The header retains exact session, schema and optional expectation text, identity, plan, initial and corrected rows, each attempt's forward count and confirmation frontier, work and result. A replay accepts no simulation overrides. [Window playback](#watch-a-recording) can select cameras and mute audio. It writes only a receipt, not saves or live outcomes. Exit 1 means a completed mismatch; see `first_difference`. Partial runs have no result. On a correction fault, `forward` counts completed forward updates and `failed_tick` identifies the repeated update. Unknown or different identity is exit 2 before init. This is a development format, not a peer protocol.
 
+### Take over one seat from a recording
+
+`ax-console branch ROM --replay BASE.axr --replace TRACK.json --out NEW_DIR` writes a new local recording from an existing one. The parent file stays unchanged, and the command accepts only the source bytes it has already verified through the `run --replay` path. Verification also records the admitted ROM SHA-256. The new pass must admit that same ROM before Game initialization. If the ROM file at the given path was re-exported to a different cartridge between the two admissions, the command stops with `changed_rom` and writes no `run.axr`. BASE keeps its recorded delivery schedule, checks and observations as source evidence. The new pass starts from init, uses straight local timing and gets a fresh identity, observations, work, boundaries and result. Every seat before the fork and every seat other than the chosen one keep their exact sample bytes, including button edges. Base watches are kept. The new plan has no inherited schedule, expectation, checks or properties. Each branch writes the usual `report.json`, including a partial failure receipt when it can be published. Only a completed pass publishes `run.axr`, and a rejected branch writes no `run.axr`.
+
+TRACK.json is one JSON object with version 1. `slot` names one seat from 1 through the session player count. `from` is an absolute zero-based tick before the end of the recording. `held` is the required unsigned 64-bit button mask at `from`. Optional `changes` rows are `[absolute_tick, mask]` pairs with strictly increasing ticks after `from` and before the end. Optional `axes` rows are `[absolute_tick, action_name, value]` triples at or after `from` in chronological tick order with at most one change for an action on a tick. The file uses the existing bounded JSON and recording limits. Admission rejects unknown or duplicate fields, unsupported versions, bad JSON shapes, invalid seats, out-of-range ticks and masks with undeclared buttons. Masks and change ordering are checked before expansion. Axis names, kinds, vectors, duplicates and order are checked while the track expands. Every rejection happens before publication.
+
+The initial button mask compares with the chosen seat on tick `from - 1`, or with neutral at tick zero. This produces press and release edges at the fork. Scalars and vectors start neutral at the fork unless an axis row sets them there, and then hold until changed. A delta lasts one tick. The other seats keep their original samples unchanged.
+
+The report adds a top-level `branch` object with `label` equal to `authored`, `parent_sha256` for the parent AXR bytes, `track_sha256` for the TRACK.json bytes, `slot` and `from`. These fields stay outside the replay identity and the version 1 recording header. Treat the new pass as an authored local run only. Live peer play and rollback evidence come from their own recording paths.
+
+To try the Pickup late release, start in a fresh writable directory with both tools on PATH.
+
+```sh
+ax-devkit copy pickup race
+ax-devkit test race --scenario late
+```
+
+Inside the printed test folder, save this as `track.json`.
+
+```json
+{"version":1,"slot":1,"from":179,"held":1,"changes":[[180,0],[181,1],[182,0]]}
+```
+
+Then create the authored branch and replay its new recording.
+
+```sh
+ax-console branch game.axrom --replay case-2.axr --replace track.json --out takeover
+cp takeover/run.axr takeover.axr
+ax-console run game.axrom --replay takeover.axr --inspect confirmed:179 --watch score.1 --out check
+```
+
+In `takeover/report.json`, the branch label is `authored` and `result` is a 1–0 win for seat one at tick 179. In `check/report.json`, the inspection value for `score.1` is 1. The fresh replay needs only `game.axrom` and the copied AXR.
+
 ## Edit and replay the 3D room
 
 Run `ax-devkit copy room studio`. Open `studio` in DevKit, select `plinth`, open **Assets**, orbit `block`, advance to `globe` and compare **Saved sizes**. Return to **Scene**. Change the first scale from 1.5 to 2, undo, redo, save and reopen. The plinth remains under the rotated `stand`; the other blocks keep their dimensions. Run `ax-devkit test studio`. Move the generated ROM and session to a fresh directory. On Windows, from that directory run `ax-console window game.axrom --session session.json --ticks 3600 --split-kbm --out play`. Release both controls, then hold Space or the right mouse button to move the two cameras independently.

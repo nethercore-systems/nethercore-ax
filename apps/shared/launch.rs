@@ -1,4 +1,6 @@
 //! Shared by DevKit and the standalone Console.
+#[path = "events.rs"]
+pub mod events;
 #[path = "frames.rs"]
 pub mod frames;
 #[path = "mix.rs"]
