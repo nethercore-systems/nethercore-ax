@@ -1,6 +1,9 @@
 -- Winch. Drop your crate when the carriage crosses the white line.
 local state = {tick = 0, drops = {0, 0}, score = {0, 0}}
 local targets = {200, 260}
+-- Workshop edits these bounded fields on the studio marker record.
+local studio = ax.record("studio").properties
+local ambient, directional, point, spot = studio.ambient, studio.directional, studio.point, studio.spot
 
 local function update()
     if state.tick == 440 then return end
@@ -30,8 +33,8 @@ local function draw()
     local s = v.sample
     ax.camera("orthographic", {2,5,11}, {0,1.4,0}, math.max(5.2, 8.4 / v.aspect), 0.1, 40)
     -- Skylight keeps the underside visible as the carriers swing.
-    ax.light("ambient", {color = 0xadc9ff, intensity = 0.18})
-    ax.light("directional", {toward = {3,4,4}, intensity = 3.9})
+    ax.light("ambient", {color = 0xadc9ff, intensity = ambient})
+    ax.light("directional", {toward = {3,4,4}, intensity = directional})
     ax.canvas(320, 180)
     for seat, target in ipairs(targets) do
         local stand = ax.record(if seat == 1 then "left" else "right")
@@ -55,12 +58,12 @@ local function draw()
         if carrying and math.abs(offset) <= 12 then
             ax.light("spot", {
                 position = {p[10], p[11], p[12]+0.38}, direction = {0,-1,-0.6},
-                color = color, intensity = 1.35, range = 0.95, inner = 0.25, outer = 0.72,
+                color = color, intensity = spot, range = 0.95, inner = 0.25, outer = 0.72,
             })
         elseif not carrying and s.score[seat] >= 88 and s.tick - time < 24 then
             ax.light("point", {
                 position = {p[10], p[11]+0.1, p[12]}, color = color,
-                intensity = 0.35 * (1 - (s.tick-time)/24), range = 0.65,
+                intensity = point * (1 - (s.tick-time)/24), range = 0.65,
             })
         end
         ax.mesh("lamp", {0.11,0,0, 0,0.11,0, 0,0,0.11, p[10],p[11],p[12]}, color)

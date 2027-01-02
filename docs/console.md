@@ -823,6 +823,23 @@ Click a viewport label marked `+` repeatedly to cycle through overlapping record
 
 For material editing, [duplicate Materials in Workshop](../README.md#change-a-material-in-workshop-on-windows) as `palette`. With the matching applications on `PATH`, you can also run `ax-devkit copy materials palette` and open the copy. Select `west`, then `material` → `red`. Save and reopen. `east` stays blue. From the parent folder, use the PowerShell check in the walkthrough or run `ax-devkit check palette colors` with DevKit on `PATH` and a fresh output name. In `colors/receipt/report.json`, `result.outcome.values` gives the packed RGB24 scores `16711680` for red and `255` for blue. This project declares `material` as a record reference and `base` as a number bounded by 0 and 16777215. The inspector offers records with integral base colors for this convention. **Mesh** attaches a catalog mesh or detaches it with **None**; it does not edit the source asset.
 
+### Edit Winch lighting
+
+Run `ax-devkit copy winch studio` and open `studio` in Workshop, or choose **Examples → Articulated models → Duplicate** and name the copy `studio`. In **Scene**, select the `studio` marker in the hierarchy. Try these four inspector edits together to make the short flashes easier to see.
+
+| Field | Default | Try | When to look |
+| --- | ---: | ---: | --- |
+| `ambient` | 0.18 | 0.1 | Look at the shaded sides of the cranes. |
+| `directional` | 3.9 | 2.25 | Watch the lit faces as the cargo swings. |
+| `spot` | 1.35 | 4.5 | The beam follows a loaded hook within 12 ticks of its target. |
+| `point` | 0.35 | 0.75 | A drop worth 88 or more triggers a flash that fades over 24 ticks. |
+
+Press Enter to commit a number from 0 through 65,504 or Escape to cancel. An out-of-range value leaves the document unchanged and identifies the field. **Undo** and **Redo** step through changes. **Save** writes `ax.toml`. Cancelling a save keeps your pending edits.
+
+Save, reopen and choose **Run saved**. The isolated Console uses the values on disk. Scene and Assets use their own daylight. **Export** requires a saved document and puts the four values in the cartridge, so the lighting travels with the `.axrom`.
+
+Press Space as the left marker crosses white and the right mouse button as the right marker crosses. Perfect drops occur on Game ticks 200 and 260, which correspond to zero-based replay ticks 199 and 259. From the parent directory, run `ax-devkit test studio --scenario crates` for a repeatable comparison. The left player drops one tick early. The correction at replay tick 198 leads to a 99–100 finish at tick 439. To restore the original look, enter the default values above and save.
+
 ## Check the Game mix
 
 ```text

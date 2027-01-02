@@ -784,6 +784,8 @@ The first call replaces all default lights for this view. Further calls add ligh
 - `color` is linear RGB24, default white. `intensity` scales that color, default 1, between 0 and 65,504. Ambient supplies diffuse fill, reduced by occlusion and the metallic and specular shares. Full metal has no ambient diffuse contribution.
 - A local light uses candela and inverse-square falloff with a smooth range cutoff. For an unobstructed surface facing the light, doubling the distance well inside the range gives about a quarter as much light. [Lighting math and costs](render-measurements.md#daylight-and-explicit-lights-45) include the near-source guard.
 
+[Winch](../examples/winch/main.luau) reads `ax.record("studio").properties` once. Its `ambient` and `directional` fields supply the intensities above. The `point` field sets the peak of the drop flash and `spot` sets the moving beam's intensity. [Edit the four values in Workshop](console.md#edit-winch-lighting) and select **Run saved** to preview them in Console.
+
 For a flashlight and a switched fixture, submit the same lights in both cameras if both players should see them.
 
 ```luau

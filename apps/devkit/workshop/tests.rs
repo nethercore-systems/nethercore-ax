@@ -4868,6 +4868,201 @@ fn author_scene() -> Result<()> {
 }
 
 #[test]
+fn winch_studio_lighting() -> Result<()> {
+    let scratch = projects::Scratch::new()?;
+    let root = scratch.0.join("winch");
+    crate::examples::EXAMPLES
+        .iter()
+        .find(|e| e.name == "winch")
+        .unwrap()
+        .copy(&root)?;
+    let manifest = root.join("ax.toml");
+    let original = fs::read_to_string(&manifest)?;
+    let values = [
+        ["ambient", "0.18", "0.5", "-0.01"],
+        ["directional", "3.9", "2.25", "65504.1"],
+        ["point", "0.35", "0.75", "-1"],
+        ["spot", "1.35", "4.5", "65505"],
+    ];
+    let properties = |index: usize| {
+        values
+            .iter()
+            .map(|row| format!("{} = {}", row[0], row[index]))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let checks = |index: usize| {
+        values
+            .iter()
+            .map(|row| format!("r.studio.properties.{} == {}", row[0], row[index]))
+            .collect::<Vec<_>>()
+            .join(" and ")
+    };
+    let defaults_line = format!("properties = {{ {} }}", properties(1));
+    let edited_line = format!("properties = {{ {} }}", properties(2));
+    assert!(original.contains(&defaults_line));
+    let expected = original.replace(&defaults_line, &edited_line);
+    let baseline = ax_core::cartridge::export::build(&root)?.bytes().to_vec();
+    let app = App::start(Some(&root))?;
+    app.check(&format!(
+        "{} and r.left.kind=='region' and r.left.mesh=='crane' and r.left.translation[1]==-2 and r.right.kind=='region' and r.right.mesh=='crane' and r.right.translation[1]==2 and r.studio.kind=='marker'",
+        checks(1)
+    ))?;
+    for [field, ..] in values {
+        app.check(&format!(
+            "d.scene.fields.{field}.type=='number' and d.scene.fields.{field}.min==0 and d.scene.fields.{field}.max==65504"
+        ))?;
+    }
+    app.click("node:studio")?;
+    let labels = app.labels(SIZE)?;
+    for [field, default, ..] in values {
+        assert!(labels.contains(&format!("{field}   {default}")), "{labels}");
+    }
+    // Invalid values below and above the shared bounds leave the saved scene intact.
+    for [field, default, _, invalid] in values {
+        app.enter(&format!("field:{field}"), invalid)?;
+        let message = app.state.get::<String>("message")?;
+        assert!(
+            message.starts_with(&format!("studio / {field}: "))
+                && message.contains(&format!("studio.\"{field}\": outside declared range")),
+            "{message}"
+        );
+        app.check(&format!(
+            "not d.dirty and r.studio.properties.{field} == {default}"
+        ))?;
+        assert_eq!(app.source()?, original);
+        app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    }
+    let point_row = values.iter().find(|row| row[0] == "point").unwrap();
+    let spot_row = values.iter().find(|row| row[0] == "spot").unwrap();
+    let ambient_row = values.iter().find(|row| row[0] == "ambient").unwrap();
+    // Both endpoints of the documented range are accepted.
+    for (field, default, value) in [
+        (point_row[0], point_row[1], "0"),
+        (spot_row[0], spot_row[1], "65504"),
+    ] {
+        app.enter(&format!("field:{field}"), value)?;
+        app.check(&format!(
+            "d.dirty and r.studio.properties.{field} == {value}"
+        ))?;
+        app.click("undo")?;
+        app.check(&format!(
+            "not d.dirty and r.studio.properties.{field} == {default}"
+        ))?;
+    }
+    // Escape cancels an entry without changing the document.
+    app.click(&format!("field:{}", ambient_row[0]))?;
+    app.dispatch("text", "0.9", [0.; 2], SIZE)?;
+    app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    app.check(&format!("not d.dirty and {}", checks(1)))?;
+    assert_eq!(app.source()?, original);
+    // Edit all four intensities through the typed inspector.
+    for [field, _, edited, _] in values {
+        app.enter(&format!("field:{field}"), edited)?;
+        app.check(&format!(
+            "d.dirty and r.studio.properties.{field} == {edited}"
+        ))?;
+    }
+    let labels = app.labels(SIZE)?;
+    for [field, _, edited, _] in values {
+        assert!(labels.contains(&format!("{field}   {edited}")), "{labels}");
+    }
+    app.click("undo")?;
+    app.check(&format!(
+        "d.dirty and r.studio.properties.{} == {}",
+        spot_row[0], spot_row[1]
+    ))?;
+    app.click("redo")?;
+    app.check(&format!(
+        "d.dirty and r.studio.properties.{} == {}",
+        spot_row[0], spot_row[2]
+    ))?;
+    for _ in 0..4 {
+        app.click("undo")?;
+    }
+    app.check(&format!("not d.dirty and {}", checks(1)))?;
+    for _ in 0..4 {
+        app.click("redo")?;
+    }
+    app.check(&format!("d.dirty and {}", checks(2)))?;
+    // A dirty scene cannot export and saved previews still use the saved defaults.
+    app.click("export")?;
+    app.check("s.dirty and not s.request and not s.panel")?;
+    assert_eq!(
+        app.state.get::<String>("message")?,
+        "Save changes before export."
+    );
+    app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    assert_eq!(fs::read_to_string(&manifest)?, original);
+    let preview = |app: &App| -> Result<Vec<u8>> {
+        let (path, limits) = app
+            .project
+            .as_ref()
+            .unwrap()
+            .preview_sources()
+            .map_err(|e| e.detail)?;
+        let stage = projects::Scratch::new()?;
+        let dir = stage.0.join("preview");
+        let job =
+            crate::devkit::Job::project(&path, &dir, false, Some((limits, Default::default())))?;
+        Ok(job.candidate.bytes().to_vec())
+    };
+    assert_eq!(preview(&app)?, baseline);
+    // Cancelling Save keeps both the file and the pending edits.
+    let budgets = Budgets::new(32 << 20);
+    let mut save = None;
+    let save_button = app.point("save")?;
+    for event in ["down", "up"] {
+        app.deliver(event, "", save_button, SIZE, &budgets)?;
+    }
+    app.request_save(&mut save)?;
+    app.check("s.saving and d.dirty and s.dirty")?;
+    app.dispatch("Escape", "", [0.; 2], SIZE)?;
+    app.check("s.request=='cancelSave'")?;
+    app.request_save(&mut save)?;
+    assert!(save.is_none());
+    app.check("d.dirty and s.dirty and not s.saving and not s.capture")?;
+    assert_eq!(fs::read_to_string(&manifest)?, original);
+    // Save, then preview and export the same saved bytes through production paths.
+    app.click("save")?;
+    app.check(&format!(
+        "not d.dirty and {} and r.left.mesh=='crane' and r.right.mesh=='crane'",
+        checks(2)
+    ))?;
+    assert_eq!(fs::read_to_string(&manifest)?, expected);
+    let edited = ax_core::cartridge::export::build(&root)?.bytes().to_vec();
+    assert_ne!(edited, baseline);
+    assert_eq!(preview(&app)?, edited);
+    let out = scratch.0.join("studio.axrom");
+    import::export(&root.canonicalize()?, &out, &mut std::io::sink())?;
+    assert_eq!(fs::read(&out)?, edited);
+    // Move the exported cartridge away from its project and inspect it there.
+    let moved_dir = projects::Scratch::new()?;
+    let moved = moved_dir.0.join("Moved.axrom");
+    fs::rename(&out, &moved)?;
+    let (report, _) = crate::devkit::inspect(&moved, |_| {})?;
+    assert_eq!(report["scene"]["records"]["studio"]["kind"], "marker");
+    assert_eq!(report["scene"]["records"]["left"]["kind"], "region");
+    assert_eq!(report["scene"]["records"]["left"]["mesh"], "crane");
+    assert_eq!(report["scene"]["records"]["right"]["kind"], "region");
+    assert_eq!(report["scene"]["records"]["right"]["mesh"], "crane");
+    // Reopening restores the saved intensities and the untouched crane records.
+    drop(app);
+    let reopened = App::start(Some(&root))?;
+    reopened.check(&format!(
+        "not d.dirty and {} and r.left.translation[1]==-2 and r.right.translation[1]==2",
+        checks(2)
+    ))?;
+    assert_eq!(reopened.source()?, expected);
+    reopened.click("node:studio")?;
+    let labels = reopened.labels(SIZE)?;
+    for [field, _, edited, _] in values {
+        assert!(labels.contains(&format!("{field}   {edited}")), "{labels}");
+    }
+    Ok(())
+}
+
+#[test]
 fn widget_identity_and_clip() -> Result<()> {
     let app = App::start(None)?;
     app.vm.run(|lua| {

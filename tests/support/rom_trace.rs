@@ -77,7 +77,10 @@ fn checked<T>(
     result.map_err(|e| format!("{at} {operation}: {e:?}; {identity}"))
 }
 
-fn advance(pair: [Sample; 2], status: InputStatus) -> ggrs::GgrsRequest<ax_core::Ax<Checkpoint>> {
+pub(super) fn advance(
+    pair: [Sample; 2],
+    status: InputStatus,
+) -> ggrs::GgrsRequest<ax_core::Ax<Checkpoint>> {
     AdvanceFrame {
         inputs: pair.into_iter().map(|s| (s, status)).collect(),
     }

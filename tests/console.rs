@@ -585,6 +585,285 @@ return function() return ax.nodes("bay\x33\057") end"#,
 }
 
 #[test]
+fn winch_studio_lighting_changes_draw_only() {
+    use ax_core::{
+        Sample,
+        cartridge::budget::{Budgets, CartridgeSlot},
+        game::{Context, Delivery, Diagnostics, Game, MatchResult, View},
+    };
+    use ggrs::InputStatus;
+
+    ax_compile_worker();
+
+    fn expected_lights(ambient: f64, directional: f64) -> ax_graphics::Lights {
+        let mut lights = ax_graphics::Lights::default();
+        lights.add_ambient(glam::Vec3::from(ax_graphics::Draw::rgb24(0xadc9ff)) * (ambient as f32));
+        assert!(
+            lights
+                .add_directional(
+                    glam::Vec3::new(3., 4., 4.),
+                    glam::Vec3::from(ax_graphics::Draw::rgb24(0xffffff)) * (directional as f32),
+                )
+                .is_some()
+        );
+        lights
+    }
+
+    fn expected_local_lights(
+        base: &View,
+        stage: usize,
+        point: f64,
+        spot: f64,
+    ) -> Vec<ax_graphics::LocalLight> {
+        let color = glam::Vec3::from(ax_graphics::Draw::rgb24(0x32efff));
+        let lamp = base
+            .meshes
+            .iter()
+            .find(|mesh| mesh.rgb == Some(0x32efff))
+            .map(|mesh| glam::Vec3::from(mesh.offset))
+            .expect("seat one lamp mesh");
+        match stage {
+            0 => Vec::new(),
+            1 => vec![ax_graphics::LocalLight::new(
+                glam::Vec3::new(lamp.x, lamp.y, (lamp.z as f64 + 0.38) as f32),
+                0.95,
+                color * (spot as f32),
+                glam::Vec3::new(0., -1., -0.6),
+                0.25,
+                0.72,
+            )],
+            2 | 3 => {
+                let age = (stage - 2) as f64;
+                let intensity = (point * (1.0 - age / 24.0)) as f32;
+                vec![ax_graphics::LocalLight::new(
+                    glam::Vec3::new(lamp.x, (lamp.y as f64 + 0.1) as f32, lamp.z),
+                    0.65,
+                    color * intensity,
+                    glam::Vec3::ZERO,
+                    0.0,
+                    0.0,
+                )]
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn run(path: &Path, context: &Context) -> (Vec<View>, MatchResult, [u8; 32]) {
+        let budgets = Budgets::new(32 << 20);
+        let mut slot = CartridgeSlot::new(&budgets);
+        slot.read_rom(fs::File::open(path).unwrap(), Some(context))
+            .unwrap();
+        let rom = slot.installed().unwrap();
+        let diagnostics = Diagnostics::limits_only();
+        let mut game = Game::from_rom_with_diagnostics(
+            rom,
+            context,
+            Delivery::OfflineReplay,
+            Some(diagnostics),
+        )
+        .unwrap();
+        game.trace_inputs().unwrap();
+        let draw = |game: &mut Game| -> View {
+            let mut views = game.draw(&[Some(1), Some(2)]).unwrap();
+            assert_eq!(views.len(), 1);
+            views.remove(0)
+        };
+        let mut views = vec![draw(&mut game)];
+        let mut published = Vec::new();
+        for tick in 0..440u32 {
+            let mut pair = [Sample::default(); 2];
+            match tick {
+                198 => {
+                    pair[0].buttons.held = 1;
+                    pair[0].buttons.pressed = 1;
+                }
+                199 => pair[0].buttons.released = 1,
+                259 => {
+                    pair[1].buttons.held = 1;
+                    pair[1].buttons.pressed = 1;
+                }
+                260 => pair[1].buttons.released = 1,
+                _ => (),
+            }
+            let step = (
+                vec![rom_trace::advance(pair, InputStatus::Confirmed)],
+                tick as i32,
+            );
+            let mut step = Some(step);
+            let ran = game
+                .dispatch_checked(
+                    Duration::from_nanos(ax_core::scheduler::tick_deadline_ns(tick)),
+                    1,
+                    |_| Ok(step.take().unwrap()),
+                    |r| published.push(r.clone()),
+                )
+                .unwrap();
+            assert_eq!(ran, 1, "tick {tick} advance");
+            assert_eq!(game.frame(), tick as i32 + 1, "tick {tick} frame");
+            assert_eq!(
+                game.last_confirmed(),
+                Some(tick as i32),
+                "tick {tick} confirmed"
+            );
+            if matches!(tick, 197..=199) {
+                views.push(draw(&mut game));
+            }
+        }
+        assert!(published.is_empty(), "offline replay published a result");
+        let result = game
+            .confirmed_result()
+            .expect("Winch must finish at tick 439")
+            .clone();
+        let inputs = game
+            .confirmed_inputs_sha256()
+            .expect("confirmed inputs at tick 439");
+        (views, result, inputs)
+    }
+
+    let c = Case::empty("winch-studio");
+    fs::create_dir(&c.cwd).unwrap();
+    let devkit = |args: &[&str]| {
+        let out = Command::new(DEVKIT)
+            .current_dir(&c.cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    devkit(&["copy", "winch", "dock"]);
+    let project = c.cwd.join("dock");
+    let manifest_path = project.join("ax.toml");
+    let entry_path = project.join("main.luau");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    let entry = fs::read_to_string(&entry_path).unwrap();
+    assert_eq!(entry.matches("ax.record(\"studio\").properties").count(), 1);
+    let literal = entry.replace(
+        "ax.record(\"studio\").properties",
+        "{ ambient = 0.18, directional = 3.9, point = 0.35, spot = 1.35 }",
+    );
+    assert_ne!(literal, entry);
+    let edit = |field: &str, old: &str, new: &str| {
+        let from = format!("{field} = {old}");
+        let to = format!("{field} = {new}");
+        assert_eq!(manifest.matches(&from).count(), 1, "{from}");
+        manifest.replace(&from, &to)
+    };
+    let fields = ["ambient", "directional", "point", "spot"];
+    let defaults = [0.18, 3.9, 0.35, 1.35];
+    let variants = [
+        ("default", defaults),
+        ("literal", defaults),
+        ("ambient", [0.5, 3.9, 0.35, 1.35]),
+        ("directional", [0.18, 2.25, 0.35, 1.35]),
+        ("spot", [0.18, 3.9, 0.35, 4.5]),
+        ("point", [0.18, 3.9, 0.75, 1.35]),
+    ];
+    for (name, values) in &variants {
+        let config = match *name {
+            "default" | "literal" => manifest.clone(),
+            field => {
+                let index = fields.iter().position(|name| *name == field).unwrap();
+                edit(
+                    field,
+                    &defaults[index].to_string(),
+                    &values[index].to_string(),
+                )
+            }
+        };
+        let source = if *name == "literal" { &literal } else { &entry };
+        fs::write(&manifest_path, &config).unwrap();
+        fs::write(&entry_path, source).unwrap();
+        let output = format!("{name}.axrom");
+        devkit(&["export", "dock", &output]);
+    }
+    let moved = c.root.join("moved");
+    fs::create_dir(&moved).unwrap();
+    for (name, _) in &variants {
+        let dir = moved.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::rename(c.cwd.join(format!("{name}.axrom")), dir.join("game.axrom")).unwrap();
+    }
+    fs::remove_dir_all(&project).unwrap();
+    assert_eq!(fs::read_dir(&c.cwd).unwrap().count(), 0);
+
+    let context = Context {
+        version: 1,
+        mode: "pickup-duel".into(),
+        teams: vec![Some(1), Some(2)],
+        seed: 2,
+        params: Default::default(),
+    };
+    let load = |name: &str| run(&moved.join(name).join("game.axrom"), &context);
+    let (default_views, default_result, default_inputs) = load("default");
+    assert_eq!(default_views.len(), 4);
+    let mut expected_result = score(99, 100);
+    expected_result["tick"] = json!(439);
+    assert_eq!(
+        serde_json::to_value(&default_result).unwrap(),
+        expected_result
+    );
+    assert_ne!(default_inputs, [0; 32]);
+    for (stage, view) in default_views.iter().enumerate() {
+        assert_eq!(
+            view.lights,
+            Some(expected_lights(defaults[0], defaults[1])),
+            "default stage {stage} lights"
+        );
+        assert_eq!(
+            view.local_lights,
+            expected_local_lights(view, stage, defaults[2], defaults[3]),
+            "default stage {stage} local lights"
+        );
+    }
+    assert_eq!(default_views[0].local_lights.len(), 0);
+    assert_eq!(default_views[1].local_lights.len(), 1);
+    assert_eq!(default_views[2].local_lights.len(), 1);
+    assert_eq!(default_views[3].local_lights.len(), 1);
+    assert_ne!(default_views[2].local_lights, default_views[3].local_lights);
+
+    for (name, values) in &variants {
+        let name = *name;
+        if name == "default" {
+            continue;
+        }
+        let (mut views, result, inputs) = load(name);
+        assert_eq!(result, default_result, "{name} result");
+        assert_eq!(inputs, default_inputs, "{name} inputs");
+        for (stage, (view, base)) in views.iter_mut().zip(&default_views).enumerate() {
+            let lights_change = matches!(name, "ambient" | "directional");
+            let local_change = match name {
+                "spot" => stage == 1,
+                "point" => stage >= 2,
+                _ => false,
+            };
+            assert_eq!(
+                view.lights,
+                Some(expected_lights(values[0], values[1])),
+                "{name} stage {stage} lights"
+            );
+            assert_eq!(
+                view.local_lights,
+                expected_local_lights(base, stage, values[2], values[3]),
+                "{name} stage {stage} local lights"
+            );
+            assert_eq!(
+                view.lights == base.lights,
+                !lights_change,
+                "{name} stage {stage} lights change pattern"
+            );
+            assert_eq!(
+                view.local_lights == base.local_lights,
+                !local_change,
+                "{name} stage {stage} local change pattern"
+            );
+            view.lights = base.lights;
+            view.local_lights.clone_from(&base.local_lights);
+            assert_eq!(&*view, base, "{name} stage {stage} full view");
+        }
+    }
+}
+
+#[test]
 fn inspect_moved_round_without_a_session() {
     let c = Case::empty("inspect");
     fs::create_dir(&c.cwd).unwrap();

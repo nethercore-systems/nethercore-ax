@@ -11,6 +11,12 @@ crane = "crane/mesh.glb"
 [meshes]
 lamp = "lamp/mesh.json"
 
+[scene.fields]
+ambient = { type = "number", min = 0, max = 65504 }
+directional = { type = "number", min = 0, max = 65504 }
+point = { type = "number", min = 0, max = 65504 }
+spot = { type = "number", min = 0, max = 65504 }
+
 [scene.records.left]
 kind = "region"
 mesh = "crane"
@@ -20,3 +26,7 @@ translation = [-2, 0, -0.8]
 kind = "region"
 mesh = "crane"
 translation = [2, 0, -0.8]
+
+[scene.records.studio]
+kind = "marker"
+properties = { ambient = 0.18, directional = 3.9, point = 0.35, spot = 1.35 }
