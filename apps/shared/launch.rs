@@ -58,6 +58,14 @@ pub const LIVE_TICKS: u16 = 4096;
 pub const SCRIPT_TICKS: u16 = ax_core::game::Game::MAX_WATCH_TICKS;
 pub const PLAY_TICKS: u16 = 3600;
 pub const REPORT_LIMIT: usize = 64 << 10;
+pub const PEER_WAIT: Duration = Duration::from_secs(5);
+pub const PEER_SYNC: Duration = Duration::from_secs(2);
+pub const PEER_TRACE: &str = "peer-trace.bin";
+pub const PEER_TRACE_MAGIC: &[u8; 8] = b"AXPTR1\0\0";
+pub const PEER_TRACE_ROW: usize = 64;
+// Used by DevKit's process collection; Console shares this module unchanged.
+#[allow(dead_code)]
+pub const COLLECT_GRACE: Duration = Duration::from_secs(15);
 
 pub const RUNTIME: &str = "Luau 748 / O0 / debug 1";
 // Default for live play and existing version 1 recordings.

@@ -15,7 +15,7 @@ use std::sync::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use launch::{
@@ -24,6 +24,7 @@ use launch::{
 };
 pub mod explore;
 mod media;
+pub mod peers;
 mod retention;
 pub use media::Comparison;
 
@@ -145,6 +146,10 @@ impl Delay {
 }
 
 impl Case {
+    fn observed(&self) -> bool {
+        matches!(self.expect, Some(Expectation::Observed))
+    }
+
     fn exact(&self) -> Option<&launch::Expect> {
         match &self.expect {
             Some(Expectation::Exact(e)) => Some(e),
@@ -325,6 +330,42 @@ impl Case {
             }
         })?;
         Ok((bytes, delay))
+    }
+
+    fn observations(&self) -> bool {
+        self.replay
+            .as_ref()
+            .is_some_and(|Object(r)| !r.checks.is_empty() || !r.properties.is_empty())
+    }
+
+    fn plan_bytes(
+        &self,
+        file: &str,
+        delay: Option<Delay>,
+        window: usize,
+    ) -> Result<Vec<u8>, Error> {
+        let declared = self.replay.as_ref().map(|Object(r)| r);
+        let work = delay.map(Delay::work).unwrap_or_default();
+        let plan = launch::Plan {
+            version: 1,
+            remote: delay.map(|d| d.slot),
+            arrivals: delay.map(|d| d.arrivals(self.ticks)).unwrap_or_default(),
+            prediction_window: (window != launch::WINDOW).then_some(window),
+            expected_work: Some(json!(work)),
+            watches: declared.map(|r| r.watches.clone()).unwrap_or_default(),
+            checks: declared.map(|r| r.checks.clone()).unwrap_or_default(),
+            properties: declared.map(|r| r.properties.clone()).unwrap_or_default(),
+        };
+        let data = serde_json::to_vec(&plan).unwrap();
+        if data.len() > launch::REPLAY_PLAN_BYTES {
+            return Err(Error::Stage(format!(
+                "{file}: {}: replay plan is {} bytes, Console limit is {}. Reduce checks or split the scenario.",
+                self.name,
+                data.len(),
+                launch::REPLAY_PLAN_BYTES
+            )));
+        }
+        Ok(data)
     }
 }
 
@@ -884,7 +925,7 @@ impl Run {
 
     fn collect(&self, child: &mut Console, case: &Case) -> Result<(ExitStatus, Vec<u8>), Error> {
         let start = Instant::now();
-        let timeout = launch::timed_run_timeout(case.ticks) + Duration::from_secs(15);
+        let timeout = launch::timed_run_timeout(case.ticks) + launch::COLLECT_GRACE;
         let wake = ExitWake::new(&child.child);
         loop {
             self.check_cancel()?;
@@ -1288,25 +1329,7 @@ pub fn execute(
             if pass == Pass::Replay {
                 args = vec!["run", "game.axrom", "--replay", &recording];
             } else if record {
-                let plan = launch::Plan {
-                    version: 1,
-                    remote: delay.map(|d| d.slot),
-                    arrivals: delay.map(|d| d.arrivals(case.ticks)).unwrap_or_default(),
-                    prediction_window: (window != launch::WINDOW).then_some(window),
-                    expected_work: Some(json!(work)),
-                    watches: declared.map(|r| r.watches.clone()).unwrap_or_default(),
-                    checks: declared.map(|r| r.checks.clone()).unwrap_or_default(),
-                    properties: declared.map(|r| r.properties.clone()).unwrap_or_default(),
-                };
-                let data = serde_json::to_vec(&plan).unwrap();
-                if data.len() > launch::REPLAY_PLAN_BYTES {
-                    return Err(Error::Stage(format!(
-                        "{file}: {}: replay plan is {} bytes, Console limit is {}. Reduce checks or split the scenario.",
-                        case.name,
-                        data.len(),
-                        launch::REPLAY_PLAN_BYTES
-                    )));
-                }
+                let data = case.plan_bytes(file, delay, window)?;
                 write(&plan_file, &data)?;
                 schedule = Some(run.remember(&plan_file, &data).to_owned());
                 args.extend(["--record", &plan_file]);

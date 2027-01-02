@@ -1,7 +1,12 @@
 //! Direct peers and player-hosted rooms. Only validated #29 seat rows cross
 //! into the in-process GGRS link; the remote input producer has no Game.
 mod release;
+#[path = "../shared/roster.rs"]
+mod roster;
+#[path = "../shared/tickets.rs"]
+mod tickets;
 mod wire;
+pub(super) use roster::{local_seats, valid_owners};
 
 use super::*;
 use ax_core::{
@@ -12,7 +17,7 @@ use ax_core::{
 };
 use ggrs::SessionState;
 use release::Build;
-use std::path::Path;
+use std::{io::Write as _, path::Path};
 #[cfg(windows)]
 pub(super) use wire::Invitation;
 use wire::Phase;
@@ -20,7 +25,7 @@ pub(super) use wire::Wire;
 pub(super) use wire::room;
 
 const PREFIX: usize = 8;
-const SYNC_TIMEOUT: Duration = Duration::from_secs(2);
+const SYNC_TIMEOUT: Duration = launch::PEER_SYNC;
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -147,6 +152,31 @@ impl Receipt {
         if self.confirmed.len() < PREFIX {
             self.confirmed.push(view.rects);
         }
+    }
+}
+
+// A private, bounded per-confirmed-tick digest stream for DevKit paired
+// local scripted peer runs. Ordinary Console output never opens it.
+struct PeerTrace(std::fs::File);
+
+const _: () = assert!(launch::PEER_TRACE_ROW == 64);
+
+impl PeerTrace {
+    fn create(dir: &Path) -> std::io::Result<Self> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(launch::PEER_TRACE))?;
+        file.write_all(launch::PEER_TRACE_MAGIC)?;
+        Ok(Self(file))
+    }
+
+    fn record(&mut self, trace: &Trace) -> std::io::Result<()> {
+        let rects = trace.rects.clone();
+        let hud = trace.hud.clone();
+        self.0.write_all(&rects.finalize())?;
+        self.0.write_all(&hud.finalize())?;
+        Ok(())
     }
 }
 
@@ -619,17 +649,6 @@ fn seat_owners(list: &str, count: usize) -> Result<Vec<u8>> {
     Ok(owners)
 }
 
-pub(super) fn valid_owners(owners: &[u8], count: usize, limit: usize) -> bool {
-    let Some(&last) = owners.iter().max() else {
-        return false;
-    };
-    owners.len() == count
-        && last > 0
-        && usize::from(last) < count
-        && (0..=last)
-            .all(|peer| (1..=limit).contains(&owners.iter().filter(|&&id| id == peer).count()))
-}
-
 fn check_seats(owners: &[u8], installation: &Installation<'_>) -> Result<()> {
     if !valid_owners(
         owners,
@@ -639,13 +658,6 @@ fn check_seats(owners: &[u8], installation: &Installation<'_>) -> Result<()> {
         return Err(input::local_capacity(installation.local_limit()));
     }
     Ok(())
-}
-
-pub(super) fn local_seats(ids: &[u8], owner: u8) -> Vec<u8> {
-    ids.iter()
-        .enumerate()
-        .filter_map(|(i, &id)| (id == owner).then_some(i as u8 + 1))
-        .collect()
 }
 
 pub(super) fn execute<'a>(
@@ -1179,6 +1191,17 @@ fn play<'a>(
             receipt.initial = game.record_at(&[None], probe, budgets)?.0.remove(0).rects;
         }
         let mut trace = matches!(sink, Sink::Rects | Sink::Texture).then(Trace::default);
+        let mut fingerprint = if run.paired
+            && wire.transport().is_none()
+            && matches!(sink, Sink::Rects | Sink::Texture)
+            && !samples.is_empty()
+            && ticks.is_some()
+            && run.identity.get("window").is_none()
+        {
+            Some(PeerTrace::create(dir).map_err(|_| Failure::host("peer_trace", "peer"))?)
+        } else {
+            None
+        };
         let screens: Vec<_> = locals.iter().copied().map(Some).collect();
         #[cfg(windows)]
         let (desktop, route) = match &window {
@@ -1426,6 +1449,11 @@ fn play<'a>(
                         receipt.predict(row, run.last_confirmed, view);
                     } else if let Some(trace) = &mut trace {
                         receipt.record(trace, view);
+                        if let Some(fingerprint) = &mut fingerprint {
+                            fingerprint.record(trace).map_err(|_| {
+                                Failure::host("peer_trace", "peer").phase("play").at(row)
+                            })?;
+                        }
                     }
                     if sink == Sink::Texture && (!after || row == tick) {
                         draw()?;

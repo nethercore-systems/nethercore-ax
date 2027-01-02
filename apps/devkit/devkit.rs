@@ -405,10 +405,25 @@ fn executable() -> Result<PathBuf, Error> {
 }
 
 fn spawn(dir: &Path, args: &[&str], out: &str, stderr: Stdio) -> Result<Console, Error> {
+    spawn_input(dir, args, out, stderr, false)
+}
+
+// Paired direct-peer diagnostics carry tickets on private stdin on both hosts.
+fn spawn_peer(dir: &Path, args: &[&str], out: &str) -> Result<Console, Error> {
+    spawn_input(dir, args, out, Stdio::inherit(), true)
+}
+
+fn spawn_input(
+    dir: &Path,
+    args: &[&str],
+    out: &str,
+    stderr: Stdio,
+    tickets: bool,
+) -> Result<Console, Error> {
     let receipt = Path::new(out).join("report.json");
     let child = Command::new(executable()?)
         .current_dir(dir)
-        .stdin(if cfg!(windows) {
+        .stdin(if tickets || cfg!(windows) {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -508,6 +523,21 @@ pub struct Console {
 }
 
 impl Console {
+    // Only ticket bytes may enter this private pipe. Never include them in errors.
+    pub(super) fn provision(&mut self, bytes: &[u8]) -> io::Result<()> {
+        use std::io::Write as _;
+        let stdin = self
+            .child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing private stdin"))?;
+        stdin.write_all(bytes)
+    }
+
+    pub(super) fn close_stdin(&mut self) {
+        self.child.stdin.take();
+    }
+
     #[cfg(windows)]
     fn admit(mut self) -> io::Result<Self> {
         use std::{

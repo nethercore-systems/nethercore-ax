@@ -8,10 +8,14 @@ mod devkit;
 mod examples;
 #[path = "../shared/launch.rs"]
 mod launch;
+#[path = "../shared/roster.rs"]
+mod roster;
 #[path = "../shared/rows.rs"]
 mod rows;
 #[path = "../shared/surface.rs"]
 mod surface;
+#[path = "../shared/tickets.rs"]
+mod tickets;
 mod workshop;
 
 use devkit::{Error, Job};
@@ -105,6 +109,14 @@ F6 pauses and resumes the test. Use Ctrl+F6 if the game binds F6.",
 Use an unsigned 64-bit seed and 1 to 255 runs. Stop at the first failure.
 Save it before a fresh confirmation and up to 24 reduction trials (--reduce 0 to 255).
 Create STOP in the new folder to cancel. No pictures or audio are captured.",
+        ),
+        (
+            "peers",
+            &[" PROJECT_DIR NEW_DIR --scenario NAME [--suite FILE.json] [--owners 0,1] [--delay-ms N] [--jitter-ms N --seed N] [--loss-at T | --disconnect-at T]"],
+            "Run one scenario straight, then as stock loopback Console peers.
+Each console receives only its local seat samples. --owners splits dense seats.
+Add link delay, seeded jitter, a single lost input or a disconnected link.
+The impaired pass is paced and preserves per-direction FIFO. STOP in NEW_DIR cancels.",
         ),
         (
             "test",
@@ -572,6 +584,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [cmd, options @ ..] if cmd == "script" => return devkit::script::run(options, &mut out),
         [cmd, project, dir, options @ ..] if cmd == "explore" => {
             return devkit::suite::explore::run(
+                Path::new(project),
+                examples::leaf(dir.to_str().ok_or(USAGE)?)?,
+                options,
+                &mut out,
+            );
+        }
+        [cmd, project, dir, options @ ..] if cmd == "peers" => {
+            return devkit::suite::peers::run(
                 Path::new(project),
                 examples::leaf(dir.to_str().ok_or(USAGE)?)?,
                 options,
