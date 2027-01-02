@@ -1,5 +1,6 @@
 //! Loopback-only parent relay with FIFO input scheduling and injected faults.
 use super::{Error, Roster, duration_ms};
+use crate::launch;
 use ax_core::{MAX_PREDICTION, input::MAX_SLOTS, peer::TICK_PACKET};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,9 +15,16 @@ const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 // Opaque wire bound from the existing protocol: HMAC tag plus one packet per seat.
 const MAX_DGRAM: usize = 32 + (MAX_SLOTS - 1) * TICK_PACKET;
 const RECEIVE_BATCH: usize = 16;
-// The stock prediction window bounds outstanding input rows. Two extra
-// entries cover the current row while the queue head waits for release.
-pub(super) const QUEUE_LIMIT: usize = MAX_PREDICTION + 2;
+// The stock direct Console creates both its Game history and its state-free
+// Inputs.producer with MAX_PREDICTION. One relay direction can cover both
+// Consoles' prediction windows: B can predict ahead of what A sent through,
+// and A can then use released B rows to advance a further window. Each
+// Console can retain one pending current row, and the terminal Done marker
+// queues behind every input row without overtaking it. Include the shared
+// INPUT_DELAY lead in each window (zero for stock scripted peers) so changing
+// it cannot make this bound too small. The queue stays lazy and bounded;
+// exceeding it remains an error.
+pub(super) const QUEUE_LIMIT: usize = 2 * (MAX_PREDICTION + launch::INPUT_DELAY) + 2 + 1;
 pub(super) const HANDSHAKE: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

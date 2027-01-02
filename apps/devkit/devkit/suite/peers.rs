@@ -339,8 +339,6 @@ struct Expected {
     rom: String,
     console: String,
     context: String,
-    session: String,
-    schema: String,
     canonical: String,
     owners: Vec<u8>,
     owner_hashes: Vec<String>,
@@ -1079,7 +1077,7 @@ impl PassRunner<'_> {
 
     fn run(self) -> Result<PassResults, Error> {
         let straight = run_straight(self.root, self.expected, self.plan, self.stop, self.files)?;
-        validate_straight(&straight, self.expected).map_err(Error::Stage)?;
+        validate_straight(&straight, self.expected, self.tests).map_err(Error::Stage)?;
         let context = straight.report["identity"]["context_sha256"]
             .as_str()
             .expect("validated context hash")
@@ -1431,8 +1429,6 @@ pub fn run(
         None
     };
     let rom_hash = staged.rom.sha256.clone();
-    let session_hash = staged.session.sha256.clone();
-    let schema_hash = staged.schema.sha256.clone();
     verify_files(&root, &files)?;
     tests.verify(&cancel)?;
     check_stop(&stop)?;
@@ -1442,8 +1438,6 @@ pub fn run(
         rom: rom_hash,
         console: console_hash.clone(),
         context: String::new(),
-        session: session_hash,
-        schema: schema_hash,
         canonical: staged.inputs.canonical.sha256.clone(),
         owners: roster.owners.clone(),
         owner_hashes: inputs.owner_hashes.clone(),

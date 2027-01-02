@@ -1,4 +1,5 @@
 //! Receipt validation, peer agreement and confirmed-tick fingerprint comparisons.
+use super::super::Tests;
 use super::super::report_line;
 use super::relay::LinkSettings;
 use super::{Expected, PeerRun, StraightRun, safe_text};
@@ -113,12 +114,17 @@ fn check_result(report: &Value, expected: &Expected) -> Result<(), String> {
     Ok(())
 }
 
-fn check_straight_identity(run: &StraightRun, expected: &Expected) -> Result<(), String> {
+fn check_straight_identity(
+    run: &StraightRun,
+    expected: &Expected,
+    tests: &Tests,
+) -> Result<(), String> {
     let report = &run.report;
     let identity = &report["identity"];
-    require(report["version"] == 1, "straight version")?;
-    require(report["partial"] == false, "straight partial")?;
-    require(report["phase"] == "complete", "straight phase")?;
+    require(
+        tests.matches_envelope(report, launch::WINDOW),
+        "straight envelope",
+    )?;
     require(report["initialized"] == true, "straight initialized")?;
     require(
         num(&report["requested"], expected.ticks.into()),
@@ -132,20 +138,7 @@ fn check_straight_identity(run: &StraightRun, expected: &Expected) -> Result<(),
         report["last_confirmed"].as_i64() == Some(i64::from(expected.ticks) - 1),
         "straight last_confirmed",
     )?;
-    require(identity["runtime"] == launch::RUNTIME, "straight runtime")?;
-    require(
-        num(&identity["hz"], ax_core::scheduler::TICK_HZ.into()),
-        "straight hz",
-    )?;
     require(identity["paced"] == false, "straight paced")?;
-    require(
-        num(&identity["prediction_window"], launch::WINDOW as u64),
-        "straight prediction_window",
-    )?;
-    require(
-        num(&identity["input_delay"], launch::INPUT_DELAY as u64),
-        "straight input_delay",
-    )?;
     require(identity["neutral"] == false, "straight neutral")?;
     require(identity["roster"] == "local", "straight roster")?;
     require(
@@ -155,14 +148,6 @@ fn check_straight_identity(run: &StraightRun, expected: &Expected) -> Result<(),
     require(
         identity["effective"] == identity["required"],
         "straight effective",
-    )?;
-    require(
-        identity["session_file_sha256"] == expected.session,
-        "straight session hash",
-    )?;
-    require(
-        identity["schema_file_sha256"] == expected.schema,
-        "straight schema hash",
     )?;
     require(identity["rom_sha256"] == expected.rom, "straight ROM hash")?;
     require(
@@ -302,11 +287,15 @@ fn straight_failure_message(run: &StraightRun) -> String {
     message
 }
 
-pub(super) fn validate_straight(run: &StraightRun, expected: &Expected) -> Result<(), String> {
+pub(super) fn validate_straight(
+    run: &StraightRun,
+    expected: &Expected,
+    tests: &Tests,
+) -> Result<(), String> {
     let report = &run.report;
     let code = run.status.code().unwrap_or(-1);
     if code == 1 && report["status"] == "mismatch" {
-        check_straight_identity(run, expected)?;
+        check_straight_identity(run, expected, tests)?;
         require(report["exit"] == 1, "straight mismatch exit")?;
         require(
             report["reason"].as_str().is_some_and(report_line),
@@ -330,7 +319,7 @@ pub(super) fn validate_straight(run: &StraightRun, expected: &Expected) -> Resul
     if !(code == 0 && run.status.success()) {
         return Err(straight_failure_message(run));
     }
-    check_straight_identity(run, expected)?;
+    check_straight_identity(run, expected, tests)?;
     require(report["status"] == "ok", "straight status")?;
     require(report["exit"] == 0, "straight exit")?;
     require(report["reason"].is_null(), "straight reason")?;

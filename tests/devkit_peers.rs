@@ -942,6 +942,117 @@ fn tail_jitter_keeps_done_after_last_input() {
 
 #[test]
 #[ignore = "runs stock processes on loopback"]
+fn pickup_late_survives_relay_delay_jitter_and_reports_final_loss() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    copy_pickup(root);
+    let link = ["--delay-ms", "170", "--jitter-ms", "40", "--seed", "42"];
+    let output = run_peers(root, "p", "wide", "late", &link);
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let evidence = read_json(&root.join("wide/peers.json"));
+    assert_eq!(evidence["stage"], "complete");
+    assert_eq!(evidence["outcome"], "complete");
+    assert_eq!(evidence["ticks"], 183);
+    assert_eq!(evidence["settings"]["delay_ms"], 170);
+    assert_eq!(evidence["settings"]["jitter_ms"], 40);
+    assert_eq!(evidence["settings"]["seed"], 42);
+    let stage = &evidence["stages"]["impaired"];
+    assert_eq!(stage["outcome"], "complete");
+    assert_eq!(stage["relay"]["fault"]["applied"], false);
+    assert_eq!(stage["relay"]["queued"], 0);
+    assert_eq!(
+        evidence["comparison"]["clean_vs_impaired"]["common_ticks"],
+        183
+    );
+    assert_eq!(
+        evidence["comparison"]["impaired_peers"]["common_ticks"],
+        183
+    );
+    assert_eq!(
+        evidence["comparison"]["clean_vs_impaired"]["first_difference"],
+        Value::Null
+    );
+    assert_eq!(
+        evidence["comparison"]["impaired_peers"]["first_difference"],
+        Value::Null
+    );
+    check_reports(root, "wide", &evidence, 2, 183);
+    for owner in 0..2 {
+        let peer = stage["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|peer| peer["console"] == json!(owner))
+            .unwrap();
+        assert_eq!(peer["trace_rows"], 183);
+        assert_eq!(peer["last_confirmed"], 182);
+        assert_eq!(peer["partial"], false);
+        assert_eq!(peer["result"]["outcome"]["values"], json!({"1": 0, "2": 1}));
+        let report = read_json(
+            &root
+                .join("wide")
+                .join(peer["report"]["path"].as_str().unwrap()),
+        );
+        assert_eq!(report["identity"]["paced"], true);
+        assert_eq!(report["forward"], 183);
+        assert_eq!(report["last_confirmed"], 182);
+        assert_eq!(report["partial"], false);
+        assert_eq!(report["result"], peer["result"]);
+    }
+
+    let mut loss = link.to_vec();
+    loss.extend(["--loss-at", "119"]);
+    let output = run_peers(root, "p", "loss119", "late", &loss);
+    assert!(!output.status.success());
+    let evidence = read_json(&root.join("loss119/peers.json"));
+    assert_eq!(evidence["stage"], "interrupted");
+    assert_eq!(evidence["outcome"], "interrupted");
+    assert_eq!(
+        evidence["comparison"]["straight_vs_impaired"]["outcome"],
+        "interrupted"
+    );
+    assert_eq!(
+        evidence["comparison"]["straight_vs_impaired"]["full_result"],
+        false
+    );
+    let stage = &evidence["stages"]["impaired"];
+    assert_eq!(stage["outcome"], "interrupted");
+    let fault = &stage["relay"]["fault"];
+    assert_eq!(fault["applied"], true);
+    assert_eq!(fault["stage"], "input");
+    assert_eq!(fault["reason"], "loss");
+    assert_eq!(fault["tick"], 119);
+    assert_eq!(fault["dropped"], 1);
+    assert_eq!(fault["directions"], json!([[0, 1]]));
+    check_reports(root, "loss119", &evidence, 2, 183);
+    for owner in 0..2 {
+        let peer = stage["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|peer| peer["console"] == json!(owner))
+            .unwrap();
+        assert_eq!(peer["partial"], true);
+        assert_eq!(peer["result"], Value::Null);
+        assert_ne!(peer["exit"], 0);
+        let report = read_json(
+            &root
+                .join("loss119")
+                .join(peer["report"]["path"].as_str().unwrap()),
+        );
+        assert_eq!(report["partial"], true);
+        assert_eq!(report["result"], Value::Null);
+        assert_eq!(report["peer"]["agreed"], true);
+    }
+}
+
+#[test]
+#[ignore = "runs stock processes on loopback"]
 fn final_input_loss_and_edge_disconnects_are_bounded() {
     let temp = TempDir::new().unwrap();
     let root = temp.path();

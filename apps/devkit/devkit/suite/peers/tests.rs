@@ -309,6 +309,75 @@ fn relay_schedule_holds_fifo_bounds_queues_and_applies_faults() {
 }
 
 #[test]
+fn relay_accepts_derived_backlog_and_queues_done_last() {
+    const VALID_BACKLOG: usize = 2 * (ax_core::MAX_PREDICTION + launch::INPUT_DELAY) + 2;
+    const {
+        assert!(VALID_BACKLOG > 20);
+    }
+    let settings = LinkSettings {
+        delay_ms: 1,
+        jitter_ms: 0,
+        seed: None,
+        loss_at: None,
+        disconnect_at: None,
+    };
+    let ticks = u16::try_from(VALID_BACKLOG).unwrap();
+    let mut relay = Relay {
+        proxy: Vec::new(),
+        bound: vec![vec![100], vec![200]],
+        remote: vec![vec![1], vec![0]],
+        links: (0..4).map(|_| LinkState::default()).collect(),
+        settings,
+        ticks,
+        fault: FaultEvidence::new(settings),
+        received: 0,
+        forwarded: 0,
+        max_queue: 0,
+        started: Instant::now(),
+    };
+    for _ in 0..HANDSHAKE {
+        assert_eq!(relay.decide(0, 1), Some(Decision::Forward));
+    }
+    let start = Instant::now();
+    let due = start + Duration::from_millis(5);
+    let index = 1;
+    for i in 0..VALID_BACKLOG {
+        assert_eq!(relay.decide(0, 1), Some(Decision::Enqueue { delay_ms: 1 }));
+        relay.links[index]
+            .enqueue(Queued {
+                due,
+                bytes: vec![i as u8],
+            })
+            .unwrap();
+    }
+    // Done gets zero extra delay but still waits behind every queued input.
+    assert_eq!(relay.decide(0, 1), Some(Decision::Enqueue { delay_ms: 0 }));
+    relay.links[index]
+        .enqueue(Queued {
+            due: start,
+            bytes: vec![0xff],
+        })
+        .unwrap();
+    assert!(
+        relay.links[index]
+            .enqueue(Queued {
+                due,
+                bytes: vec![0xee],
+            })
+            .is_err()
+    );
+    assert!(relay.links[index].release(start).is_none());
+    for i in 0..VALID_BACKLOG {
+        assert_eq!(
+            relay.links[index].release(due).unwrap().bytes,
+            vec![i as u8]
+        );
+    }
+    assert_eq!(relay.links[index].release(due).unwrap().bytes, vec![0xff]);
+    assert!(relay.links[index].release(due).is_none());
+}
+
+#[test]
 fn malformed_sidecars_and_missing_rows_are_rejected() {
     let mut data = launch::PEER_TRACE_MAGIC.to_vec();
     for _ in 0..10 {
