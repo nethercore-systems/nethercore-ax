@@ -1242,3 +1242,195 @@ fn branch_rejects_a_cartridge_changed_between_passes() {
     assert!(!dir.join("run.axr").exists() && !dir.join("run.axr.partial").exists());
     assert_eq!(dir.read_dir().unwrap().count(), 1);
 }
+
+fn failure_run(
+    c: &mut Case,
+    command: &'static str,
+    out: &str,
+    args: &str,
+) -> (Value, std::process::Output) {
+    c.command = command;
+    let output = c.execute(out, args);
+    c.command = "run";
+    assert_eq!(output.status.code(), Some(4), "{out}: {output:?}");
+    assert!(output.stdout.is_empty() && output.stderr.len() <= 4096);
+    let report = receipt(c, out);
+    assert_eq!(report["exit"], 4, "{out}: {report}");
+    (report, output)
+}
+
+fn paired_failure(
+    c: &mut Case,
+    command: &'static str,
+    out: &str,
+    args: &str,
+) -> (Value, std::process::Output) {
+    let flag = format!("--devkit-out={}", env!("AX_BUILD_PAIR"));
+    let mut child = Command::new(CONSOLE)
+        .current_dir(&c.cwd)
+        .args([command, "game.axrom"])
+        .args(args.split_ascii_whitespace())
+        .args([&flag, out])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(&[1]);
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(4), "{out}: {output:?}");
+    assert!(output.stdout.is_empty() && output.stderr.len() <= 4096);
+    let report = receipt(c, out);
+    assert_eq!(report["exit"], 4, "{out}: {report}");
+    (report, output)
+}
+
+fn failure_policy(report: &Value) -> Value {
+    json!({
+        "exit": report["exit"], "status": report["status"], "reason": report["reason"],
+        "field": report["field"], "phase": report["phase"], "failed_tick": report["failed_tick"],
+        "partial": report["partial"], "initialized": report["initialized"],
+        "forward": report["forward"], "last_confirmed": report["last_confirmed"],
+        "attempts": report["attempts"], "restores": report["restores"],
+        "max_depth": report["max_depth"], "resimulated": report["resimulated"],
+        "stalls": report["stalls"], "result": report["result"],
+        "artifacts": report["artifacts"], "detail": report["detail"],
+        "game_line": report.get("game_line").cloned().unwrap_or(Value::Null)
+    })
+}
+
+fn only_report(c: &Case, name: &str) -> String {
+    let dir = c.cwd.join(name);
+    assert!(!dir.join("run.axr").exists() && !dir.join("run.axr.partial").exists());
+    assert_eq!(dir.read_dir().unwrap().count(), 1, "{name}");
+    fs::read_to_string(dir.join("report.json")).unwrap()
+}
+
+#[test]
+fn branch_parent_failure_matches_ordinary_and_child_policy() {
+    use sha2::{Digest, Sha256};
+
+    let manifest = r#"contract = 1
+entry = "main.luau"
+actions = [["fire", "button"]]
+
+[modes]
+solo = [[1]]
+"#;
+    let entry = r#"local function update()
+    if ax.pressed(1, 1) then error("synthetic update failure") end
+end
+return {sample = {}, init = function() end, update = update, draw = function() end}
+"#;
+    let mut c = Case::with_sources("replay-failure-policy", manifest, entry, &[]);
+    c.put("session.json", r#"{"version":1,"mode":"solo","player_count":1,"slots":[1],"teams":[null],"seed":2,"params":{},"starting_saves":[null]}"#);
+    c.put(
+        "fire.json",
+        r#"{"version":1,"actions":[{"name":"fire","kind":"button"}]}"#,
+    );
+    c.put(
+        "plan.json",
+        r#"{"version":1,"remote":null,"arrivals":[],"watches":[],"checks":[]}"#,
+    );
+    c.put("neutral.bin", vec![0u8; 2 * Sample::BYTE_LEN]);
+    c.invoke(
+        "base",
+        "2",
+        "--input-schema fire.json --inputs neutral.bin --record plan.json",
+        0,
+    );
+    let base = fs::read(c.cwd.join("base/run.axr")).unwrap();
+    let end = base.iter().position(|&b| b == b'\n').unwrap();
+    let header = String::from_utf8(base[..end].to_vec()).unwrap();
+    let parsed: Value = serde_json::from_str(&header).unwrap();
+    let old_digest = parsed["identity"]["inputs_sha256"].as_str().unwrap();
+    let mut pressed = Vec::with_capacity(2 * Sample::BYTE_LEN);
+    pressed.extend_from_slice(&sample(0, 0, 0));
+    pressed.extend_from_slice(&sample(1, 1, 0));
+    let new_digest = format!("{:x}", Sha256::digest(&pressed));
+    assert_eq!(header.matches(old_digest).count(), 1);
+    let mut parent = header.replace(old_digest, &new_digest).into_bytes();
+    parent.push(b'\n');
+    parent.extend_from_slice(&pressed);
+    c.put("parent.axr", parent);
+    c.put("base.axr", base);
+    c.put("hold.json", r#"{"version":1,"slot":1,"from":0,"held":0}"#);
+    c.put("press.json", r#"{"version":1,"slot":1,"from":1,"held":1}"#);
+
+    let runs = [
+        ("ordinary", "run", "--replay parent.axr"),
+        (
+            "parent-branch",
+            "branch",
+            "--replay parent.axr --replace hold.json",
+        ),
+        (
+            "child-branch",
+            "branch",
+            "--replay base.axr --replace press.json",
+        ),
+    ];
+    let mut standalone = Vec::new();
+    for (name, command, args) in runs {
+        let (report, output) = failure_run(&mut c, command, name, args);
+        assert_eq!(report["identity"]["inputs_sha256"], new_digest, "{name}");
+        assert_eq!(report["status"], "guest_fault", "{name}");
+        assert_eq!(report["reason"], "guest_error", "{name}");
+        assert_eq!(report["phase"], "update", "{name}");
+        assert_eq!(report["failed_tick"], 1, "{name}");
+        assert_eq!(report["partial"], true, "{name}");
+        assert_eq!(report["result"], Value::Null, "{name}");
+        assert_eq!(report["artifacts"], json!([]), "{name}");
+        assert!(report.get("game_line").is_none(), "{name}: {report}");
+        assert!(report["detail"].is_null(), "{name}: {report}");
+        let raw = only_report(&c, name);
+        assert!(!raw.contains("synthetic update failure"), "{name}");
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("synthetic update failure"),
+            "{name}"
+        );
+        standalone.push(report);
+    }
+    let policy = failure_policy(&standalone[0]);
+    assert_eq!(failure_policy(&standalone[1]), policy);
+    assert_eq!(failure_policy(&standalone[2]), policy);
+
+    let mut paired = Vec::new();
+    for (name, command, args) in [
+        ("ordinary-paired", "run", "--replay parent.axr"),
+        (
+            "parent-branch-paired",
+            "branch",
+            "--replay parent.axr --replace hold.json",
+        ),
+        (
+            "child-branch-paired",
+            "branch",
+            "--replay base.axr --replace press.json",
+        ),
+    ] {
+        let (report, output) = paired_failure(&mut c, command, name, args);
+        assert_eq!(report["status"], "guest_fault", "{name}");
+        assert_eq!(report["reason"], "guest_error", "{name}");
+        assert_eq!(report["phase"], "update", "{name}");
+        assert_eq!(report["failed_tick"], 1, "{name}");
+        assert_eq!(report["result"], Value::Null, "{name}");
+        assert_eq!(report["artifacts"], json!([]), "{name}");
+        assert!(report["game_line"].is_u64(), "{name}: {report}");
+        assert!(
+            report["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("synthetic update failure")),
+            "{name}: {report}"
+        );
+        assert!(output.stderr.len() <= 4096 && output.stdout.is_empty());
+        only_report(&c, name);
+        paired.push(report);
+    }
+    let paired_policy = failure_policy(&paired[0]);
+    assert_eq!(failure_policy(&paired[1]), paired_policy);
+    assert_eq!(failure_policy(&paired[2]), paired_policy);
+}

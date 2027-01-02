@@ -292,6 +292,19 @@ fn reserve_views(budgets: &Budgets, count: usize) -> Result<OwnedReservation> {
 }
 
 impl<'a> Run<'a> {
+    fn fresh(paired: bool, limits: Value) -> Self {
+        Self {
+            paired,
+            diagnostics: if paired {
+                Diagnostics::default()
+            } else {
+                Diagnostics::limits_only()
+            },
+            limits,
+            ..Self::default()
+        }
+    }
+
     fn execute(
         &mut self,
         args: &[&str],
@@ -1027,11 +1040,8 @@ impl<'a> Run<'a> {
         let track = options.required("--replace")?;
         options.finish()?;
         let bytes = std::sync::Arc::new(files::bytes(base, "replay", launch::RECORDING_BYTES)?);
-        let mut verify = Run {
-            limits: self.limits.clone(),
-            pending: Some(Pending::Replay(std::sync::Arc::clone(&bytes))),
-            ..Run::default()
-        };
+        let mut verify = Run::fresh(self.paired, self.limits.clone());
+        verify.pending = Some(Pending::Replay(std::sync::Arc::clone(&bytes)));
         if let Err(error) = verify.execute(&["run", path, "--replay", base], dir, budgets) {
             *self = verify;
             return Err(error);
@@ -1423,14 +1433,9 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
     let started = Instant::now();
     let dir = files::create_output(name)?;
     let budgets = Budgets::console();
-    let mut run = Run {
-        paired: *_output == launch::DEVKIT_OUT,
-        diagnostics: if *_output == launch::DEVKIT_OUT {
-            Diagnostics::default()
-        } else {
-            Diagnostics::limits_only()
-        },
-        limits: json!({"ticks": LIVE_TICKS,
+    let mut run = Run::fresh(
+        *_output == launch::DEVKIT_OUT,
+        json!({"ticks": LIVE_TICKS,
             "vm_heap_bytes": Game::HEAP_BYTES, "base_work": Game::BASE_WORK,
             "startup_work": Game::STARTUP_WORK,
             "work_per_update": Game::UPDATE_WORK, "work_per_view": Game::DRAW_WORK,
@@ -1439,8 +1444,7 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
             "compiler_process_bytes": Game::COMPILER_BYTES, "compiler_cpu_seconds": Game::COMPILER_SECONDS,
             "compiler_timeout_seconds": Game::COMPILER_TIMEOUT.as_secs(), "compiler_reply_bytes": Game::COMPILER_REPLY,
             "json_bytes_each": input::JSON_LIMIT, "session_bytes_with_saves": launch::SESSION_LIMIT, "report_bytes": files::REPORT_LIMIT, "timeout_seconds": TIMEOUT.as_secs()}),
-        ..Default::default()
-    };
+    );
     let mut result = if *_output == launch::DEVKIT_OUT && args == ["open", "game.axrom"] {
         // Only System selects a session and starts Game. Closing it is not a game result.
         run.identity = json!({"application":"Console"});
