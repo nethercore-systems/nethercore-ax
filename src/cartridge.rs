@@ -25,7 +25,7 @@ pub use mesh::{
 pub use model::{MeshAsset, Placement};
 pub use reader::{
     Artwork, Preview, Rom, RomError, SoundBank, Structure, Track, check_structure, inspect_mesh,
-    library_digest,
+    library_digest, session_local_limit,
 };
 pub use skin::Skin;
 #[cfg(test)]

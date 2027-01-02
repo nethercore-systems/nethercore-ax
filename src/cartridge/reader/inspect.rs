@@ -1,7 +1,7 @@
 //! Structural checks and DevKit diagnostics.
 use super::{Budgets, CartridgeSlot, Pool, Read, Recipes, Rom, RomError, opus, resident_error};
 use crate::cartridge::budget::READER_TEMPORARY;
-use crate::game::{Game, View};
+use crate::game::{Context, Game, View};
 use serde_json::{Value, json};
 
 /// Native evidence only. Planned costs include the declared generated outputs,
@@ -47,6 +47,19 @@ pub fn check_structure(input: impl Read) -> Result<Structure, RomError> {
         planned_graphics_bytes: budgets.usage(Pool::PlannedGraphics).live,
         deferred_texture_jobs,
     })
+}
+
+/// Admit a session against a bounded cartridge and return the mode local limit.
+/// Deferred recipes run no generator or compiler and this does not build an inspection report.
+pub fn session_local_limit(input: impl Read, context: &Context) -> Result<usize, RomError> {
+    let budgets = Budgets::new(READER_TEMPORARY);
+    let mut slot = CartridgeSlot::new(&budgets);
+    slot.read_input(input, Some(context), Recipes::Defer)?;
+    let rom = slot.installed().unwrap();
+    let schema = rom
+        .actions()?
+        .ok_or_else(|| super::invalid(0, "missing action schema"))?;
+    rom.local_player_limit(&context.mode, &schema)
 }
 
 fn recipes_error(at: usize) -> RomError {

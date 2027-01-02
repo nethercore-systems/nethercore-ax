@@ -156,7 +156,6 @@ impl From<Fault> for Failure {
 
 #[derive(Default, Serialize)]
 struct Run<'a> {
-    #[cfg(windows)]
     #[serde(skip)]
     paired: bool,
     #[serde(skip)]
@@ -1358,7 +1357,6 @@ fn command(args: &[std::ffi::OsString]) -> Result<()> {
     let dir = files::create_output(name)?;
     let budgets = Budgets::console();
     let mut run = Run {
-        #[cfg(windows)]
         paired: *_output == launch::DEVKIT_OUT,
         diagnostics: if *_output == launch::DEVKIT_OUT {
             Diagnostics::default()
