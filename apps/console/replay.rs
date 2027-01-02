@@ -3,9 +3,13 @@
 use super::*;
 use ggrs::SessionState;
 use serde::Deserialize;
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
-use launch::{Predicate, Property, RECORDING_BYTES, RECORDING_HEADER as HEADER, Rule, watch_label};
+use launch::{
+    Predicate, Property, RECORDING_BYTES, RECORDING_HEADER as HEADER, Rule,
+    events::{Authored, ValueAtTick, expand},
+    watch_label,
+};
 
 // Index the GGRS cells by post-update tick. A correction replaces each
 // affected save before we read it. These are handles, never extra VM copies.
@@ -118,10 +122,16 @@ pub struct Recording {
     header: Header,
     // Retain the original buffer only through admission. The input stream
     // starts just after the header and can occupy nearly 44 MiB.
-    pub inputs: Option<(Vec<u8>, usize)>,
+    pub inputs: Option<(Arc<Vec<u8>>, usize)>,
     inspect: Option<(usize, usize)>,
     columns: Vec<usize>,
+    // Confirmed rows through the tick before a branch fork, verified from BASE.
+    prefix: Option<Vec<Vec<i32>>>,
+    // A branch pass must admit the same ROM bytes that verified BASE.
+    source_rom: Option<String>,
 }
+
+type ParsedHeader = (Header, usize, Vec<usize>, Option<(usize, usize)>);
 
 fn valid_work(work: &Value, ticks: u16) -> bool {
     work.as_object().is_some_and(|w| w.len() == 4)
@@ -183,6 +193,22 @@ impl Header {
 impl Recording {
     pub fn read(file: &str, options: Option<(&str, &str)>) -> Result<Self> {
         let bytes = files::bytes(file, "replay", RECORDING_BYTES)?;
+        Self::read_bytes(Arc::new(bytes), options)
+    }
+
+    pub(super) fn read_bytes(bytes: Arc<Vec<u8>>, options: Option<(&str, &str)>) -> Result<Self> {
+        let (header, end, columns, inspect) = Self::parse_header(&bytes, options)?;
+        Ok(Self {
+            header,
+            columns,
+            inputs: Some((bytes, end + 1)),
+            inspect,
+            prefix: None,
+            source_rom: None,
+        })
+    }
+
+    fn parse_header(bytes: &[u8], options: Option<(&str, &str)>) -> Result<ParsedHeader> {
         let end = bytes
             .iter()
             .take(HEADER + 1)
@@ -242,12 +268,7 @@ impl Recording {
                 Some((row, column))
             }
         };
-        Ok(Self {
-            header: h,
-            columns,
-            inputs: Some((bytes, end + 1)),
-            inspect,
-        })
+        Ok((h, end, columns, inspect))
     }
 
     pub fn new(
@@ -283,7 +304,13 @@ impl Recording {
             columns,
             inputs: None,
             inspect: None,
+            prefix: None,
+            source_rom: None,
         })
+    }
+
+    pub(super) fn source_rom(&self) -> Option<&str> {
+        self.source_rom.as_deref()
     }
     pub fn ticks(&self) -> u16 {
         self.header.ticks
@@ -400,6 +427,7 @@ impl Recording {
         samples: &[Sample],
         dir: &Path,
     ) -> Result<()> {
+        let prefix = self.prefix.take();
         let h = &mut self.header;
         let replay = h.identity.is_some();
         let boundaries = run.boundaries.take().ok_or_else(invalid)?;
@@ -455,6 +483,16 @@ impl Recording {
             run.inspection = Some(
                 json!({"tick":i as Frame-1,"watch":watch_label(key,*index),"value":rows[i][j],"result":run.result.as_ref().filter(|r| r.tick < i as Frame)}),
             );
+        }
+        if let Some(prefix) = &prefix
+            && rows.get(..prefix.len()) != Some(prefix.as_slice())
+        {
+            return Err(Failure::host("prefix_mismatch", "recording")
+                .phase("observe")
+                .detail(
+                    "The confirmed rows before the fork differ from the verified parent recording."
+                        .into(),
+                ));
         }
         let mut difference = |tick: Frame, expected: Value, actual: Value| {
             note_difference(
@@ -515,6 +553,208 @@ impl Recording {
         }
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replacement {
+    version: u16,
+    slot: u8,
+    from: u16,
+    held: u64,
+    #[serde(default)]
+    changes: Vec<(u16, u64)>,
+    #[serde(default)]
+    axes: Vec<(u16, String, ValueAtTick)>,
+}
+
+fn track_error(message: impl Into<String>) -> Failure {
+    let mut message = message.into();
+    const LIMIT: usize = 1024;
+    if message.len() > LIMIT {
+        let mut end = LIMIT;
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+    }
+    Failure::input("invalid_schedule", "replace").detail(message)
+}
+
+fn track_mask(schema: &ActionSchema, mask: u64, field: &str) -> Result<()> {
+    schema
+        .bind(Sample {
+            buttons: ax_core::input::DigitalSample {
+                held: mask,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .map(|_| ())
+        .map_err(|_| track_error(format!("replace.{field} uses an undeclared button bit")))
+}
+
+/// Admit a replacement track against the already verified parent bytes. The
+/// returned recording runs straight from init through the ordinary local path.
+pub(super) fn prepare_branch(
+    bytes: Arc<Vec<u8>>,
+    track_file: &str,
+    slots: usize,
+    source_rom: String,
+) -> Result<(Recording, Value)> {
+    let parent_hash = files::hash(&bytes[..]);
+    let (base, end, _, _) = Recording::parse_header(&bytes, None)?;
+    let ticks = base.ticks;
+    let paced = base.paced;
+    let watches = base.plan.watches;
+    let base_rows = base.rows;
+    let session = base.session;
+    let schema_text = base.schema;
+    let start = end + 1;
+    let base_inputs = &bytes[start..];
+    let schema = input::declared_schema(schema_text.as_bytes())?;
+
+    let track_bytes = files::bytes(track_file, "replace", launch::REPLAY_PLAN_BYTES)?;
+    let track_hash = files::hash(&track_bytes);
+    let launch::Object(replacement): launch::Object<Replacement> =
+        input::parse(&track_bytes, "replace")?;
+    let Replacement {
+        version,
+        slot,
+        from,
+        held,
+        changes,
+        axes,
+    } = replacement;
+    if version != 1 {
+        return Err(track_error(format!("replace.version is {version}, use 1")));
+    }
+    if !(1..=slots).contains(&usize::from(slot)) {
+        return Err(track_error(format!(
+            "replace.slot must name a seat from 1 through {slots}"
+        )));
+    }
+    if from >= ticks {
+        return Err(track_error(format!(
+            "replace.from must be a tick from 0 through {}",
+            ticks.saturating_sub(1)
+        )));
+    }
+    let seat = usize::from(slot - 1);
+    track_mask(&schema, held, "held")?;
+    let mut mapped_changes = Vec::with_capacity(changes.len());
+    for (i, &(tick, mask)) in changes.iter().enumerate() {
+        track_mask(&schema, mask, &format!("changes[{i}]"))?;
+        mapped_changes.push((tick, vec![mask]));
+    }
+    let stride = slots.checked_mul(Sample::BYTE_LEN).ok_or_else(invalid)?;
+    let expected_len = usize::from(ticks).checked_mul(stride).ok_or_else(invalid)?;
+    if base_inputs.len() != expected_len || expected_len + 1 > RECORDING_BYTES {
+        return Err(invalid());
+    }
+    let previous = if from == 0 {
+        0
+    } else {
+        let at = ((usize::from(from) - 1) * slots + seat) * Sample::BYTE_LEN;
+        let sample: [u8; Sample::BYTE_LEN] = base_inputs[at..at + Sample::BYTE_LEN]
+            .try_into()
+            .map_err(|_| invalid())?;
+        schema
+            .decode_tick(&schema, 1, &[sample])
+            .map_err(|e| Failure::input("invalid_sample", "inputs").detail(e.to_string()))?[0]
+            .buttons
+            .held
+    };
+    // Verification dropped its Arc. Reuse the admitted file buffer in place,
+    // sliding its input samples over the old header without a second allocation.
+    let mut new_inputs = Arc::try_unwrap(bytes).unwrap_or_else(|bytes| bytes[start..].to_vec());
+    if new_inputs.len() > expected_len {
+        new_inputs.copy_within(start..start + expected_len, 0);
+        new_inputs.truncate(expected_len);
+    }
+    let mapped_axes: Vec<_> = axes
+        .into_iter()
+        .map(|(tick, name, value)| (tick, 1, name, value))
+        .collect();
+    expand(
+        &Authored {
+            ticks,
+            start: from,
+            slots: 1,
+            initial_held: std::slice::from_ref(&held),
+            previous_held: std::slice::from_ref(&previous),
+            changes: &mapped_changes,
+            axes: &mapped_axes,
+            action_source: "the recording schema",
+        },
+        &schema,
+        |span, row| {
+            let sample = row[0];
+            for tick in span {
+                let at = usize::from(tick) * stride + seat * Sample::BYTE_LEN;
+                new_inputs[at..at + Sample::BYTE_LEN].copy_from_slice(&sample.to_le_bytes());
+            }
+        },
+    )
+    .map_err(|error| track_error(format!("replace: {error}")))?;
+
+    let prefix = if base_rows.is_empty() {
+        None
+    } else {
+        Some(base_rows[..=usize::from(from)].to_vec())
+    };
+    let plan = launch::Plan {
+        version: 1,
+        watches,
+        checks: Vec::new(),
+        properties: Vec::new(),
+        remote: None,
+        arrivals: Vec::new(),
+        prediction_window: None,
+        expected_work: None,
+    };
+    let header = Header {
+        version: 1,
+        ticks,
+        paced,
+        session,
+        schema: schema_text,
+        expect: None,
+        plan,
+        identity: None,
+        rows: Vec::new(),
+        boundaries: Vec::new(),
+        work: Value::Null,
+        result: Value::Null,
+    };
+    let columns = header.check_observations()?;
+    let report = json!({
+        "label": "authored",
+        "parent_sha256": parent_hash,
+        "track_sha256": track_hash,
+        "slot": slot,
+        "from": from,
+    });
+    Ok((
+        Recording {
+            header,
+            inputs: Some((Arc::new(new_inputs), 0)),
+            inspect: None,
+            columns,
+            prefix,
+            source_rom: Some(source_rom),
+        },
+        report,
+    ))
+}
+
+pub(super) fn qualify_rom(expected: &str, admitted: &str) -> Result<()> {
+    if expected == admitted {
+        return Ok(());
+    }
+    Err(Failure::input("changed_rom", "rom").detail(format!(
+        "The cartridge changed after the source recording was verified. Verified rom_sha256 {expected}, admitted {admitted}."
+    )))
 }
 
 // Use only host-defined field names. A tape can supply arbitrary strings or objects.
@@ -596,4 +836,16 @@ fn violation(p: &Property, rows: &[Vec<i32>], column: usize) -> Option<(u16, i32
             (count != target).then_some((p.through, count))
         }
     }
+}
+
+#[test]
+fn branch_requires_the_verified_rom_bytes() {
+    assert!(qualify_rom("abc", "abc").is_ok());
+    let error = qualify_rom("abc", "def").unwrap_err();
+    assert_eq!(
+        (error.exit, error.status, error.reason, error.field.as_str()),
+        (2, "invalid_input", "changed_rom", "rom")
+    );
+    let detail = error.detail.unwrap();
+    assert!(detail.contains("Verified rom_sha256 abc, admitted def"));
 }

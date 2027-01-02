@@ -117,6 +117,28 @@ pub fn script_schema(file: &str, cart: &ActionSchema) -> Result<ActionSchema> {
 }
 
 pub fn schema_bytes(bytes: &[u8], cart: &ActionSchema) -> Result<ActionSchema> {
+    let schema = declared_schema(bytes)?;
+    if &schema != cart {
+        let mut failure = Failure::input("schema_mismatch", "actions");
+        for (i, (a, b)) in schema
+            .declarations()
+            .iter()
+            .zip(cart.declarations())
+            .enumerate()
+        {
+            if a != b {
+                let key = if a.0 != b.0 { "name" } else { "kind" };
+                failure.field = format!("actions[{i}].{key}");
+                break;
+            }
+        }
+        return Err(failure);
+    }
+    Ok(schema)
+}
+
+/// Parse and validate the recorded JSON declaration without a cartridge.
+pub fn declared_schema(bytes: &[u8]) -> Result<ActionSchema> {
     let input: Schema = parse(bytes, "input_schema")?;
     if input.version != 1 || input.actions.len() > ActionSchema::MAX_ACTIONS {
         return Err(Failure::input("invalid_schema", "input_schema"));
@@ -134,22 +156,6 @@ pub fn schema_bytes(bytes: &[u8], cart: &ActionSchema) -> Result<ActionSchema> {
         .collect::<Result<_>>()?;
     let schema =
         ActionSchema::new(&actions).map_err(|_| Failure::input("invalid_schema", "actions"))?;
-    if &schema != cart {
-        let mut failure = Failure::input("schema_mismatch", "actions");
-        for (i, (a, b)) in schema
-            .declarations()
-            .iter()
-            .zip(cart.declarations())
-            .enumerate()
-        {
-            if a != b {
-                let key = if a.0 != b.0 { "name" } else { "kind" };
-                failure.field = format!("actions[{i}].{key}");
-                break;
-            }
-        }
-        return Err(failure);
-    }
     Ok(schema)
 }
 

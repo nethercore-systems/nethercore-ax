@@ -103,15 +103,7 @@ impl<'de> Deserialize<'de> for Expectation {
     }
 }
 
-#[derive(Deserialize, serde::Serialize)]
-#[serde(
-    untagged,
-    expecting = "a scalar (0 to 65535) or an [x,y] pair (-32768 to 32767)"
-)]
-enum ValueAtTick {
-    Scalar(u16),
-    Pair([i16; 2]),
-}
+use launch::events::{Authored, ValueAtTick, expand, validate_changes};
 
 #[derive(Clone, Copy)]
 struct Delay {
@@ -202,102 +194,21 @@ impl Case {
         mut emit: impl FnMut(std::ops::Range<u16>, &[Sample]),
     ) -> Result<(), Error> {
         let invalid = |reason: String| Error::Stage(format!("{file}: {}: {reason}", self.name));
-        let mut rows = vec![Sample::default(); self.held.len()];
-        let mut held = &self.held;
-        let mut changes = self.changes.iter().peekable();
-        let mut axes = self.axes.iter().peekable();
-        let mut assigned = BTreeSet::new();
-        let mut tick = 0;
-        while tick < self.ticks {
-            if let Some((_, row)) = changes.next_if(|(at, _)| *at == tick) {
-                held = row;
-            }
-            assigned.clear();
-            while let Some((_, slot, name, value)) = axes.next_if(|(at, ..)| *at == tick) {
-                let Some(sample) = slot
-                    .checked_sub(1)
-                    .and_then(|i| rows.get_mut(usize::from(i)))
-                else {
-                    return Err(invalid(format!("axes tick {tick}: unknown slot {slot}")));
-                };
-                if !assigned.insert((slot, name)) {
-                    return Err(invalid(format!(
-                        "axes tick {tick}: duplicate {name:?} for slot {slot}"
-                    )));
-                }
-                match (schema.lookup(name), value) {
-                    (Some((ActionKind::Scalar, i)), ValueAtTick::Scalar(v)) => {
-                        sample.scalars[i] = *v;
-                    }
-                    (Some((ActionKind::Vector, i)), ValueAtTick::Pair(xy)) => {
-                        sample.vectors[i] = *xy;
-                        // Check the stick disk here for a source diagnostic. Console
-                        // still admits each complete sample, including button masks.
-                        schema
-                            .bind(Sample {
-                                vectors: sample.vectors,
-                                ..Sample::default()
-                            })
-                            .map_err(|e| {
-                                invalid(format!("axes tick {tick}: {name:?} slot {slot}: {e}"))
-                            })?;
-                    }
-                    (Some((ActionKind::Delta, i)), ValueAtTick::Pair(xy)) => {
-                        sample.deltas[i] = *xy;
-                    }
-                    (None, _) => {
-                        return Err(invalid(format!(
-                            "axes tick {tick}: unknown action {name:?} in ax.toml"
-                        )));
-                    }
-                    (Some((ActionKind::Button, _)), _) => {
-                        return Err(invalid(format!(
-                            "axes tick {tick}: set button {name:?} in held or changes"
-                        )));
-                    }
-                    _ => {
-                        return Err(invalid(format!(
-                            "axes tick {tick}: {name:?} needs an unsigned scalar or [x,y] for vector or delta"
-                        )));
-                    }
-                }
-            }
-            for (&mask, sample) in held.iter().zip(&mut rows) {
-                let previous = sample.buttons.held;
-                sample.buttons.held = mask;
-                sample.buttons.pressed = mask & !previous;
-                sample.buttons.released = previous & !mask;
-            }
-            let next = changes
-                .peek()
-                .map_or(self.ticks, |c| c.0)
-                .min(axes.peek().map_or(self.ticks, |a| a.0));
-            if next <= tick || next > self.ticks {
-                return Err(invalid(format!(
-                    "axes tick {next}: use chronological ticks from 0 to {}",
-                    self.ticks - 1
-                )));
-            }
-            emit(tick..tick + 1, &rows);
-            // Button edges and displacement expire after one tick. Stick and
-            // trigger positions persist until the next authored change.
-            for sample in &mut rows {
-                sample.buttons.pressed = 0;
-                sample.buttons.released = 0;
-                sample.deltas = Default::default();
-            }
-            if next > tick + 1 {
-                emit(tick + 1..next, &rows);
-            }
-            tick = next;
-        }
-        if let Some((tick, ..)) = axes.next() {
-            return Err(invalid(format!(
-                "axes tick {tick}: use chronological ticks from 0 to {}",
-                self.ticks - 1
-            )));
-        }
-        Ok(())
+        expand(
+            &Authored {
+                ticks: self.ticks,
+                start: 0,
+                slots: self.held.len(),
+                initial_held: &self.held,
+                previous_held: &[],
+                changes: &self.changes,
+                axes: &self.axes,
+                action_source: "ax.toml",
+            },
+            schema,
+            &mut emit,
+        )
+        .map_err(invalid)
     }
 
     fn expand(&self, file: &str, schema: &ActionSchema) -> Result<(Vec<u8>, Option<Delay>), Error> {
@@ -485,16 +396,8 @@ fn specification(
                 .result(case.held.len(), None)
                 .map_err(|rule| invalid(&rule))?;
         }
-        if case.changes.windows(2).any(|w| w[0].0 >= w[1].0)
-            || case
-                .changes
-                .iter()
-                .any(|(t, row)| *t == 0 || *t >= case.ticks || row.len() != case.held.len())
-        {
-            return Err(invalid(
-                "changes need increasing ticks after 0 and before the end, with one mask per slot",
-            ));
-        }
+        validate_changes(0, case.ticks, case.held.len(), &case.changes)
+            .map_err(|error| invalid(&error))?;
         if matches!(case.expect, Some(Expectation::Observed))
             && case
                 .replay
